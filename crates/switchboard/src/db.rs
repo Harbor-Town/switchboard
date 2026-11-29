@@ -1,0 +1,809 @@
+//! Everything that touches Postgres: the pool, the migrations, the table definitions and the queries.
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use diesel::prelude::*;
+use diesel::sql_types as st;
+use diesel_async::pooled_connection::deadpool::Pool as DeadPool;
+use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+pub type Pool = DeadPool<AsyncPgConnection>;
+
+diesel::table! { organization (id) { id -> Uuid, slug -> Text, name -> Text, last_seq -> Int8, out_of_credits_since -> Nullable<Timestamptz>, } }
+diesel::table! { runner (id) { id -> Uuid, organization_id -> Uuid, name -> Text, stream -> Nullable<Uuid>, last_seen_at -> Nullable<Timestamptz>, } }
+diesel::table! { actor (id) { id -> Uuid, organization_id -> Uuid, kind -> Text, handle -> Text, name -> Text,
+    owner_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, instructions -> Text, harness -> Nullable<Text>, model -> Nullable<Text>, } }
+diesel::table! { token (id) { id -> Uuid, hash -> Bytea, organization_id -> Uuid, person_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, label -> Text,
+    created_at -> Timestamptz, expires_at -> Timestamptz, revoked_at -> Nullable<Timestamptz>, } }
+diesel::table! { conversation (id) { id -> Uuid, organization_id -> Uuid, kind -> Text, title -> Nullable<Text>, dm_low_id -> Nullable<Uuid>, dm_high_id -> Nullable<Uuid>, } }
+diesel::table! { conversation_member (id) { id -> Uuid, organization_id -> Uuid, conversation_id -> Uuid, actor_id -> Uuid,
+    joined_seq -> Int8, left_seq -> Nullable<Int8>, last_read_seq -> Int8, } }
+diesel::table! { event (id) { id -> Uuid, organization_id -> Uuid, seq -> Int8, kind -> Text, conversation_id -> Nullable<Uuid>,
+    actor_id -> Uuid, task_id -> Nullable<Uuid>, responsibility_key -> Nullable<Text>, idempotency_key -> Nullable<Text>,
+    body -> Jsonb, created_at -> Timestamptz, } }
+diesel::table! { task (id) { id -> Uuid, organization_id -> Uuid, conversation_id -> Uuid, waiter_id -> Uuid, owner_id -> Uuid,
+    parent_id -> Nullable<Uuid>, responsibility_key -> Nullable<Text>, state -> Text, opened_seq -> Int8,
+    closed_seq -> Nullable<Int8>, opened_at -> Timestamptz, closed_at -> Nullable<Timestamptz>, stop_seq -> Nullable<Int8>, } }
+diesel::allow_tables_to_appear_in_same_query!(event, task);
+
+diesel::define_sql_function! {
+    /// The single write path for the log; see migrations/0001_init.sql. Calling it through the query builder (rather
+    /// than as SQL text) lets Diesel keep one prepared statement for it per connection.
+    #[allow(clippy::too_many_arguments)]
+    fn sb_append(org: st::Uuid, actor: st::Uuid, kind: st::Text, conversation: st::Nullable<st::Uuid>, task: st::Nullable<st::Uuid>,
+        mv: st::Nullable<st::Text>, open_ids: st::Array<st::Uuid>, open_owners: st::Array<st::Uuid>,
+        responsibility_key: st::Nullable<st::Text>, idempotency_key: st::Nullable<st::Text>, body: st::Jsonb)
+        -> st::Record<(st::BigInt, st::Timestamptz, st::Uuid, st::Nullable<st::Text>)>;
+}
+
+diesel::define_sql_function! {
+    /// Add someone to a group or remove them; see migrations/0002_membership.sql.
+    fn sb_member(org: st::Uuid, by: st::Uuid, conversation: st::Uuid, actor: st::Uuid, add: st::Bool) -> st::Record<(st::BigInt, st::Timestamptz)>;
+}
+
+pub fn pool(url: &str, size: usize) -> Result<Pool> {
+    // `Fast` skips the test query on every checkout. A dead connection then shows up as an error on first use.
+    let mut cfg = ManagerConfig::default();
+    cfg.recycling_method = RecyclingMethod::Fast;
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(url, cfg);
+    Ok(Pool::builder(manager).max_size(size).build()?)
+}
+
+pub(crate) const MIGRATIONS: &[(&str, &str)] =
+    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_membership", include_str!("../../../migrations/0002_membership.sql"))];
+
+/// Apply any migration not yet recorded. An advisory lock keeps two instances that start together from racing.
+pub async fn migrate(url: &str) -> Result<()> {
+    let mut c = AsyncPgConnection::establish(url).await.context("connecting to Postgres")?;
+    c.batch_execute("SELECT pg_advisory_lock(7306001); CREATE TABLE IF NOT EXISTS _migration (id uuid PRIMARY KEY DEFAULT uuidv7(), name text NOT NULL UNIQUE, applied_at timestamptz NOT NULL DEFAULT now())")
+        .await?;
+    for (name, sql) in MIGRATIONS {
+        let done: i64 = diesel::sql_query("SELECT count(*) AS n FROM _migration WHERE name = $1")
+            .bind::<st::Text, _>(name)
+            .get_result::<Count>(&mut c)
+            .await?
+            .n;
+        if done == 0 {
+            c.batch_execute(&format!("BEGIN; {sql}; INSERT INTO _migration (name) VALUES ('{name}'); COMMIT")).await.with_context(|| format!("migration {name}"))?;
+            tracing::info!("applied migration {name}");
+        }
+    }
+    c.batch_execute("SELECT pg_advisory_unlock(7306001)").await?;
+    Ok(())
+}
+
+#[derive(QueryableByName)]
+struct Count {
+    #[diesel(sql_type = st::BigInt)]
+    n: i64,
+}
+
+/// One row of the log, in the shape clients are sent.
+#[derive(Queryable, Selectable, Serialize, Clone, Debug)]
+#[diesel(table_name = event)]
+pub struct Event {
+    pub seq: i64,
+    pub kind: String,
+    #[serde(rename = "conversation")]
+    pub conversation_id: Option<Uuid>,
+    #[serde(rename = "actor")]
+    pub actor_id: Uuid,
+    #[serde(rename = "task")]
+    pub task_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub responsibility_key: Option<String>,
+    pub body: Value,
+    #[serde(rename = "at")]
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Queryable, Selectable, Serialize, Clone, Debug)]
+#[diesel(table_name = actor)]
+pub struct Actor {
+    pub id: Uuid,
+    #[serde(skip)]
+    pub organization_id: Uuid,
+    pub kind: String,
+    pub handle: String,
+    pub name: String,
+    #[serde(rename = "owner")]
+    pub owner_id: Option<Uuid>,
+    #[serde(rename = "runner")]
+    pub runner_id: Option<Uuid>,
+    #[serde(skip)]
+    pub instructions: String,
+    /// For an agent: the harness and the model it asks its runner for. None leaves the choice to the runner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Queryable, Selectable, Serialize, Clone, Debug)]
+#[diesel(table_name = task)]
+pub struct Task {
+    pub id: Uuid,
+    #[serde(rename = "conversation")]
+    pub conversation_id: Uuid,
+    #[serde(rename = "waiter")]
+    pub waiter_id: Uuid,
+    #[serde(rename = "owner")]
+    pub owner_id: Uuid,
+    #[serde(rename = "parent")]
+    pub parent_id: Option<Uuid>,
+    pub responsibility_key: Option<String>,
+    pub state: String,
+    pub opened_seq: i64,
+    pub closed_seq: Option<i64>,
+    /// The seq of the `task.stop` event, once someone has asked the owner to stop.
+    pub stop_seq: Option<i64>,
+}
+
+/// Why `sb_append` or `sb_member` refused a write. It names the reason in the error's constraint field, as one of these in snake case,
+/// and that field is all the server reads of the error.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    NoSuchOrg,
+    NoSuchTask,
+    NotTheOwner,
+    TaskClosed,
+    TaskStarted,
+    StopAsked,
+    StopWhichTask,
+    OutOfCredits,
+    SenderNotInConversation,
+    AddresseeNotInConversation,
+    UnknownMove,
+    KindDoesNotFit,
+    OpenListsDiffer,
+    NotTheTasksConversation,
+    NoSuchConversation,
+    NotAGroup,
+    AlreadyAMember,
+    NotAMember,
+}
+
+impl Refusal {
+    /// The reason an error from `sb_append` names, if it names one.
+    pub fn of(e: &diesel::result::Error) -> Option<Refusal> {
+        match e {
+            diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::Unknown, info) => serde_json::from_value(Value::String(info.constraint_name()?.into())).ok(),
+            _ => None,
+        }
+    }
+
+    /// The status and the reason the caller is given.
+    pub fn answer(self) -> (u16, &'static str) {
+        match self {
+            Refusal::NoSuchOrg => (404, "no such org"),
+            Refusal::NoSuchTask => (404, "no such task"),
+            Refusal::NotTheOwner => (403, "only the task's owner can act on it"),
+            Refusal::TaskClosed => (409, "the task is already closed"),
+            Refusal::TaskStarted => (409, "the task was already started"),
+            Refusal::StopAsked => (409, "the task was already asked to stop"),
+            Refusal::StopWhichTask => (422, "say which task to stop"),
+            Refusal::OutOfCredits => (402, "this org is out of credits, so no agent can be asked anything until it has more"),
+            Refusal::SenderNotInConversation => (403, "the sender is not in that conversation"),
+            Refusal::AddresseeNotInConversation => (422, "everyone a message is addressed to must be in the conversation"),
+            Refusal::UnknownMove => (422, "a task can be started, closed or asked to stop, and nothing else"),
+            Refusal::KindDoesNotFit => (422, "that kind of event does not make that move"),
+            Refusal::OpenListsDiffer => (422, "each task a message opens needs its owner"),
+            Refusal::NotTheTasksConversation => (422, "a task moves in its own conversation"),
+            Refusal::NoSuchConversation => (404, "no such conversation"),
+            Refusal::NotAGroup => (422, "a direct conversation is its two members; make a group to have more"),
+            Refusal::AlreadyAMember => (409, "they are already in that conversation"),
+            Refusal::NotAMember => (404, "they are not in that conversation"),
+        }
+    }
+}
+
+/// What one call to `sb_append` writes.
+pub struct Append {
+    pub org: Uuid,
+    pub actor: Uuid,
+    pub kind: &'static str,
+    pub conversation: Option<Uuid>,
+    pub task: Option<Uuid>,
+    pub mv: Option<&'static str>,
+    pub open: Vec<(Uuid, Uuid)>,
+    pub responsibility_key: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub body: Value,
+}
+
+pub async fn append(pool: &Pool, a: Append) -> Result<Event, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let (ids, owners): (Vec<Uuid>, Vec<Uuid>) = a.open.iter().copied().unzip();
+    let call = sb_append(a.org, a.actor, a.kind, a.conversation, a.task, a.mv, ids, owners, a.responsibility_key.as_deref(), a.idempotency_key.as_deref(), &a.body);
+    let (seq, created_at, conversation, responsibility_key): (i64, DateTime<Utc>, Uuid, Option<String>) = diesel::select(call).get_result(&mut c).await?;
+    Ok(Event { seq, kind: a.kind.into(), conversation_id: Some(conversation), actor_id: a.actor, task_id: a.task, responsibility_key, body: a.body, created_at })
+}
+
+/// An event as the org's tail reads it, with what a connection needs to decide whether it may send it on.
+pub struct Tailed {
+    pub event: Event,
+    /// Who owns the event's task, if it has one.
+    pub task_owner: Option<Uuid>,
+}
+
+impl Tailed {
+    /// Whose place in the org the event changes: the actor made or changed, or whoever was added or removed.
+    pub fn about(&self) -> Option<Uuid> {
+        let b = &self.event.body;
+        let id = match self.event.kind.as_str() {
+            "actor.changed" => &b["id"],
+            "member.changed" if b["added"].is_string() => &b["added"],
+            "member.changed" => &b["removed"],
+            _ => return None,
+        };
+        id.as_str()?.parse().ok()
+    }
+}
+
+/// Up to `limit` events of an org after `after`, in order, whoever may read them: for the org's tail.
+pub async fn events_after(pool: &Pool, org: Uuid, after: i64, limit: i64) -> Result<Vec<Tailed>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let rows: Vec<(Event, Option<Uuid>)> = event::table
+        .left_join(task::table.on(task::id.nullable().eq(event::task_id)))
+        .filter(event::organization_id.eq(org))
+        .filter(event::seq.gt(after))
+        .order(event::seq)
+        .limit(limit)
+        .select((Event::as_select(), task::owner_id.nullable()))
+        .load(&mut c)
+        .await?;
+    Ok(rows.into_iter().map(|(event, task_owner)| Tailed { event, task_owner }).collect())
+}
+
+/// The one rule for reading, as a filter on `event`: these actors may read an event that is in no conversation, or
+/// in one that a stay of theirs covers, or that is on a task one of them owns. A person reads as themself and a runner
+/// as the agents it hosts. A removed agent still owns the task it was working on, which is how its runner hears the
+/// turn was asked to stop.
+fn readable(actors: &[Uuid]) -> Box<dyn BoxableExpression<event::table, diesel::pg::Pg, SqlType = st::Bool>> {
+    let rule = diesel::dsl::sql::<st::Bool>("(event.conversation_id IS NULL OR EXISTS (SELECT 1 FROM conversation_member m WHERE m.conversation_id = event.conversation_id AND m.actor_id = ANY(")
+        .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
+        .sql(") AND m.joined_seq <= event.seq AND (m.left_seq IS NULL OR event.seq <= m.left_seq)) OR EXISTS (SELECT 1 FROM task t WHERE t.id = event.task_id AND t.owner_id = ANY(")
+        .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
+        .sql(")))");
+    Box::new(rule)
+}
+
+/// Up to `limit` events after `after` that `actors` may read, in order, and none past `upto` if it is given.
+pub async fn events_for(pool: &Pool, org: Uuid, actors: &[Uuid], after: i64, upto: Option<i64>, limit: i64) -> Result<Vec<Event>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    event::table
+        .filter(event::organization_id.eq(org))
+        .filter(event::seq.gt(after))
+        .filter(event::seq.le(upto.unwrap_or(i64::MAX)))
+        .filter(readable(actors))
+        .order(event::seq)
+        .limit(limit)
+        .select(Event::as_select())
+        .load(&mut c)
+        .await
+}
+
+/// One conversation's events that `actors` may read, in order: up to `limit` after `after`, or with `before` the
+/// newest `limit` below it, which is how a client reads a conversation backwards without reading the org's whole log.
+pub async fn conversation_events(pool: &Pool, org: Uuid, actors: &[Uuid], conversation: Uuid, after: i64, before: Option<i64>, limit: i64) -> Result<Vec<Event>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let q = event::table.filter(event::organization_id.eq(org)).filter(event::conversation_id.eq(conversation)).filter(readable(actors)).select(Event::as_select()).limit(limit);
+    match before {
+        Some(before) => {
+            let mut rows: Vec<Event> = q.filter(event::seq.lt(before)).order(event::seq.desc()).load(&mut c).await?;
+            rows.reverse();
+            Ok(rows)
+        }
+        None => q.filter(event::seq.gt(after)).order(event::seq).load(&mut c).await,
+    }
+}
+
+/// The stays of some actors in the org's conversations: what a connection keeps to apply the reading rule to what
+/// passes, without asking the database about each frame.
+#[derive(Default)]
+pub struct Scope {
+    pub actors: Vec<Uuid>,
+    stays: std::collections::HashMap<Uuid, Vec<(i64, Option<i64>)>>,
+}
+
+impl Scope {
+    /// Whether any of the actors was ever in this conversation.
+    pub fn knows(&self, conversation: Uuid) -> bool {
+        self.stays.contains_key(&conversation)
+    }
+
+    /// The reading rule. Something passing has no seq (0) and is read by whoever is in the conversation now.
+    pub fn reads(&self, conversation: Option<Uuid>, seq: i64, task_owner: Option<Uuid>) -> bool {
+        let Some(conversation) = conversation else { return true };
+        let at = if seq == 0 { i64::MAX } else { seq };
+        task_owner.is_some_and(|o| self.actors.contains(&o))
+            || self.stays.get(&conversation).is_some_and(|stays| stays.iter().any(|(joined, left)| *joined <= at && left.is_none_or(|left| at <= left)))
+    }
+}
+
+pub async fn scope(pool: &Pool, org: Uuid, actors: Vec<Uuid>) -> Result<Scope, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let rows: Vec<(Uuid, i64, Option<i64>)> = conversation_member::table
+        .filter(conversation_member::organization_id.eq(org))
+        .filter(conversation_member::actor_id.eq_any(&actors))
+        .select((conversation_member::conversation_id, conversation_member::joined_seq, conversation_member::left_seq))
+        .load(&mut c)
+        .await?;
+    let mut stays: std::collections::HashMap<Uuid, Vec<(i64, Option<i64>)>> = Default::default();
+    for (conversation, joined, left) in rows {
+        stays.entry(conversation).or_default().push((joined, left));
+    }
+    Ok(Scope { actors, stays })
+}
+
+/// The event a sender already posted under this idempotency key, for answering a retry.
+pub async fn event_by_idempotency_key(pool: &Pool, org: Uuid, actor: Uuid, key: &str) -> Result<Option<Event>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    event::table
+        .filter(event::organization_id.eq(org))
+        .filter(event::actor_id.eq(actor))
+        .filter(event::idempotency_key.eq(key))
+        .select(Event::as_select())
+        .first(&mut c)
+        .await
+        .optional()
+}
+
+pub async fn org_seq(pool: &Pool, org: Uuid) -> Result<i64, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    organization::table.find(org).select(organization::last_seq).first(&mut c).await
+}
+
+pub async fn actors(pool: &Pool, org: Uuid) -> Result<Vec<Actor>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    actor::table.filter(actor::organization_id.eq(org)).order(actor::handle).select(Actor::as_select()).load(&mut c).await
+}
+
+/// Tasks that are not closed, oldest first, that `actors` may know of: those one of them owns, and those in a
+/// conversation one of them is in now. With `owner`, only that actor's: its inbox.
+pub async fn inbox(pool: &Pool, org: Uuid, actors: &[Uuid], owner: Option<Uuid>) -> Result<Vec<Task>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let known = diesel::dsl::sql::<st::Bool>("(task.owner_id = ANY(")
+        .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
+        .sql(") OR EXISTS (SELECT 1 FROM conversation_member m WHERE m.conversation_id = task.conversation_id AND m.left_seq IS NULL AND m.actor_id = ANY(")
+        .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
+        .sql(")))");
+    let mut q = task::table.filter(task::organization_id.eq(org)).filter(task::state.ne("closed")).filter(known).order(task::opened_seq).select(Task::as_select()).into_boxed();
+    if let Some(owner) = owner {
+        q = q.filter(task::owner_id.eq(owner));
+    }
+    q.load(&mut c).await
+}
+
+pub async fn task_by_id(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Task>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    task::table.filter(task::organization_id.eq(org)).filter(task::id.eq(id)).select(Task::as_select()).first(&mut c).await.optional()
+}
+
+/// A conversation as the one listing it sees it.
+#[derive(QueryableByName, Serialize, Clone, Debug)]
+pub struct Conversation {
+    #[diesel(sql_type = st::Uuid)]
+    pub id: Uuid,
+    #[diesel(sql_type = st::Text)]
+    pub kind: String,
+    #[diesel(sql_type = st::Nullable<st::Text>)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Who is in it now.
+    #[diesel(sql_type = st::Array<st::Uuid>)]
+    pub members: Vec<Uuid>,
+    /// The newest event of it the caller may read, and when that was: 0 and nothing if there is none.
+    #[diesel(sql_type = st::BigInt)]
+    pub last_seq: i64,
+    #[diesel(sql_type = st::Nullable<st::Timestamptz>)]
+    pub last_at: Option<DateTime<Utc>>,
+    /// How far the caller has read, and how many messages from others they may read past that.
+    #[diesel(sql_type = st::BigInt)]
+    pub last_read_seq: i64,
+    #[diesel(sql_type = st::BigInt)]
+    pub unread: i64,
+    /// The caller was in it and no longer is. They can read what they could, and nothing new.
+    #[diesel(sql_type = st::Bool)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
+}
+
+/// The conversations `actors` are or were in, oldest first (a conversation's id is a uuidv7, so id order is made
+/// order). Everything counted is counted by the reading rule, so someone who left sees the conversation as they left it.
+pub async fn conversations(pool: &Pool, org: Uuid, actors: &[Uuid]) -> Result<Vec<Conversation>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    const MAY_READ: &str = "EXISTS (SELECT 1 FROM conversation_member m WHERE m.conversation_id = c.id AND m.actor_id = ANY($2) AND m.joined_seq <= e.seq AND (m.left_seq IS NULL OR e.seq <= m.left_seq))";
+    diesel::sql_query(format!(
+        "SELECT c.id, c.kind, c.title,
+                coalesce((SELECT array_agg(m.actor_id ORDER BY m.id) FROM conversation_member m WHERE m.conversation_id = c.id AND m.left_seq IS NULL), '{{}}') AS members,
+                coalesce(latest.seq, 0) AS last_seq, latest.created_at AS last_at, mine.last_read_seq, NOT mine.here AS \"left\",
+                (SELECT count(*) FROM event e WHERE e.organization_id = c.organization_id AND e.conversation_id = c.id AND e.kind = 'message'
+                    AND e.seq > mine.last_read_seq AND e.actor_id <> ALL($2) AND {MAY_READ}) AS unread
+         FROM conversation c
+         JOIN LATERAL (SELECT bool_or(m.left_seq IS NULL) AS here, max(m.last_read_seq) AS last_read_seq FROM conversation_member m
+                       WHERE m.conversation_id = c.id AND m.actor_id = ANY($2) HAVING count(*) > 0) mine ON true
+         LEFT JOIN LATERAL (SELECT e.seq, e.created_at FROM event e WHERE e.organization_id = c.organization_id AND e.conversation_id = c.id AND {MAY_READ}
+                            ORDER BY e.seq DESC LIMIT 1) latest ON true
+         WHERE c.organization_id = $1 ORDER BY c.id"
+    ))
+    .bind::<st::Uuid, _>(org)
+    .bind::<st::Array<st::Uuid>, _>(actors)
+    .load(&mut c)
+    .await
+}
+
+/// Add `actor` to a group or remove them from it, as `by`, who must be in it now. Gives the `member.changed` event.
+pub async fn change_member(pool: &Pool, org: Uuid, by: Uuid, conversation: Uuid, actor: Uuid, add: bool) -> Result<Event, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let (seq, created_at): (i64, DateTime<Utc>) = diesel::select(sb_member(org, by, conversation, actor, add)).get_result(&mut c).await?;
+    let body = if add { serde_json::json!({"added": actor}) } else { serde_json::json!({"removed": actor}) };
+    Ok(Event { seq, kind: "member.changed".into(), conversation_id: Some(conversation), actor_id: by, task_id: None, responsibility_key: None, body, created_at })
+}
+
+/// `actor` has read their conversation up to `seq`. It only moves forward, and never past the org's newest event.
+/// None if they are not in that conversation now.
+pub async fn mark_read(pool: &Pool, org: Uuid, conversation: Uuid, actor: Uuid, seq: i64) -> Result<Option<i64>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let mine = conversation_member::table
+        .filter(conversation_member::organization_id.eq(org))
+        .filter(conversation_member::conversation_id.eq(conversation))
+        .filter(conversation_member::actor_id.eq(actor))
+        .filter(conversation_member::left_seq.is_null());
+    let to = diesel::dsl::sql::<st::BigInt>("greatest(last_read_seq, least(").bind::<st::BigInt, _>(seq).sql(", (SELECT last_seq FROM organization WHERE id = conversation_member.organization_id)))");
+    diesel::update(mine).set(conversation_member::last_read_seq.eq(to)).returning(conversation_member::last_read_seq).get_result(&mut c).await.optional()
+}
+
+/// The direct-message conversation between two actors, made on first use.
+pub async fn dm_conversation(pool: &Pool, org: Uuid, a: Uuid, b: Uuid) -> Result<Uuid, diesel::result::Error> {
+    let (low, high) = if a < b { (a, b) } else { (b, a) };
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let made: Option<Uuid> = diesel::insert_into(conversation::table)
+            .values((conversation::id.eq(Uuid::now_v7()), conversation::organization_id.eq(org), conversation::kind.eq("dm"), conversation::dm_low_id.eq(low), conversation::dm_high_id.eq(high)))
+            .on_conflict((conversation::organization_id, conversation::dm_low_id, conversation::dm_high_id))
+            .do_nothing()
+            .returning(conversation::id)
+            .get_result(c)
+            .await
+            .optional()?;
+        match made {
+            Some(id) => {
+                let members: Vec<_> = if a == b { vec![a] } else { vec![a, b] };
+                let rows: Vec<_> = members.iter().map(|m| (conversation_member::organization_id.eq(org), conversation_member::conversation_id.eq(id), conversation_member::actor_id.eq(*m))).collect();
+                diesel::insert_into(conversation_member::table).values(rows).execute(c).await?;
+                Ok(id)
+            }
+            None => conversation::table.filter(conversation::organization_id.eq(org)).filter(conversation::dm_low_id.eq(low)).filter(conversation::dm_high_id.eq(high)).select(conversation::id).first(c).await,
+        }
+    })
+    .await
+}
+
+pub async fn group_conversation(pool: &Pool, org: Uuid, title: &str, members: &[Uuid]) -> Result<Uuid, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let id = Uuid::now_v7();
+    c.transaction(async |c| {
+        diesel::insert_into(conversation::table).values((conversation::id.eq(id), conversation::organization_id.eq(org), conversation::kind.eq("group"), conversation::title.eq(title))).execute(c).await?;
+        let rows: Vec<_> = members.iter().map(|m| (conversation_member::organization_id.eq(org), conversation_member::conversation_id.eq(id), conversation_member::actor_id.eq(*m))).collect();
+        diesel::insert_into(conversation_member::table).values(rows).execute(c).await?;
+        Ok(id)
+    })
+    .await
+}
+
+/// An org's slug and name, for showing which org a client is signed in to.
+pub async fn org_info(pool: &Pool, org: Uuid) -> Result<(String, String), diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    organization::table.find(org).select((organization::slug, organization::name)).first(&mut c).await
+}
+
+pub async fn create_org(pool: &Pool, slug: &str, name: &str) -> Result<Uuid, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let id = Uuid::now_v7();
+    diesel::insert_into(organization::table).values((organization::id.eq(id), organization::slug.eq(slug), organization::name.eq(name))).execute(&mut c).await?;
+    Ok(id)
+}
+
+/// Take the org's next seq. This locks the org's row until the transaction ends, as `sb_append` does, so whatever is
+/// written under it has its place in the org's one order. `NotFound` if there is no such org.
+async fn next_seq(c: &mut AsyncPgConnection, org: Uuid) -> Result<i64, diesel::result::Error> {
+    diesel::update(organization::table.find(org)).set(organization::last_seq.eq(organization::last_seq + 1)).returning(organization::last_seq).get_result(c).await
+}
+
+/// Who is in an org is part of its log. Store an actor, new or changed, as an `actor.changed` event at `seq`, and
+/// tell every instance to drop the directory it was keeping. `by` is whoever made the change. Call this in the
+/// transaction that changed the actor, after `next_seq`: the org's row is locked before the actor's, which is the
+/// order a post takes them in, so a change and a post cannot deadlock.
+async fn logged(c: &mut AsyncPgConnection, seq: i64, by: Uuid, a: &Actor) -> Result<(), diesel::result::Error> {
+    let body = serde_json::to_value(a).expect("an actor is always JSON");
+    diesel::insert_into(event::table).values((event::organization_id.eq(a.organization_id), event::seq.eq(seq), event::kind.eq("actor.changed"), event::actor_id.eq(by), event::body.eq(body))).execute(c).await?;
+    diesel::sql_query("SELECT pg_notify('sb_directory', $1)").bind::<st::Text, _>(a.organization_id.to_string()).execute(c).await?;
+    Ok(())
+}
+
+pub struct NewActor<'a> {
+    pub org: Uuid,
+    pub kind: &'a str,
+    pub handle: &'a str,
+    pub name: &'a str,
+    pub owner: Option<Uuid>,
+    pub runner: Option<Uuid>,
+    pub instructions: &'a str,
+    pub harness: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
+/// Make an actor, and log it. An agent is logged as made by its owner, a person as made by themself.
+pub async fn create_actor(pool: &Pool, n: NewActor<'_>) -> Result<Actor, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let id = Uuid::now_v7();
+    c.transaction(async |c| {
+        let seq = next_seq(c, n.org).await?;
+        let made: Actor = diesel::insert_into(actor::table)
+            .values((
+                actor::id.eq(id),
+                actor::organization_id.eq(n.org),
+                actor::kind.eq(n.kind),
+                actor::handle.eq(n.handle),
+                actor::name.eq(n.name),
+                actor::owner_id.eq(n.owner),
+                actor::runner_id.eq(n.runner),
+                actor::instructions.eq(n.instructions),
+                actor::harness.eq(n.harness),
+                actor::model.eq(n.model),
+            ))
+            .returning(Actor::as_returning())
+            .get_result(c)
+            .await?;
+        logged(c, seq, n.owner.unwrap_or(id), &made).await?;
+        Ok(made)
+    })
+    .await
+}
+
+/// What to change about an agent; whichever are given. For the harness and the model, an empty text clears it.
+#[derive(Default)]
+pub struct AgentChange<'a> {
+    pub handle: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub instructions: Option<&'a str>,
+    pub harness: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
+/// Change an agent, and log it. Only its owner's own agent is found; None means nothing was changed or logged.
+pub async fn update_agent(pool: &Pool, org: Uuid, id: Uuid, owner: Uuid, ch: AgentChange<'_>) -> Result<Option<Actor>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let clear = |v: &'_ str| (!v.is_empty()).then(|| v.to_owned());
+    let done = c
+        .transaction(async |c| {
+            let seq = next_seq(c, org).await?;
+            let mine = actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(id)).filter(actor::kind.eq("agent")).filter(actor::owner_id.eq(owner));
+            let changed: Actor = diesel::update(mine)
+                .set((
+                    ch.handle.map(|h| actor::handle.eq(h)),
+                    ch.name.map(|n| actor::name.eq(n)),
+                    ch.instructions.map(|i| actor::instructions.eq(i)),
+                    ch.harness.map(|h| actor::harness.eq(clear(h))),
+                    ch.model.map(|m| actor::model.eq(clear(m))),
+                ))
+                .returning(Actor::as_returning())
+                .get_result(c)
+                .await?;
+            logged(c, seq, owner, &changed).await?;
+            Ok(changed)
+        })
+        .await;
+    // No such agent of this owner: the transaction is undone, so the seq it took is not used up.
+    match done {
+        Err(diesel::result::Error::NotFound) => Ok(None),
+        done => done.map(Some),
+    }
+}
+
+pub async fn create_runner(pool: &Pool, org: Uuid, name: &str) -> Result<Uuid, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let id = Uuid::now_v7();
+    diesel::insert_into(runner::table).values((runner::id.eq(id), runner::organization_id.eq(org), runner::name.eq(name))).execute(&mut c).await?;
+    Ok(id)
+}
+
+pub async fn runner_exists(pool: &Pool, org: Uuid, id: Uuid) -> Result<bool, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    diesel::select(diesel::dsl::exists(runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id)))).get_result(&mut c).await
+}
+
+/// The org's runners by name: id, name, when one last answered on its stream, and whether it is here: it holds a
+/// stream open and has answered on it within `silent`. The database's clock decides, so the server's cannot skew it.
+pub async fn runners(pool: &Pool, org: Uuid, silent: std::time::Duration) -> Result<Vec<(Uuid, String, Option<DateTime<Utc>>, bool)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let here = diesel::dsl::sql::<diesel::sql_types::Bool>("stream IS NOT NULL AND last_seen_at > now() - make_interval(secs => ").bind::<diesel::sql_types::Double, _>(silent.as_secs_f64()).sql(")");
+    runner::table.filter(runner::organization_id.eq(org)).order(runner::name.asc()).select((runner::id, runner::name, runner::last_seen_at, here)).load(&mut c).await
+}
+
+/// Tell every instance a runner's comings and goings changed, so each pushes `runner.changed` to its org's streams.
+async fn announce_runner(c: &mut AsyncPgConnection, id: Uuid) -> Result<(), diesel::result::Error> {
+    diesel::sql_query("SELECT pg_notify('sb_runner', $1)").bind::<st::Text, _>(id.to_string()).execute(c).await?;
+    Ok(())
+}
+
+/// The runner opened `stream`, which is now the one that says it is here.
+pub async fn runner_opened(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    diesel::update(runner::table.find(id)).set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now))).execute(&mut c).await?;
+    announce_runner(&mut c, id).await
+}
+
+/// The runner answered on `stream`. Nothing changes if it has opened a newer one since.
+pub async fn runner_seen(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    diesel::update(runner::table.find(id).filter(runner::stream.eq(stream))).set(runner::last_seen_at.eq(diesel::dsl::now)).execute(&mut c).await?;
+    Ok(())
+}
+
+/// `stream` has ended. The runner is gone, unless it has opened a newer one since.
+pub async fn runner_left(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    diesel::update(runner::table.find(id).filter(runner::stream.eq(stream))).set(runner::stream.eq(None::<Uuid>)).execute(&mut c).await?;
+    announce_runner(&mut c, id).await
+}
+
+/// One runner as `GET /v1/runners` shows it, and whose org it is, for pushing `runner.changed`.
+pub async fn runner_row(pool: &Pool, id: Uuid, silent: std::time::Duration) -> Result<Option<(Uuid, Uuid, String, Option<DateTime<Utc>>, bool)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let here = diesel::dsl::sql::<diesel::sql_types::Bool>("stream IS NOT NULL AND last_seen_at > now() - make_interval(secs => ").bind::<diesel::sql_types::Double, _>(silent.as_secs_f64()).sql(")");
+    runner::table.find(id).select((runner::organization_id, runner::id, runner::name, runner::last_seen_at, here)).first(&mut c).await.optional()
+}
+
+/// Mark the org out of credits, or not. Gives since when it has been, or `None`. `NotFound` if there is no such org.
+pub async fn set_out_of_credits(pool: &Pool, org: Uuid, out: bool) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let since = organization::out_of_credits_since;
+    let q = diesel::update(organization::table.find(org));
+    if out { q.set(since.eq(diesel::dsl::sql("coalesce(out_of_credits_since, now())"))).returning(since).get_result(&mut c).await } else { q.set(since.eq(None::<DateTime<Utc>>)).returning(since).get_result(&mut c).await }
+}
+
+/// Who holds a token, and so who is calling: a person or a runner, of the token's org.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Who {
+    Person(Uuid),
+    Runner(Uuid),
+}
+
+impl Who {
+    fn columns(self) -> (Option<Uuid>, Option<Uuid>) {
+        match self {
+            Who::Person(a) => (Some(a), None),
+            Who::Runner(r) => (None, Some(r)),
+        }
+    }
+}
+
+/// A token as its holder and the admin see it. The secret itself is never stored, so it is never shown again.
+#[derive(Queryable, Selectable, Serialize, Clone, Debug)]
+#[diesel(table_name = token)]
+pub struct Token {
+    pub id: Uuid,
+    #[serde(skip)]
+    pub organization_id: Uuid,
+    #[serde(rename = "person", skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<Uuid>,
+    #[serde(rename = "runner", skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<Uuid>,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl Token {
+    pub fn holder(&self) -> Option<Who> {
+        match (self.person_id, self.runner_id) {
+            (Some(a), None) => Some(Who::Person(a)),
+            (None, Some(r)) => Some(Who::Runner(r)),
+            _ => None,
+        }
+    }
+}
+
+/// Store a new token's hash. `NotFound` or a foreign-key error if the holder is not in the org.
+pub async fn store_token(pool: &Pool, hash: &[u8], org: Uuid, who: Who, label: &str, expires_at: DateTime<Utc>) -> Result<Token, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let (person, runner) = who.columns();
+    diesel::insert_into(token::table)
+        .values((
+            token::id.eq(Uuid::now_v7()),
+            token::hash.eq(hash),
+            token::organization_id.eq(org),
+            token::person_id.eq(person),
+            token::runner_id.eq(runner),
+            token::label.eq(label),
+            token::expires_at.eq(expires_at),
+        ))
+        .returning(Token::as_returning())
+        .get_result(&mut c)
+        .await
+}
+
+/// The token with this hash, expired and revoked ones too, so the caller can be told which it is.
+pub async fn token_by_hash(pool: &Pool, hash: &[u8]) -> Result<Option<Token>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    token::table.filter(token::hash.eq(hash)).select(Token::as_select()).first(&mut c).await.optional()
+}
+
+/// The org's tokens, newest first: all of them, or one holder's.
+pub async fn tokens(pool: &Pool, org: Uuid, who: Option<Who>) -> Result<Vec<Token>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let mut q = token::table.filter(token::organization_id.eq(org)).into_boxed();
+    match who {
+        Some(Who::Person(a)) => q = q.filter(token::person_id.eq(a)),
+        Some(Who::Runner(r)) => q = q.filter(token::runner_id.eq(r)),
+        None => {}
+    }
+    q.order(token::id.desc()).select(Token::as_select()).load(&mut c).await
+}
+
+/// Revoke a token of the org, or only if it is this holder's. Revoking one twice keeps the first time. Every
+/// instance is told, and stops trusting it. None if there is no such token, or it is not the holder's.
+pub async fn revoke_token(pool: &Pool, org: Uuid, id: Uuid, who: Option<Who>) -> Result<Option<Token>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let mut q = diesel::update(token::table).filter(token::organization_id.eq(org)).filter(token::id.eq(id)).into_boxed();
+        match who {
+            Some(Who::Person(a)) => q = q.filter(token::person_id.eq(a)),
+            Some(Who::Runner(r)) => q = q.filter(token::runner_id.eq(r)),
+            None => {}
+        }
+        let Some(t) = q.set(token::revoked_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(revoked_at, now())"))).returning(Token::as_returning()).get_result(c).await.optional()? else {
+            return Ok(None);
+        };
+        diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(id.to_string()).execute(c).await?;
+        Ok(Some(t))
+    })
+    .await
+}
+
+/// What the listen connection heard.
+pub enum Heard {
+    /// The connection is up. Whatever was announced while it was down was missed.
+    Listening,
+    /// An event was appended to this org.
+    Event(Uuid),
+    /// An actor of this org was made or changed. An event was appended for it too.
+    Directory(Uuid),
+    /// The runner with this id arrived or left: push `runner.changed` to its org's streams.
+    Runner(Uuid),
+    /// The token with this id was revoked.
+    Token(Uuid),
+}
+
+/// One connection that only listens for what every instance announces, and reports each announcement.
+pub async fn listen(url: String, heard: tokio::sync::mpsc::UnboundedSender<Heard>) -> Result<()> {
+    use futures_util::StreamExt;
+    let mut c = AsyncPgConnection::establish(&url).await?;
+    c.batch_execute("LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner").await?;
+    let _ = heard.send(Heard::Listening);
+    let mut notes = std::pin::pin!(c.notifications_stream());
+    while let Some(note) = notes.next().await {
+        let note = note?;
+        if let Ok(id) = note.payload.parse() {
+            let _ = heard.send(match note.channel.as_str() {
+                "sb_directory" => Heard::Directory(id),
+                "sb_token" => Heard::Token(id),
+                "sb_runner" => Heard::Runner(id),
+                _ => Heard::Event(id),
+            });
+        }
+    }
+    anyhow::bail!("the listen connection closed")
+}
+
+fn pool_error(e: diesel_async::pooled_connection::deadpool::PoolError) -> diesel::result::Error {
+    diesel::result::Error::QueryBuilderError(format!("no database connection: {e}").into())
+}

@@ -1,0 +1,244 @@
+//! `harbor`, a small command-line client for a switchboard, for trying things by hand.
+//!
+//!   harbor init [--org demo] [--person me] [--url http://127.0.0.1:4600] [--days N]  make an org, a person and a runner; save .harbor.json
+//!   harbor agent <handle> [--instructions TEXT] [--harness H] [--model M]  make an agent hosted on that runner
+//!   harbor set <handle> [--instructions TEXT] [--harness H] [--model M]    change an agent; an empty harness or model clears it
+//!   harbor rename <handle> <new handle>                                    give an agent a new handle; its id stays
+//!   harbor send <handle> <text...>                                         message an agent and show its turn and reply; Ctrl-C asks it to stop
+//!   harbor stop <task>                                                     ask a task's owner to stop the turn
+//!   harbor tail                                                            print the org's stream as it happens
+//!   harbor get <path>                                                      GET any API path, as the person
+//!   harbor tokens [--runner]                                               list the person's tokens, or the runner's
+//!   harbor token new [--label L] [--days N]                                make another token for the person and print it, once
+//!   harbor token revoke <id> [--runner]                                    stop one of the person's tokens working, or the runner's
+//!   harbor rotate [--days N]                                               give the person and the runner new tokens in .harbor.json, then revoke the old ones
+//!
+//! The tokens in .harbor.json are never printed.
+
+use std::io::Write;
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+fn take(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    args.remove(i);
+    (i < args.len()).then(|| args.remove(i))
+}
+
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    let had = args.iter().any(|a| a == name);
+    args.retain(|a| a != name);
+    had
+}
+
+/// A time from the switchboard, as the day it falls on.
+fn day(at: &Value) -> &str {
+    at.as_str().and_then(|s| s.get(..10)).unwrap_or("?")
+}
+
+/// Write .harbor.json whole or not at all, readable only by its owner: it holds tokens.
+fn save(saved: &Value) -> Result<()> {
+    let tmp = ".harbor.json.new";
+    let mut f = std::fs::OpenOptions::new();
+    f.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
+    f.open(tmp)?.write_all(serde_json::to_string_pretty(saved)?.as_bytes())?;
+    std::fs::rename(tmp, ".harbor.json")?;
+    Ok(())
+}
+
+/// Send a request and read its answer. One the switchboard is too busy for (429) is sent again after the wait it asks for.
+async fn call(r: reqwest::RequestBuilder) -> Result<Value> {
+    Ok(harbor_sdk::send(r).await?)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let http = reqwest::Client::new();
+    let cmd = if args.is_empty() { String::new() } else { args.remove(0) };
+
+    if cmd == "init" {
+        let url = take(&mut args, "--url").unwrap_or("http://127.0.0.1:4600".into());
+        let org = take(&mut args, "--org").unwrap_or("demo".into());
+        let person = take(&mut args, "--person").unwrap_or("me".into());
+        let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+        let admin = std::env::var("SB_ADMIN_TOKEN").unwrap_or("dev-admin".into());
+        let made = call(http.post(format!("{url}/v1/admin/orgs")).bearer_auth(&admin).json(&json!({"slug": org, "name": org}))).await?;
+        let id = made["id"].as_str().unwrap_or_default();
+        let p = call(http.post(format!("{url}/v1/admin/orgs/{id}/people")).bearer_auth(&admin).json(&json!({"handle": person, "name": person, "days": days}))).await?;
+        let r = call(http.post(format!("{url}/v1/admin/orgs/{id}/runners")).bearer_auth(&admin).json(&json!({"name": "local", "days": days}))).await?;
+        let saved = json!({"url": url, "org": org, "person": person, "person_token": p["token"], "runner": "local", "runner_token": r["token"]});
+        save(&saved)?;
+        println!("made org `{org}`, person @{person} and runner `local`; tokens saved to .harbor.json, good until {}", day(&p["expires_at"]));
+        return Ok(());
+    }
+
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(".harbor.json").context("no .harbor.json here; run `harbor init` first")?)?;
+    let (url, token) = (saved["url"].as_str().unwrap_or_default(), saved["person_token"].as_str().unwrap_or_default());
+    let runner_token = saved["runner_token"].as_str().unwrap_or_default();
+    // The token goes in a header. In the address it would be written to the access logs on the way.
+    let stream = || async {
+        let mut req = format!("{}/v1/stream", url.replacen("http", "ws", 1)).into_client_request()?;
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse()?);
+        Ok::<_, anyhow::Error>(tokio_tungstenite::connect_async(req).await?.0)
+    };
+
+    // A person types a handle; the switchboard is sent the id the directory gives for it.
+    let id_of = async |handle: &str| {
+        let dir = call(http.get(format!("{url}/v1/directory")).bearer_auth(token)).await?;
+        let id = dir["actors"].as_array().into_iter().flatten().find(|a| a["handle"] == handle).with_context(|| format!("no one here is called {handle}"))?["id"].clone();
+        Ok::<_, anyhow::Error>(id.as_str().unwrap_or_default().to_owned())
+    };
+
+    match cmd.as_str() {
+        "agent" => {
+            let instructions = take(&mut args, "--instructions").unwrap_or_default();
+            let (harness, model) = (take(&mut args, "--harness"), take(&mut args, "--model"));
+            let handle = args.first().context("harbor agent <handle>")?;
+            // The switchboard takes the runner's id, which the runner's own token can ask for.
+            let runner = call(http.get(format!("{url}/v1/me")).bearer_auth(runner_token)).await?["runner"].clone();
+            call(http.post(format!("{url}/v1/agents")).bearer_auth(token).json(&json!({"handle": handle, "name": handle, "runner": runner, "instructions": instructions, "harness": harness, "model": model}))).await?;
+            println!("made agent @{handle} on runner `{}`", saved["runner"].as_str().unwrap_or_default());
+        }
+        "set" => {
+            let change = json!({"instructions": take(&mut args, "--instructions"), "harness": take(&mut args, "--harness"), "model": take(&mut args, "--model")});
+            let handle = args.first().context("harbor set <handle> [--instructions TEXT] [--harness H] [--model M]")?;
+            let id = id_of(handle).await?;
+            let a = call(http.post(format!("{url}/v1/agents/{id}")).bearer_auth(token).json(&change)).await?;
+            println!("@{handle} runs on harness {} and model {}; its next turn starts a new session", a["harness"].as_str().unwrap_or("(its runner's)"), a["model"].as_str().unwrap_or("(its runner's)"));
+        }
+        "rename" => {
+            let [old, new] = args.as_slice() else { bail!("harbor rename <handle> <new handle>") };
+            let id = id_of(old).await?;
+            call(http.post(format!("{url}/v1/agents/{id}")).bearer_auth(token).json(&json!({"handle": new, "name": new}))).await?;
+            println!("@{old} is now @{new}");
+        }
+        "stop" => {
+            let task = args.first().context("harbor stop <task id>")?;
+            let e = call(http.post(format!("{url}/v1/tasks/{task}/stop")).bearer_auth(token).json(&json!({}))).await?;
+            println!("asked as #{}; the task closes when its owner has stopped", e["seq"]);
+        }
+        "get" => println!("{}", serde_json::to_string_pretty(&call(http.get(format!("{url}{}", args.first().context("harbor get <path>")?)).bearer_auth(token)).await?)?),
+        "tail" => {
+            let mut ws = stream().await?;
+            while let Some(frame) = ws.next().await {
+                println!("{}", frame?.to_text()?);
+            }
+        }
+        "send" => {
+            if args.len() < 2 {
+                bail!("harbor send <handle> <text...>");
+            }
+            let handle = args.remove(0);
+            let to = id_of(&handle).await?;
+            // Open the stream before posting, so nothing about the turn can be missed.
+            let mut ws = stream().await?;
+            let sent = call(http.post(format!("{url}/v1/messages")).bearer_auth(token).json(&json!({"to": [to], "text": args.join(" ")}))).await?;
+            let task = sent["body"]["opens"][0]["task"].as_str().context("that handle is not an agent, so no reply is owed")?.to_owned();
+            println!("sent as #{}; @{handle} owes a reply on task {task}", sent["seq"]);
+            let mut typed = false;
+            loop {
+                let frame = tokio::select! {
+                    frame = ws.next() => frame,
+                    // Ctrl-C asks the agent to stop, and the wait goes on for its reply. A second one leaves.
+                    _ = tokio::signal::ctrl_c() => {
+                        call(http.post(format!("{url}/v1/tasks/{task}/stop")).bearer_auth(token).json(&json!({}))).await?;
+                        continue;
+                    }
+                };
+                let Some(frame) = frame else { break };
+                let Ok(e) = serde_json::from_str::<Value>(frame?.to_text()?) else { continue };
+                if e["task"] != task.as_str() {
+                    continue;
+                }
+                match e["kind"].as_str() {
+                    Some("task.started") => println!("#{} started", e["seq"]),
+                    Some("task.stop") => println!("{}#{} asked to stop", if std::mem::take(&mut typed) { "\n" } else { "" }, e["seq"]),
+                    Some("step") => println!("#{} step {}", e["seq"], e["body"]),
+                    Some("delta") => {
+                        print!("{}", e["body"]["text"].as_str().unwrap_or_default());
+                        std::io::stdout().flush()?;
+                        typed = true;
+                    }
+                    Some("message") => {
+                        if typed {
+                            println!();
+                        }
+                        println!("#{} @{handle}{}: {}", e["seq"], if e["body"]["stopped"] == true { " (stopped)" } else { "" }, e["body"]["text"].as_str().unwrap_or_default());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "tokens" => {
+            let holder = if take_flag(&mut args, "--runner") { runner_token } else { token };
+            let list = call(http.get(format!("{url}/v1/tokens")).bearer_auth(holder)).await?;
+            for t in list["tokens"].as_array().into_iter().flatten() {
+                let state = t["state"].as_str().unwrap_or_default();
+                let when = if state == "revoked" { format!("revoked {}", day(&t["revoked_at"])) } else { format!("{} {}", if state == "expired" { "expired" } else { "expires" }, day(&t["expires_at"])) };
+                let label = t["label"].as_str().filter(|l| !l.is_empty()).map(|l| format!("  {l}")).unwrap_or_default();
+                println!("{}  {state:<7}  {when}{label}{}", t["id"].as_str().unwrap_or_default(), if t["current"] == true { "  (in .harbor.json)" } else { "" });
+            }
+        }
+        "token" => match args.first().map(String::as_str) {
+            Some("new") => {
+                let label = take(&mut args, "--label").unwrap_or_default();
+                let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+                let t = call(http.post(format!("{url}/v1/tokens")).bearer_auth(token).json(&json!({"label": label, "days": days}))).await?;
+                // A token made here is for somewhere else, so it is shown once. Nothing keeps it.
+                println!("{}", t["token"].as_str().unwrap_or_default());
+                eprintln!("token {} for @{}, good until {}; it is not saved anywhere", t["id"].as_str().unwrap_or_default(), saved["person"].as_str().unwrap_or_default(), day(&t["expires_at"]));
+            }
+            Some("revoke") => {
+                let holder = if take_flag(&mut args, "--runner") { runner_token } else { token };
+                let id = args.get(1).context("harbor token revoke <id> [--runner]")?;
+                let t = call(http.post(format!("{url}/v1/tokens/{id}/revoke")).bearer_auth(holder).json(&json!({}))).await?;
+                println!("token {id} revoked {}", day(&t["revoked_at"]));
+            }
+            _ => bail!("harbor token new [--label L] [--days N] | harbor token revoke <id> [--runner]"),
+        },
+        "rotate" => {
+            let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+            let revoke = async |with: &str, id: &str| call(http.post(format!("{url}/v1/tokens/{id}/revoke")).bearer_auth(with).json(&json!({}))).await;
+            // New tokens are saved before the old ones are revoked, so a failure on the way leaves a file that works.
+            let mut next = saved.clone();
+            // The new tokens: (key, secret, id, expires_at, the id of the one it replaces).
+            let mut made: Vec<(&str, String, String, Value, String)> = Vec::new();
+            let all_made: Result<()> = async {
+                for key in ["person_token", "runner_token"] {
+                    let current = saved[key].as_str().unwrap_or_default();
+                    let me = call(http.get(format!("{url}/v1/me")).bearer_auth(current)).await.with_context(|| format!("the {key} in .harbor.json"))?;
+                    let new = call(http.post(format!("{url}/v1/tokens")).bearer_auth(current).json(&json!({"label": "harbor rotate", "days": days}))).await?;
+                    next[key] = new["token"].clone();
+                    made.push((key, new["token"].as_str().unwrap_or_default().to_owned(), new["id"].as_str().unwrap_or_default().to_owned(), new["expires_at"].clone(), me["token"]["id"].as_str().unwrap_or_default().to_owned()));
+                }
+                save(&next)
+            }
+            .await;
+            if let Err(e) = all_made {
+                // Nothing was saved, so a token made on the way is held by no one. Each is revoked, with itself.
+                let mut left = Vec::new();
+                for (_, secret, id, ..) in &made {
+                    if revoke(secret, id).await.is_err() {
+                        left.push(id.as_str());
+                    }
+                }
+                let kept = if left.is_empty() { String::new() } else { format!(" A new token could not be taken back and is still active; revoke it by id: {}.", left.join(", ")) };
+                return Err(e.context(format!("nothing was rotated: .harbor.json and the tokens in it are as they were.{kept}")));
+            }
+            for (key, secret, _, until, old) in &made {
+                revoke(secret, old).await.with_context(|| format!("the new tokens are saved in .harbor.json and work, but the old {key}, {old}, could not be revoked; do it with `harbor token revoke {old}{}`", if *key == "runner_token" { " --runner" } else { "" }))?;
+                println!("{}: new token saved to .harbor.json, good until {}; the old one, {old}, is revoked", key.trim_end_matches("_token"), day(until));
+            }
+            println!("a runner or an editor that is running signs in again with the new token");
+        }
+        _ => bail!("usage: harbor init | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate"),
+    }
+    Ok(())
+}

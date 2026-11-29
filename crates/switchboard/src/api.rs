@@ -1,0 +1,1011 @@
+//! The public API. Everything a client, a runner or a closed-source service does goes through these routes.
+//!
+//!   POST /v1/messages              say something; opens a task for each agent addressed, or closes one as its reply
+//!   POST /v1/tasks/{id}/start      the owner's harness began the turn
+//!   POST /v1/tasks/{id}/steps      one step of the turn (stored)
+//!   POST /v1/tasks/{id}/deltas     a piece of the reply as it is typed (pushed, never stored)
+//!   POST /v1/tasks/{id}/stop       ask the owner to stop the turn; anyone in the org can
+//!   GET  /v1/tasks?owner=id        an actor's open tasks: its inbox; without `owner`, those in my conversations
+//!   GET  /v1/events?after=N        what I may read of the log after N, over plain HTTP; `conversation=id` for one
+//!                                  conversation's, and with it `before=N` for the newest before N
+//!   GET  /v1/stream?after=N        the same, then live, over a WebSocket
+//!   GET  /v1/me, /v1/directory     who am I, who is in my org
+//!   GET  /v1/runners               my org's runners, and whether each is here now
+//!   GET  /v1/conversations         the conversations I am or was in, who is in each, and what I have not read
+//!   POST /v1/conversations, /v1/agents   make a group conversation; make an agent I own
+//!   POST /v1/conversations/{id}/members           add someone to a group I am in
+//!   DELETE /v1/conversations/{id}/members/{actor} remove someone from it, or leave it
+//!   PUT  /v1/conversations/{id}/read              say how far I have read
+//!   POST /v1/agents/{id}           change an agent's handle, name, instructions, harness or model (its owner)
+//!   GET  /v1/agents/{id}/startup   what a runner starts that agent's session with
+//!
+//!   GET  /v1/tokens                my tokens; POST makes another, for moving to a new one
+//!   POST /v1/tokens/{id}/revoke    stop one of my tokens working
+//!
+//!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
+//!
+//! A request names an org, an actor or a runner by its id, never by its slug, handle or name. Those are labels to
+//! show, and the directory maps one to the other. Making or changing an actor stores an `actor.changed` event, so
+//! whoever follows the stream always knows who is in the org and what they are called.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::response::Response;
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+use uuid::Uuid;
+
+use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, db, hash_token, new_token};
+
+type Ctx = State<Arc<App>>;
+type Reply = Result<Json<Value>, ApiError>;
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/me", get(me))
+        .route("/v1/directory", get(directory))
+        .route("/v1/runners", get(runners))
+        .route("/v1/messages", post(post_message))
+        .route("/v1/conversations", get(conversations).post(post_conversation))
+        .route("/v1/conversations/{id}/members", post(add_member))
+        .route("/v1/conversations/{id}/members/{actor}", delete(remove_member))
+        .route("/v1/conversations/{id}/read", put(mark_read))
+        .route("/v1/agents", post(post_agent))
+        .route("/v1/agents/{id}", post(update_agent))
+        .route("/v1/agents/{id}/startup", get(startup))
+        .route("/v1/tasks", get(tasks))
+        .route("/v1/tasks/{id}", get(task))
+        .route("/v1/tasks/{id}/start", post(start_task))
+        .route("/v1/tasks/{id}/steps", post(post_step))
+        .route("/v1/tasks/{id}/deltas", post(post_delta))
+        .route("/v1/tasks/{id}/stop", post(stop_task))
+        .route("/v1/events", get(events))
+        .route("/v1/stream", get(stream))
+        .route("/v1/admin/orgs", post(admin_org))
+        .route("/v1/admin/orgs/{id}/credits", post(admin_credits))
+        .route("/v1/admin/orgs/{id}/people", post(admin_person))
+        .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
+        .route("/v1/tokens", get(my_tokens).post(new_my_token))
+        .route("/v1/tokens/{id}/revoke", post(revoke_my_token))
+        .route("/v1/admin/orgs/{id}/tokens", get(admin_tokens).post(admin_new_token))
+        .route("/v1/admin/orgs/{id}/tokens/{token}/revoke", post(admin_revoke_token))
+        .with_state(app)
+}
+
+fn bearer(parts: &Parts) -> Option<String> {
+    if let Some(v) = parts.headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        return v.strip_prefix("Bearer ").map(str::to_owned);
+    }
+    // A browser cannot set headers on a WebSocket, so the stream also takes the token in the address. Only a browser
+    // should: an address ends up in the access logs of whatever sits in front of this server.
+    parts.uri.query()?.split('&').find_map(|kv| kv.strip_prefix("token=")).map(str::to_owned)
+}
+
+/// The address the request came from. Behind a proxy this is the proxy's, for every caller.
+fn peer(parts: &Parts) -> IpAddr {
+    parts.extensions.get::<ConnectInfo<SocketAddr>>().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip())
+}
+
+impl FromRequestParts<Arc<App>> for Principal {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiError> {
+        let token = bearer(parts).ok_or(ApiError::new(401, "send a token: Authorization: Bearer <token>"))?;
+        app.principal(&token).await
+    }
+}
+
+/// The admin token, checked.
+struct Admin;
+impl FromRequestParts<Arc<App>> for Admin {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiError> {
+        app.check_admin(bearer(parts).as_deref(), peer(parts)).map(|_| Admin)
+    }
+}
+
+/// An id as a request gave it. A handle or a name here gets a 422 that says where ids come from.
+fn id(s: &str) -> Result<Uuid, ApiError> {
+    s.parse().map_err(|_| ApiError::new(422, format!("`{s}` is not an id; a request names actors and runners by id, and GET /v1/directory lists them")))
+}
+
+/// A handle is 1 to 32 of a-z, 0-9, `_` and `-`, starting with a letter or a digit. The database holds the same rule.
+fn handle(s: &str) -> Result<&str, ApiError> {
+    let ok = (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') && s.as_bytes()[0].is_ascii_alphanumeric();
+    if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a handle: use 1 to 32 of a-z, 0-9, _ and -, starting with a letter or a digit"))) }
+}
+
+/// An org's slug is one DNS label, so it can be the org's name in an address: 1 to 63 of a-z, 0-9 and `-`, with a
+/// letter or a digit at each end. The database holds the same rule.
+fn slug(s: &str) -> Result<&str, ApiError> {
+    let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let ok = (1..=63).contains(&s.len()) && s.bytes().all(|b| edge(b) || b == b'-') && edge(s.as_bytes()[0]) && edge(s.as_bytes()[s.len() - 1]);
+    if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a slug: use 1 to 63 of a-z, 0-9 and -, with a letter or a digit at each end"))) }
+}
+
+/// A name or a title: something to show, and not without end. The database holds the same rule.
+fn name<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
+    if !s.trim().is_empty() && s.chars().count() <= 100 { Ok(s) } else { Err(ApiError::new(422, format!("a {what} is 1 to 100 characters, and not only spaces"))) }
+}
+
+/// A key a caller makes up: 1 to 200 bytes. The database holds the same rule.
+fn key(what: &str, s: Option<String>) -> Result<Option<String>, ApiError> {
+    match s {
+        Some(s) if s.is_empty() || s.len() > 200 => Err(ApiError::new(422, format!("{what} is 1 to 200 bytes"))),
+        s => Ok(s),
+    }
+}
+
+/// The most an agent's instructions can be. The database holds the same rule.
+const INSTRUCTIONS_MAX: usize = 262_144;
+
+fn instructions(s: &str) -> Result<&str, ApiError> {
+    if s.len() <= INSTRUCTIONS_MAX { Ok(s) } else { Err(ApiError::new(422, format!("an agent's instructions are at most {INSTRUCTIONS_MAX} bytes"))) }
+}
+
+/// Whose eyes the caller reads with: a person's own, or for a runner those of the agents it hosts.
+async fn readers(app: &App, p: Principal) -> Result<Vec<Uuid>, ApiError> {
+    Ok(match p.who {
+        Who::Person(id) => vec![id],
+        Who::Runner(r) => app.directory(p.org).await?.by_id.values().filter(|a| a.runner_id == Some(r)).map(|a| a.id).collect(),
+    })
+}
+
+fn no_one(id: Uuid) -> ApiError {
+    ApiError::new(404, format!("no one here has the id {id}"))
+}
+
+/// Who a post is from. A person posts as themself. A runner posts as one of the agents it hosts, whose id is in `as`.
+async fn sender(app: &App, p: Principal, as_: Option<&str>) -> Result<Arc<db::Actor>, ApiError> {
+    match (p.who, as_) {
+        (Who::Person(id), None) => app.actor(p.org, id).await?.ok_or(ApiError::new(401, "that person is gone")),
+        (Who::Person(_), Some(_)) => Err(ApiError::new(403, "a person posts as themself")),
+        (Who::Runner(_), None) => Err(ApiError::new(422, "a runner must say which agent it posts as")),
+        (Who::Runner(r), Some(agent)) => {
+            let agent = id(agent)?;
+            match app.actor(p.org, agent).await? {
+                Some(a) if a.runner_id == Some(r) => Ok(a),
+                Some(_) => Err(ApiError::new(403, "this runner does not host that agent")),
+                None => Err(no_one(agent)),
+            }
+        }
+    }
+}
+
+/// Run a write to the end even if the caller hangs up, then tell the org's tail there is something to read.
+async fn append(app: &Arc<App>, org: Uuid, a: db::Append) -> Result<db::Event, ApiError> {
+    let app = app.clone();
+    tokio::spawn(async move {
+        let done = db::append(&app.pool, a).await;
+        if done.is_ok() {
+            app.hub.poke(org);
+        }
+        done
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "the write was cut short"))?
+    .map_err(ApiError::from)
+}
+
+#[derive(Deserialize)]
+struct PostMessage {
+    text: String,
+    /// Ids of those who should answer. Each agent named gets a task: the sender is now waiting on it.
+    #[serde(default)]
+    to: Vec<String>,
+    /// The conversation to post in. Without it, a message to one actor goes to the direct conversation with them.
+    conversation: Option<Uuid>,
+    /// For a runner: the agent this is from.
+    #[serde(rename = "as")]
+    as_: Option<String>,
+    /// The task whose turn is sending this. Tasks this message opens record it as their parent.
+    task: Option<Uuid>,
+    /// The task this message is the reply to. Posting it closes the task.
+    closes: Option<Uuid>,
+    /// With `closes`: the turn was stopped, and this is as far as it got.
+    #[serde(default)]
+    stopped: bool,
+    /// With `closes`: the turn failed, and the text says how. The agent did not answer.
+    #[serde(default)]
+    failed: bool,
+    /// Stored and handed back, never read: the closed responsibilities service keys its rows with it.
+    responsibility_key: Option<String>,
+    /// A key the sender makes up for this post and sends again with every retry of it, so it is stored once.
+    idempotency_key: Option<String>,
+}
+
+async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>) -> Reply {
+    let from = sender(&app, p, m.as_.as_deref()).await?;
+    let mut to = Vec::new();
+    for actor in &m.to {
+        let actor = id(actor)?;
+        // Naming someone twice addresses them once: a message opens one task for each agent it is to.
+        if !to.iter().any(|a: &Arc<db::Actor>| a.id == actor) {
+            to.push(app.actor(p.org, actor).await?.ok_or(no_one(actor))?);
+        }
+    }
+    let (conversation, task, mv) = match (m.closes, m.conversation) {
+        // A reply goes to its task's conversation; the write path looks that up.
+        (Some(closes), _) => (None, Some(closes), Some("closed")),
+        (None, Some(conversation)) => (Some(conversation), m.task, None),
+        (None, None) if to.len() == 1 => (Some(app.dm(p.org, from.id, to[0].id).await?), m.task, None),
+        (None, None) => return Err(ApiError::new(422, "say which conversation, or address exactly one actor for a direct message")),
+    };
+    let open: Vec<(Uuid, Uuid)> = to.iter().filter(|a| a.kind == "agent" && a.id != from.id).map(|a| (Uuid::now_v7(), a.id)).collect();
+    let mut body = json!({"text": m.text});
+    if !to.is_empty() {
+        body["to"] = json!(to.iter().map(|a| a.id).collect::<Vec<_>>());
+    }
+    if !open.is_empty() {
+        body["opens"] = json!(open.iter().map(|(task, owner)| json!({"task": task, "owner": owner})).collect::<Vec<_>>());
+    }
+    if let Some(closes) = m.closes {
+        body["closes"] = json!(closes);
+        if m.stopped {
+            body["stopped"] = json!(true);
+        }
+        if m.failed {
+            body["failed"] = json!(true);
+        }
+    }
+    let responsibility_key = key("a responsibility key", m.responsibility_key)?;
+    let idempotency_key = key("an idempotency key", m.idempotency_key)?;
+    let a = db::Append {
+        org: p.org,
+        actor: from.id,
+        kind: "message",
+        conversation,
+        task,
+        mv,
+        open,
+        responsibility_key,
+        idempotency_key: idempotency_key.clone(),
+        body,
+    };
+    match append(&app, p.org, a).await {
+        Ok(e) => Ok(Json(json!(e))),
+        // If this sender already stored a post under this idempotency key, the first try went through and its answer was lost,
+        // and this one failed for that reason (the key is taken, or the task it replied to is closed). Give that answer.
+        Err(e) => match idempotency_key {
+            Some(c) => db::event_by_idempotency_key(&app.pool, p.org, from.id, &c).await?.map(|e| Json(json!(e))).ok_or(e),
+            None => Err(e),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct As {
+    #[serde(rename = "as")]
+    as_: Option<String>,
+}
+
+async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
+    let from = sender(&app, p, b.as_.as_deref()).await?;
+    let a = db::Append { org: p.org, actor: from.id, kind: "task.started", conversation: None, task: Some(id), mv: Some("running"), open: vec![], responsibility_key: None, idempotency_key: None, body: json!({}) };
+    Ok(Json(json!(append(&app, p.org, a).await?)))
+}
+
+/// Ask a task's owner to stop. The request is stored on the task, so a runner that is away finds it when it returns.
+/// The task is not closed here: its owner closes it, with whatever it had so far.
+async fn stop_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
+    let from = sender(&app, p, b.as_.as_deref()).await?;
+    let a = db::Append { org: p.org, actor: from.id, kind: "task.stop", conversation: None, task: Some(id), mv: Some("stop"), open: vec![], responsibility_key: None, idempotency_key: None, body: json!({}) };
+    Ok(Json(json!(append(&app, p.org, a).await?)))
+}
+
+#[derive(Deserialize)]
+struct Step {
+    #[serde(rename = "as")]
+    as_: Option<String>,
+    /// What happened, as the harness described it: a tool call's title and status, a plan, a thought. Not the tool's
+    /// output, which stays on the runner's machine.
+    step: Value,
+}
+
+async fn post_step(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<Step>) -> Reply {
+    let from = sender(&app, p, b.as_.as_deref()).await?;
+    if !b.step.is_object() {
+        return Err(ApiError::new(422, "a step is a JSON object"));
+    }
+    let a = db::Append { org: p.org, actor: from.id, kind: "step", conversation: None, task: Some(id), mv: None, open: vec![], responsibility_key: None, idempotency_key: None, body: b.step };
+    Ok(Json(json!(append(&app, p.org, a).await?)))
+}
+
+#[derive(Deserialize)]
+struct Delta {
+    #[serde(rename = "as")]
+    as_: Option<String>,
+    text: String,
+}
+
+async fn post_delta(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<Delta>) -> Reply {
+    let from = sender(&app, p, b.as_.as_deref()).await?;
+    let t = db::task_by_id(&app.pool, p.org, id).await?.ok_or(ApiError::new(404, "no such task"))?;
+    if t.owner_id != from.id {
+        return Err(ApiError::new(403, "only the task's owner can act on it"));
+    }
+    app.hub.passing(p.org, Some(t.conversation_id), Some(t.owner_id), json!({"kind": "delta", "conversation": t.conversation_id, "actor": from.id, "task": id, "body": {"text": b.text}}).to_string());
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct TasksQuery {
+    owner: Option<String>,
+}
+
+/// Tasks that are not closed: those in the caller's conversations, which is what everyone they can see is working on
+/// or owes, and those the caller's own agents owe wherever they are. With `owner`, only that actor's.
+async fn tasks(State(app): Ctx, p: Principal, Query(q): Query<TasksQuery>) -> Reply {
+    let owner = match &q.owner {
+        Some(owner) => {
+            let owner = id(owner)?;
+            if app.actor(p.org, owner).await?.is_none() {
+                return Err(no_one(owner));
+            }
+            Some(owner)
+        }
+        None => None,
+    };
+    Ok(Json(json!({"tasks": db::inbox(&app.pool, p.org, &readers(&app, p).await?, owner).await?})))
+}
+
+async fn task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>) -> Reply {
+    Ok(Json(json!(db::task_by_id(&app.pool, p.org, id).await?.ok_or(ApiError::new(404, "no such task"))?)))
+}
+
+#[derive(Deserialize)]
+struct After {
+    after: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    after: Option<i64>,
+    /// The newest events below this seq, for reading a conversation backwards a page at a time.
+    before: Option<i64>,
+    /// Only this conversation's events.
+    conversation: Option<Uuid>,
+    limit: Option<i64>,
+}
+
+async fn events(State(app): Ctx, p: Principal, Query(q): Query<EventsQuery>) -> Reply {
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let readers = readers(&app, p).await?;
+    let rows = match (q.conversation, q.before) {
+        (None, None) => db::events_for(&app.pool, p.org, &readers, q.after.unwrap_or(0), None, limit).await?,
+        (None, Some(_)) => return Err(ApiError::new(422, "`before` reads one conversation backwards; say which with `conversation`")),
+        (Some(_), Some(_)) if q.after.is_some() => return Err(ApiError::new(422, "give `after` or `before`, not both")),
+        (Some(conversation), before) => db::conversation_events(&app.pool, p.org, &readers, conversation, q.after.unwrap_or(0), before, limit).await?,
+    };
+    Ok(Json(json!({"events": rows})))
+}
+
+async fn me(State(app): Ctx, p: Principal) -> Reply {
+    let (org_slug, org_name) = db::org_info(&app.pool, p.org).await?;
+    let mut me = match p.who {
+        Who::Person(id) => json!({"org": p.org, "person": app.directory(p.org).await?.by_id.get(&id)}),
+        Who::Runner(id) => {
+            let dir = app.directory(p.org).await?;
+            let mut agents: Vec<_> = dir.by_id.values().filter(|a| a.runner_id == Some(id)).collect();
+            agents.sort_by(|a, b| a.handle.cmp(&b.handle));
+            json!({"org": p.org, "runner": id, "agents": agents})
+        }
+    };
+    me["org_slug"] = json!(org_slug);
+    me["org_name"] = json!(org_name);
+    me["token"] = json!({"id": p.token, "expires_at": p.expires_at, "expires_in_days": days_left(p.expires_at - Utc::now())});
+    Ok(Json(me))
+}
+
+async fn directory(State(app): Ctx, p: Principal) -> Reply {
+    let dir = app.directory(p.org).await?;
+    let mut actors: Vec<_> = dir.by_id.values().collect();
+    actors.sort_by(|a, b| a.handle.cmp(&b.handle));
+    Ok(Json(json!({"actors": actors})))
+}
+
+
+/// The org's runners. `here` is whether the runner holds a stream open now, which is the only way it hears of work.
+async fn runners(State(app): Ctx, p: Principal) -> Reply {
+    let rows = db::runners(&app.pool, p.org, app.limits.silent()).await?;
+    let runners: Vec<_> = rows.into_iter().map(|(id, name, seen, here)| json!({"id": id, "name": name, "last_seen_at": seen, "here": here})).collect();
+    Ok(Json(json!({"runners": runners})))
+}
+
+#[derive(Deserialize)]
+struct NewConversation {
+    title: String,
+    members: Vec<String>,
+}
+
+async fn post_conversation(State(app): Ctx, p: Principal, Json(b): Json<NewConversation>) -> Reply {
+    let from = sender(&app, p, None).await?;
+    name("title", &b.title)?;
+    let mut members = vec![from.id];
+    for member in &b.members {
+        let member = id(member)?;
+        if app.actor(p.org, member).await?.is_none() {
+            return Err(no_one(member));
+        }
+        if !members.contains(&member) {
+            members.push(member);
+        }
+    }
+    Ok(Json(json!({"conversation": db::group_conversation(&app.pool, p.org, &b.title, &members).await?})))
+}
+
+/// The conversations the caller is or was in, with who is in each now and what the caller has not read. A direct
+/// conversation has no title: it is shown by who is in it.
+async fn conversations(State(app): Ctx, p: Principal) -> Reply {
+    Ok(Json(json!({"conversations": db::conversations(&app.pool, p.org, &readers(&app, p).await?).await?})))
+}
+
+/// Add or remove a member, as a person in the group, and wake the org's tail for the event that says so.
+async fn change_member(app: &Arc<App>, p: Principal, conversation: Uuid, actor: &str, add: bool) -> Reply {
+    let from = sender(app, p, None).await?;
+    let actor = id(actor)?;
+    if app.actor(p.org, actor).await?.is_none() {
+        return Err(no_one(actor));
+    }
+    let app = app.clone();
+    // Run it to the end even if the caller hangs up, as a post is.
+    let done = tokio::spawn(async move {
+        let done = db::change_member(&app.pool, p.org, from.id, conversation, actor, add).await;
+        if done.is_ok() {
+            app.hub.poke(p.org);
+        }
+        done
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "the write was cut short"))??;
+    Ok(Json(json!(done)))
+}
+
+#[derive(Deserialize)]
+struct NewMember {
+    actor: String,
+}
+
+/// Add someone to a group. They read it from here on, and nothing from before.
+async fn add_member(State(app): Ctx, p: Principal, Path(conversation): Path<Uuid>, Json(b): Json<NewMember>) -> Reply {
+    change_member(&app, p, conversation, &b.actor, true).await
+}
+
+/// Remove someone from a group, or leave it. They keep what they could read, and read nothing after.
+async fn remove_member(State(app): Ctx, p: Principal, Path((conversation, actor)): Path<(Uuid, String)>) -> Reply {
+    change_member(&app, p, conversation, &actor, false).await
+}
+
+#[derive(Deserialize)]
+struct Read {
+    seq: i64,
+}
+
+/// The caller has read a conversation up to `seq`. It only moves forward.
+async fn mark_read(State(app): Ctx, p: Principal, Path(conversation): Path<Uuid>, Json(b): Json<Read>) -> Reply {
+    let from = sender(&app, p, None).await?;
+    match db::mark_read(&app.pool, p.org, conversation, from.id, b.seq).await? {
+        Some(seq) => Ok(Json(json!({"last_read_seq": seq}))),
+        None => Err(ApiError::new(404, "no such conversation")),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewAgent {
+    handle: String,
+    name: String,
+    /// The id of the runner that will host it.
+    runner: String,
+    #[serde(default)]
+    instructions: String,
+    /// The harness and the model it should run on. Without them its runner chooses.
+    harness: Option<String>,
+    model: Option<String>,
+}
+
+/// A harness or a model as an agent names it: a short label for its runner to look up, never a command line.
+fn label<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
+    let ok = s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-./:@".contains(&b));
+    if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a {what}: use up to 100 of letters, digits and _ - . / : @"))) }
+}
+
+async fn post_agent(State(app): Ctx, p: Principal, Json(b): Json<NewAgent>) -> Reply {
+    let Who::Person(owner) = p.who else { return Err(ApiError::new(403, "an agent is made by the person who will own it")) };
+    let runner = id(&b.runner)?;
+    if !db::runner_exists(&app.pool, p.org, runner).await? {
+        return Err(ApiError::new(404, format!("no runner here has the id {runner}")));
+    }
+    let harness = b.harness.as_deref().filter(|h| !h.is_empty()).map(|h| label("harness", h)).transpose()?;
+    let model = b.model.as_deref().filter(|m| !m.is_empty()).map(|m| label("model", m)).transpose()?;
+    let n = db::NewActor { org: p.org, kind: "agent", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: Some(owner), runner: Some(runner), instructions: instructions(&b.instructions)?, harness, model };
+    let made = db::create_actor(&app.pool, n).await?;
+    app.directory_changed(p.org);
+    Ok(Json(json!(made)))
+}
+
+#[derive(Deserialize)]
+struct AgentChange {
+    handle: Option<String>,
+    name: Option<String>,
+    instructions: Option<String>,
+    /// Empty clears it, which leaves the choice to the runner again.
+    harness: Option<String>,
+    model: Option<String>,
+}
+
+/// Rename an agent, or change its instructions, harness or model. Its id stays, so nothing that points at it breaks.
+/// Its runner hears of the change on the stream and starts the agent's next turn in a new session.
+async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, Json(b): Json<AgentChange>) -> Reply {
+    let Who::Person(owner) = p.who else { return Err(ApiError::new(403, "an agent is changed by the person who owns it")) };
+    let agent = id(&agent)?;
+    let ch = db::AgentChange {
+        handle: b.handle.as_deref().map(handle).transpose()?,
+        name: b.name.as_deref().map(|n| name("name", n)).transpose()?,
+        instructions: b.instructions.as_deref().map(instructions).transpose()?,
+        harness: b.harness.as_deref().map(|h| label("harness", h)).transpose()?,
+        model: b.model.as_deref().map(|m| label("model", m)).transpose()?,
+    };
+    if ch.handle.is_none() && ch.name.is_none() && ch.instructions.is_none() && ch.harness.is_none() && ch.model.is_none() {
+        return Err(ApiError::new(422, "say what to change: handle, name, instructions, harness or model"));
+    }
+    match db::update_agent(&app.pool, p.org, agent, owner, ch).await? {
+        Some(a) => {
+            app.directory_changed(p.org);
+            Ok(Json(json!(a)))
+        }
+        None if app.actor(p.org, agent).await?.is_some_and(|a| a.kind == "agent") => Err(ApiError::new(403, "only the agent's owner can change it")),
+        None => Err(ApiError::new(404, format!("no agent here has the id {agent}"))),
+    }
+}
+
+/// What a runner starts an agent's session with: its instructions, and the harness and model it asks for, if any. In
+/// the open build the instructions are the agent's one text; the closed fingerprint service answers this same question
+/// with the rendered layers.
+async fn startup(State(app): Ctx, p: Principal, Path(agent): Path<String>) -> Reply {
+    let agent = sender(&app, p, Some(&agent)).await?;
+    Ok(Json(json!({"handle": agent.handle, "name": agent.name, "instructions": agent.instructions, "harness": agent.harness, "model": agent.model})))
+}
+
+#[derive(Deserialize)]
+struct NewOrg {
+    slug: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Credits {
+    out: bool,
+}
+
+/// Whoever bills the org says it has run out of credits, or has them again.
+async fn admin_credits(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Credits>) -> Reply {
+    let org = id(&org)?;
+    let since = db::set_out_of_credits(&app.pool, org, b.out).await.map_err(|e| in_org(org, e))?;
+    Ok(Json(json!({"id": org, "out_of_credits_since": since})))
+}
+
+async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
+    Ok(Json(json!({"id": db::create_org(&app.pool, slug(&b.slug)?, name("name", &b.name)?).await?, "slug": b.slug})))
+}
+
+#[derive(Deserialize)]
+struct NewPerson {
+    handle: String,
+    name: String,
+    /// How many days the person's first token lasts.
+    days: Option<i64>,
+}
+
+/// Why making something in an org failed, when the org itself may be what is missing.
+fn in_org(org: Uuid, e: diesel::result::Error) -> ApiError {
+    match e {
+        diesel::result::Error::NotFound | diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => ApiError::new(404, format!("no org has the id {org}")),
+        e => e.into(),
+    }
+}
+
+async fn admin_person(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewPerson>) -> Reply {
+    let org = id(&org)?;
+    let n = db::NewActor { org, kind: "person", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: None, runner: None, instructions: "", harness: None, model: None };
+    let expires_at = expiry(b.days)?;
+    let made = db::create_actor(&app.pool, n).await.map_err(|e| in_org(org, e))?;
+    app.directory_changed(org);
+    let (token, t) = issue(&app, org, Who::Person(made.id), "", expires_at).await?;
+    Ok(Json(json!({"id": made.id, "handle": b.handle, "token": token, "expires_at": t.expires_at})))
+}
+
+#[derive(Deserialize)]
+struct NewRunner {
+    name: String,
+    /// How many days the runner's first token lasts.
+    days: Option<i64>,
+}
+
+async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewRunner>) -> Reply {
+    let org = id(&org)?;
+    let expires_at = expiry(b.days)?;
+    let id = db::create_runner(&app.pool, org, name("name", &b.name)?).await.map_err(|e| in_org(org, e))?;
+    let (token, t) = issue(&app, org, Who::Runner(id), "", expires_at).await?;
+    Ok(Json(json!({"id": id, "name": b.name, "token": token, "expires_at": t.expires_at})))
+}
+
+/// When a token made now for this many days expires. Every token expires.
+fn expiry(days: Option<i64>) -> Result<chrono::DateTime<Utc>, ApiError> {
+    match days.unwrap_or(TOKEN_DAYS) {
+        d @ 1..=TOKEN_DAYS_MAX => Ok(Utc::now() + chrono::Duration::days(d)),
+        d => Err(ApiError::new(422, format!("a token lasts 1 to {TOKEN_DAYS_MAX} days, not {d}"))),
+    }
+}
+
+/// The days a token has left, counting a part of a day as a whole one: a token made for 90 days has 90 left, not 89,
+/// and one in its last hours has 1, not 0.
+fn days_left(left: chrono::Duration) -> i64 {
+    (left.num_seconds() + 86_399).div_euclid(86_400)
+}
+
+/// Make a token. The secret is in the answer and nowhere else: only its hash is stored.
+async fn issue(app: &App, org: Uuid, who: Who, label: &str, expires_at: chrono::DateTime<Utc>) -> Result<(String, db::Token), ApiError> {
+    if label.len() > 100 {
+        return Err(ApiError::new(422, "a token's label is at most 100 bytes"));
+    }
+    let token = new_token();
+    let t = db::store_token(&app.pool, &hash_token(&token), org, who, label, expires_at).await.map_err(|e| match e {
+        diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => ApiError::new(404, "no one in that org has that id"),
+        e => e.into(),
+    })?;
+    Ok((token, t))
+}
+
+/// A token as its maker sees it once: with the secret.
+fn issued(token: String, t: &db::Token) -> Json<Value> {
+    let mut v = json!(t);
+    v["token"] = json!(token);
+    Json(v)
+}
+
+/// Tokens listed for their holder: the one this request came with is marked.
+fn listed(tokens: Vec<db::Token>, current: Option<Uuid>) -> Json<Value> {
+    let now = Utc::now();
+    let tokens: Vec<Value> = tokens
+        .into_iter()
+        .map(|t| {
+            let mut v = json!(t);
+            v["state"] = json!(if t.revoked_at.is_some() { "revoked" } else if t.expires_at <= now { "expired" } else { "active" });
+            if Some(t.id) == current {
+                v["current"] = json!(true);
+            }
+            v
+        })
+        .collect();
+    Json(json!({"tokens": tokens}))
+}
+
+#[derive(Deserialize, Default)]
+struct NewToken {
+    #[serde(default)]
+    label: String,
+    days: Option<i64>,
+    /// For the admin: whose token it is, a person's id or a runner's.
+    person: Option<String>,
+    runner: Option<String>,
+}
+
+async fn my_tokens(State(app): Ctx, p: Principal) -> Reply {
+    Ok(listed(db::tokens(&app.pool, p.org, Some(p.who)).await?, Some(p.token)))
+}
+
+/// Another token for the caller, so they can move to it and revoke the old one.
+async fn new_my_token(State(app): Ctx, p: Principal, b: Option<Json<NewToken>>) -> Reply {
+    let b = b.map(|b| b.0).unwrap_or_default();
+    if b.person.is_some() || b.runner.is_some() {
+        return Err(ApiError::new(403, "a token is made for its caller; the admin makes them for others"));
+    }
+    let (token, t) = issue(&app, p.org, p.who, &b.label, expiry(b.days)?).await?;
+    Ok(issued(token, &t))
+}
+
+async fn revoke_my_token(State(app): Ctx, p: Principal, Path(token): Path<String>) -> Reply {
+    let token = id(&token)?;
+    let t = db::revoke_token(&app.pool, p.org, token, Some(p.who)).await?.ok_or(ApiError::new(404, format!("you have no token with the id {token}")))?;
+    app.forget_token(t.id);
+    Ok(Json(json!(t)))
+}
+
+async fn admin_tokens(State(app): Ctx, _: Admin, Path(org): Path<String>) -> Reply {
+    Ok(listed(db::tokens(&app.pool, id(&org)?, None).await?, None))
+}
+
+async fn admin_new_token(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewToken>) -> Reply {
+    let org = id(&org)?;
+    let who = match (b.person.as_deref(), b.runner.as_deref()) {
+        (Some(person), None) => Who::Person(id(person)?),
+        (None, Some(runner)) => Who::Runner(id(runner)?),
+        _ => return Err(ApiError::new(422, "say whose token it is: a person's id or a runner's, not both")),
+    };
+    if let Who::Person(person) = who
+        && app.actor(org, person).await?.is_some_and(|a| a.kind != "person")
+    {
+        return Err(ApiError::new(422, "an agent has no token of its own: its runner signs in for it"));
+    }
+    let (token, t) = issue(&app, org, who, &b.label, expiry(b.days)?).await?;
+    Ok(issued(token, &t))
+}
+
+async fn admin_revoke_token(State(app): Ctx, _: Admin, Path((org, token)): Path<(String, String)>) -> Reply {
+    let (org, token) = (id(&org)?, id(&token)?);
+    let t = db::revoke_token(&app.pool, org, token, None).await?.ok_or(ApiError::new(404, format!("that org has no token with the id {token}")))?;
+    app.forget_token(t.id);
+    Ok(Json(json!(t)))
+}
+
+async fn stream(State(app): Ctx, p: Principal, Query(q): Query<After>, ws: WebSocketUpgrade) -> Result<Response, ApiError> {
+    let open = app.open_stream(p.who)?;
+    Ok(ws.on_upgrade(move |socket| async move {
+        let stream = Uuid::now_v7();
+        if let Err(e) = pump(socket, app.clone(), p, q.after, stream).await {
+            tracing::debug!("stream ended: {e}");
+        }
+        // However it ended, a runner whose stream this was is gone, unless it has opened another since.
+        if let Who::Runner(id) = p.who
+            && let Err(e) = db::runner_left(&app.pool, id, stream).await
+        {
+            tracing::warn!("could not record that runner {id} left: {e}");
+        }
+        drop(open);
+    }))
+}
+
+/// One connection: say hello, send everything stored after `after` that the caller may read, then send what the
+/// org's channel carries that they may read. Without `after` the connection starts from now. A runner's stream,
+/// named `stream`, says the runner is here.
+///
+/// What is stored is filtered by the database, with the reading rule. What passes live is filtered here, against the
+/// caller's stays, which are read again whenever they may have changed: after catching up, when an event says one of
+/// the caller's actors was added or removed, and the first time a conversation it has not heard of goes by (a new
+/// conversation is made with its members and no event).
+async fn pump(socket: WebSocket, app: Arc<App>, p: Principal, after: Option<i64>, stream: Uuid) -> anyhow::Result<()> {
+    let (mut out, mut inp) = socket.split();
+    // Subscribe before reading the backlog, so nothing falls between the two.
+    let hub = app.hub.org(p.org).await?;
+    let mut live = hub.tx.subscribe();
+    let now = db::org_seq(&app.pool, p.org).await?;
+    let mut last = after.unwrap_or(now);
+    out.send(Message::Text(json!({"kind": "hello", "seq": now}).to_string().into())).await?;
+    if let Who::Runner(id) = p.who {
+        db::runner_opened(&app.pool, id, stream).await?;
+    }
+    let mut scope = db::Scope::default();
+    // Conversations that went by and are not the caller's, so each is asked about once.
+    let mut strangers: std::collections::HashSet<Uuid> = Default::default();
+
+    let mut ping = tokio::time::interval(app.limits.ping);
+    let mut heard = tokio::time::Instant::now();
+    // Whether anything has come in since the last ping: only then is the runner seen again.
+    let mut answered = false;
+    let mut revoked = app.revoked.subscribe();
+    let expires = tokio::time::sleep((p.expires_at - Utc::now()).to_std().unwrap_or_default());
+    tokio::pin!(expires);
+    let mut behind = true;
+    loop {
+        if behind {
+            let readers = readers(&app, p).await.map_err(|ApiError(_, why)| anyhow::anyhow!(why))?;
+            // Everything up to here is read from the database. The channel has whatever comes after.
+            let upto = db::org_seq(&app.pool, p.org).await?;
+            loop {
+                let rows = db::events_for(&app.pool, p.org, &readers, last, Some(upto), 500).await?;
+                let full = rows.len() == 500;
+                for e in rows {
+                    last = e.seq;
+                    out.feed(Message::Text(serde_json::to_string(&e)?.into())).await?;
+                }
+                out.flush().await?;
+                if !full {
+                    break;
+                }
+            }
+            last = last.max(upto);
+            // Read after the backlog: a stay that ended meanwhile is then known to have ended.
+            scope = db::scope(&app.pool, p.org, readers).await?;
+            strangers.clear();
+            behind = false;
+        }
+        tokio::select! {
+            frame = live.recv() => match frame {
+                Ok(mut f) => {
+                    // Send this frame and whatever else is already waiting, then flush once.
+                    loop {
+                        if f.seq == 0 || f.seq > last {
+                            if f.seq > 0 {
+                                last = f.seq;
+                            }
+                            // One of the caller's actors was added or removed, or a runner may host a new agent.
+                            let moved = f.about.is_some_and(|a| scope.actors.contains(&a) || (f.conversation.is_none() && matches!(p.who, Who::Runner(_))));
+                            let stranger = f.conversation.is_some_and(|c| !scope.knows(c) && !strangers.contains(&c));
+                            if moved || stranger {
+                                let readers = readers(&app, p).await.map_err(|ApiError(_, why)| anyhow::anyhow!(why))?;
+                                scope = db::scope(&app.pool, p.org, readers).await?;
+                                if moved {
+                                    strangers.clear();
+                                }
+                                if let Some(c) = f.conversation.filter(|c| !scope.knows(*c)) {
+                                    strangers.insert(c);
+                                }
+                            }
+                            if scope.reads(f.conversation, f.seq, f.task_owner) {
+                                out.feed(Message::Text(f.json)).await?;
+                            }
+                        }
+                        match live.try_recv() {
+                            Ok(next) => f = next,
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => { behind = true; break }
+                            Err(_) => break,
+                        }
+                    }
+                    out.flush().await?;
+                }
+                // This connection read too slowly and the channel moved on. Go back to the database from `last`.
+                Err(RecvError::Lagged(_)) => behind = true,
+                Err(RecvError::Closed) => return Ok(()),
+            },
+            msg = inp.next() => match msg {
+                Some(Ok(Message::Close(_))) | None => return Ok(()),
+                Some(Err(e)) => return Err(e.into()),
+                Some(Ok(_)) => (heard, answered) = (tokio::time::Instant::now(), true),
+            },
+            _ = ping.tick() => {
+                if heard.elapsed() > app.limits.silent() {
+                    return Ok(());
+                }
+                out.send(Message::Ping(Default::default())).await?;
+                // A runner is here for as long as it answers on its stream, and this is what says so.
+                if let Who::Runner(id) = p.who
+                    && std::mem::take(&mut answered)
+                {
+                    db::runner_seen(&app.pool, id, stream).await?;
+                }
+            }
+            // The token this stream signed in with was revoked, or may have been: if it no longer holds, close.
+            id = revoked.recv() => {
+                let maybe = match id {
+                    Ok(id) => id == p.token || id.is_nil(),
+                    Err(RecvError::Lagged(_)) => true,
+                    Err(RecvError::Closed) => return Ok(()),
+                };
+                if maybe && let Err(ApiError(_, why)) = app.check(&p.hash).await {
+                    return close(out, &why).await;
+                }
+            }
+            () = &mut expires => return close(out, "this token expired; ask for a new one").await,
+        }
+    }
+}
+
+/// Close a stream, saying why. 4001 is "sign in again".
+async fn close(mut out: futures_util::stream::SplitSink<WebSocket, Message>, why: &str) -> anyhow::Result<()> {
+    let frame = axum::extract::ws::CloseFrame { code: 4001, reason: why.chars().take(120).collect::<String>().into() };
+    out.send(Message::Close(Some(frame))).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::just_made(90 * 86_400 - 1, 90)]
+    #[case::whole_days(7 * 86_400, 7)]
+    #[case::a_second_over(7 * 86_400 + 1, 8)]
+    #[case::its_last_hours(3_600, 1)]
+    #[case::its_last_second(1, 1)]
+    fn a_part_of_a_day_left_counts_as_a_day(#[case] seconds: i64, #[case] days: i64) {
+        assert_eq!(days_left(chrono::Duration::seconds(seconds)), days);
+    }
+    use axum::http::StatusCode;
+
+    #[rstest]
+    #[case("fox")]
+    #[case("a")]
+    #[case("7up")]
+    #[case("my_agent-2")]
+    #[case(&"a".repeat(32))]
+    fn good_handles(#[case] s: &str) {
+        assert_eq!(handle(s).unwrap(), s);
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case(&"a".repeat(33))]
+    #[case("Fox")]
+    #[case("_fox")]
+    #[case("-fox")]
+    #[case("fox bot")]
+    #[case("fox.bot")]
+    #[case("füchsin")]
+    fn bad_handles(#[case] s: &str) {
+        let e = handle(s).unwrap_err();
+        assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(e.1.contains("cannot be a handle"), "{}", e.1);
+    }
+
+    #[rstest]
+    #[case("claude")]
+    #[case("gemini-3.8-flash")]
+    #[case("openai/gpt-6:latest@eu")]
+    #[case(&"m".repeat(100))]
+    fn good_labels(#[case] s: &str) {
+        assert_eq!(label("model", s).unwrap(), s);
+    }
+
+    /// A harness is looked up by its runner, never run: anything that reads as a command line is refused.
+    #[rstest]
+    #[case("sh -c 'rm -rf ~'")]
+    #[case("claude;ls")]
+    #[case("$(whoami)")]
+    #[case("a|b")]
+    #[case("back`tick`")]
+    #[case(&"m".repeat(101))]
+    fn bad_labels(#[case] s: &str) {
+        let e = label("harness", s).unwrap_err();
+        assert_eq!((e.0, e.1.contains("cannot be a harness")), (StatusCode::UNPROCESSABLE_ENTITY, true), "{}", e.1);
+    }
+
+    #[rstest]
+    #[case("fox")]
+    #[case("")]
+    #[case("0190a6c2-3b1d")]
+    fn names_are_not_ids(#[case] s: &str) {
+        let e = id(s).unwrap_err();
+        assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(e.1.contains("GET /v1/directory"), "the error says where ids come from: {}", e.1);
+    }
+
+    #[test]
+    fn an_id_parses() {
+        let u = Uuid::now_v7();
+        assert_eq!(id(&u.to_string()).unwrap(), u);
+    }
+
+    fn parts(uri: &str, auth: Option<&str>) -> Parts {
+        let mut r = axum::http::Request::builder().uri(uri);
+        if let Some(a) = auth {
+            r = r.header("authorization", a);
+        }
+        r.body(()).unwrap().into_parts().0
+    }
+
+    #[rstest]
+    #[case::header("/v1/me", Some("Bearer abc"), Some("abc"))]
+    #[case::header_wins("/v1/stream?token=url", Some("Bearer head"), Some("head"))]
+    #[case::not_bearer("/v1/me", Some("Basic abc"), None)]
+    #[case::bad_header_is_not_read_from_the_address("/v1/stream?token=url", Some("Basic abc"), None)]
+    #[case::address("/v1/stream?after=3&token=url", None, Some("url"))]
+    #[case::none("/v1/me", None, None)]
+    #[case::no_query("/v1/stream", None, None)]
+    fn bearer_tokens(#[case] uri: &str, #[case] auth: Option<&str>, #[case] want: Option<&str>) {
+        assert_eq!(bearer(&parts(uri, auth)).as_deref(), want);
+    }
+
+    #[rstest]
+    #[case(None, Ok(TOKEN_DAYS))]
+    #[case(Some(1), Ok(1))]
+    #[case(Some(TOKEN_DAYS_MAX), Ok(TOKEN_DAYS_MAX))]
+    #[case(Some(0), Err(()))]
+    #[case(Some(-5), Err(()))]
+    #[case(Some(TOKEN_DAYS_MAX + 1), Err(()))]
+    fn token_lifetimes(#[case] days: Option<i64>, #[case] want: Result<i64, ()>) {
+        let got = expiry(days).map(|at| (at - Utc::now() + chrono::Duration::minutes(1)).num_days()).map_err(|e| assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY));
+        assert_eq!(got, want);
+    }
+}

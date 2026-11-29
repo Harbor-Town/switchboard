@@ -1,0 +1,342 @@
+//! What every Harbor client does the same way: the runner, harbor-acp and the `harbor` command line.
+//!
+//! - A request refused with 429 is sent again after the wait the switchboard names, a few times. The switchboard
+//!   refuses such a request before it does anything, so sending it again cannot do it twice.
+//! - A token the switchboard refuses (401, or a stream closed with 4001) is looked for again in the saved file it
+//!   came from, where `harbor rotate` saves the new one. A client that finds a different one there carries on with it.
+//!
+//! A client acts on the status of an answer, never on its words. The words are kept only to show a person.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self, Message};
+
+/// The stream to a switchboard.
+pub type Stream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// How many times a request is sent before a 429 is given back to the caller.
+const TRIES: u32 = 5;
+/// The longest a client waits between tries, whatever the switchboard asks for.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub enum Error {
+    /// The switchboard refused the token: it is unknown, was revoked, or expired. Holds the switchboard's reason.
+    Refused(String),
+    /// Any other answer that is not a success: the status, and the switchboard's one line of why.
+    Status(u16, String),
+    /// The request did not reach the switchboard, or its answer did not come back.
+    Transport(reqwest::Error),
+    /// The stream could not be opened.
+    Stream(Box<tungstenite::Error>),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Refused(why) => write!(f, "the switchboard refused the token: {why}"),
+            Error::Status(status, why) => write!(f, "{status} {why}"),
+            Error::Transport(e) => write!(f, "could not reach the switchboard (is it running?): {e}"),
+            Error::Stream(e) => write!(f, "could not open the stream: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Error {
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Refused(_) => Some(401),
+            Error::Status(s, _) => Some(*s),
+            _ => None,
+        }
+    }
+}
+
+/// How long to wait before a request refused with 429 is sent again: what `Retry-After` says in seconds, or a
+/// second, and never longer than `LONGEST_WAIT`.
+fn wait(retry_after: Option<&str>) -> Duration {
+    retry_after.and_then(|s| s.trim().parse().ok()).map_or(Duration::from_secs(1), Duration::from_secs).clamp(Duration::from_millis(100), LONGEST_WAIT)
+}
+
+/// Send a request and read its answer. One refused with 429 is sent again after the wait asked for, up to `TRIES`
+/// times in all; clients that were refused together are spread out a little so they do not return together.
+pub async fn send(r: reqwest::RequestBuilder) -> Result<Value, Error> {
+    send_up_to(r, TRIES).await
+}
+
+/// Send a request once. For what is not worth sending late, such as a piece of a reply as it is typed.
+pub async fn send_once(r: reqwest::RequestBuilder) -> Result<Value, Error> {
+    send_up_to(r, 1).await
+}
+
+async fn send_up_to(r: reqwest::RequestBuilder, tries: u32) -> Result<Value, Error> {
+    let mut next = Some(r);
+    let mut sent = 0;
+    loop {
+        let r = next.take().expect("there is a request to send");
+        // A request whose body cannot be copied is sent once.
+        next = r.try_clone();
+        let answer = r.send().await.map_err(Error::Transport)?;
+        sent += 1;
+        let status = answer.status().as_u16();
+        let retry_after = answer.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let body: Value = answer.json().await.unwrap_or(Value::Null);
+        let why = body["error"].as_str().unwrap_or_default().to_owned();
+        match status {
+            200..=299 => return Ok(body),
+            401 => return Err(Error::Refused(why)),
+            429 if sent < tries && next.is_some() => {
+                let spread = Duration::from_millis(u64::from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_millis())) % 250);
+                tokio::time::sleep(wait(retry_after.as_deref()) + spread).await;
+            }
+            _ => return Err(Error::Status(status, why)),
+        }
+    }
+}
+
+/// The saved file, or nothing if it is missing or not JSON.
+pub fn read_saved(file: &Path) -> Value {
+    std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
+}
+
+/// A switchboard, and the token to call it with. Clones share the token, so one that finds a new token gives it to all.
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    url: String,
+    token: Arc<Mutex<String>>,
+    /// The file the token came from and its key there, read again when the token is refused. None when the token
+    /// was given some other way, such as in a variable.
+    saved: Option<(PathBuf, &'static str)>,
+}
+
+impl Client {
+    /// `saved` is the file the token was read from and its key there (`person_token` or `runner_token`), if it was.
+    pub fn new(url: &str, token: &str, saved: Option<(PathBuf, &'static str)>) -> Self {
+        Self { http: reqwest::Client::new(), url: url.trim_end_matches('/').to_owned(), token: Arc::new(Mutex::new(token.to_owned())), saved }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> String {
+        self.token.lock().unwrap().clone()
+    }
+
+    /// Whether a refused token could ever be replaced: whether it came from a saved file.
+    pub fn can_renew(&self) -> bool {
+        self.saved.is_some()
+    }
+
+    /// The token `refused` was turned down. True if there is another to try: one a clone already swapped in, or a
+    /// different one in the saved file, which then replaces it.
+    pub fn renew(&self, refused: &str) -> bool {
+        let mut token = self.token.lock().unwrap();
+        if *token != refused {
+            return true;
+        }
+        let Some((file, key)) = &self.saved else { return false };
+        match read_saved(file)[*key].as_str() {
+            Some(new) if new != refused => {
+                *token = new.to_owned();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Send the request `make` builds, with the token. If the token is refused and there is a new one, once more with it.
+    async fn call(&self, make: impl Fn() -> reqwest::RequestBuilder, tries: u32) -> Result<Value, Error> {
+        let mut renewed = false;
+        loop {
+            let token = self.token();
+            match send_up_to(make().bearer_auth(&token), tries).await {
+                Err(Error::Refused(_)) if !renewed && self.renew(&token) => renewed = true,
+                answer => return answer,
+            }
+        }
+    }
+
+    pub async fn get(&self, path: &str) -> Result<Value, Error> {
+        self.call(|| self.http.get(format!("{}{path}", self.url)), TRIES).await
+    }
+
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value, Error> {
+        self.call(|| self.http.post(format!("{}{path}", self.url)).json(body), TRIES).await
+    }
+
+    pub async fn put(&self, path: &str, body: &Value) -> Result<Value, Error> {
+        self.call(|| self.http.put(format!("{}{path}", self.url)).json(body), TRIES).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<Value, Error> {
+        self.call(|| self.http.delete(format!("{}{path}", self.url)), TRIES).await
+    }
+
+    /// Post without trying again after a 429.
+    pub async fn post_once(&self, path: &str, body: &Value) -> Result<Value, Error> {
+        self.call(|| self.http.post(format!("{}{path}", self.url)).json(body), 1).await
+    }
+
+    /// Open the org's stream, from after this seq, or from now.
+    pub async fn stream(&self, after: Option<i64>) -> Result<Stream, Error> {
+        let after = after.map(|n| format!("?after={n}")).unwrap_or_default();
+        let stream = |e| Error::Stream(Box::new(e));
+        // The token goes in a header. In the address it would be written to the access logs on the way.
+        let mut req = format!("{}/v1/stream{after}", self.url.replacen("http", "ws", 1)).into_client_request().map_err(stream)?;
+        let bearer = format!("Bearer {}", self.token()).parse().map_err(|e: tungstenite::http::header::InvalidHeaderValue| stream(tungstenite::Error::HttpFormat(e.into())))?;
+        req.headers_mut().insert("authorization", bearer);
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(tungstenite::Error::Http(r)) if r.status() == 401 => {
+                let body: Value = r.body().as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
+                Err(Error::Refused(body["error"].as_str().unwrap_or_default().to_owned()))
+            }
+            Err(e) => Err(stream(e)),
+        }
+    }
+}
+
+/// If this frame closes the stream because its token was revoked or expired (code 4001), the refusal it carries.
+pub fn refused(frame: &Message) -> Option<Error> {
+    match frame {
+        Message::Close(Some(close)) if u16::from(close.code) == 4001 => Some(Error::Refused(close.reason.to_string())),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[rstest]
+    #[case::what_it_says(Some("3"), 3000)]
+    #[case::nothing_said(None, 1000)]
+    #[case::not_a_number(Some("soon"), 1000)]
+    #[case::a_date_is_not_read(Some("Wed, 21 Oct 2026 07:28:00 GMT"), 1000)]
+    #[case::never_longer_than_the_longest(Some("3600"), 10_000)]
+    #[case::never_at_once(Some("0"), 100)]
+    fn how_long_to_wait_after_a_429(#[case] retry_after: Option<&str>, #[case] ms: u64) {
+        assert_eq!(wait(retry_after), Duration::from_millis(ms));
+    }
+
+    /// A server that gives these answers in turn, one to a connection, and counts the requests it got.
+    async fn server(answers: Vec<&'static str>) -> (String, Arc<Mutex<usize>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let got = Arc::new(Mutex::new(0));
+        let count = got.clone();
+        tokio::spawn(async move {
+            for answer in answers {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                *count.lock().unwrap() += 1;
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (url, got)
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}";
+    const SLOW_DOWN: &str = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-type: application/json\r\ncontent-length: 29\r\nconnection: close\r\n\r\n{\"error\":\"too many requests\"}";
+    const NO: &str = "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 19\r\nconnection: close\r\n\r\n{\"error\":\"revoked\"}";
+    const CONFLICT: &str = "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: 18\r\nconnection: close\r\n\r\n{\"error\":\"closed\"}";
+
+    #[tokio::test]
+    async fn a_request_refused_with_429_is_sent_again_until_it_is_taken() {
+        let (url, got) = server(vec![SLOW_DOWN, SLOW_DOWN, OK]).await;
+        let c = Client::new(&url, "t", None);
+        assert_eq!(c.post("/v1/messages", &serde_json::json!({"text": "hi"})).await.unwrap()["ok"], true);
+        assert_eq!(*got.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_request_is_not_sent_for_ever() {
+        let (url, got) = server(vec![SLOW_DOWN; 10]).await;
+        let e = Client::new(&url, "t", None).get("/v1/me").await.unwrap_err();
+        assert_eq!((e.status(), *got.lock().unwrap()), (Some(429), TRIES as usize));
+    }
+
+    #[tokio::test]
+    async fn a_request_sent_once_is_sent_once() {
+        let (url, got) = server(vec![SLOW_DOWN, OK]).await;
+        let e = Client::new(&url, "t", None).post_once("/v1/tasks/t/deltas", &serde_json::json!({})).await.unwrap_err();
+        assert_eq!((e.status(), *got.lock().unwrap()), (Some(429), 1));
+    }
+
+    /// Only 429 means "not done, send it again". Anything else may have been done, or never will be.
+    #[tokio::test]
+    async fn no_other_answer_is_sent_again() {
+        let (url, got) = server(vec![CONFLICT, OK]).await;
+        let e = Client::new(&url, "t", None).post("/v1/messages", &serde_json::json!({})).await.unwrap_err();
+        assert_eq!((e.to_string().as_str(), *got.lock().unwrap()), ("409 closed", 1));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_does_not_arrive_is_not_sent_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        assert!(matches!(Client::new(&url, "t", None).get("/v1/me").await, Err(Error::Transport(_))));
+    }
+
+    fn saved_file(name: &str) -> PathBuf {
+        let file = std::env::temp_dir().join(format!("harbor-sdk-{name}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        file
+    }
+
+    #[test]
+    fn a_refused_token_is_swapped_for_a_new_one_in_the_saved_file() {
+        let file = saved_file("renew");
+        let c = Client::new("http://x", "old", Some((file.clone(), "runner_token")));
+        assert!(!c.renew("old"), "no file yet");
+        std::fs::write(&file, r#"{"runner_token": "old", "person_token": "other"}"#).unwrap();
+        assert!(!c.renew("old"), "the file still holds the refused one, and another holder's token is not taken");
+        std::fs::write(&file, r#"{"runner_token": "new"}"#).unwrap();
+        assert!(c.renew("old"));
+        assert_eq!(c.token(), "new");
+        assert!(c.clone().renew("old"), "a clone refused with the old token tries the one already swapped in");
+        assert!(!c.renew("new"), "and the new one refused in turn has nothing after it");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_token_that_came_from_no_file_is_never_swapped() {
+        let c = Client::new("http://x", "flag", None);
+        assert!(!c.can_renew() && !c.renew("flag"));
+        assert_eq!(c.token(), "flag");
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_sent_once_more_with_the_new_token_in_the_file() {
+        let file = saved_file("call");
+        std::fs::write(&file, r#"{"person_token": "new"}"#).unwrap();
+        let (url, got) = server(vec![NO, OK]).await;
+        let c = Client::new(&url, "old", Some((file.clone(), "person_token")));
+        assert_eq!(c.get("/v1/me").await.unwrap()["ok"], true);
+        assert_eq!((c.token().as_str(), *got.lock().unwrap()), ("new", 2));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_with_no_new_token_is_refused() {
+        let (url, got) = server(vec![NO, OK]).await;
+        let e = Client::new(&url, "old", None).get("/v1/me").await.unwrap_err();
+        assert!(matches!(e, Error::Refused(ref why) if why == "revoked"), "{e}");
+        assert_eq!(*got.lock().unwrap(), 1);
+    }
+}

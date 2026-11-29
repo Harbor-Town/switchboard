@@ -1,0 +1,512 @@
+//! The switchboard: HTTP POST up, WebSocket down, every event numbered per org, one Postgres.
+
+pub mod api;
+pub mod db;
+pub mod hub;
+pub mod limit;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+pub use db::Who;
+use db::Heard;
+use limit::{Buckets, Limits};
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+pub struct Config {
+    pub database_url: String,
+    pub admin_token: String,
+    pub pool: usize,
+    pub limits: Limits,
+}
+
+/// Who is calling. A token belongs to one org, and to either a person or a runner.
+#[derive(Clone, Copy, Debug)]
+pub struct Principal {
+    pub org: Uuid,
+    pub who: Who,
+    /// The token they signed in with.
+    pub token: Uuid,
+    pub hash: [u8; 32],
+    pub expires_at: DateTime<Utc>,
+}
+
+/// An org's people and agents, by id. Small, read on every post, so it is kept in memory. It is kept until an actor
+/// of the org changes: every change is announced to every instance (see `logged` in db.rs), which then drops it.
+pub struct Directory {
+    pub by_id: HashMap<Uuid, Arc<db::Actor>>,
+}
+
+pub struct App {
+    pub pool: db::Pool,
+    pub hub: Arc<hub::Hub>,
+    pub admin_token: String,
+    pub limits: Limits,
+    tokens: Mutex<HashMap<[u8; 32], (Principal, Instant)>>,
+    /// Tokens known to be revoked or expired, and what their holder is told. Neither is ever undone, so these are
+    /// refused from here for good, without a read.
+    dead: Mutex<HashMap<[u8; 32], String>>,
+    /// How many tokens can be looked up in the database at once. See `check`.
+    lookups: tokio::sync::Semaphore,
+    /// Tells open streams a token was revoked, so one signed in with it closes. Nil means "some may have been".
+    pub revoked: tokio::sync::broadcast::Sender<Uuid>,
+    /// Requests left, per caller, and wrong admin tokens left, per address.
+    people: Buckets<Uuid>,
+    runners: Buckets<Uuid>,
+    failures: Buckets<IpAddr>,
+    /// Streams open, per caller.
+    streams: Mutex<HashMap<Who, usize>>,
+    directories: Mutex<HashMap<Uuid, Arc<Directory>>>,
+    /// Counts the directories dropped, so a read that raced a change is not kept.
+    dropped: AtomicU64,
+    dms: Mutex<HashMap<(Uuid, Uuid), Uuid>>,
+}
+
+/// How long a token is trusted before it is read again. Revoking one is announced, so this only matters if the
+/// announcement is lost.
+const KEEP: Duration = Duration::from_secs(10);
+
+/// The most dead tokens remembered. Only tokens that were once issued get in, so this is far more than there are.
+const DEAD_MAX: usize = 100_000;
+
+/// How long a token lasts, in days, unless its maker says otherwise, and the most it can be made to last.
+pub const TOKEN_DAYS: i64 = 90;
+pub const TOKEN_DAYS_MAX: i64 = 365;
+
+pub fn hash_token(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+pub fn new_token() -> String {
+    format!("harbor_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// Whether this has the shape `new_token` makes. Nothing else was ever issued, so nothing else is looked up.
+fn token_shaped(token: &str) -> bool {
+    token.strip_prefix("harbor_").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+impl App {
+    /// Who holds this token. Each request takes one from its caller's allowance.
+    ///
+    /// A wrong token is refused and nothing more: failures are not counted against the caller's address. Counting
+    /// them let anything at an address that kept trying a dead token, such as an editor left open after a rotate,
+    /// lock out every good token there. A token is 256 random bits, so no rate of guessing finds one. What wrong
+    /// tokens can cost the database is bounded in `check` instead; PROTOCOL.md says how under Limits.
+    pub async fn principal(&self, token: &str) -> Result<Principal, ApiError> {
+        if !token_shaped(token) {
+            return Err(ApiError::new(401, "unknown token"));
+        }
+        let p = self.check(&hash_token(token)).await?;
+        let now = Instant::now();
+        let allowed = match p.who {
+            Who::Person(id) => self.people.take(id, now),
+            Who::Runner(id) => self.runners.take(id, now),
+        };
+        if !allowed {
+            return Err(too_many("too many requests"));
+        }
+        Ok(p)
+    }
+
+    /// The admin token is a secret someone chose, so it can be guessed, and wrong ones are counted per address: an
+    /// address with none left is refused before its token is read, right or wrong.
+    pub fn check_admin(&self, token: Option<&str>, from: IpAddr) -> Result<(), ApiError> {
+        let now = Instant::now();
+        if !self.failures.has(&from, now) {
+            return Err(too_many("too many wrong admin tokens from this address"));
+        }
+        if token.is_some_and(|t| hash_token(t) == hash_token(&self.admin_token)) {
+            return Ok(());
+        }
+        self.failures.take(from, now);
+        Err(ApiError::new(401, "admin token needed"))
+    }
+
+    /// Whether the token with this hash still holds, and whose it is. Takes nothing from any allowance.
+    ///
+    /// Three things keep tokens that do not work from costing the callers whose tokens do:
+    ///   * A token found revoked or expired is remembered, and refused from then on without a read. So a client
+    ///     that keeps trying its old token after a rotate reads the database once.
+    ///   * Only a few lookups run at once, so tokens that were never issued can hold a few of the pool's
+    ///     connections and no more. The rest are for callers who are already signed in.
+    ///   * A caller whose token is due to be read again does not queue behind those lookups: a token this instance
+    ///     has seen good is read without one. It is never trusted past `KEEP` without that read.
+    pub async fn check(&self, hash: &[u8; 32]) -> Result<Principal, ApiError> {
+        let kept = self.tokens.lock().unwrap().get(hash).copied().filter(|(p, _)| p.expires_at > Utc::now());
+        if let Some((p, at)) = kept
+            && at.elapsed() < KEEP
+        {
+            return Ok(p);
+        }
+        if let Some(why) = self.dead.lock().unwrap().get(hash) {
+            return Err(ApiError::new(401, why.clone()));
+        }
+        // Only a token this instance has never seen good takes a lookup. One it has is read again at once.
+        let _lookup = match kept {
+            Some(_) => None,
+            None => Some(self.lookups.acquire().await.map_err(|_| ApiError::new(500, "the server is stopping"))?),
+        };
+        let t = db::token_by_hash(&self.pool, hash).await?.ok_or(ApiError::new(401, "unknown token"))?;
+        let why = match t.revoked_at {
+            Some(at) => Some(format!("this token was revoked at {}", at.format("%Y-%m-%d %H:%M UTC"))),
+            None if t.expires_at <= Utc::now() => Some(format!("this token expired at {}; ask for a new one", t.expires_at.format("%Y-%m-%d %H:%M UTC"))),
+            None => None,
+        };
+        if let Some(why) = why {
+            self.tokens.lock().unwrap().remove(hash);
+            let mut dead = self.dead.lock().unwrap();
+            if dead.len() >= DEAD_MAX {
+                dead.clear();
+            }
+            dead.insert(*hash, why.clone());
+            return Err(ApiError::new(401, why));
+        }
+        let who = t.holder().ok_or(ApiError::new(401, "unknown token"))?;
+        let p = Principal { org: t.organization_id, who, token: t.id, hash: *hash, expires_at: t.expires_at };
+        self.tokens.lock().unwrap().insert(*hash, (p, Instant::now()));
+        Ok(p)
+    }
+
+    /// A token was revoked, here or on another instance. Nil means any may have been.
+    pub fn forget_token(&self, id: Uuid) {
+        self.tokens.lock().unwrap().retain(|_, (p, _)| !id.is_nil() && p.token != id);
+        let _ = self.revoked.send(id);
+    }
+
+    /// Count a stream as open for as long as the guard lives. Refused if the caller has as many open as allowed.
+    pub fn open_stream(self: &Arc<Self>, who: Who) -> Result<StreamGuard, ApiError> {
+        let mut open = self.streams.lock().unwrap();
+        let n = open.entry(who).or_default();
+        if *n >= self.limits.streams {
+            return Err(too_many(format!("at most {} streams can be open at once", self.limits.streams)));
+        }
+        *n += 1;
+        Ok(StreamGuard { app: self.clone(), who })
+    }
+
+    pub async fn directory(&self, org: Uuid) -> Result<Arc<Directory>, ApiError> {
+        if let Some(d) = self.directories.lock().unwrap().get(&org) {
+            return Ok(d.clone());
+        }
+        // A change announced while this read is under way must not be lost to it, so the read is kept only if no
+        // directory was dropped meanwhile.
+        let before = self.dropped.load(Ordering::SeqCst);
+        let actors = db::actors(&self.pool, org).await?;
+        let d = Arc::new(Directory { by_id: actors.into_iter().map(|a| (a.id, Arc::new(a))).collect() });
+        let mut kept = self.directories.lock().unwrap();
+        if self.dropped.load(Ordering::SeqCst) == before {
+            kept.insert(org, d.clone());
+        }
+        Ok(d)
+    }
+
+    /// The actor with this id. One this instance has not heard of yet may have been made a moment ago on another
+    /// instance, so a miss is checked against the database once before it is believed.
+    pub async fn actor(&self, org: Uuid, id: Uuid) -> Result<Option<Arc<db::Actor>>, ApiError> {
+        if let Some(a) = self.directory(org).await?.by_id.get(&id) {
+            return Ok(Some(a.clone()));
+        }
+        self.forget_directory(org);
+        Ok(self.directory(org).await?.by_id.get(&id).cloned())
+    }
+
+    pub fn forget_directory(&self, org: Uuid) {
+        let mut kept = self.directories.lock().unwrap();
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        kept.remove(&org);
+    }
+
+    /// An actor of this org was made or changed, here or on another instance: drop the directory, and wake the tail
+    /// for the event that says so.
+    pub fn directory_changed(&self, org: Uuid) {
+        self.forget_directory(org);
+        self.hub.poke(org);
+    }
+
+    /// The direct-message conversation between two actors. It never changes once made, so it is remembered for good.
+    pub async fn dm(&self, org: Uuid, a: Uuid, b: Uuid) -> Result<Uuid, ApiError> {
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(t) = self.dms.lock().unwrap().get(&key) {
+            return Ok(*t);
+        }
+        let t = db::dm_conversation(&self.pool, org, a, b).await?;
+        self.dms.lock().unwrap().insert(key, t);
+        Ok(t)
+    }
+}
+
+/// Counts one open stream; see `App::open_stream`.
+pub struct StreamGuard {
+    app: Arc<App>,
+    who: Who,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let mut open = self.app.streams.lock().unwrap();
+        if let Some(n) = open.get_mut(&self.who) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.who);
+            }
+        }
+    }
+}
+
+fn too_many(why: impl Into<String>) -> ApiError {
+    ApiError::new(429, why)
+}
+
+/// An error as the caller sees it: a status and one line of why.
+#[derive(Debug)]
+pub struct ApiError(pub StatusCode, pub String);
+
+impl ApiError {
+    pub fn new(status: u16, why: impl Into<String>) -> Self {
+        Self(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), why.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut r = (self.0, axum::Json(serde_json::json!({"error": self.1}))).into_response();
+        if self.0 == StatusCode::TOO_MANY_REQUESTS {
+            r.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static("1"));
+        }
+        r
+    }
+}
+
+impl From<diesel::result::Error> for ApiError {
+    fn from(e: diesel::result::Error) -> Self {
+        use diesel::result::{DatabaseErrorKind as K, Error as E};
+        if let Some(r) = db::Refusal::of(&e) {
+            let (status, why) = r.answer();
+            return Self::new(status, why);
+        }
+        match &e {
+            E::NotFound => Self::new(404, "not found"),
+            E::DatabaseError(K::UniqueViolation, _) => Self::new(409, "that already exists"),
+            E::DatabaseError(K::ForeignKeyViolation, _) => Self::new(422, "that refers to something outside this org or that does not exist"),
+            _ => {
+                tracing::error!("database error: {e}");
+                Self::new(500, "database error")
+            }
+        }
+    }
+}
+
+impl App {
+    /// `pool_size` is how many connections `pool` keeps. A quarter of them, and at least one, can be looking tokens
+    /// up at once.
+    fn new(pool: db::Pool, pool_size: usize, admin_token: String, limits: Limits) -> App {
+        App {
+            hub: hub::Hub::new(pool.clone()),
+            pool,
+            admin_token,
+            tokens: Mutex::default(),
+            dead: Mutex::default(),
+            lookups: tokio::sync::Semaphore::new((pool_size / 4).max(1)),
+            revoked: tokio::sync::broadcast::channel(64).0,
+            people: Buckets::new(limits.person),
+            runners: Buckets::new(limits.runner),
+            failures: Buckets::new(limits.wrong_admin),
+            streams: Mutex::default(),
+            limits,
+            directories: Mutex::default(),
+            dropped: AtomicU64::new(0),
+            dms: Mutex::default(),
+        }
+    }
+}
+
+pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Result<()> {
+    db::migrate(&cfg.database_url).await?;
+    let pool = db::pool(&cfg.database_url, cfg.pool)?;
+    let app = Arc::new(App::new(pool, cfg.pool, cfg.admin_token, cfg.limits));
+
+    // What every instance announces arrives here: posts, which wake this instance's tails, and changes to who is
+    // in an org, which also drop the directory kept for it.
+    let (heard_tx, mut heard_rx) = tokio::sync::mpsc::unbounded_channel();
+    let url = cfg.database_url.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = db::listen(url.clone(), heard_tx.clone()).await {
+                tracing::warn!("listen: {e}; reconnecting");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    let listener_app = app.clone();
+    tokio::spawn(async move {
+        let app = listener_app;
+        while let Some(heard) = heard_rx.recv().await {
+            match heard {
+                Heard::Event(org) => app.hub.poke(org),
+                Heard::Directory(org) => app.directory_changed(org),
+                // A runner arrived or left. Push it as the listing would show it, so no client needs to ask on a
+                // timer; like a delta, it is never stored or replayed.
+                Heard::Runner(id) => match db::runner_row(&app.pool, id, app.limits.silent()).await {
+                    Ok(Some((org, id, name, seen, here))) => app.hub.passing(org, None, None, serde_json::json!({"kind": "runner.changed", "body": {"id": id, "name": name, "last_seen_at": seen, "here": here}}).to_string()),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("could not read runner {id} to announce it: {e}"),
+                },
+                Heard::Token(id) => app.forget_token(id),
+                // Anything may have been announced while the connection was down, so nothing kept is trusted.
+                Heard::Listening => {
+                    app.forget_token(Uuid::nil());
+                    let orgs: Vec<Uuid> = app.directories.lock().unwrap().keys().copied().collect();
+                    orgs.into_iter().for_each(|org| app.forget_directory(org));
+                    app.hub.poke_all();
+                }
+            }
+        }
+    });
+
+    // The caller's address is kept with each request, for limiting wrong admin tokens.
+    axum::serve(listener, api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use diesel::result::{DatabaseErrorKind as K, DatabaseErrorInformation, Error as E};
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    struct Info(&'static str, Option<&'static str>);
+    impl DatabaseErrorInformation for Info {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn details(&self) -> Option<&str> {
+            None
+        }
+        fn hint(&self) -> Option<&str> {
+            None
+        }
+        fn table_name(&self) -> Option<&str> {
+            None
+        }
+        fn column_name(&self) -> Option<&str> {
+            None
+        }
+        fn constraint_name(&self) -> Option<&str> {
+            self.1
+        }
+        fn statement_position(&self) -> Option<i32> {
+            None
+        }
+    }
+
+    fn db(kind: K, message: &'static str, constraint: Option<&'static str>) -> E {
+        E::DatabaseError(kind, Box::new(Info(message, constraint)))
+    }
+
+    /// Only the reason `sb_append` names is read. Whatever a message says, the caller is never shown it.
+    #[rstest]
+    #[case::not_found(E::NotFound, 404, "not found")]
+    #[case::taken(db(K::UniqueViolation, "duplicate key value violates unique constraint", Some("event_idempotency_key")), 409, "that already exists")]
+    #[case::other_org(db(K::ForeignKeyViolation, "violates foreign key constraint", None), 422, "that refers to something outside this org or that does not exist")]
+    #[case::refused(db(K::Unknown, "anything at all", Some("task_closed")), 409, "the task is already closed")]
+    #[case::refused_forbidden(db(K::Unknown, "", Some("sender_not_in_conversation")), 403, "the sender is not in that conversation")]
+    #[case::message_that_looks_like_a_status(db(K::Unknown, "200 fine", None), 500, "database error")]
+    #[case::unknown_reason(db(K::Unknown, "409 closed", Some("not_a_reason")), 500, "database error")]
+    #[case::reason_on_a_real_constraint(db(K::CheckViolation, "violates check constraint", Some("task_closed")), 500, "database error")]
+    #[case::rolled_back(E::RollbackTransaction, 500, "database error")]
+    fn database_errors(#[case] e: E, #[case] status: u16, #[case] why: &str) {
+        let got = ApiError::from(e);
+        assert_eq!((got.0.as_u16(), got.1.as_str()), (status, why));
+    }
+
+    /// Every reason the schema raises is one the server knows, so none of them becomes a 500.
+    #[test]
+    fn every_reason_the_schema_raises_is_known() {
+        let sql: String = db::MIGRATIONS.iter().map(|(_, sql)| *sql).collect();
+        let reasons: Vec<&str> = sql.split("USING CONSTRAINT = '").skip(1).map(|rest| rest.split('\'').next().unwrap()).collect();
+        assert_eq!(reasons.len(), sql.matches("RAISE EXCEPTION").count(), "every RAISE names its reason");
+        for r in reasons {
+            let e = db(K::Unknown, "", Some(Box::leak(r.to_owned().into_boxed_str())));
+            assert!(db::Refusal::of(&e).is_some(), "`{r}` is raised by the schema but is not a Refusal");
+        }
+    }
+
+    /// An app whose database is not there: anything that reads it is a 500, so a 401 or an Ok was answered from memory.
+    fn app_without_a_database() -> App {
+        App::new(db::pool("postgres://nobody@127.0.0.1:1/nothing", 4).unwrap(), 4, "admin".into(), Limits::default())
+    }
+
+    fn someone(hash: [u8; 32]) -> Principal {
+        Principal { org: Uuid::nil(), who: Who::Person(Uuid::nil()), token: Uuid::nil(), hash, expires_at: Utc::now() + chrono::Duration::days(1) }
+    }
+
+    fn status<T>(r: Result<T, ApiError>) -> u16 {
+        r.map_or_else(|e| e.0.as_u16(), |_| 200)
+    }
+
+    #[rstest]
+    #[case::issued(&new_token(), true)]
+    #[case::empty("", false)]
+    #[case::no_prefix(&"a".repeat(64), false)]
+    #[case::short("harbor_abc", false)]
+    #[case::long(&format!("harbor_{}", "a".repeat(65)), false)]
+    #[case::upper(&format!("harbor_{}", "A".repeat(64)), false)]
+    #[case::not_hex(&format!("harbor_{}", "g".repeat(64)), false)]
+    fn only_what_new_token_makes_is_token_shaped(#[case] token: &str, #[case] shaped: bool) {
+        assert_eq!(token_shaped(token), shaped);
+    }
+
+    #[tokio::test]
+    async fn a_token_of_the_wrong_shape_is_refused_without_a_read() {
+        let app = app_without_a_database();
+        assert_eq!(status(app.principal("not a token").await), 401);
+        assert_eq!(status(app.principal(&new_token()).await), 500, "one of the right shape is looked up");
+    }
+
+    #[tokio::test]
+    async fn a_token_known_to_be_dead_is_refused_without_a_read() {
+        let app = app_without_a_database();
+        let token = new_token();
+        app.dead.lock().unwrap().insert(hash_token(&token), "this token was revoked".into());
+        let refused = app.principal(&token).await.unwrap_err();
+        assert_eq!((refused.0.as_u16(), refused.1.as_str()), (401, "this token was revoked"));
+    }
+
+    /// A token seen good before is read again without a lookup, and is never trusted past `KEEP` without that read.
+    #[tokio::test]
+    async fn a_signed_in_caller_does_not_wait_behind_other_lookups() {
+        let app = app_without_a_database();
+        let _taken = app.lookups.acquire_many(app.lookups.available_permits() as u32).await.unwrap();
+        let hash = hash_token(&new_token());
+        app.tokens.lock().unwrap().insert(hash, (someone(hash), Instant::now()));
+        assert_eq!(status(app.check(&hash).await), 200, "within `KEEP` it is answered from memory");
+
+        let due = Instant::now() - KEEP - Duration::from_secs(1);
+        app.tokens.lock().unwrap().insert(hash, (someone(hash), due));
+        assert_eq!(status(app.check(&hash).await), 500, "once due it is read again, though every lookup is taken");
+
+        let never_seen = hash_token(&new_token());
+        let waits = tokio::time::timeout(Duration::from_millis(50), app.check(&never_seen)).await;
+        assert!(waits.is_err(), "one never seen waits for a lookup");
+    }
+
+    #[test]
+    fn a_429_says_when_to_retry() {
+        let r = too_many("slow down").into_response();
+        assert_eq!((r.status().as_u16(), r.headers()["retry-after"].to_str().unwrap()), (429, "1"));
+        assert!(ApiError::new(401, "no").into_response().headers().get("retry-after").is_none());
+    }
+}

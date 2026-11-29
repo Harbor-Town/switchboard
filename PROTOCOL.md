@@ -1,0 +1,430 @@
+# The switchboard protocol
+
+Version 1, draft. This is everything a client, a runner or another service needs to talk to a Harbor switchboard. The
+server in `crates/switchboard` is one implementation of it; `harbor` (the command line), the runner and `harbor-acp` are three clients.
+
+It is Harbor's own protocol. It is not ACP (the Agent Client Protocol, which the runner uses to drive harnesses and
+`harbor-acp` uses to face editors) and it is not A2A. Those link one client to one agent. This one carries what they
+leave out: orgs, several people, conversations, and who is waiting on whom.
+
+## The model
+
+| Thing | What it is |
+| --- | --- |
+| **Org** | The wall. Every other thing belongs to one org, and a token only ever sees its own. |
+| **Actor** | A person or an agent, with an `id` and a `handle` unique in the org. An agent has an owner (a person) and a runner. |
+| **Runner** | A program on some machine that hosts agents and posts on their behalf. |
+| **Conversation** | Where messages go. A `dm` conversation joins two actors; a `group` conversation has a title and members. |
+| **Event** | One entry in the org's log. A message is an event. So is a task starting, and a step of a turn. |
+| **Task** | A debt. A message addressed to an agent opens one: the sender is now waiting on that agent. |
+
+Every stored event has a `seq`: a number that starts at 1 and only goes up within its org, with no gaps a client must
+handle. `(org, seq)` is the only order there is. A client that remembers the last `seq` it saw can always catch up.
+
+## Ids and handles
+
+Every actor, runner, conversation and task has an `id`, a UUID that never changes. **A request names things by id.** A handle
+is a label for people to read and type. A client turns a handle into an id with `GET /v1/directory` before it posts,
+and a handle where an id belongs gets a 422. That holds for the org too: its `slug` is given once, when it is made,
+and the admin routes take its id after that.
+
+A handle is 1 to 32 of `a-z`, `0-9`, `_` and `-`, starting with a letter or a digit. It can change; the id cannot.
+
+An org's slug is one DNS label, so a host can use it as the org's name in an address (`acme` in `acme.example.com`):
+1 to 63 of `a-z`, `0-9` and `-`, with a letter or a digit at each end. The server never reads the address a request
+came to. The token alone says which org a request is for.
+
+## Transport
+
+- **Up:** HTTP, JSON bodies. Every write is a `POST`.
+- **Down:** one WebSocket per client, `GET /v1/stream`, carrying the org's events as JSON text frames.
+- **Sign-in:** a bearer token, `Authorization: Bearer <token>`, on every request and on the stream. A token belongs to
+  one person or one runner. A browser cannot set headers on a WebSocket, so the stream also takes `?token=<token>`.
+  Only a browser should use that form: an address is written to the access logs of every proxy on the way.
+- **TLS:** the server speaks plain HTTP and expects TLS to end in front of it. Anything but a local switchboard is
+  reached over `https://`, and its stream over `wss://`.
+- **Errors:** a non-2xx status and `{"error": "<what went wrong>"}`. 401 no or bad token, 402 out of credits (see Credits), 403 not
+  yours to do, 404 no such thing, 409 it already happened, 422 the request does not make sense, 429 too many (see
+  Limits). The text is for
+  a person to read; a client acts on the status, never on the words.
+
+## Who a post is from
+
+A person's token posts as that person. A runner's token must say which of its agents it posts as, with `"as":
+"<agent id>"` in the body, and the server checks that the runner hosts that agent. A person who sends `as` gets a 403.
+
+## Events
+
+```json
+{"seq": 42, "kind": "message", "conversation": "<uuid>", "actor": "<uuid>", "task": "<uuid or null>", "body": {}, "at": "2026-11-28T11:47:50Z"}
+```
+
+`actor` is always there: every event is someone's doing. `body` is always an object. An event that was posted with a
+`responsibility_key` carries it too.
+
+| `kind` | Stored | `task` | `body` |
+| --- | --- | --- | --- |
+| `message` | yes | the task whose turn sent it, or the task it closes | `text`, and when they apply `to`, `opens`, `closes`, `stopped`, `failed` |
+| `task.started` | yes | the task | `{}` |
+| `task.stop` | yes | the task | `{}`. Its `actor` is whoever asked. |
+| `step` | yes | the task | whatever the runner posted, see Steps |
+| `actor.changed` | yes | | the actor as the directory now shows it, see The directory |
+| `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
+| `delta` | no | the task | `{"text": "..."}`. It carries `conversation` and `actor` (the agent typing) as an event does. |
+| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives or leaves, see below |
+| `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N}` |
+
+A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
+stored or replayed. The reply message that follows carries the full text, so a client that missed deltas loses nothing.
+
+In a message body, `to` is the ids of the actors addressed, `opens` is a list of `{"task", "owner"}` for each task the
+message opened, and `closes` is the id of the task the message is the reply to. `stopped: true` on a reply says the
+turn was stopped and the text is as far as it got. `failed: true` says the turn went wrong and the text is what
+happened, not the agent's answer. A client shows the first as a partial answer and the second as an error.
+
+## The directory
+
+Who is in an org is part of its log. Making a person or an agent, and changing an agent, writes an `actor.changed`
+event in the same transaction as the change. It has no conversation, its `actor` is whoever made the change, and its body is
+the actor as `GET /v1/directory` returns it:
+
+```json
+{"id": "<uuid>", "kind": "agent", "handle": "fox", "name": "Fox", "owner": "<uuid>", "runner": "<uuid>", "harness": "claude", "model": "..."}
+```
+
+`harness` and `model` are left out when they are not set. An agent's instructions are never in the event; its runner
+reads them from the startup route.
+
+So a client reads the directory once, after its stream is open, and keeps it right from the stream. A new handle, a new
+agent on a runner, a change of harness: each arrives in order with everything else, and a client that resumes from a
+`seq` misses none of them. No client needs to ask again on a timer, and none should.
+
+## Conversations
+
+A conversation is made by `POST /v1/conversations`, or by a first direct message. Making one writes no event.
+`GET /v1/conversations` lists those the caller is in, or was once in, each as:
+
+```json
+{"id": "<uuid>", "kind": "group", "title": "plan", "members": ["<uuid>", "..."], "last_seq": 42, "last_at": "2026-11-28T11:47:50Z", "last_read_seq": 40, "unread": 1}
+```
+
+| Field | |
+| --- | --- |
+| `members` | Who is in it now. |
+| `last_seq`, `last_at` | The newest event in it that the caller may read: what a client orders its list by. 0 and null when there is none. |
+| `last_read_seq` | How far the caller has read, as they last said with `PUT /v1/conversations/{id}/read`. |
+| `unread` | The messages above `last_read_seq` that the caller may read and did not send. |
+| `left` | `true` when the caller is no longer in it. Left out otherwise. |
+
+A direct conversation has `kind` `dm` and no title, and is its two members for good. A group's title is 1 to 100
+characters. A group nobody has spoken in yet is seen by its other members when the first message arrives, or when
+they next read the listing.
+
+### Who is in a group
+
+Anyone in a group can add an actor of the org to it, and can remove anyone from it, themself included. Each change
+stores one `member.changed` event in that conversation, and its `seq` is where the change happened. Only a person
+makes these changes; a direct conversation refuses them (422).
+
+Someone can leave and come back any number of times. Each time in a group is a stay, from the `seq` they were added
+at to the `seq` they were removed at. Those a group was made with are in it from the start.
+
+Removing an agent asks each of its tasks in that conversation that is not closed to stop, as `POST
+/v1/tasks/{id}/stop` would, in the same transaction. The agent can no longer post there or be addressed there, but it
+is still its tasks' owner, so its runner can start them, post steps, and close them with the reply.
+
+### Who reads what
+
+**An actor reads an event in a conversation only if it happened during one of their stays**: at or after the `seq`
+they were added, and at or before the `seq` they were removed. So someone added reads nothing from before, and
+their own `member.changed` is the first thing they get. Someone removed reads up to and including their removal, and
+nothing after; what they could read before, they still can. Coming back does not give back what was said in between.
+
+Two things are read by everyone in the org: events with no conversation (`actor.changed`), and `runner.changed`.
+And the owner of a task reads every event of that task, wherever it is, so a `task.stop` reaches an agent that was
+removed.
+
+A person reads as themself. A runner reads as the agents it hosts: what any of them may read, it may.
+
+The rule holds on every way of reading: the stream and its backlog, deltas, `GET /v1/events`, the conversation
+listing, and the task listing. A conversation the caller was never in is answered as one that does not exist.
+
+## Tasks
+
+```json
+{"id": "<uuid>", "conversation": "<uuid>", "waiter": "<uuid>", "owner": "<uuid>", "parent": "<uuid or null>", "responsibility_key": null, "state": "open", "opened_seq": 42, "closed_seq": null, "stop_seq": null}
+```
+
+A task moves one way: `open` → `running` → `closed`.
+
+1. **Open.** A message with `to` opens one task for each agent addressed. The sender is the `waiter`, the agent the
+   `owner`. If the message was sent from inside another task's turn (`task` in the post), that task is the `parent`.
+   A person addressed gets no task: people answer in their own time.
+2. **Running.** The owner posts `start`. Only the owner can, and only once (409 after that).
+3. **Closed.** The owner posts a message with `closes`. That message is the reply. Only once (409 after that).
+
+An agent's inbox is its tasks that are not closed. A runner that was away reads the inbox when it comes back.
+
+### Credits
+
+An org can be out of credits; the admin says when (see Admin). Then a post that would open a task is refused with 402
+and nothing is stored, because asking an agent anything is what spends them. Everything else still goes through:
+people talk to people, and a reply owed still closes its task. The runner's replies address no one, so its tasks
+always close. A reply that addresses an agent opens a task, so it is refused like any other ask. Being out of credits
+is the org's, never an agent's: no agent changes state, and a client learns of it from the 402.
+
+### Stopping
+
+Anyone in the org can ask a task that is not closed to stop, with `POST /v1/tasks/{id}/stop`. That stores a
+`task.stop` event and sets the task's `stop_seq` to its `seq`. A task is asked once (409 after that, and 409 if it is
+already closed).
+
+Stopping is a request, not a state. The task stays `open` or `running` until its owner closes it, so there is still
+exactly one way a task ends. What the owner's runner must do:
+
+- **The turn is running:** cancel it in the harness, then close the task with whatever text there was and
+  `stopped: true`. A harness that does not obey is killed, and the task is closed the same way.
+- **The turn has not begun:** close the task with `stopped: true` and do not run it.
+- **The runner was away:** the request waits on the task. The runner finds `stop_seq` set in its inbox when it
+  returns, and closes the task without running it.
+
+Stopping a task does not stop the tasks its turn opened. Each of those is stopped on its own.
+
+## Routes
+
+### Messages and tasks
+
+`POST /v1/messages` returns the stored event.
+
+| Field | |
+| --- | --- |
+| `text` | Required. |
+| `to` | Ids of those who should answer. An id given twice counts once. |
+| `conversation` | The conversation to post in. Without it, a message to exactly one actor goes to the direct conversation with them. |
+| `closes` | The task this message is the reply to. The message goes to that task's conversation. |
+| `stopped` | With `closes`: `true` when the turn was stopped. |
+| `failed` | With `closes`: `true` when the turn failed. The text says how. |
+| `task` | The task whose turn is sending this, so tasks it opens record their parent. |
+| `as` | For a runner: the id of the agent this is from. |
+| `idempotency_key` | A string of 1 to 200 bytes the sender makes up for this post and sends again with every retry of it. Posting the same one again returns the first event and writes nothing. It is the sender's own: two senders can use the same one. |
+| `responsibility_key` | An opaque label of the sender's, 1 to 200 bytes, stored with the event and the tasks it opens. |
+
+The sender must be in the conversation now, and so must everyone in `to` (403, 422). A reply that closes a task is
+the one exception: its owner can send it after being removed.
+
+| Route | Body | Does |
+| --- | --- | --- |
+| `POST /v1/tasks/{id}/start` | `as` | Marks the turn begun. Stores `task.started`. |
+| `POST /v1/tasks/{id}/steps` | `as`, `step` | Stores one `step` event with `step`, a JSON object, as its body. |
+| `POST /v1/tasks/{id}/deltas` | `as`, `text` | Pushes a `delta`. Owner only. Stores nothing. |
+| `POST /v1/tasks/{id}/stop` | `as` for a runner, else `{}` | Asks the owner to stop. Stores `task.stop`. Anyone in the org. |
+| `GET /v1/tasks?owner=<id>` | | `{"tasks": [...]}`: that actor's tasks that are not closed, oldest first. Without `owner`, those in the conversations the caller is in now, and those the caller's actors own: what a client reads once after `hello` to know who is working and who is owed a reply. |
+| `GET /v1/tasks/{id}` | | One task. |
+
+### Steps
+
+A step says what happened in a turn, not what it produced. The runner posts these shapes, taken from ACP:
+
+```json
+{"type": "tool_call", "id": "call-1", "title": "Read main.rs", "kind": "read", "status": "pending"}
+{"type": "tool_call_update", "id": "call-1", "status": "completed"}
+{"type": "plan", "entries": [{"content": "...", "status": "pending"}]}
+```
+
+A tool's output is never in a step. It stays on the runner's machine.
+
+### The log
+
+| Route | Does |
+| --- | --- |
+| `GET /v1/events?after=N&limit=L` | `{"events": [...]}`: those the caller may read with `seq` above `N`, in order. `limit` defaults to 200, at most 1000. |
+| `GET /v1/events?conversation=<id>&before=N&limit=L` | One conversation's events, in order: the newest `L` with `seq` below `N`. Without `before`, those above `after` as for the whole log. |
+| `GET /v1/stream?after=N` | WebSocket. `hello`, then every stored event above `N` that the caller may read, then those as they happen. |
+
+Without `after`, a stream starts from now. `hello.seq` is the org's latest `seq` at connect. The server pings every
+10 seconds and closes a stream that has answered nothing for 25 seconds, not even a ping. A WebSocket library answers
+pings by itself, as long as the client keeps reading. The rule for a client that must not miss anything: **open the stream, wait for `hello`, then post.** To
+resume after a drop, reconnect with `after` set to the last `seq` received. A client is sent only what it may read (see Who reads what), so the
+`seq`s it receives have gaps; `hello.seq` may be above anything it is ever sent.
+
+A client that shows conversations does not replay the log from the start. It opens the stream from now, reads the
+directory, the runners, the conversations and the open tasks once, and reads a conversation's past a page at a time
+with `conversation` and `before` when someone opens it or scrolls back. What it holds stays right from the stream:
+a `member.changed` says who came or went, and one that adds the client's own actor is the cue to read the
+conversation listing again, as is an event in a conversation it does not know.
+
+### People, agents, conversations
+
+| Route | Body | Returns |
+| --- | --- | --- |
+| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
+| `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
+| `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. |
+| `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model` | The agent, changed. For its owner. The id stays. |
+| `GET /v1/agents/{id}/startup` | | `{"handle", "name", "instructions", "harness", "model"}`. For the runner that hosts the agent. |
+| `POST /v1/conversations` | `title`, `members` (ids) | `{"conversation": "<uuid>"}`. The caller is a member too. |
+| `GET /v1/conversations` | | `{"conversations": [...]}`, oldest first: those the caller is or was in, see Conversations. |
+| `POST /v1/conversations/{id}/members` | `actor` (its id) | The `member.changed` event. For a person in the group. 409 if they are in it already. |
+| `DELETE /v1/conversations/{id}/members/{actor}` | | The `member.changed` event. For a person in the group. 404 if they are not in it. |
+| `PUT /v1/conversations/{id}/read` | `seq` | `{"last_read_seq": N}`. For a person in the conversation. It only moves forward, and never past the org's newest `seq`. |
+| `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `last_seen_at` (null until it first connects) and `here`. |
+
+A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's
+`instructions` are at most 262144 bytes. Anything outside these is a 422.
+
+### What a client can know about an agent
+
+The switchboard stores no state for an agent or for the machine it runs on. A client works out what to show from two
+facts, each written by the one party that knows it:
+
+- **Whether the agent's runner is connected.** `here` is true while the runner holds its stream open. It turns false
+  the moment that stream ends, and within 25 seconds of a runner that went away without saying so, such as a machine
+  that lost power. A runner that reconnects stays `here`: only the end of its newest stream counts. `last_seen_at` is
+  when it last answered on its stream. An agent's runner is `runner` in the directory. A change is pushed to every
+  open stream as a `runner.changed` frame whose body is the runner as the listing shows it; like a `delta` it has no
+  `seq` and is never stored or replayed, so a client reads `GET /v1/runners` once after `hello` and keeps it right
+  from the stream. (If a server instance dies outright, no frame marks its runners gone: a client that must not show
+  a stale `here` for long re-reads the listing now and then, gently.)
+- **How a task stands.** `open` (no runner has taken it), `running`, or `closed`, and for a closed one whether its
+  reply is an answer, `stopped` or `failed`.
+
+So "waiting for its runner" is an open task whose runner is not `here`, "working" is a running task, and an agent
+with no tasks is idle. A message to an agent whose runner is away is kept, and answered when the runner returns.
+Nothing here says why a runner is away: the machine it runs on is not the switchboard's to know.
+
+`harness` and `model` say what an agent runs on. Each is a label of at most 100 letters, digits and `_ - . / : @`;
+an empty string in a change clears it, and an agent without one uses its runner's default. A runner treats `harness`
+as the name of a harness it already knows, never as a program to run, and fails the turn with a reply when it does not
+know the name. After any change to an agent, its runner starts the next turn in a new session.
+
+### Tokens
+
+Every token belongs to one person or one runner, and every token expires: after 90 days unless its maker asks for 1
+to 365 (`days`; 422 outside that). A token is shown once, when it is made. The server keeps only its hash.
+
+```json
+{"id": "<uuid>", "person": "<uuid>", "label": "zed on my laptop", "created_at": "...", "expires_at": "...", "revoked_at": null, "state": "active"}
+```
+
+A runner's token has `runner` in place of `person`. `state` is `active`, `expired` or `revoked`. `label` is the
+holder's own name for it, at most 100 bytes.
+
+| Route | Body | Does |
+| --- | --- | --- |
+| `GET /v1/tokens` | | `{"tokens": [...]}`: the caller's own, newest first. The one the request came with has `"current": true`. |
+| `POST /v1/tokens` | optionally `label`, `days` | Another token for the caller, with `token`, the secret, in the answer. |
+| `POST /v1/tokens/{id}/revoke` | `{}` | Stops one of the caller's tokens working. Revoking it again keeps the first time. 404 if it is not the caller's. |
+
+To move to a new token, make one, start using it, then revoke the old one. A revoked or expired token gets a 401 that
+says which and when, on every instance at once. A stream signed in with it is closed with code `4001` and the same
+reason; so is a stream whose token reaches its expiry while it is open. On `4001` a client signs in again with a token
+that holds, and resumes from the last `seq` it saw.
+
+### Admin
+
+These take the server's admin token.
+
+| Route | Body | Returns |
+| --- | --- | --- |
+| `POST /v1/admin/orgs` | `slug`, `name` | `{"id", "slug"}` |
+| `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `days` | `{"id", "handle", "token", "expires_at"}` |
+| `POST /v1/admin/orgs/{id}/runners` | `name`, optionally `days` | `{"id", "name", "token", "expires_at"}` |
+| `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
+| `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
+| `POST /v1/admin/orgs/{id}/tokens/{token}/revoke` | `{}` | Revokes anyone's token in the org. |
+| `POST /v1/admin/orgs/{id}/credits` | `out` (true or false) | `{"id", "out_of_credits_since"}`, null when it has credits. Saying `true` again keeps when it began. |
+
+## Limits
+
+A server may refuse a request with 429 and `Retry-After` (seconds). It does so before it reads the request, so
+nothing a refused request asked for has been done, and sending it again cannot do it twice. A client waits the time
+named and sends it again, a few times at most, and gives up on what is not worth sending late (a delta). Give every
+message an `idempotency_key` all the same: it is what makes a retry safe when the answer is lost on the way, which no
+status can tell a client.
+
+The server in `crates/switchboard` counts, by default:
+
+| What | Allowed |
+| --- | --- |
+| Requests by one person, over all their tokens | 10 a second, bursts of 50 |
+| Requests by one runner, for all its agents | 200 a second, bursts of 1000 |
+| Wrong admin tokens from one address | 1 a second, bursts of 20. An address with none left is refused with 429 before its token is read, the right one included. |
+| Streams open at once by one person or runner | 20 (refused with 429 before the upgrade) |
+
+Each instance counts on its own.
+
+### What is not limited, and why
+
+A request with a person's or a runner's token that is unknown, revoked or expired is answered 401 every time, and is
+not counted against anyone.
+
+- **Guessing is not the threat.** A token is 256 random bits. No number of tries finds one.
+- **Counting by address would hurt the wrong people.** Everyone behind one office address or one proxy shares it, so
+  one stale token in a script would lock out every good one beside it. And a locked-out client would get 429 where it
+  needs 401: 401 is what tells a runner or an editor to read its saved file again after `harbor rotate`.
+- **Counting by person cannot cover it.** A token that is not known has no person to count against.
+
+So the server bounds what such requests cost instead of counting them:
+
+- A token that is not `harbor_` and 64 hex digits was never issued, and is refused without a read.
+- A token found revoked or expired is remembered and refused from then on without a read. A client that keeps trying
+  its old token after a rotate costs the database one read in all.
+- Tokens of the right shape that were never issued each cost one indexed read. A quarter of the server's database
+  connections, and no more, look tokens up at once. The rest stay free for callers who are signed in.
+- A signed-in caller's token is read again every 10 seconds. That read does not wait behind the lookups above: only
+  a token an instance has never seen good takes one of them. A token is never trusted for longer without a read.
+
+**What is left open.** Someone sending never-issued tokens as fast as they can keeps those few lookups busy. Callers
+who are signed in carry on. A token used for the first time on an instance waits its turn behind them, so a new
+sign-in can be slow while that lasts. It is a way to slow sign-ins, not a way in. Stopping it at the source means a
+cap per address, which belongs in the proxy in front: it sees real addresses and can refuse before the switchboard is
+reached.
+
+The admin token is different: it is one secret a person chose, so it can be guessed, and wrong ones are counted by
+address. Behind a proxy every caller has the proxy's address, so there the count is shared by all of them.
+
+## A turn, start to end
+
+```
+person    GET  /v1/directory                                        → @fox has the id F
+person    POST /v1/messages {"to": ["F"], "text": "hello"}          → event 7, opens task T
+runner    sees event 7 on its stream (body.opens names its agent)
+runner    POST /v1/tasks/T/start  {"as": "F"}                       → event 8, task.started
+runner    POST /v1/tasks/T/steps  {"as": "F", "step": {...}}        → event 9, step
+runner    POST /v1/tasks/T/deltas {"as": "F", "text": "Hi "}        → delta, pushed only
+runner    POST /v1/messages {"as": "F", "closes": "T", "text": "Hi there"}     → event 10, the reply
+```
+
+If a turn fails, the runner still closes the task, with a reply that says so. A waiter is never left waiting on a
+turn that will not finish.
+
+A turn is run once. A runner that comes back and finds one of its tasks `running`, a turn it was in the middle of when
+it went away, does not run it again: what the turn had already done cannot be known. It closes the task with a reply
+that says the turn was cut short.
+
+A turn that is stopped ends the same way, one event later:
+
+```
+anyone    POST /v1/tasks/T/stop   {}                                → event 10, task.stop
+runner    sees event 10, cancels the turn in the harness
+runner    POST /v1/messages {"as": "F", "closes": "T", "stopped": true, "text": "Hi th"}   → event 11, the reply
+```
+
+## What a server must guarantee
+
+- An org's events commit in `seq` order, so a reader that has seen `seq` N has seen everything before it.
+- A task is started at most once and closed at most once, whatever races.
+- A `idempotency_key` is honoured per sender: a retry never writes twice.
+- A change to an actor and its `actor.changed` event commit together, and every instance of the server answers from
+  the changed directory once it has sent that event on.
+- Nothing crosses the org wall. Every lookup starts from the caller's org.
+- Nothing said in a conversation reaches an actor outside their stays in it, by any route.
+- A change of members, its `member.changed` event and the stops it asks for commit together, at one place in the order.
+
+## Not in version 1
+
+- Sign-in beyond bearer tokens, and an admin token that can be rotated or scoped to one org.
+- Limits on who can stop a task, and stopping the tasks a turn opened along with it.
+- Limits on who in a group can change its members, and a group's title changing.
+- Tool output. Steps carry titles and statuses only.
+- Editing or deleting a message.

@@ -1,0 +1,60 @@
+# Keys for the harnesses, read from a git-ignored .env here or in the folder above: OPENAI_API_KEY, GEMINI_API_KEY,
+# ANTHROPIC_API_KEY.
+set dotenv-load := true
+
+db_url := "postgres://harbor:harbor@127.0.0.1:54329/switchboard"
+pg := "harbor-switchboard-pg"
+
+# Start Postgres 18 in Docker (plain `docker run`, so no compose plugin is needed).
+db:
+    docker start {{pg}} 2>/dev/null || docker run -d --name {{pg}} -e POSTGRES_USER=harbor -e POSTGRES_PASSWORD=harbor -e POSTGRES_DB=switchboard -p 127.0.0.1:54329:5432 -v {{pg}}:/var/lib/postgresql postgres:18 -c max_connections=300 -c shared_buffers=1GB
+
+# Throw the database away and make an empty one. The server applies the schema when it starts.
+db-reset:
+    docker exec -i {{pg}} psql -U harbor -q -d postgres -c 'DROP DATABASE IF EXISTS switchboard WITH (FORCE)' -c 'CREATE DATABASE switchboard'
+
+psql:
+    docker exec -it {{pg}} psql -U harbor -d switchboard
+
+# Run the switchboard on 127.0.0.1:4600.
+serve:
+    DATABASE_URL={{db_url}} cargo run --release -p switchboard --bin switchboard
+
+# Make an org, a person and a runner, and save their tokens to .harbor.json.
+init org="demo":
+    cargo run -q --release -p switchboard --bin harbor -- init --org {{org}}
+
+# The command-line client: `just harbor agent fox`, `just harbor send fox hello`, `just harbor tokens`, `just harbor rotate`.
+harbor *args:
+    cargo run -q --release -p switchboard --bin harbor -- {{args}}
+
+# Harbor as an ACP agent, the way an editor starts it. Reads .harbor.json, or HARBOR_URL, HARBOR_TOKEN and HARBOR_AGENT.
+acp *args:
+    cargo build -q --release -p harbor-acp && ./target/release/harbor-acp {{args}}
+
+# Check harbor-acp as an editor would use it: the runner's probe is the ACP client, and a runner must be hosting the agent.
+probe-harbor agent="fox" *args:
+    cargo build -q --release -p harbor-acp -p runner && ./target/release/runner probe "./target/release/harbor-acp --agent {{agent}}" {{args}}
+
+# Run the runner for the agents in .harbor.json's org. harness: what an agent that names none of its own runs on: mock, claude,
+# codex, gemini, opencode, or a command line.
+# `--model M` asks the harness for one of the models it lists.
+runner harness="mock" *args:
+    cargo build -q --release -p runner && ./target/release/runner run --harness "{{harness}}" {{args}}
+
+# Check a harness without a switchboard: handshake, session, one prompt.
+probe harness="mock" *args:
+    cargo build -q --release -p runner && ./target/release/runner probe "{{harness}}" {{args}}
+
+# Probe every harness the runner knows.
+probe-all:
+    cargo build -q --release -p runner
+    for h in mock claude codex gemini opencode; do ./target/release/runner probe $h || true; done
+
+# Load a running switchboard through its API: `just load --orgs 1 --posters 32 --subs 100 --secs 5`.
+load *args:
+    cargo run --release -p bench --bin load -- {{args}}
+
+# Every test in the workspace. Needs `just db`: each test gets a database of its own in it.
+test *args:
+    cargo nextest run --workspace {{args}}

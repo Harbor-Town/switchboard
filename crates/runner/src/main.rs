@@ -1,0 +1,633 @@
+//! The runner: the program on the machine where agents live. It keeps one WebSocket to the switchboard, and when a
+//! message opens a task for one of the agents it hosts, it gives that agent's harness the turn and posts back what
+//! the harness says. When someone asks for a task to stop, it cancels that turn, or drops it if it has not begun.
+//!
+//!   runner run   [--harness mock] [--model M] [--url U] [--allow-tools] [--cwd DIR]
+//!   runner probe <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace]
+//!
+//! <harness> is mock, claude, codex, gemini, opencode, or any command line that speaks ACP on stdio. --model asks the
+//! harness for one of the models it lists at session/new; without it the harness uses its own default. For `run`
+//! these are what an agent gets when it asks for nothing itself: an agent can name its own harness, one of the five
+//! known ones, and its own model.
+//! The token is `HARBOR_RUNNER_TOKEN`, never a flag: a command line is shown to everyone on the machine. Without the
+//! variable and --url, `run` reads `.harbor.json`, which `harbor init` writes. When the switchboard refuses the
+//! token, because it was revoked or it expired, the runner reads the file again and signs in with the new one that
+//! `harbor rotate` saved there. While the file holds nothing new it watches the file and calls no one. It warns at
+//! sign-in when 14 days or fewer are left on its token.
+//!
+//! A turn's reply closes its task, so the runner keeps trying to post it for `CLOSE_FOR`: through a switchboard that
+//! is busy, restarting or out of reach, and through a refused token while a new one may be saved. The reply carries a
+//! `idempotency_key`, so however many times it is sent it is stored once.
+//!
+//! The runner learns who is in the org from the stream. An `actor.changed` event for an agent it hosts starts a
+//! worker for a new agent, and makes a changed one begin its next turn in a new session.
+
+mod acp;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use harbor_sdk::{Client, read_saved};
+use tokio::sync::{mpsc, watch};
+
+use acp::{Harness, Update};
+
+struct Args(Vec<String>);
+impl Args {
+    fn flag(&mut self, name: &str) -> bool {
+        self.0.iter().position(|a| a == name).map(|i| self.0.remove(i)).is_some()
+    }
+    fn value(&mut self, name: &str) -> Option<String> {
+        let i = self.0.iter().position(|a| a == name)?;
+        self.0.remove(i);
+        (i < self.0.len()).then(|| self.0.remove(i))
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut args = Args(std::env::args().skip(1).collect());
+    let cwd = args.value("--cwd").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+    let model = args.value("--model");
+    match args.0.first().map(String::as_str) {
+        Some("probe") => {
+            let prompt = args.value("--prompt").unwrap_or("Reply with exactly: harbor probe ok".into());
+            let timeout = Duration::from_secs(args.value("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120));
+            let (handshake_only, trace) = (args.flag("--handshake-only"), args.flag("--trace"));
+            let harness = args.0.get(1).context("say which harness: mock, claude, codex, gemini, opencode, or a command line")?.clone();
+            let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, timeout).await;
+            if let Err(e) = &ok {
+                println!("  FAILED     {e:#}");
+            }
+            std::process::exit(if ok.is_ok() { 0 } else { 1 });
+        }
+        Some("run") => {
+            let file = std::env::current_dir()?.join(".harbor.json");
+            let (url, token, from_file) = sign_in(&mut args, &read_saved(&file), std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
+            let harness = args.value("--harness").unwrap_or("mock".into());
+            let allow_tools = args.flag("--allow-tools");
+            let api = Client::new(&url, &token, from_file.then_some((file, "runner_token")));
+            run(api, Setup { cmd: acp::command(&harness), model, cwd, allow_tools, changed: Arc::default(), names: Arc::default() }).await
+        }
+        _ => bail!("usage: runner run [--harness NAME] | runner probe <harness>"),
+    }
+}
+
+/// The switchboard, from its flag, and the runner's token, from `HARBOR_RUNNER_TOKEN` as `given` (an empty one is
+/// unset): each or else from `.harbor.json`. Also whether the token
+/// came from the file, so that the file is read again for a new one when this one is refused.
+fn sign_in(args: &mut Args, saved: &Value, given: Option<String>) -> Result<(String, String, bool)> {
+    let url = args.value("--url").or(saved["url"].as_str().map(str::to_owned)).context("no --url and no .harbor.json")?;
+    let given = given.filter(|t| !t.is_empty());
+    let from_file = given.is_none();
+    let token = given.or(saved["runner_token"].as_str().map(str::to_owned)).context("no HARBOR_RUNNER_TOKEN and no .harbor.json")?;
+    Ok((url, token, from_file))
+}
+
+/// What to tell whoever runs the runner about its token's expiry, as `/v1/me` gives it: the days left, with a part
+/// of a day counted as one. Nothing while more than 14 are left.
+fn expiring(me: &Value) -> Option<String> {
+    let days = me["token"]["expires_in_days"].as_i64().filter(|d| *d <= 14)?;
+    let when = match days {
+        ..=1 => "within a day".to_owned(),
+        d => format!("in {d} days"),
+    };
+    Some(format!("this runner's token expires {when}; run `harbor rotate` to move to a new one"))
+}
+
+/// Start a harness and check it end to end without a switchboard: the handshake, a session, one prompt.
+async fn probe(harness: &str, model: Option<String>, cwd: &Path, prompt: &str, handshake_only: bool, trace: bool, timeout: Duration) -> Result<()> {
+    let cmd = acp::command(harness);
+    println!("{harness}: {}", cmd.join(" "));
+    let t0 = Instant::now();
+    let mut h = Harness::spawn(&cmd, cwd)?;
+    h.trace = trace;
+    h.model = model.clone();
+    let info = tokio::time::timeout(timeout, h.initialize()).await.context("initialize timed out")??;
+    let methods: Vec<&str> = info["authMethods"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str()).collect()).unwrap_or_default();
+    println!("  initialize {:>6} ms  protocol {}  agent {} {}  sign-in methods {methods:?}", t0.elapsed().as_millis(), info["protocolVersion"], info["agentInfo"]["name"].as_str().unwrap_or("?"), info["agentInfo"]["version"].as_str().unwrap_or(""));
+    if handshake_only {
+        return Ok(());
+    }
+    let t1 = Instant::now();
+    let session = tokio::time::timeout(timeout, h.new_session(cwd)).await.context("session/new timed out")??;
+    let auth = h.signed_in_with.as_ref().map(|m| format!("  (signed in with {m})")).unwrap_or_default();
+    let model = model.map(|m| format!("  (model {m})")).unwrap_or_default();
+    println!("  session    {:>6} ms  {session}{auth}{model}", t1.elapsed().as_millis());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let t2 = Instant::now();
+    let stop = tokio::time::timeout(timeout, h.prompt(&session, prompt, &tx, std::future::pending())).await.context("the prompt timed out")??;
+    drop(tx);
+    let (mut text, mut chunks, mut steps) = (String::new(), 0, 0);
+    while let Some(u) = rx.recv().await {
+        match u {
+            Update::Text(t) => {
+                chunks += 1;
+                text.push_str(&t);
+            }
+            Update::Step(_) => steps += 1,
+        }
+    }
+    println!("  prompt     {:>6} ms  stop {stop}  {chunks} text chunks  {steps} steps", t2.elapsed().as_millis());
+    println!("  reply      {:?}", text.trim());
+    if text.trim().is_empty() {
+        bail!("the harness finished without saying anything");
+    }
+    Ok(())
+}
+
+/// How long the runner keeps trying to post the reply that closes a task.
+const CLOSE_FOR: Duration = Duration::from_secs(600);
+
+/// The refusal in this error, if it is the switchboard turning the runner's token down.
+fn refusal(e: &anyhow::Error) -> Option<&harbor_sdk::Error> {
+    e.downcast_ref::<harbor_sdk::Error>().filter(|e| matches!(e, harbor_sdk::Error::Refused(_)))
+}
+
+/// Post the reply that closes a task, and keep trying for `CLOSE_FOR` while it may yet be taken. The one who asked is
+/// waiting on it, and the turn's work is lost if it is dropped.
+///
+/// Sending it again is safe: it carries a `idempotency_key`, and the switchboard stores one event for it however many times
+/// it arrives, including a time whose answer never came back.
+async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(), harbor_sdk::Error> {
+    use harbor_sdk::Error::{Refused, Status, Transport};
+    reply["idempotency_key"] = json!(format!("closes-{}", reply["closes"].as_str().unwrap_or_default()));
+    let until = Instant::now() + patience;
+    let mut pause = Duration::from_secs(1);
+    loop {
+        let e = match api.post("/v1/messages", &reply).await {
+            Ok(_) => return Ok(()),
+            Err(e) => e,
+        };
+        let worth_another_try = match &e {
+            // Busy, restarting, or out of reach.
+            Status(429 | 500..=599, _) | Transport(_) => true,
+            // `harbor rotate` may be about to save a new token; `post` reads the file again each time.
+            Refused(_) => api.can_renew(),
+            // Anything else was understood and turned down, and would be again.
+            _ => false,
+        };
+        if !worth_another_try || Instant::now() + pause > until {
+            return Err(e);
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(15));
+    }
+}
+
+/// One task to work: who asked, and what they said.
+struct Job {
+    task: String,
+    from: String,
+    text: String,
+    /// The task was already running when this runner started: an earlier run of the runner was working it and ended.
+    interrupted: bool,
+}
+
+/// How this runner starts a harness session for each of its agents.
+#[derive(Clone)]
+struct Setup {
+    /// The harness and the model for an agent that names none of its own.
+    cmd: Vec<String>,
+    model: Option<String>,
+    cwd: PathBuf,
+    allow_tools: bool,
+    /// The ids of hosted agents that changed since their session began. Each begins its next turn in a new session,
+    /// so new instructions, a new harness or a new model take effect then.
+    changed: Arc<Mutex<HashSet<String>>>,
+    /// Everyone in the org, id to handle, as the stream last gave them. For telling an agent who wrote to it.
+    names: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Setup {
+    fn name(&self, id: &str) -> String {
+        self.names.lock().unwrap().get(id).cloned().unwrap_or("someone".into())
+    }
+}
+
+async fn run(api: Client, setup: Setup) -> Result<()> {
+    // The tasks someone has asked to stop. Every worker watches it.
+    let stops: Stops = watch::channel(HashSet::new()).0;
+    let mut hosted = Hosted { api: api.clone(), setup, stops, runner: String::new(), queues: HashMap::new(), warned: String::new() };
+    hosted.learn().await.context("could not sign in to the switchboard")?;
+    if hosted.queues.is_empty() {
+        eprintln!("runner: hosting no agents yet; one made for this runner (`harbor agent <handle>`) is picked up as it is made");
+    }
+
+    let mut seen = HashSet::new();
+    let mut last: Option<i64> = None;
+    loop {
+        let token = api.token();
+        let Err(e) = follow(&api, &mut hosted, &mut seen, &mut last).await else { continue };
+        let Some(refused) = refusal(&e) else {
+            eprintln!("runner: stream dropped ({e:#}); reconnecting");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        if !api.can_renew() {
+            return Err(e.context("give the runner a new token in HARBOR_RUNNER_TOKEN"));
+        }
+        if !api.renew(&token) {
+            // A refused token stays refused, so the switchboard is not asked again: only the file is watched.
+            eprintln!("runner: {refused}. Waiting for a new runner_token in .harbor.json. A token that has expired or been revoked cannot make its own replacement, so `harbor rotate` will not work now: the switchboard's admin makes a new one (POST /v1/admin/orgs/<org id>/tokens)");
+            while !api.renew(&token) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        eprintln!("runner: signing in again with the new token in .harbor.json");
+    }
+}
+
+/// The agents this runner hosts. Each has its own queue and its own harness session, and takes one turn at a time.
+struct Hosted {
+    api: Client,
+    setup: Setup,
+    stops: Stops,
+    /// This runner's own id.
+    runner: String,
+    /// By agent id.
+    queues: HashMap<String, mpsc::UnboundedSender<Job>>,
+    /// The token last checked for its expiry, so that each is warned about once.
+    warned: String,
+}
+
+impl Hosted {
+    /// Read who is in the org and which agents this runner hosts. This is done on every connect, for whatever
+    /// changed while the runner was away. After that the stream says what changes.
+    async fn learn(&mut self) -> Result<()> {
+        let me = self.api.get("/v1/me").await?;
+        self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
+        let token = self.api.token();
+        if self.warned != token {
+            if let Some(warning) = expiring(&me) {
+                eprintln!("runner: {warning}");
+            }
+            self.warned = token;
+        }
+        let dir = self.api.get("/v1/directory").await?;
+        for a in dir["actors"].as_array().into_iter().flatten() {
+            self.actor(a, false);
+        }
+        Ok(())
+    }
+
+    /// An actor as the directory or an `actor.changed` event gives it. A new agent this runner hosts gets a worker.
+    fn actor(&mut self, a: &Value, changed: bool) {
+        if let Some((id, jobs)) = self.note(a, changed) {
+            eprintln!("runner: hosting @{}", self.setup.name(&id));
+            tokio::spawn(worker(self.api.clone(), id, jobs, self.setup.clone(), self.stops.subscribe()));
+        }
+    }
+
+    /// Note an actor's handle. If it is an agent this runner hosts, a new one gets a queue, returned with its id for
+    /// a worker to take, and one that `changed` starts its next turn in a new session.
+    fn note(&mut self, a: &Value, changed: bool) -> Option<(String, mpsc::UnboundedReceiver<Job>)> {
+        let (id, handle) = (a["id"].as_str()?, a["handle"].as_str()?);
+        self.setup.names.lock().unwrap().insert(id.to_owned(), handle.to_owned());
+        if a["runner"] != self.runner.as_str() {
+            return None;
+        }
+        if self.queues.contains_key(id) {
+            if changed {
+                self.setup.changed.lock().unwrap().insert(id.to_owned());
+            }
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.queues.insert(id.to_owned(), tx);
+        Some((id.to_owned(), rx))
+    }
+}
+
+/// Hold the stream open. On connect, pick up what was already waiting; after that, take tasks as they open.
+async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, last: &mut Option<i64>) -> Result<()> {
+    let mut ws = api.stream(*last).await?;
+    // The stream is open, so nothing from here on is missed. Now read what changed while this runner was away.
+    hosted.learn().await?;
+    let stops = hosted.stops.clone();
+
+    // The inbox: tasks opened while this runner was away, and ones an earlier run of it was working when it ended.
+    for id in hosted.queues.keys() {
+        for t in api.get(&format!("/v1/tasks?owner={id}")).await?["tasks"].as_array().into_iter().flatten() {
+            let task = t["id"].as_str().unwrap_or_default().to_owned();
+            // Asked to stop while this runner was away.
+            if !t["stop_seq"].is_null() {
+                stops.send_modify(|s| _ = s.insert(task.clone()));
+            }
+            if !seen.insert(task.clone()) {
+                continue;
+            }
+            let opened = t["opened_seq"].as_i64().unwrap_or(0);
+            let events = api.get(&format!("/v1/events?after={}&limit=1", opened - 1)).await?;
+            let e = &events["events"][0];
+            let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
+            let _ = hosted.queues[id].send(Job { task, from, text: e["body"]["text"].as_str().unwrap_or_default().to_owned(), interrupted: t["state"] == "running" });
+        }
+    }
+
+    while let Some(frame) = ws.next().await {
+        let frame = frame?;
+        // The token was revoked or expired while the stream was open.
+        if let Some(refused) = harbor_sdk::refused(&frame) {
+            return Err(refused.into());
+        }
+        let Ok(text) = frame.to_text() else { continue };
+        let Ok(e) = serde_json::from_str::<Value>(text) else { continue };
+        if let Some(seq) = e["seq"].as_i64().filter(|s| *s > 0) {
+            *last = Some(seq);
+        }
+        if e["kind"] == "task.stop"
+            && let Some(task) = e["task"].as_str().filter(|t| seen.contains(*t))
+        {
+            stops.send_modify(|s| _ = s.insert(task.to_owned()));
+        }
+        // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
+        if e["kind"] == "actor.changed" {
+            hosted.actor(&e["body"], true);
+        }
+        if e["kind"] != "message" {
+            continue;
+        }
+        for open in e["body"]["opens"].as_array().into_iter().flatten() {
+            let (Some(owner), Some(task)) = (open["owner"].as_str(), open["task"].as_str()) else { continue };
+            let Some(queue) = hosted.queues.get(owner) else { continue };
+            if seen.insert(task.to_owned()) {
+                let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
+                let _ = queue.send(Job { task: task.to_owned(), from, text: e["body"]["text"].as_str().unwrap_or_default().to_owned(), interrupted: false });
+            }
+        }
+    }
+    bail!("the switchboard closed the stream")
+}
+
+/// The ids of the tasks someone has asked to stop.
+type Stops = watch::Sender<HashSet<String>>;
+
+/// One agent's turns, one at a time. The switchboard is told the agent's id; its handle is only for this runner's log.
+async fn worker(api: Client, agent: String, mut jobs: mpsc::UnboundedReceiver<Job>, setup: Setup, stops: watch::Receiver<HashSet<String>>) {
+    let mut session: Option<(Harness, String)> = None;
+    while let Some(job) = jobs.recv().await {
+        let (t0, handle) = (Instant::now(), setup.name(&agent));
+        let (reply, how) = match turn(&api, &agent, &job, &mut session, &setup, &stops).await {
+            Ok(done) => done,
+            Err(e) => {
+                // The harness may be in any state now, so the next turn starts a new one. The one who asked is told,
+                // which also closes the task, so they are not left waiting on a turn that will never finish.
+                eprintln!("runner: @{handle} failed a turn: {e:#}");
+                session = None;
+                (json!({"as": agent, "closes": job.task, "failed": true, "text": format!("My harness failed on this turn: {e:#}")}), "failed a turn for")
+            }
+        };
+        match close(&api, reply, CLOSE_FOR).await {
+            Ok(()) => eprintln!("runner: @{handle} {how} @{} in {} ms", job.from, t0.elapsed().as_millis()),
+            Err(e) => eprintln!("runner: @{handle} could not post its reply to @{}, so task {} stays open until this runner is started again: {e}", job.from, job.task),
+        }
+    }
+}
+
+/// Work one task. Returns the reply that closes it, and how it went, for the log.
+async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<(Harness, String)>, setup: &Setup, stops: &watch::Receiver<HashSet<String>>) -> Result<(Value, &'static str)> {
+    let cwd = &setup.cwd;
+    // Asked to stop before its turn came: the task is closed and nothing is run.
+    if stops.borrow().contains(&job.task) {
+        return Ok((json!({"as": agent, "closes": job.task, "stopped": true, "text": "(Stopped before I started.)"}), "was stopped before answering"));
+    }
+    // An earlier run of this runner was working this turn when it ended. How far it got is not known, and it may
+    // have acted already, so it is not run a second time. The one who asked is told, and can ask again.
+    if job.interrupted {
+        return Ok((json!({"as": agent, "closes": job.task, "failed": true, "text": "My runner restarted while I was working on this, so I did not finish. Ask me again if you still need it."}), "closed an interrupted turn for"));
+    }
+    api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await?;
+
+    // The agent was renamed or given new instructions, a new harness or a new model: begin again with those.
+    if setup.changed.lock().unwrap().remove(agent) {
+        *session = None;
+    }
+    let mut prompt = String::new();
+    if session.is_none() {
+        // A new session starts with who this agent is, on the harness and the model it asks for.
+        let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
+        let mut h = Harness::spawn(&harness(&startup, &setup.cmd)?, cwd)?;
+        h.allow_tools = setup.allow_tools;
+        h.model = startup["model"].as_str().map(str::to_owned).or(setup.model.clone());
+        tokio::time::timeout(Duration::from_secs(60), h.initialize()).await.context("the harness did not answer initialize")??;
+        let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd)).await.context("the harness did not open a session")??;
+        if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
+            prompt = format!("{text}\n\n");
+        }
+        *session = Some((h, id));
+    }
+    let (harness, id) = session.as_mut().unwrap();
+    prompt.push_str(&format!("@{} says: {}", job.from, job.text));
+
+    // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
+    // A step is stored, so one the switchboard is too busy for is sent again. A delta is not: it is only worth
+    // showing now, and the reply carries the whole text anyway.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (api2, agent2, task) = (api.clone(), agent.to_owned(), job.task.clone());
+    let relay = tokio::spawn(async move {
+        let (mut full, mut pending) = (String::new(), String::new());
+        let mut tick = tokio::time::interval(Duration::from_millis(80));
+        loop {
+            tokio::select! {
+                u = rx.recv() => match u {
+                    Some(Update::Text(t)) => { full.push_str(&t); pending.push_str(&t); }
+                    Some(Update::Step(step)) => { let _ = api2.post(&format!("/v1/tasks/{task}/steps"), &json!({"as": agent2, "step": step})).await; }
+                    None => break,
+                },
+                _ = tick.tick(), if !pending.is_empty() => {
+                    let _ = api2.post_once(&format!("/v1/tasks/{task}/deltas"), &json!({"as": agent2, "text": std::mem::take(&mut pending)})).await;
+                }
+            }
+        }
+        full
+    });
+    let (mut asked, task) = (stops.clone(), job.task.clone());
+    let asked = async move {
+        if asked.wait_for(|s| s.contains(&task)).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(1800), harness.prompt(id, &prompt, &tx, asked)).await.context("the turn ran past 30 minutes")?;
+    drop(tx);
+    let full = relay.await?;
+    let stopped = match ended {
+        Ok(reason) => reason == "cancelled",
+        // The harness was told to stop and did not, or broke while stopping. It is dropped, which kills it, and the
+        // task is still closed as stopped.
+        Err(_) if stops.borrow().contains(&job.task) => {
+            *session = None;
+            true
+        }
+        Err(e) => return Err(e),
+    };
+    Ok((closing(agent, &job.task, full, stopped), if stopped { "was stopped answering" } else { "answered" }))
+}
+
+/// The command for an agent's session: the harness its startup names, looked up among the known ones, or the
+/// runner's own. The name comes from the switchboard, so it is never run as a command.
+fn harness(startup: &Value, default: &[String]) -> Result<Vec<String>> {
+    match startup["harness"].as_str() {
+        Some(name) => acp::known(name).with_context(|| format!("I am set to run on the harness `{name}`, which my runner does not know; it knows {}", acp::HARNESSES.map(|(n, _)| n).join(", "))),
+        None => Ok(default.to_vec()),
+    }
+}
+
+/// The reply that closes a task. A stopped turn's reply is as far as it got.
+fn closing(agent: &str, task: &str, full: String, stopped: bool) -> Value {
+    let text = match (full.trim().is_empty(), stopped) {
+        (true, true) => "(Stopped.)".to_owned(),
+        (true, false) => "(no reply)".to_owned(),
+        _ => full,
+    };
+    let mut reply = json!({"as": agent, "closes": task, "text": text});
+    if stopped {
+        reply["stopped"] = json!(true);
+    }
+    reply
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    fn args(line: &str) -> Args {
+        Args(line.split_whitespace().map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn a_flag_and_a_value_are_taken_out_wherever_they_are() {
+        let mut a = args("--allow-tools run --model m1 --cwd /tmp");
+        assert_eq!((a.flag("--allow-tools"), a.value("--model"), a.flag("--trace")), (true, Some("m1".into()), false));
+        assert_eq!(a.0, vec!["run", "--cwd", "/tmp"]);
+    }
+
+    #[test]
+    fn a_value_flag_at_the_end_with_nothing_after_it_is_dropped() {
+        let mut a = args("run --model");
+        assert_eq!(a.value("--model"), None);
+        assert_eq!(a.0, vec!["run"]);
+    }
+
+    #[rstest]
+    #[case::given_over_the_file("run --url http://flag", Some("t-given"), ("http://flag", "t-given", false))]
+    #[case::the_file_fills_what_is_left_out("run", Some("t-given"), ("http://saved", "t-given", false))]
+    #[case::the_token_from_the_file("run --url http://flag", None, ("http://flag", "t-runner", true))]
+    #[case::an_empty_variable_is_unset("run", Some(""), ("http://saved", "t-runner", true))]
+    #[case::the_file_alone("run", None, ("http://saved", "t-runner", true))]
+    fn sign_in_takes_what_is_given_then_the_saved_file(#[case] line: &str, #[case] given: Option<&str>, #[case] want: (&str, &str, bool)) {
+        let saved = json!({"url": "http://saved", "person_token": "t-person", "runner_token": "t-runner"});
+        let (url, token, from_file) = sign_in(&mut args(line), &saved, given.map(str::to_owned)).unwrap();
+        assert_eq!((url.as_str(), token.as_str(), from_file), want);
+    }
+
+    #[rstest]
+    #[case::plenty_left(90, None)]
+    #[case::over_two_weeks(15, None)]
+    #[case::two_weeks_left(14, Some("expires in 14 days"))]
+    #[case::its_last_day(1, Some("expires within a day;"))]
+    fn a_token_close_to_expiring_is_warned_about(#[case] days: i64, #[case] want: Option<&str>) {
+        let got = expiring(&json!({"token": {"expires_in_days": days}}));
+        assert_eq!(got.is_some(), want.is_some(), "{got:?}");
+        if let (Some(got), Some(want)) = (got, want) {
+            assert!(got.contains(want) && got.contains("harbor rotate"), "{got}");
+        }
+    }
+
+    #[rstest]
+    #[case::no_url("run", Some("t"), "no --url")]
+    #[case::no_token("run --url http://flag", None, "no HARBOR_RUNNER_TOKEN")]
+    fn sign_in_without_a_url_or_a_token_says_which(#[case] line: &str, #[case] given: Option<&str>, #[case] want: &str) {
+        let e = sign_in(&mut args(line), &Value::Null, given.map(str::to_owned)).unwrap_err().to_string();
+        assert!(e.contains(want), "{e}");
+    }
+
+    /// A person's token in the file is never taken for the runner's.
+    #[test]
+    fn sign_in_does_not_use_a_persons_token() {
+        assert!(sign_in(&mut args("run"), &json!({"url": "http://saved", "person_token": "t-person"}), None).is_err());
+    }
+
+    #[test]
+    fn an_agent_that_names_no_harness_runs_on_the_runners_own() {
+        let own = vec!["my-harness".to_owned(), "--acp".to_owned()];
+        assert_eq!(harness(&json!({"harness": null}), &own).unwrap(), own);
+    }
+
+    #[test]
+    fn an_agent_that_names_a_known_harness_runs_on_it() {
+        assert_eq!(harness(&json!({"harness": "codex"}), &[]).unwrap(), acp::known("codex").unwrap());
+    }
+
+    /// The switchboard allows `/` and `.` in a harness label, so a path gets this far, and must stop here.
+    #[rstest]
+    #[case::a_path("/bin/sh")]
+    #[case::a_relative_path("./mock-harness")]
+    #[case::a_program_on_the_path("bash")]
+    fn an_agent_that_names_an_unknown_harness_is_refused_not_run(#[case] name: &str) {
+        let e = harness(&json!({"harness": name}), &["fallback".to_owned()]).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{name}`, which my runner does not know; it knows mock, claude, codex, gemini, opencode")), "{e}");
+    }
+
+    #[rstest]
+    #[case::an_answer("all done", false, json!({"as": "a1", "closes": "t1", "text": "all done"}))]
+    #[case::nothing_said(" \n", false, json!({"as": "a1", "closes": "t1", "text": "(no reply)"}))]
+    #[case::stopped_partway("half wa", true, json!({"as": "a1", "closes": "t1", "text": "half wa", "stopped": true}))]
+    #[case::stopped_before_saying_anything("", true, json!({"as": "a1", "closes": "t1", "text": "(Stopped.)", "stopped": true}))]
+    fn the_closing_reply(#[case] full: &str, #[case] stopped: bool, #[case] want: Value) {
+        assert_eq!(closing("a1", "t1", full.into(), stopped), want);
+    }
+
+    fn hosted() -> Hosted {
+        let api = Client::new("", "", None);
+        let setup = Setup { cmd: vec![], model: None, cwd: PathBuf::new(), allow_tools: false, changed: Arc::default(), names: Arc::default() };
+        Hosted { api, setup, stops: watch::channel(HashSet::new()).0, runner: "r1".into(), queues: HashMap::new(), warned: String::new() }
+    }
+
+    fn changed(h: &Hosted) -> HashSet<String> {
+        h.setup.changed.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_new_agent_this_runner_hosts_gets_a_queue_and_starts_fresh() {
+        let mut h = hosted();
+        let (id, _jobs) = h.note(&json!({"id": "a1", "handle": "fox", "runner": "r1"}), true).unwrap();
+        assert_eq!((id.as_str(), h.queues.len(), h.setup.name("a1")), ("a1", 1, "fox".into()));
+        assert_eq!(changed(&h), HashSet::new(), "a new agent has no session to begin again");
+    }
+
+    #[rstest]
+    #[case::another_runners_agent(json!({"id": "a2", "handle": "owl", "runner": "r2"}))]
+    #[case::a_person(json!({"id": "p1", "handle": "me", "runner": null}))]
+    fn someone_this_runner_does_not_host_is_only_named(#[case] a: Value) {
+        let mut h = hosted();
+        assert!(h.note(&a, true).is_none());
+        assert_eq!((h.queues.len(), h.setup.name(a["id"].as_str().unwrap())), (0, a["handle"].as_str().unwrap().to_owned()));
+    }
+
+    #[test]
+    fn a_hosted_agent_that_changes_begins_its_next_turn_in_a_new_session() {
+        let mut h = hosted();
+        let _jobs = h.note(&json!({"id": "a1", "handle": "fox", "runner": "r1"}), false);
+        assert!(h.note(&json!({"id": "a1", "handle": "fox", "runner": "r1"}), false).is_none(), "the directory read again on reconnect changes nothing");
+        assert_eq!(changed(&h), HashSet::new());
+        assert!(h.note(&json!({"id": "a1", "handle": "vixen", "runner": "r1"}), true).is_none());
+        assert_eq!((changed(&h), h.queues.len(), h.setup.name("a1")), (HashSet::from(["a1".to_owned()]), 1, "vixen".into()));
+    }
+
+    #[test]
+    fn an_actor_without_an_id_or_a_handle_is_ignored() {
+        let mut h = hosted();
+        assert!(h.note(&json!({"handle": "fox", "runner": "r1"}), false).is_none());
+        assert!(h.note(&json!({"id": "a1", "runner": "r1"}), false).is_none());
+        assert_eq!((h.queues.len(), h.setup.names.lock().unwrap().len()), (0, 0));
+    }
+}
