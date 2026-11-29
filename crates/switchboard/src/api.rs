@@ -837,10 +837,11 @@ async fn pump(socket: WebSocket, app: Arc<App>, p: Principal, after: Option<i64>
     let mut live = hub.tx.subscribe();
     let now = db::org_seq(&app.pool, p.org).await?;
     let mut last = after.unwrap_or(now);
-    out.send(Message::Text(json!({"kind": "hello", "seq": now}).to_string().into())).await?;
+    // Before hello, so that a runner that has heard hello is already here to anyone who asks.
     if let Who::Runner(id) = p.who {
         db::runner_opened(&app.pool, id, stream).await?;
     }
+    out.send(Message::Text(json!({"kind": "hello", "seq": now}).to_string().into())).await?;
     let mut scope = db::Scope::default();
     // Conversations that went by and are not the caller's, so each is asked about once.
     let mut strangers: std::collections::HashSet<Uuid> = Default::default();
