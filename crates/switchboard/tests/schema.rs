@@ -23,7 +23,7 @@ async fn names(org: &Org, sql: &str) -> Vec<String> {
 async fn every_table_has_a_uuid_id_as_its_primary_key() {
     let org = Org::new().await;
     let tables = names(&org, "SELECT table_name::text AS name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1").await;
-    assert_eq!(tables, ["_migration", "actor", "conversation", "conversation_member", "event", "organization", "runner", "task", "token"]);
+    assert_eq!(tables, ["_migration", "actor", "conversation", "conversation_member", "event", "invite", "organization", "runner", "task", "token"]);
     let keyed = names(
         &org,
         "SELECT c.relname::text AS name FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0] \
@@ -38,7 +38,7 @@ async fn every_table_has_a_uuid_id_as_its_primary_key() {
 async fn every_row_carries_its_org() {
     let org = Org::new().await;
     let with_org = names(&org, "SELECT table_name::text AS name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'organization_id' ORDER BY 1").await;
-    assert_eq!(with_org, ["actor", "conversation", "conversation_member", "event", "runner", "task", "token"]);
+    assert_eq!(with_org, ["actor", "conversation", "conversation_member", "event", "invite", "runner", "task", "token"]);
 }
 
 #[rstest]

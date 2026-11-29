@@ -7,6 +7,11 @@
 //!   SB_RATE_RUNNER    requests one runner can make, for all its agents (default 200/1000)
 //!   SB_RATE_ADMIN     wrong admin tokens from one address (default 1/20). Behind a proxy every caller has the proxy's.
 //!   SB_STREAMS        streams one caller can hold open (default 20)
+//!   SB_OIDC_ISSUER    the OpenID Connect issuer whose ID tokens sign people in (default: none, and people join and
+//!                     sign in by an invite's code)
+//!   SB_OIDC_AUDIENCE  what an ID token's `aud` must contain: the client id the issuer gave the apps. Needed with an issuer.
+//!   SB_OIDC_AMR       if set, an ID token's `amr` must contain it, such as `otp`
+//!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
 
 use switchboard::limit::{Limits, Rate};
 
@@ -19,7 +24,15 @@ async fn main() -> anyhow::Result<()> {
         Ok(v) => Rate::parse(&v).map_err(|e| anyhow::anyhow!("{k}: {e}")),
         Err(_) => Ok(d),
     };
+    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let oidc = match (set("SB_OIDC_ISSUER"), set("SB_OIDC_AUDIENCE")) {
+        (Some(issuer), Some(audience)) => Some(switchboard::OidcConfig { issuer, audience, amr: set("SB_OIDC_AMR") }),
+        (None, None) => None,
+        _ => anyhow::bail!("SB_OIDC_ISSUER and SB_OIDC_AUDIENCE go together: set both or neither"),
+    };
     let cfg = switchboard::Config {
+        oidc,
+        allowed_origins: env("SB_ALLOWED_ORIGINS", "").split(',').map(|o| o.trim().trim_end_matches('/').to_owned()).filter(|o| !o.is_empty()).collect(),
         database_url: env("DATABASE_URL", "postgres://harbor:harbor@127.0.0.1:54329/switchboard"),
         admin_token: env("SB_ADMIN_TOKEN", "dev-admin"),
         pool: env("SB_POOL", "16").parse()?,

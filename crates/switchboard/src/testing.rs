@@ -81,7 +81,15 @@ struct Server {
     database_url: String,
     database: String,
     limits: crate::limit::Limits,
+    accounts: Accounts,
     instances: Mutex<Vec<Instance>>,
+}
+
+/// The settings for signing in: the issuer a server trusts, if any, and the web origins it lets call it.
+#[derive(Clone, Default)]
+struct Accounts {
+    oidc: Option<crate::OidcConfig>,
+    origins: Vec<String>,
 }
 
 /// One running switchboard: how to stop it, and the thread its runtime is on.
@@ -110,11 +118,11 @@ impl Drop for Server {
 }
 
 /// Start a switchboard on this database, on a thread and runtime of its own. Gives its address.
-fn instance(database_url: &str, limits: crate::limit::Limits) -> (String, Instance) {
+fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts) -> (String, Instance) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let cfg = crate::Config { database_url: database_url.into(), admin_token: ADMIN_TOKEN.into(), pool: 8, limits };
+    let cfg = crate::Config { database_url: database_url.into(), admin_token: ADMIN_TOKEN.into(), pool: 8, limits, oidc: accounts.oidc, allowed_origins: accounts.origins };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -137,10 +145,20 @@ impl TestServer {
     }
 
     pub async fn with_limits(limits: crate::limit::Limits) -> Self {
+        Self::with(limits, Accounts::default()).await
+    }
+
+    /// A server that trusts this issuer's ID tokens for this audience and lets pages at `origins` call it.
+    pub async fn with_oidc(issuer: &str, audience: &str, amr: Option<&str>, origins: &[&str]) -> Self {
+        let oidc = crate::OidcConfig { issuer: issuer.into(), audience: audience.into(), amr: amr.map(Into::into) };
+        Self::with(crate::limit::Limits::off(), Accounts { oidc: Some(oidc), origins: origins.iter().map(|o| (*o).into()).collect() }).await
+    }
+
+    async fn with(limits: crate::limit::Limits, accounts: Accounts) -> Self {
         let database = fresh_database().await;
         let database_url = format!("{}/{database}", postgres());
-        let (url, first) = instance(&database_url, limits.clone());
-        Self(Arc::new(Server { url, database_url, database, limits, instances: Mutex::new(vec![first]) }))
+        let (url, first) = instance(&database_url, limits.clone(), accounts.clone());
+        Self(Arc::new(Server { url, database_url, database, limits, accounts, instances: Mutex::new(vec![first]) }))
     }
 
     pub fn url(&self) -> &str {
@@ -149,7 +167,7 @@ impl TestServer {
 
     /// Start another instance on the same database, as a second server behind a load balancer, and give its address.
     pub async fn another(&self) -> String {
-        let (url, another) = instance(&self.0.database_url, self.0.limits.clone());
+        let (url, another) = instance(&self.0.database_url, self.0.limits.clone(), self.0.accounts.clone());
         self.0.instances.lock().unwrap().push(another);
         url
     }

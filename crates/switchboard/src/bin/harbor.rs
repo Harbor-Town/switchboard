@@ -1,6 +1,8 @@
 //! `harbor`, a small command-line client for a switchboard, for trying things by hand.
 //!
-//!   harbor init [--org demo] [--person me] [--url http://127.0.0.1:4600] [--days N]  make an org, a person and a runner; save .harbor.json
+//!   harbor init [--org demo] [--person me] [--email E] [--url http://127.0.0.1:4600] [--days N]
+//!                                                                          make an org, a person and a runner; save .harbor.json.
+//!                                                                          With an email, also say how that person signs in to the app
 //!   harbor agent <handle> [--instructions TEXT] [--harness H] [--model M]  make an agent hosted on that runner
 //!   harbor set <handle> [--instructions TEXT] [--harness H] [--model M]    change an agent; an empty harness or model clears it
 //!   harbor rename <handle> <new handle>                                    give an agent a new handle; its id stays
@@ -12,6 +14,12 @@
 //!   harbor token new [--label L] [--days N]                                make another token for the person and print it, once
 //!   harbor token revoke <id> [--runner]                                    stop one of the person's tokens working, or the runner's
 //!   harbor rotate [--days N]                                               give the person and the runner new tokens in .harbor.json, then revoke the old ones
+//!   harbor invite <email> [--admin] [--days N]                             invite someone to the org and print how they join (an org admin)
+//!   harbor invites                                                         list the org's invites
+//!   harbor invite revoke <id>                                              take an invite back
+//!   harbor people                                                          list the org's people, their roles and, for an admin, their emails
+//!   harbor role <handle> admin|member                                      change a person's role
+//!   harbor remove <handle>                                                 remove a person from the org; their tokens stop working
 //!
 //! The tokens in .harbor.json are never printed.
 
@@ -56,6 +64,19 @@ async fn call(r: reqwest::RequestBuilder) -> Result<Value> {
     Ok(harbor_sdk::send(r).await?)
 }
 
+/// Invite an email as whoever holds `token`, and say how the invited person gets in. On a server that trusts an
+/// issuer they sign in with that email. On one that trusts none the invite's code is the way in, as a link to paste
+/// into the app: the code is after the `#`, which no browser or proxy sends anywhere.
+async fn invite(http: &reqwest::Client, url: &str, token: &str, email: &str, role: &str, days: Option<i64>) -> Result<String> {
+    let i = call(http.post(format!("{url}/v1/invites")).bearer_auth(token).json(&json!({"email": email, "role": role, "days": days}))).await?;
+    let accepts = call(http.get(format!("{url}/v1/sign-in"))).await?;
+    let until = day(&i["expires_at"]).to_owned();
+    Ok(match accepts["oidc"]["issuer"].as_str() {
+        Some(issuer) => format!("they sign in to the app at {url} with that email, through {issuer}, by {until}"),
+        None => format!("send them this link to paste into the app; it works once, until {until}:\n{url}/v1/sign-in#invite={}", i["code"].as_str().unwrap_or_default()),
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,15 +87,20 @@ async fn main() -> Result<()> {
         let url = take(&mut args, "--url").unwrap_or("http://127.0.0.1:4600".into());
         let org = take(&mut args, "--org").unwrap_or("demo".into());
         let person = take(&mut args, "--person").unwrap_or("me".into());
+        let email = take(&mut args, "--email");
         let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
         let admin = std::env::var("SB_ADMIN_TOKEN").unwrap_or("dev-admin".into());
         let made = call(http.post(format!("{url}/v1/admin/orgs")).bearer_auth(&admin).json(&json!({"slug": org, "name": org}))).await?;
         let id = made["id"].as_str().unwrap_or_default();
-        let p = call(http.post(format!("{url}/v1/admin/orgs/{id}/people")).bearer_auth(&admin).json(&json!({"handle": person, "name": person, "days": days}))).await?;
+        let p = call(http.post(format!("{url}/v1/admin/orgs/{id}/people")).bearer_auth(&admin).json(&json!({"handle": person, "name": person, "email": email, "days": days}))).await?;
         let r = call(http.post(format!("{url}/v1/admin/orgs/{id}/runners")).bearer_auth(&admin).json(&json!({"name": "local", "days": days}))).await?;
         let saved = json!({"url": url, "org": org, "person": person, "person_token": p["token"], "runner": "local", "runner_token": r["token"]});
         save(&saved)?;
         println!("made org `{org}`, person @{person} and runner `local`; tokens saved to .harbor.json, good until {}", day(&p["expires_at"]));
+        if let Some(email) = email {
+            // The person exists already, so this invite makes no one: it signs them in to the app.
+            println!("@{person} is {email}: {}", invite(&http, &url, p["token"].as_str().unwrap_or_default(), &email, "admin", None).await?);
+        }
         return Ok(());
     }
 
@@ -238,7 +264,45 @@ async fn main() -> Result<()> {
             }
             println!("a runner or an editor that is running signs in again with the new token");
         }
-        _ => bail!("usage: harbor init | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate"),
+        "invite" if args.first().map(String::as_str) == Some("revoke") => {
+            let id = args.get(1).context("harbor invite revoke <id>")?;
+            let i = call(http.post(format!("{url}/v1/invites/{id}/revoke")).bearer_auth(token).json(&json!({}))).await?;
+            println!("the invite for {} is revoked", i["email"].as_str().unwrap_or_default());
+        }
+        "invite" => {
+            let role = if take_flag(&mut args, "--admin") { "admin" } else { "member" };
+            let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+            let email = args.first().context("harbor invite <email> [--admin] [--days N]")?;
+            println!("invited {email} as {}: {}", if role == "admin" { "an admin" } else { "a member" }, invite(&http, url, token, email, role, days).await?);
+        }
+        "invites" => {
+            let list = call(http.get(format!("{url}/v1/invites")).bearer_auth(token)).await?;
+            for i in list["invites"].as_array().into_iter().flatten() {
+                let state = i["state"].as_str().unwrap_or_default();
+                let when = if state == "open" { format!("until {}", day(&i["expires_at"])) } else { String::new() };
+                println!("{}  {state:<8}  {:<6}  {}  {when}", i["id"].as_str().unwrap_or_default(), i["role"].as_str().unwrap_or_default(), i["email"].as_str().unwrap_or_default());
+            }
+        }
+        "people" => {
+            let list = call(http.get(format!("{url}/v1/people")).bearer_auth(token)).await?;
+            for p in list["people"].as_array().into_iter().flatten() {
+                let removed = if p["removed_at"].is_string() { format!("  removed {}", day(&p["removed_at"])) } else { String::new() };
+                println!("@{:<32}  {:<6}  {}{removed}", p["handle"].as_str().unwrap_or_default(), p["role"].as_str().unwrap_or_default(), p["email"].as_str().unwrap_or(""));
+            }
+        }
+        "role" => {
+            let [handle, role] = args.as_slice() else { bail!("harbor role <handle> admin|member") };
+            let id = id_of(handle).await?;
+            call(http.put(format!("{url}/v1/people/{id}/role")).bearer_auth(token).json(&json!({"role": role}))).await?;
+            println!("@{handle} is now {}", if role == "admin" { "an admin" } else { "a member" });
+        }
+        "remove" => {
+            let handle = args.first().context("harbor remove <handle>")?;
+            let id = id_of(handle).await?;
+            call(http.post(format!("{url}/v1/people/{id}/remove")).bearer_auth(token).json(&json!({}))).await?;
+            println!("@{handle} is removed from the org; their tokens no longer work");
+        }
+        _ => bail!("usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate"),
     }
     Ok(())
 }

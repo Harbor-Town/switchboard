@@ -3,7 +3,10 @@
 pub mod api;
 pub mod db;
 pub mod hub;
+#[cfg(feature = "testing")]
+pub mod issuer;
 pub mod limit;
+pub mod oidc;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -17,6 +20,7 @@ use chrono::{DateTime, Utc};
 pub use db::Who;
 use db::Heard;
 use limit::{Buckets, Limits};
+pub use oidc::OidcConfig;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -28,6 +32,10 @@ pub struct Config {
     pub admin_token: String,
     pub pool: usize,
     pub limits: Limits,
+    /// The issuer whose ID tokens sign people in. Without one, people join and sign in by an invite's code.
+    pub oidc: Option<OidcConfig>,
+    /// The web origins whose pages may call this server from a browser. None by default.
+    pub allowed_origins: Vec<String>,
 }
 
 /// Who is calling. A token belongs to one org, and to either a person or a runner.
@@ -52,6 +60,9 @@ pub struct App {
     pub hub: Arc<hub::Hub>,
     pub admin_token: String,
     pub limits: Limits,
+    /// The issuer this server trusts, if it is set to trust one.
+    pub oidc: Option<oidc::Oidc>,
+    pub allowed_origins: Vec<String>,
     tokens: Mutex<HashMap<[u8; 32], (Principal, Instant)>>,
     /// Tokens known to be revoked or expired, and what their holder is told. Neither is ever undone, so these are
     /// refused from here for good, without a read.
@@ -315,6 +326,8 @@ impl App {
             hub: hub::Hub::new(pool.clone()),
             pool,
             admin_token,
+            oidc: None,
+            allowed_origins: Vec::new(),
             tokens: Mutex::default(),
             dead: Mutex::default(),
             lookups: tokio::sync::Semaphore::new((pool_size / 4).max(1)),
@@ -334,7 +347,10 @@ impl App {
 pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Result<()> {
     db::migrate(&cfg.database_url).await?;
     let pool = db::pool(&cfg.database_url, cfg.pool)?;
-    let app = Arc::new(App::new(pool, cfg.pool, cfg.admin_token, cfg.limits));
+    let mut app = App::new(pool, cfg.pool, cfg.admin_token, cfg.limits);
+    app.oidc = cfg.oidc.map(oidc::Oidc::new);
+    app.allowed_origins = cfg.allowed_origins;
+    let app = Arc::new(app);
 
     // What every instance announces arrives here: posts, which wake this instance's tails, and changes to who is
     // in an org, which also drop the directory kept for it.

@@ -1,0 +1,281 @@
+//! Accounts: signing in with a proof of who you are, invites, and what an org's admins can do to its people.
+//!
+//!   GET  /v1/sign-in                 what this server accepts as proof
+//!   POST /v1/sign-in                 swap an ID token, or an invite's code, for a token
+//!   POST /v1/invites/check           whether an invite's code is open, and whose it is
+//!   GET  /v1/invites, POST           the org's invites; invite an email (an org admin)
+//!   POST /v1/invites/{id}/revoke     take an invite back
+//!   GET  /v1/people                  the org's people, with what the caller may know of each
+//!   POST /v1/people/{id}/remove      remove a person
+//!   PUT  /v1/people/{id}/role        make a person an admin or a member
+//!   PUT  /v1/people/{id}/email       say what a person's email is
+//!
+//! This server sends no mail and shows no pages. Whoever makes an invite passes its code on.
+
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+
+use super::*;
+
+/// How long an invite stays open, in days, unless its maker says otherwise, and the most it can be made to.
+const INVITE_DAYS: i64 = 7;
+const INVITE_DAYS_MAX: i64 = 30;
+
+fn new_code() -> String {
+    format!("harbor_invite_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// An email as it is stored: lower case. This checks the shape and nothing more; whether it is anyone's is proved
+/// at sign-in. The database holds the same rule.
+fn email(s: &str) -> Result<String, ApiError> {
+    let e = s.trim().to_lowercase();
+    let ok = e.len() <= 254 && !e.contains(char::is_whitespace) && e.split_once('@').is_some_and(|(name, host)| !name.is_empty() && !host.is_empty() && !host.contains('@'));
+    if ok { Ok(e) } else { Err(ApiError::new(422, format!("`{s}` is not an email address"))) }
+}
+
+fn role(s: &str) -> Result<&str, ApiError> {
+    if matches!(s, "admin" | "member") { Ok(s) } else { Err(ApiError::new(422, format!("a role is `admin` or `member`, not `{s}`"))) }
+}
+
+/// The caller, who must be an admin of their org.
+async fn org_admin(app: &App, p: Principal) -> Result<Arc<db::Actor>, ApiError> {
+    match p.who {
+        Who::Person(_) => Some(sender(app, p, None).await?).filter(|a| a.is_admin()),
+        Who::Runner(_) => None,
+    }
+    .ok_or(ApiError::new(403, "only an admin of the org can do that"))
+}
+
+pub(super) async fn accepts(State(app): Ctx) -> Json<Value> {
+    Json(match &app.oidc {
+        Some(o) => json!({"oidc": {"issuer": o.cfg.issuer, "client_id": o.cfg.audience}}),
+        None => json!({"invite": true}),
+    })
+}
+
+#[derive(Deserialize)]
+pub(super) struct SignIn {
+    /// An ID token from the issuer this server trusts,
+    id_token: Option<String>,
+    /// or an invite's code, on a server that trusts none.
+    invite: Option<String>,
+    /// Which org, if the email is known to more than one.
+    org: Option<String>,
+    /// For someone new: the handle to be known by, and the name to show.
+    handle: Option<String>,
+    name: Option<String>,
+    /// What to call the token, and how many days it lasts.
+    #[serde(default)]
+    label: String,
+    days: Option<i64>,
+}
+
+/// A refusal the caller can act on: `needs` says what to send next time.
+fn needs(status: StatusCode, what: &str, why: &str, more: Value) -> Response {
+    let mut body = json!({"error": why, "needs": what});
+    body.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
+    (status, Json(body)).into_response()
+}
+
+pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Response, ApiError> {
+    let expires_at = expiry(b.days)?;
+    let new_handle = b.handle.as_deref().map(handle).transpose()?;
+    let mut new_name = b.name.as_deref().map(|n| name("name", n)).transpose()?.map(str::to_owned);
+    let (org, address, by_invite) = match (&b.id_token, &b.invite, &app.oidc) {
+        (Some(_), Some(_), _) | (None, None, _) => return Err(ApiError::new(422, "send an `id_token` or an `invite`, one of them")),
+        (Some(_), None, None) => return Err(ApiError::new(403, "this server trusts no issuer; sign in with an invite")),
+        (None, Some(_), Some(_)) => return Err(ApiError::new(403, "this server signs people in through its issuer, not by an invite's code")),
+        (Some(id_token), None, Some(oidc)) => {
+            let proved = oidc.prove(id_token).await?;
+            new_name = new_name.or(proved.name.filter(|n| name("name", n).is_ok()));
+            let org = match &b.org {
+                Some(org) => id(org)?,
+                None => {
+                    let mut orgs = db::orgs_of(&app.pool, &proved.email).await?;
+                    match orgs.len() {
+                        0 => return Err(not_invited()),
+                        1 => orgs.remove(0).0,
+                        _ => {
+                            let orgs: Vec<Value> = orgs.into_iter().map(|(id, slug, name)| json!({"id": id, "slug": slug, "name": name})).collect();
+                            return Ok(needs(StatusCode::CONFLICT, "org", "that email is in more than one org here; say which", json!({"orgs": orgs})));
+                        }
+                    }
+                }
+            };
+            (org, proved.email, None)
+        }
+        (None, Some(code), None) => {
+            let i = db::invite_by_hash(&app.pool, &hash_token(code)).await?.filter(|i| i.state() == "open").ok_or_else(bad_invite)?;
+            (i.organization_id, i.email, Some(i.id))
+        }
+    };
+    let new_handle = new_handle.map(str::to_owned);
+    let app2 = app.clone();
+    // Run it to the end even if the caller hangs up: an invite is used once, and whoever used it must get in.
+    let done = tokio::spawn(async move {
+        let done = db::sign_in(&app2.pool, org, &address, by_invite, new_handle.as_deref(), new_name.as_deref()).await;
+        if done.is_ok() {
+            app2.directory_changed(org);
+        }
+        done
+    });
+    let who = match done.await.map_err(|_| ApiError::new(500, "the write was cut short"))? {
+        Ok(db::SignedIn::In(a)) => a,
+        Ok(db::SignedIn::NeedsHandle) => return Ok(needs(StatusCode::UNPROCESSABLE_ENTITY, "handle", "you are new here: send the `handle` you want to be known by", json!({}))),
+        Ok(db::SignedIn::NotInvited) if by_invite.is_some() => return Err(bad_invite()),
+        Ok(db::SignedIn::NotInvited) => return Err(not_invited()),
+        Ok(db::SignedIn::Removed) => return Err(ApiError::new(403, "you were removed from this org; an admin can invite you back")),
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => return Ok(needs(StatusCode::CONFLICT, "handle", "that handle is taken; pick another", json!({}))),
+        Err(e) => return Err(e.into()),
+    };
+    let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at).await?;
+    let (org_slug, org_name) = db::org_info(&app.pool, org).await?;
+    Ok(Json(json!({"token": token, "id": t.id, "expires_at": t.expires_at, "org": org, "org_slug": org_slug, "org_name": org_name, "person": person(&who, true)})).into_response())
+}
+
+fn not_invited() -> ApiError {
+    ApiError::new(403, "no one here has that email, and no invite is open for it")
+}
+
+fn bad_invite() -> ApiError {
+    ApiError::new(401, "that invite is not open: it was used, revoked or has expired, or was never made")
+}
+
+/// A person as `GET /v1/people` shows them: as the directory does, and with their email for those who may know it.
+fn person(a: &db::Actor, with_email: bool) -> Value {
+    let mut v = json!(a);
+    if with_email {
+        v["email"] = json!(a.email);
+    }
+    v
+}
+
+/// The org's people, removed ones too. Everyone sees who they are and their role. Only an admin sees their emails;
+/// anyone else sees their own.
+pub(super) async fn people(State(app): Ctx, p: Principal) -> Reply {
+    let dir = app.directory(p.org).await?;
+    let all = matches!(p.who, Who::Person(me) if dir.by_id.get(&me).is_some_and(|a| a.is_admin()));
+    let mut people: Vec<_> = dir.by_id.values().filter(|a| a.kind == "person").collect();
+    people.sort_by(|a, b| a.handle.cmp(&b.handle));
+    Ok(Json(json!({"people": people.into_iter().map(|a| person(a, all || p.who == Who::Person(a.id))).collect::<Vec<_>>()})))
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewInvite {
+    email: String,
+    role: Option<String>,
+    /// How many days it stays open.
+    days: Option<i64>,
+}
+
+fn invited(i: &db::Invite) -> Value {
+    let mut v = json!(i);
+    v["state"] = json!(i.state());
+    v
+}
+
+/// Invite an email. The answer carries the invite's code, this once: pass it on to whoever it is for.
+pub(super) async fn new_invite(State(app): Ctx, p: Principal, Json(b): Json<NewInvite>) -> Reply {
+    let by = org_admin(&app, p).await?;
+    let address = email(&b.email)?;
+    let expires_at = match b.days.unwrap_or(INVITE_DAYS) {
+        d @ 1..=INVITE_DAYS_MAX => Utc::now() + chrono::Duration::days(d),
+        d => return Err(ApiError::new(422, format!("an invite stays open 1 to {INVITE_DAYS_MAX} days, not {d}"))),
+    };
+    let code = new_code();
+    let i = db::create_invite(&app.pool, p.org, by.id, &address, role(b.role.as_deref().unwrap_or("member"))?, &hash_token(&code), expires_at).await?;
+    let mut v = invited(&i);
+    v["code"] = json!(code);
+    Ok(Json(v))
+}
+
+pub(super) async fn invites(State(app): Ctx, p: Principal) -> Reply {
+    org_admin(&app, p).await?;
+    Ok(Json(json!({"invites": db::invites(&app.pool, p.org).await?.iter().map(invited).collect::<Vec<_>>()})))
+}
+
+pub(super) async fn revoke_invite(State(app): Ctx, p: Principal, Path(invite): Path<String>) -> Reply {
+    org_admin(&app, p).await?;
+    let invite = id(&invite)?;
+    let i = db::revoke_invite(&app.pool, p.org, invite).await?.ok_or(ApiError::new(404, format!("no invite that can be revoked has the id {invite}")))?;
+    Ok(Json(invited(&i)))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Code {
+    code: String,
+}
+
+/// Whether a code is an open invite, and if so whose and to which org. Whoever holds the code may ask, which is how
+/// something that mails invites checks one before it sends anything.
+pub(super) async fn check_invite(State(app): Ctx, Json(b): Json<Code>) -> Reply {
+    let Some(i) = db::invite_by_hash(&app.pool, &hash_token(&b.code)).await?.filter(|i| i.state() == "open") else {
+        return Ok(Json(json!({"open": false})));
+    };
+    let (org_slug, org_name) = db::org_info(&app.pool, i.organization_id).await?;
+    Ok(Json(json!({"open": true, "email": i.email, "role": i.role, "org": i.organization_id, "org_slug": org_slug, "org_name": org_name, "expires_at": i.expires_at})))
+}
+
+/// Remove a person or change their role, and wake the org's tail for the event that says so.
+async fn change_person(app: Arc<App>, p: Principal, them: &str, change: db::PersonChange<'static>) -> Reply {
+    let by = org_admin(&app, p).await?;
+    let them = id(them)?;
+    // Run it to the end even if the caller hangs up, as a post is.
+    let done = tokio::spawn(async move {
+        let done = db::change_person(&app.pool, p.org, by.id, them, change).await;
+        if let Ok(db::PersonChanged::Done(_, revoked)) = &done {
+            revoked.iter().for_each(|t| app.forget_token(*t));
+            app.directory_changed(p.org);
+        }
+        done
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "the write was cut short"))??;
+    match done {
+        db::PersonChanged::Done(a, _) | db::PersonChanged::Same(a) => Ok(Json(person(&a, true))),
+        db::PersonChanged::NoSuchPerson => Err(ApiError::new(404, format!("no person in this org has the id {them}"))),
+        db::PersonChanged::LastAdmin => Err(ApiError::new(409, "they are the org's only admin; make someone else an admin first")),
+    }
+}
+
+/// Remove a person from the org. Every token of theirs stops working at once. What they said stays.
+pub(super) async fn remove_person(State(app): Ctx, p: Principal, Path(them): Path<String>) -> Reply {
+    change_person(app, p, &them, db::PersonChange::Remove).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewRole {
+    role: String,
+}
+
+pub(super) async fn set_role(State(app): Ctx, p: Principal, Path(them): Path<String>, Json(b): Json<NewRole>) -> Reply {
+    let role = match role(&b.role)? {
+        "admin" => "admin",
+        _ => "member",
+    };
+    change_person(app, p, &them, db::PersonChange::Role(role)).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewEmail {
+    /// Nothing takes the email away.
+    email: Option<String>,
+}
+
+/// Say what a person's email is, so that they can sign in with it. For people made before emails, or by handle alone.
+pub(super) async fn set_email(State(app): Ctx, p: Principal, Path(them): Path<String>, Json(b): Json<NewEmail>) -> Reply {
+    org_admin(&app, p).await?;
+    let them = id(&them)?;
+    let address = b.email.as_deref().map(email).transpose()?;
+    let a = db::set_email(&app.pool, p.org, them, address.as_deref()).await.map_err(|e| match e {
+        diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _) => ApiError::new(409, "someone else in this org has that email"),
+        e => e.into(),
+    })?;
+    app.forget_directory(p.org);
+    Ok(Json(person(&a.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?, true)))
+}
+
+/// The email an admin gives a person they make.
+pub(super) fn given(s: Option<&str>) -> Result<Option<String>, ApiError> {
+    s.map(email).transpose()
+}

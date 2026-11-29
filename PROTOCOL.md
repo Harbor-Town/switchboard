@@ -84,7 +84,8 @@ happened, not the agent's answer. A client shows the first as a partial answer a
 
 ## The directory
 
-Who is in an org is part of its log. Making a person or an agent, and changing an agent, writes an `actor.changed`
+Who is in an org is part of its log. Making a person or an agent, changing an agent, and changing a person's role
+or removing them, writes an `actor.changed`
 event in the same transaction as the change. It has no conversation, its `actor` is whoever made the change, and its body is
 the actor as `GET /v1/directory` returns it:
 
@@ -94,6 +95,15 @@ the actor as `GET /v1/directory` returns it:
 
 `harness` and `model` are left out when they are not set. An agent's instructions are never in the event; its runner
 reads them from the startup route.
+
+A person has `role` (`admin` or `member`) and `removed_at` in place of the agent's fields:
+
+```json
+{"id": "<uuid>", "kind": "person", "handle": "bob", "name": "Bob", "role": "member", "removed_at": null}
+```
+
+A removed person stays in the directory, with the time they were removed, so that what they said keeps its name. A
+person's email is never in the directory or in an event.
 
 So a client reads the directory once, after its stream is open, and keeps it right from the stream. A new handle, a new
 agent on a runner, a change of harness: each arrives in order with everything else, and a client that resumes from a
@@ -327,12 +337,121 @@ These take the server's admin token.
 | Route | Body | Returns |
 | --- | --- | --- |
 | `POST /v1/admin/orgs` | `slug`, `name` | `{"id", "slug"}` |
-| `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `days` | `{"id", "handle", "token", "expires_at"}` |
+| `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
 | `POST /v1/admin/orgs/{id}/runners` | `name`, optionally `days` | `{"id", "name", "token", "expires_at"}` |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
 | `POST /v1/admin/orgs/{id}/tokens/{token}/revoke` | `{}` | Revokes anyone's token in the org. |
 | `POST /v1/admin/orgs/{id}/credits` | `out` (true or false) | `{"id", "out_of_credits_since"}`, null when it has credits. Saying `true` again keeps when it began. |
+
+## Accounts
+
+This part is optional. A server without it is a whole switchboard: its people are made by the admin routes and handed
+tokens. A server with it lets an org run itself: its admins invite people by email, and a person gets a token by
+proving who they are. Nothing here changes how a request is trusted, which is still a bearer token. The server sends
+no mail and shows no pages; whoever makes an invite passes it on.
+
+A person has a `role`: an `admin` may do what this section says an admin may; a `member` may not. A person may have
+an email, lower case, one person per email in an org.
+
+### Signing in
+
+`GET /v1/sign-in` takes no token and says what the server accepts as proof:
+
+```json
+{"oidc": {"issuer": "https://id.example", "client_id": "..."}}
+```
+
+or `{"invite": true}`. A server is set to trust one OpenID Connect issuer or none. With one, a person signs in at the
+issuer, in whatever way it offers, as the client `client_id`, and sends the ID token they get. With none, the proof is
+an invite's code.
+
+`POST /v1/sign-in` takes no token.
+
+| Body | Meaning |
+| --- | --- |
+| `id_token` | An ID token from the issuer. Only where an issuer is trusted; 403 elsewhere. |
+| `invite` | An invite's code. Only where no issuer is trusted; 403 elsewhere. |
+| `org` | An org's id, when the email is known to more than one org on this server. |
+| `handle`, `name` | For someone new: what to be known by. `name` defaults to the name in the ID token, then to the handle. |
+| `label`, `days` | For the token, as in `POST /v1/tokens`. |
+
+The answer is a token like any other, and who it is for:
+
+```json
+{"token": "harbor_...", "id": "<uuid>", "expires_at": "...", "org": "<uuid>", "org_slug": "acme", "org_name": "Acme", "person": {"id": "<uuid>", "kind": "person", "handle": "bob", "name": "Bob", "role": "member", "removed_at": null, "email": "bob@example.com"}}
+```
+
+Who signs in is decided by the email alone: the ID token's, or the invite's.
+
+- Someone in the org with that email gets a token. An open invite for them is marked accepted and changes nothing else.
+- Someone removed from the org is refused with 403 unless an invite is open for their email. With one they are back,
+  as who they were, with the invite's role.
+- Anyone else needs an open invite for their email. It makes them a person with the invite's role. They must send
+  `handle`: without it the answer is 422 with `"needs": "handle"`, and the invite is not used. A handle that is taken
+  is 409 with `"needs": "handle"`.
+- With no `org`, an email known to one org on the server signs in to it. Known to several, the answer is 409 with
+  `"needs": "org"` and `"orgs": [{"id", "slug", "name"}]`. An email is known to an org if a person there has it or
+  an invite is open for it.
+- 403 if no one has the email and no invite is open for it. 401 if the proof itself is bad.
+
+An ID token is believed when all of these hold. Any failure is a 401 that says which.
+
+- It is signed by a key of the issuer, found through the issuer's `/.well-known/openid-configuration` and its
+  `jwks_uri`, with a key-pair algorithm. A shared-secret algorithm (`HS256` and its kin) is never accepted.
+- `iss` is the issuer exactly, and `aud`, a string or an array, contains `client_id`.
+- It has not passed `exp`, and `iat` is no more than ten minutes ago: it is shown once, straight after signing in.
+- `email` is there and `email_verified` is true.
+- If the server is set to require a way of signing in, `amr` contains it.
+
+Nothing else in the token matters. Two issuers that vouch for the same email are the same person.
+
+### Invites
+
+An invite lets whoever proves they hold an email into the org, once.
+
+```json
+{"id": "<uuid>", "email": "bob@example.com", "role": "member", "invited_by": "<uuid>", "created_at": "...", "expires_at": "...", "accepted_at": null, "accepted_by": null, "revoked_at": null, "state": "open"}
+```
+
+`state` is `open`, `accepted`, `revoked` or `expired`. An email has one open invite in an org: inviting it again
+revokes the one before.
+
+| Route | Who | Body | Does |
+| --- | --- | --- | --- |
+| `POST /v1/invites` | an admin | `email`, optionally `role` (default `member`), `days` (1 to 30, default 7) | Makes an invite. The answer has `code`, this once: `harbor_invite_` and 64 hex digits. The server keeps only its hash. |
+| `GET /v1/invites` | an admin | | `{"invites": [...]}`, newest first, without codes. |
+| `POST /v1/invites/{id}/revoke` | an admin | `{}` | Takes an open invite back. 404 if it is not open. |
+| `POST /v1/invites/check` | anyone | `code` | `{"open": false}`, or `{"open": true, "email", "role", "org", "org_slug", "org_name", "expires_at"}`. It uses nothing up. |
+
+The check is for whoever delivers invites: a service that mails them is handed the code by the admin's client, asks
+the switchboard whether it is real and whose it is, and then sends the mail. The switchboard never calls such a
+service and does not know it exists.
+
+Where no issuer is trusted the code is the proof, so it is a secret until used. The command line prints it as a link,
+`<switchboard address>/v1/sign-in#invite=<code>`, and a client that is given such a link reads the address and the
+code out of it. The code is after the `#` so that opening the link by mistake sends it nowhere.
+
+### People
+
+| Route | Who | Body | Does |
+| --- | --- | --- | --- |
+| `GET /v1/people` | anyone in the org | | `{"people": [...]}`: the org's people as the directory has them, removed ones too. An admin sees everyone's `email`; anyone else sees their own, and null for the rest. |
+| `PUT /v1/people/{id}/role` | an admin | `role` | Makes them an `admin` or a `member`. |
+| `POST /v1/people/{id}/remove` | an admin | `{}` | Removes them. Every token of theirs is revoked, so their streams close with `4001`, and no new token can be made for them. What they said stays. |
+| `PUT /v1/people/{id}/email` | an admin | `email` (or null) | Says what their email is, for someone made without one. 409 if someone else in the org has it. |
+
+A change of role and a removal each write `actor.changed`. An org always has an admin: removing or demoting the only
+one is a 409. Coming back by an invite writes `actor.changed` too.
+
+`GET /v1/me` has `email` for a person. An admin may also read every token of the org with `GET /v1/tokens?all=1` (403
+for anyone else) and revoke any of them with `POST /v1/tokens/{id}/revoke`.
+
+### Pages on other origins
+
+A server may be told of web origins whose pages may call it from a browser, and answers those origins' CORS
+preflights. It allows none unless told. Sign-in is a header and never a cookie, so allowing an origin gives its pages
+nothing a person's token did not already.
 
 ## Limits
 
@@ -419,11 +538,14 @@ runner    POST /v1/messages {"as": "F", "closes": "T", "stopped": true, "text": 
   the changed directory once it has sent that event on.
 - Nothing crosses the org wall. Every lookup starts from the caller's org.
 - Nothing said in a conversation reaches an actor outside their stays in it, by any route.
+- A removed person's tokens stop with the removal, on every instance, and an invite's code works once.
+- A person's email reaches only that person and the admins of their org.
 - A change of members, its `member.changed` event and the stops it asks for commit together, at one place in the order.
 
 ## Not in version 1
 
-- Sign-in beyond bearer tokens, and an admin token that can be rotated or scoped to one org.
+- An admin token that can be rotated or scoped to one org.
+- A person in more than one org with one token, and a person changing their own handle, name or email.
 - Limits on who can stop a task, and stopping the tasks a turn opened along with it.
 - Limits on who in a group can change its members, and a group's title changing.
 - Tool output. Steps carry titles and statuses only.

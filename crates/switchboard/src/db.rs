@@ -16,7 +16,10 @@ pub type Pool = DeadPool<AsyncPgConnection>;
 diesel::table! { organization (id) { id -> Uuid, slug -> Text, name -> Text, last_seq -> Int8, out_of_credits_since -> Nullable<Timestamptz>, } }
 diesel::table! { runner (id) { id -> Uuid, organization_id -> Uuid, name -> Text, stream -> Nullable<Uuid>, last_seen_at -> Nullable<Timestamptz>, } }
 diesel::table! { actor (id) { id -> Uuid, organization_id -> Uuid, kind -> Text, handle -> Text, name -> Text,
-    owner_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, instructions -> Text, harness -> Nullable<Text>, model -> Nullable<Text>, } }
+    owner_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, instructions -> Text, harness -> Nullable<Text>, model -> Nullable<Text>,
+    email -> Nullable<Text>, role -> Nullable<Text>, removed_at -> Nullable<Timestamptz>, } }
+diesel::table! { invite (id) { id -> Uuid, organization_id -> Uuid, email -> Text, role -> Text, invited_by -> Uuid, code_hash -> Bytea,
+    created_at -> Timestamptz, expires_at -> Timestamptz, accepted_at -> Nullable<Timestamptz>, accepted_by -> Nullable<Uuid>, revoked_at -> Nullable<Timestamptz>, } }
 diesel::table! { token (id) { id -> Uuid, hash -> Bytea, organization_id -> Uuid, person_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, label -> Text,
     created_at -> Timestamptz, expires_at -> Timestamptz, revoked_at -> Nullable<Timestamptz>, } }
 diesel::table! { conversation (id) { id -> Uuid, organization_id -> Uuid, kind -> Text, title -> Nullable<Text>, dm_low_id -> Nullable<Uuid>, dm_high_id -> Nullable<Uuid>, } }
@@ -54,7 +57,7 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 }
 
 pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_membership", include_str!("../../../migrations/0002_membership.sql"))];
+    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_membership", include_str!("../../../migrations/0002_membership.sql")), ("0003_identity", include_str!("../../../migrations/0003_identity.sql"))];
 
 /// Apply any migration not yet recorded. An advisory lock keeps two instances that start together from racing.
 pub async fn migrate(url: &str) -> Result<()> {
@@ -121,6 +124,23 @@ pub struct Actor {
     pub harness: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// A person's, if they have one. It is never in the directory or the log: only the person and their org's admins
+    /// are shown it.
+    #[serde(skip)]
+    pub email: Option<String>,
+    /// A person's: `admin` or `member`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// When a person was removed from the org. They are kept, since what they said is still in the log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<DateTime<Utc>>,
+}
+
+impl Actor {
+    /// A person who may invite and remove people.
+    pub fn is_admin(&self) -> bool {
+        self.role.as_deref() == Some("admin") && self.removed_at.is_none()
+    }
 }
 
 #[derive(Queryable, Selectable, Serialize, Clone, Debug)]
@@ -537,6 +557,9 @@ pub struct NewActor<'a> {
     pub instructions: &'a str,
     pub harness: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// For a person: their email, if they have one, and their role.
+    pub email: Option<&'a str>,
+    pub role: Option<&'a str>,
 }
 
 /// Make an actor, and log it. An agent is logged as made by its owner, a person as made by themself.
@@ -557,12 +580,283 @@ pub async fn create_actor(pool: &Pool, n: NewActor<'_>) -> Result<Actor, diesel:
                 actor::instructions.eq(n.instructions),
                 actor::harness.eq(n.harness),
                 actor::model.eq(n.model),
+                actor::email.eq(n.email),
+                actor::role.eq(n.role),
             ))
             .returning(Actor::as_returning())
             .get_result(c)
             .await?;
         logged(c, seq, n.owner.unwrap_or(id), &made).await?;
         Ok(made)
+    })
+    .await
+}
+
+/// An invite as the org's admins see it. Its code is never stored, so it is never shown again.
+#[derive(Queryable, Selectable, Serialize, Clone, Debug)]
+#[diesel(table_name = invite)]
+pub struct Invite {
+    pub id: Uuid,
+    #[serde(skip)]
+    pub organization_id: Uuid,
+    pub email: String,
+    pub role: String,
+    pub invited_by: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub accepted_at: Option<DateTime<Utc>>,
+    pub accepted_by: Option<Uuid>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl Invite {
+    /// `open`, `accepted`, `revoked` or `expired`.
+    pub fn state(&self) -> &'static str {
+        if self.accepted_at.is_some() {
+            "accepted"
+        } else if self.revoked_at.is_some() {
+            "revoked"
+        } else if self.expires_at <= Utc::now() {
+            "expired"
+        } else {
+            "open"
+        }
+    }
+}
+
+/// Invite an email to the org, as `by`. An invite to it that was still waiting is revoked, so only the new code works.
+pub async fn create_invite(pool: &Pool, org: Uuid, by: Uuid, email: &str, role: &str, code_hash: &[u8], expires_at: DateTime<Utc>) -> Result<Invite, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let waiting = invite::table.filter(invite::organization_id.eq(org)).filter(invite::email.eq(email)).filter(invite::accepted_at.is_null()).filter(invite::revoked_at.is_null());
+        diesel::update(waiting).set(invite::revoked_at.eq(diesel::dsl::now)).execute(c).await?;
+        diesel::insert_into(invite::table)
+            .values((
+                invite::id.eq(Uuid::now_v7()),
+                invite::organization_id.eq(org),
+                invite::email.eq(email),
+                invite::role.eq(role),
+                invite::invited_by.eq(by),
+                invite::code_hash.eq(code_hash),
+                invite::expires_at.eq(expires_at),
+            ))
+            .returning(Invite::as_returning())
+            .get_result(c)
+            .await
+    })
+    .await
+}
+
+/// The org's invites, newest first.
+pub async fn invites(pool: &Pool, org: Uuid) -> Result<Vec<Invite>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    invite::table.filter(invite::organization_id.eq(org)).order(invite::id.desc()).select(Invite::as_select()).load(&mut c).await
+}
+
+/// Revoke an invite that is neither accepted nor revoked yet. None if there is none to revoke.
+pub async fn revoke_invite(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Invite>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    diesel::update(invite::table.filter(invite::organization_id.eq(org)).filter(invite::id.eq(id)).filter(invite::accepted_at.is_null()).filter(invite::revoked_at.is_null()))
+        .set(invite::revoked_at.eq(diesel::dsl::now))
+        .returning(Invite::as_returning())
+        .get_result(&mut c)
+        .await
+        .optional()
+}
+
+/// The invite with this code, whatever state it is in.
+pub async fn invite_by_hash(pool: &Pool, code_hash: &[u8]) -> Result<Option<Invite>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    invite::table.filter(invite::code_hash.eq(code_hash)).select(Invite::as_select()).first(&mut c).await.optional()
+}
+
+/// The orgs an email can sign in to: those where it is a person who was not removed, and those with an open invite
+/// to it. Each with its slug and name, by slug.
+pub async fn orgs_of(pool: &Pool, email: &str) -> Result<Vec<(Uuid, String, String)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let known = diesel::dsl::sql::<st::Bool>("(EXISTS (SELECT 1 FROM actor a WHERE a.organization_id = organization.id AND a.removed_at IS NULL AND a.email = ")
+        .bind::<st::Text, _>(email)
+        .sql(") OR EXISTS (SELECT 1 FROM invite i WHERE i.organization_id = organization.id AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now() AND i.email = ")
+        .bind::<st::Text, _>(email)
+        .sql("))");
+    organization::table.filter(known).order(organization::slug).select((organization::id, organization::slug, organization::name)).load(&mut c).await
+}
+
+/// How signing in to an org as an email went.
+pub enum SignedIn {
+    /// They are in: someone who already was, someone an invite brought back, or someone an invite just made.
+    In(Actor),
+    /// An invite is open for them and they are new, so they need a handle to be known by.
+    NeedsHandle,
+    /// No one in the org has the email and no invite is open for it.
+    NotInvited,
+    /// They were removed, and no invite is open to bring them back.
+    Removed,
+}
+
+/// Why a change that takes several steps stopped: the database refused, or there was nothing to do and this is the
+/// answer. Either way the transaction is undone, so the seq it took is not used up.
+enum Stop<T> {
+    Db(diesel::result::Error),
+    With(T),
+}
+
+impl<T> From<diesel::result::Error> for Stop<T> {
+    fn from(e: diesel::result::Error) -> Self {
+        Stop::Db(e)
+    }
+}
+
+/// Sign an email in to an org. Whoever calls has already proved the email is theirs: by an ID token, in which case
+/// the email's open invite is used if it has one, or by an invite's code, in which case `by_invite` is that invite.
+///
+/// Someone already in the org is signed in as they are. Someone new, or removed, needs an open invite: it makes
+/// them, with `handle` and `name`, or brings them back, with the role the invite gives. An invite is used once.
+pub async fn sign_in(pool: &Pool, org: Uuid, email: &str, by_invite: Option<Uuid>, handle: Option<&str>, name: Option<&str>) -> Result<SignedIn, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let done = c
+        .transaction(async |c| {
+            // The org's row is locked first, as a post locks it, and so two sign-ins with one invite take turns.
+            let seq = next_seq(c, org).await?;
+            let known: Option<Actor> = actor::table.filter(actor::organization_id.eq(org)).filter(actor::email.eq(email)).select(Actor::as_select()).first(c).await.optional()?;
+            let mut open = invite::table
+                .filter(invite::organization_id.eq(org))
+                .filter(invite::email.eq(email))
+                .filter(invite::accepted_at.is_null())
+                .filter(invite::revoked_at.is_null())
+                .filter(invite::expires_at.gt(diesel::dsl::now))
+                .select(Invite::as_select())
+                .into_boxed();
+            if let Some(id) = by_invite {
+                open = open.filter(invite::id.eq(id));
+            }
+            let invited: Option<Invite> = open.first(c).await.optional()?;
+            let accept = async |c: &mut AsyncPgConnection, who: Uuid| match &invited {
+                Some(i) => diesel::update(invite::table.find(i.id)).set((invite::accepted_at.eq(diesel::dsl::now), invite::accepted_by.eq(who))).execute(c).await.map(|_| ()),
+                None => Ok(()),
+            };
+            match (known, &invited) {
+                // By a code, the code must be good even for someone who is already in.
+                (Some(_), None) if by_invite.is_some() => Err(Stop::With(SignedIn::NotInvited)),
+                (Some(a), _) if a.removed_at.is_none() => {
+                    if invited.is_none() {
+                        return Err(Stop::With(SignedIn::In(a)));
+                    }
+                    accept(c, a.id).await?;
+                    // Nothing about them changed, so nothing is logged, and the seq is given back.
+                    diesel::update(organization::table.find(org)).set(organization::last_seq.eq(organization::last_seq - 1)).execute(c).await?;
+                    Ok(a)
+                }
+                (Some(_), None) => Err(Stop::With(SignedIn::Removed)),
+                (Some(a), Some(i)) => {
+                    let back: Actor = diesel::update(actor::table.find(a.id)).set((actor::removed_at.eq(None::<DateTime<Utc>>), actor::role.eq(&i.role))).returning(Actor::as_returning()).get_result(c).await?;
+                    accept(c, back.id).await?;
+                    logged(c, seq, back.id, &back).await?;
+                    Ok(back)
+                }
+                (None, None) => Err(Stop::With(SignedIn::NotInvited)),
+                (None, Some(i)) => {
+                    let Some(handle) = handle else { return Err(Stop::With(SignedIn::NeedsHandle)) };
+                    let made: Actor = diesel::insert_into(actor::table)
+                        .values((
+                            actor::id.eq(Uuid::now_v7()),
+                            actor::organization_id.eq(org),
+                            actor::kind.eq("person"),
+                            actor::handle.eq(handle),
+                            actor::name.eq(name.unwrap_or(handle)),
+                            actor::email.eq(email),
+                            actor::role.eq(&i.role),
+                        ))
+                        .returning(Actor::as_returning())
+                        .get_result(c)
+                        .await?;
+                    accept(c, made.id).await?;
+                    logged(c, seq, made.id, &made).await?;
+                    Ok(made)
+                }
+            }
+        })
+        .await;
+    match done {
+        Ok(a) => Ok(SignedIn::In(a)),
+        Err(Stop::With(answer)) => Ok(answer),
+        Err(Stop::Db(e)) => Err(e),
+    }
+}
+
+/// What an org's admin can change about a person.
+pub enum PersonChange<'a> {
+    Remove,
+    Role(&'a str),
+}
+
+/// How changing a person went.
+pub enum PersonChanged {
+    /// Changed and logged. With the tokens that were revoked, if they were removed.
+    Done(Actor, Vec<Uuid>),
+    /// They already had that role. Nothing was logged.
+    Same(Actor),
+    /// No person of the org who has not been removed has that id.
+    NoSuchPerson,
+    /// They are the org's only admin, and an org always has one.
+    LastAdmin,
+}
+
+/// Remove a person or change their role, as `by`, and log it. Removing revokes every token they hold, and tells
+/// every instance, so they are signed out everywhere at once.
+pub async fn change_person(pool: &Pool, org: Uuid, by: Uuid, id: Uuid, change: PersonChange<'_>) -> Result<PersonChanged, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let done = c
+        .transaction(async |c| {
+            // The org's row is locked from here, so two admins demoting each other take turns and one is refused.
+            let seq = next_seq(c, org).await?;
+            let people = actor::table.filter(actor::organization_id.eq(org)).filter(actor::kind.eq("person")).filter(actor::removed_at.is_null());
+            let Some(them) = people.filter(actor::id.eq(id)).select(Actor::as_select()).first::<Actor>(c).await.optional()? else {
+                return Err(Stop::With(PersonChanged::NoSuchPerson));
+            };
+            let stays_admin = matches!(change, PersonChange::Role("admin"));
+            if matches!(change, PersonChange::Role(role) if them.role.as_deref() == Some(role)) {
+                return Err(Stop::With(PersonChanged::Same(them)));
+            }
+            if them.is_admin() && !stays_admin {
+                let others: i64 = people.filter(actor::role.eq("admin")).filter(actor::id.ne(id)).count().get_result(c).await?;
+                if others == 0 {
+                    return Err(Stop::With(PersonChanged::LastAdmin));
+                }
+            }
+            let (changed, revoked): (Actor, Vec<Uuid>) = match change {
+                PersonChange::Role(role) => (diesel::update(actor::table.find(id)).set(actor::role.eq(role)).returning(Actor::as_returning()).get_result(c).await?, Vec::new()),
+                PersonChange::Remove => {
+                    let gone = diesel::update(actor::table.find(id)).set(actor::removed_at.eq(diesel::dsl::now)).returning(Actor::as_returning()).get_result(c).await?;
+                    let theirs = token::table.filter(token::organization_id.eq(org)).filter(token::person_id.eq(id)).filter(token::revoked_at.is_null());
+                    let revoked: Vec<Uuid> = diesel::update(theirs).set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
+                    for t in &revoked {
+                        diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(t.to_string()).execute(c).await?;
+                    }
+                    (gone, revoked)
+                }
+            };
+            logged(c, seq, by, &changed).await?;
+            Ok((changed, revoked))
+        })
+        .await;
+    match done {
+        Ok((a, revoked)) => Ok(PersonChanged::Done(a, revoked)),
+        Err(Stop::With(answer)) => Ok(answer),
+        Err(Stop::Db(e)) => Err(e),
+    }
+}
+
+/// Give a person an email, or take it away. Nothing is logged: an email is not part of what the directory shows.
+/// None if no person of the org has that id.
+pub async fn set_email(pool: &Pool, org: Uuid, id: Uuid, email: Option<&str>) -> Result<Option<Actor>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let them = actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(id)).filter(actor::kind.eq("person"));
+        let changed = diesel::update(them).set(actor::email.eq(email)).returning(Actor::as_returning()).get_result(c).await.optional()?;
+        // Every instance keeps the directory, emails and all, so each must read it again.
+        diesel::sql_query("SELECT pg_notify('sb_directory', $1)").bind::<st::Text, _>(org.to_string()).execute(c).await?;
+        Ok(changed)
     })
     .await
 }

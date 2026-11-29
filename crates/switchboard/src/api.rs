@@ -22,6 +22,10 @@
 //!   GET  /v1/tokens                my tokens; POST makes another, for moving to a new one
 //!   POST /v1/tokens/{id}/revoke    stop one of my tokens working
 //!
+//!   GET  /v1/tokens?all=1          every token of my org (an org admin), who can also revoke any of them
+//!
+//!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/invites, /v1/people
+//!
 //!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
 //!
 //! A request names an org, an actor or a runner by its id, never by its slug, handle or name. Those are labels to
@@ -45,6 +49,8 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, db, hash_token, new_token};
+
+mod accounts;
 
 type Ctx = State<Arc<App>>;
 type Reply = Result<Json<Value>, ApiError>;
@@ -79,7 +85,28 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/tokens/{id}/revoke", post(revoke_my_token))
         .route("/v1/admin/orgs/{id}/tokens", get(admin_tokens).post(admin_new_token))
         .route("/v1/admin/orgs/{id}/tokens/{token}/revoke", post(admin_revoke_token))
+        .route("/v1/sign-in", get(accounts::accepts).post(accounts::sign_in))
+        .route("/v1/invites", get(accounts::invites).post(accounts::new_invite))
+        .route("/v1/invites/check", post(accounts::check_invite))
+        .route("/v1/invites/{id}/revoke", post(accounts::revoke_invite))
+        .route("/v1/people", get(accounts::people))
+        .route("/v1/people/{id}/remove", post(accounts::remove_person))
+        .route("/v1/people/{id}/role", put(accounts::set_role))
+        .route("/v1/people/{id}/email", put(accounts::set_email))
+        .layer(cors(&app.allowed_origins))
         .with_state(app)
+}
+
+/// Pages from these origins may call this server from a browser. A caller is still known only by the token it
+/// sends in a header, never by a cookie, so letting an origin in gives its pages nothing their visitor did not hold.
+fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
+    use axum::http::{HeaderValue, Method, header};
+    let origins: Vec<HeaderValue> = origins.iter().filter_map(|o| o.parse().ok()).collect();
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(std::time::Duration::from_secs(600))
 }
 
 fn bearer(parts: &Parts) -> Option<String> {
@@ -167,7 +194,7 @@ fn no_one(id: Uuid) -> ApiError {
 /// Who a post is from. A person posts as themself. A runner posts as one of the agents it hosts, whose id is in `as`.
 async fn sender(app: &App, p: Principal, as_: Option<&str>) -> Result<Arc<db::Actor>, ApiError> {
     match (p.who, as_) {
-        (Who::Person(id), None) => app.actor(p.org, id).await?.ok_or(ApiError::new(401, "that person is gone")),
+        (Who::Person(id), None) => app.actor(p.org, id).await?.filter(|a| a.removed_at.is_none()).ok_or(ApiError::new(401, "that person is gone")),
         (Who::Person(_), Some(_)) => Err(ApiError::new(403, "a person posts as themself")),
         (Who::Runner(_), None) => Err(ApiError::new(422, "a runner must say which agent it posts as")),
         (Who::Runner(r), Some(agent)) => {
@@ -392,7 +419,11 @@ async fn events(State(app): Ctx, p: Principal, Query(q): Query<EventsQuery>) -> 
 async fn me(State(app): Ctx, p: Principal) -> Reply {
     let (org_slug, org_name) = db::org_info(&app.pool, p.org).await?;
     let mut me = match p.who {
-        Who::Person(id) => json!({"org": p.org, "person": app.directory(p.org).await?.by_id.get(&id)}),
+        Who::Person(id) => {
+            let dir = app.directory(p.org).await?;
+            let person = dir.by_id.get(&id);
+            json!({"org": p.org, "person": person, "email": person.and_then(|a| a.email.as_deref())})
+        }
         Who::Runner(id) => {
             let dir = app.directory(p.org).await?;
             let mut agents: Vec<_> = dir.by_id.values().filter(|a| a.runner_id == Some(id)).collect();
@@ -526,7 +557,7 @@ async fn post_agent(State(app): Ctx, p: Principal, Json(b): Json<NewAgent>) -> R
     }
     let harness = b.harness.as_deref().filter(|h| !h.is_empty()).map(|h| label("harness", h)).transpose()?;
     let model = b.model.as_deref().filter(|m| !m.is_empty()).map(|m| label("model", m)).transpose()?;
-    let n = db::NewActor { org: p.org, kind: "agent", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: Some(owner), runner: Some(runner), instructions: instructions(&b.instructions)?, harness, model };
+    let n = db::NewActor { org: p.org, kind: "agent", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: Some(owner), runner: Some(runner), instructions: instructions(&b.instructions)?, harness, model, email: None, role: None };
     let made = db::create_actor(&app.pool, n).await?;
     app.directory_changed(p.org);
     Ok(Json(json!(made)))
@@ -601,6 +632,8 @@ async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
 struct NewPerson {
     handle: String,
     name: String,
+    /// Their email, if they are to sign in with it.
+    email: Option<String>,
     /// How many days the person's first token lasts.
     days: Option<i64>,
 }
@@ -615,7 +648,10 @@ fn in_org(org: Uuid, e: diesel::result::Error) -> ApiError {
 
 async fn admin_person(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewPerson>) -> Reply {
     let org = id(&org)?;
-    let n = db::NewActor { org, kind: "person", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: None, runner: None, instructions: "", harness: None, model: None };
+    let email = accounts::given(b.email.as_deref())?;
+    // Whoever the server's admin makes is an admin of their org: the first person of one must be, and can then
+    // invite the rest as members.
+    let n = db::NewActor { org, kind: "person", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: None, runner: None, instructions: "", harness: None, model: None, email: email.as_deref(), role: Some("admin") };
     let expires_at = expiry(b.days)?;
     let made = db::create_actor(&app.pool, n).await.map_err(|e| in_org(org, e))?;
     app.directory_changed(org);
@@ -656,6 +692,11 @@ fn days_left(left: chrono::Duration) -> i64 {
 async fn issue(app: &App, org: Uuid, who: Who, label: &str, expires_at: chrono::DateTime<Utc>) -> Result<(String, db::Token), ApiError> {
     if label.len() > 100 {
         return Err(ApiError::new(422, "a token's label is at most 100 bytes"));
+    }
+    if let Who::Person(person) = who
+        && app.actor(org, person).await?.is_some_and(|a| a.removed_at.is_some())
+    {
+        return Err(ApiError::new(403, "that person was removed from the org"));
     }
     let token = new_token();
     let t = db::store_token(&app.pool, &hash_token(&token), org, who, label, expires_at).await.map_err(|e| match e {
@@ -699,8 +740,23 @@ struct NewToken {
     runner: Option<String>,
 }
 
-async fn my_tokens(State(app): Ctx, p: Principal) -> Reply {
-    Ok(listed(db::tokens(&app.pool, p.org, Some(p.who)).await?, Some(p.token)))
+#[derive(Deserialize)]
+struct Which {
+    /// For an org admin: every token of the org, not only the caller's.
+    all: Option<String>,
+}
+
+/// Whether the caller is a person who is an admin of their org.
+async fn is_org_admin(app: &App, p: Principal) -> Result<bool, ApiError> {
+    Ok(matches!(p.who, Who::Person(me) if app.actor(p.org, me).await?.is_some_and(|a| a.is_admin())))
+}
+
+async fn my_tokens(State(app): Ctx, p: Principal, Query(q): Query<Which>) -> Reply {
+    let all = q.all.is_some_and(|v| v != "0" && v != "false");
+    if all && !is_org_admin(&app, p).await? {
+        return Err(ApiError::new(403, "only an admin of the org can list everyone's tokens"));
+    }
+    Ok(listed(db::tokens(&app.pool, p.org, (!all).then_some(p.who)).await?, Some(p.token)))
 }
 
 /// Another token for the caller, so they can move to it and revoke the old one.
@@ -715,7 +771,9 @@ async fn new_my_token(State(app): Ctx, p: Principal, b: Option<Json<NewToken>>) 
 
 async fn revoke_my_token(State(app): Ctx, p: Principal, Path(token): Path<String>) -> Reply {
     let token = id(&token)?;
-    let t = db::revoke_token(&app.pool, p.org, token, Some(p.who)).await?.ok_or(ApiError::new(404, format!("you have no token with the id {token}")))?;
+    // An org admin can revoke anyone's in the org. Everyone else, only their own.
+    let whose = if is_org_admin(&app, p).await? { None } else { Some(p.who) };
+    let t = db::revoke_token(&app.pool, p.org, token, whose).await?.ok_or(ApiError::new(404, format!("you have no token with the id {token}")))?;
     app.forget_token(t.id);
     Ok(Json(json!(t)))
 }

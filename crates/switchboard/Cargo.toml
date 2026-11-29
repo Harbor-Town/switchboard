@@ -21,6 +21,8 @@ axum.workspace = true
 sha2.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
+jsonwebtoken.workspace = true
+tower-http.workspace = true
 
 [features]
 # The `testing` module: a switchboard on a database of its own, for this crate's tests and the other crates'.

@@ -76,11 +76,14 @@ async fn revoking_twice_keeps_the_first_time() {
 #[tokio::test]
 async fn a_holder_cannot_see_or_revoke_anyone_elses_token() {
     let org = Org::new().await;
-    let (bob, _) = org.person("bob").await;
+    // Someone the server's admin makes is an admin of the org, who may revoke any of its tokens. bob is to be a member.
+    let (bob, bob_id) = org.person("bob").await;
+    org.me.put(&format!("/v1/people/{bob_id}/role"), json!({"role": "member"})).await.ok();
     let mine = token_id(&org.me.get("/v1/me").await.ok());
     let runners = token_id(&org.runner.get("/v1/me").await.ok());
     assert!(bob.post(&format!("/v1/tokens/{mine}/revoke"), json!({})).await.fails(404).starts_with("you have no token"));
-    assert!(org.me.post(&format!("/v1/tokens/{runners}/revoke"), json!({})).await.fails(404).starts_with("you have no token"), "not even its own runner's");
+    assert!(bob.post(&format!("/v1/tokens/{runners}/revoke"), json!({})).await.fails(404).starts_with("you have no token"), "nor a runner's");
+    assert!(org.runner.post(&format!("/v1/tokens/{mine}/revoke"), json!({})).await.fails(404).starts_with("you have no token"), "nor a runner a person's");
     assert_eq!(bob.get("/v1/tokens").await.ok()["tokens"].as_array().unwrap().len(), 1);
     org.me.get("/v1/me").await.ok();
 }
