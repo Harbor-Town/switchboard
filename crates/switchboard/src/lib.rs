@@ -304,7 +304,10 @@ impl From<diesel::result::Error> for ApiError {
         use diesel::result::{DatabaseErrorKind as K, Error as E};
         if let Some(r) = db::Refusal::of(&e) {
             let (status, why) = r.answer();
-            return Self::new(status, why);
+            return match db::Refusal::detail(&e) {
+                Some(more) if r == db::Refusal::AsksPaused => Self::new(status, format!("asking agents is paused in this org: {more}")),
+                _ => Self::new(status, why),
+            };
         }
         match &e {
             E::NotFound => Self::new(404, "not found"),

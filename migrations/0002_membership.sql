@@ -69,7 +69,8 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_task task;
     v_stop boolean := p_move IS NOT DISTINCT FROM 'stop';
-    v_broke boolean;
+    v_paused boolean;
+    v_reason text;
 BEGIN
     IF p_move NOT IN ('running', 'closed', 'stop') THEN
         RAISE EXCEPTION 'unknown move' USING CONSTRAINT = 'unknown_move';
@@ -84,11 +85,11 @@ BEGIN
         RAISE EXCEPTION 'each task opened needs its owner' USING CONSTRAINT = 'open_lists_differ';
     END IF;
 
-    UPDATE organization SET last_seq = last_seq + 1 WHERE id = p_org RETURNING last_seq, out_of_credits_since IS NOT NULL INTO o_seq, v_broke;
+    UPDATE organization SET last_seq = last_seq + 1 WHERE id = p_org RETURNING last_seq, asks_paused_since IS NOT NULL, asks_paused_reason INTO o_seq, v_paused, v_reason;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'no such org' USING CONSTRAINT = 'no_such_org';
-    ELSIF v_broke AND cardinality(p_open_ids) > 0 THEN
-        RAISE EXCEPTION 'the org is out of credits' USING CONSTRAINT = 'out_of_credits';
+    ELSIF v_paused AND cardinality(p_open_ids) > 0 THEN
+        RAISE EXCEPTION 'asking agents is paused in this org' USING CONSTRAINT = 'asks_paused', DETAIL = coalesce(v_reason, '');
     END IF;
     o_conversation := p_conversation;
     o_responsibility_key := p_responsibility_key;

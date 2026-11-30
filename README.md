@@ -188,12 +188,11 @@ just load --orgs 1 --posters 32 --subs 100 --secs 5
 - **Deltas pass through.** Text as it is typed is pushed with `seq` 0 and never stored. The reply that follows is.
 - **Here is a held stream.** A runner is here while its stream is open, and gone the moment it closes. A stream that
   answers no ping for 25 seconds is closed, so a machine that lost power reads as gone within half a minute.
-- **Credits are checked at the ask.** An org out of credits is refused, with 402, any post that would open a task.
-  Replies owed still close their tasks, and nothing about an agent changes. Only the admin route sets it so far.
+- **Asks can be paused.** While the admin has paused asks in an org, any post that would open a task is refused
+  with 423 and the admin's reason. Replies owed still close their tasks, and nothing about an agent changes.
 
 ## Not in this pass
 
-- Billing. Whether an org is out of credits is set by hand, with `POST /v1/admin/orgs/{id}/credits`.
 - Sign-in beyond bearer tokens. The admin token is one shared secret from `SB_ADMIN_TOKEN`, not rotated or scoped.
 - Limits shared between instances. A cap per address on requests with wrong tokens: that is the proxy's (see
   `PROTOCOL.md`, Limits).

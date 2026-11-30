@@ -349,14 +349,14 @@ async fn a_runners_token_is_refused() {
 }
 
 #[tokio::test]
-async fn a_prompt_in_an_org_out_of_credits_is_refused_with_why() {
+async fn a_prompt_while_asks_are_paused_is_refused_with_why() {
     let org = Org::new().await;
     org.agent("fox").await;
     let _here = org.runner.stream(None).await;
-    org.server.admin().post(&format!("/v1/admin/orgs/{}/credits", org.id), json!({"out": true})).await.ok();
+    org.server.admin().post(&format!("/v1/admin/orgs/{}/asks", org.id), json!({"paused": true, "reason": "back on Monday"})).await.ok();
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, _) = editor.session().await;
     let id = editor.begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]})).await;
     let (updates, done) = editor.answer(id, |_| false).await;
-    assert_eq!((updates, done.unwrap_err()["message"].as_str()), (vec![], Some("402 this org is out of credits, so no agent can be asked anything until it has more")));
+    assert_eq!((updates, done.unwrap_err()["message"].as_str()), (vec![], Some("423 asking agents is paused in this org: back on Monday")));
 }

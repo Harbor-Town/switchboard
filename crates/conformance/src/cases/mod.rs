@@ -42,9 +42,9 @@ cases! {
         an_idempotency_key_is_the_senders_own,
         racing_posts_get_every_seq_once,
         a_retried_reply_is_given_its_first_answer,
-        an_org_out_of_credits_cannot_ask_an_agent_anything,
-        a_reply_that_asks_another_agent_is_refused_when_out_of_credits,
-        credits_are_set_on_an_org_that_exists,
+        an_org_with_asks_paused_cannot_ask_an_agent_anything,
+        a_reply_that_asks_another_agent_is_refused_while_asks_are_paused,
+        asks_are_paused_on_an_org_that_exists_by_the_admin_only,
     ],
     agents: [
         an_agent_is_owned_by_its_maker_and_hosted_by_the_runner_named,

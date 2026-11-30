@@ -1,4 +1,4 @@
-//! Messages and tasks, and Credits: which conversation a post goes to, which tasks open, and what is refused.
+//! Messages and tasks, and Pausing asks: which conversation a post goes to, which tasks open, and what is refused.
 
 use std::collections::BTreeSet;
 
@@ -110,43 +110,50 @@ pub async fn a_retried_reply_is_given_its_first_answer(t: Target) {
     org.runner.post("/v1/messages", json!({"as": fox, "closes": task, "text": "hello again", "idempotency_key": "r-2"})).await.fails(409);
 }
 
-/// The admin says whether the org is out of credits. Gives what it answered.
-async fn credits(org: &Org, out: bool) -> Value {
-    org.admin().post(&format!("/v1/admin/orgs/{}/credits", org.id), json!({"out": out})).await.ok()
+/// The admin pauses asking agents in the org, or resumes. Gives what it answered.
+async fn asks(org: &Org, body: Value) -> Value {
+    org.admin().post(&format!("/v1/admin/orgs/{}/asks", org.id), body).await.ok()
 }
 
-/// Asking an agent anything spends credits, so an org with none is refused at the post, and nothing is stored.
-pub async fn an_org_out_of_credits_cannot_ask_an_agent_anything(t: Target) {
+/// While asks are paused, a post that would open a task is refused at the post, and nothing is stored.
+pub async fn an_org_with_asks_paused_cannot_ask_an_agent_anything(t: Target) {
     let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let (_, sam) = org.person("sam").await;
     let asked = org.ask(&fox, "before").await;
-    let since = credits(&org, true).await["out_of_credits_since"].clone();
-    assert!(since.is_string());
-    assert_eq!(credits(&org, true).await["out_of_credits_since"], since, "saying it again keeps when it began");
+    let paused = asks(&org, json!({"paused": true})).await;
+    assert!(paused["asks_paused_since"].is_string());
+    assert_eq!(paused["asks_paused_reason"], json!(null));
+    let again = asks(&org, json!({"paused": true, "reason": "back on Monday"})).await;
+    assert_eq!(again["asks_paused_since"], paused["asks_paused_since"], "pausing again keeps when it began");
+    assert_eq!(again["asks_paused_reason"], "back on Monday", "and takes the new reason");
     let before = org.log().await.len();
-    org.me.post("/v1/messages", json!({"to": [fox], "text": "hello"})).await.fails(402);
+    let why = org.me.post("/v1/messages", json!({"to": [fox], "text": "hello"})).await.fails(423);
+    assert!(why.contains("back on Monday"), "the refusal carries the reason: {why}");
     assert_eq!(org.log().await.len(), before, "nothing was stored");
     org.say(&sam, "people can still talk").await;
     let reply = org.runner.post("/v1/messages", json!({"as": fox, "closes": asked, "text": "done"})).await.ok();
     assert_eq!(reply["body"]["closes"], json!(asked), "a reply owed is still taken: it asks no one");
-    assert_eq!(credits(&org, false).await["out_of_credits_since"], json!(null));
+    let resumed = asks(&org, json!({"paused": false})).await;
+    assert_eq!((&resumed["asks_paused_since"], &resumed["asks_paused_reason"]), (&json!(null), &json!(null)));
     org.ask(&fox, "after").await;
 }
 
 /// The runner's replies address no one, so this is a reply only another client could send.
-pub async fn a_reply_that_asks_another_agent_is_refused_when_out_of_credits(t: Target) {
+pub async fn a_reply_that_asks_another_agent_is_refused_while_asks_are_paused(t: Target) {
     let org = Org::new(&t).await;
     let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
     let asked = org.ask(&fox, "ask owl").await;
-    credits(&org, true).await;
-    org.runner.post("/v1/messages", json!({"as": fox, "closes": asked, "to": [owl], "text": "@owl?"})).await.fails(402);
+    asks(&org, json!({"paused": true})).await;
+    org.runner.post("/v1/messages", json!({"as": fox, "closes": asked, "to": [owl], "text": "@owl?"})).await.fails(423);
     assert_eq!(org.task(&asked).await["state"], "open", "the task is still owed");
 }
 
-pub async fn credits_are_set_on_an_org_that_exists(t: Target) {
+pub async fn asks_are_paused_on_an_org_that_exists_by_the_admin_only(t: Target) {
     let org = Org::new(&t).await;
     let nobody = uuid::Uuid::new_v4();
-    org.admin().post(&format!("/v1/admin/orgs/{nobody}/credits"), json!({"out": true})).await.fails(404);
-    org.me.post(&format!("/v1/admin/orgs/{}/credits", org.id), json!({"out": true})).await.fails(401);
+    org.admin().post(&format!("/v1/admin/orgs/{nobody}/asks"), json!({"paused": true})).await.fails(404);
+    org.me.post(&format!("/v1/admin/orgs/{}/asks", org.id), json!({"paused": true})).await.fails(401);
+    org.admin().post(&format!("/v1/admin/orgs/{}/asks", org.id), json!({"paused": false, "reason": "why"})).await.fails(422);
+    org.admin().post(&format!("/v1/admin/orgs/{}/asks", org.id), json!({"paused": true, "reason": "x".repeat(501)})).await.fails(422);
 }

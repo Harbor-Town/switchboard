@@ -78,7 +78,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/events", get(events))
         .route("/v1/stream", get(stream))
         .route("/v1/admin/orgs", post(admin_org))
-        .route("/v1/admin/orgs/{id}/credits", post(admin_credits))
+        .route("/v1/admin/orgs/{id}/asks", post(admin_asks))
         .route("/v1/admin/orgs/{id}/people", post(admin_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
         .route("/v1/tokens", get(my_tokens).post(new_my_token))
@@ -613,15 +613,23 @@ struct NewOrg {
 }
 
 #[derive(Deserialize)]
-struct Credits {
-    out: bool,
+struct Asks {
+    paused: bool,
+    reason: Option<String>,
 }
 
-/// Whoever bills the org says it has run out of credits, or has them again.
-async fn admin_credits(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Credits>) -> Reply {
+/// Pause asking agents anything in the org, or resume. The reason, if any, is handed back to whoever is refused.
+async fn admin_asks(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Asks>) -> Reply {
     let org = id(&org)?;
-    let since = db::set_out_of_credits(&app.pool, org, b.out).await.map_err(|e| in_org(org, e))?;
-    Ok(Json(json!({"id": org, "out_of_credits_since": since})))
+    let reason = b.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    if !b.paused && reason.is_some() {
+        return Err(ApiError::new(422, "a reason is only for pausing"));
+    }
+    if reason.is_some_and(|r| r.chars().count() > 500) {
+        return Err(ApiError::new(422, "a reason is at most 500 characters"));
+    }
+    let (since, why) = db::set_asks_paused(&app.pool, org, b.paused, reason).await.map_err(|e| in_org(org, e))?;
+    Ok(Json(json!({"id": org, "asks_paused_since": since, "asks_paused_reason": why})))
 }
 
 async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {

@@ -11,9 +11,11 @@ CREATE TABLE organization (
     -- The seq of the org's newest event. Bumping it takes this row's lock, which is what puts the org's events in
     -- one order.
     last_seq   bigint NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
-    -- Set by whoever bills the org, through the admin API, when it has no credits left. While it is set, nothing can
-    -- ask an agent anything: `sb_append` refuses a message that would open a task. An org nobody bills never has it.
-    out_of_credits_since timestamptz,
+    -- Set through the admin API to pause asking agents anything in this org, and cleared to resume. While it is set,
+    -- `sb_append` refuses a message that would open a task. Who sets it, and why, is not the switchboard's to know:
+    -- the reason is the caller's own words, handed back to whoever is refused.
+    asks_paused_since  timestamptz,
+    asks_paused_reason text CHECK (char_length(asks_paused_reason) BETWEEN 1 AND 500),
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -217,13 +219,14 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_task task;
     v_stop boolean := p_move IS NOT DISTINCT FROM 'stop';
-    v_broke boolean;
+    v_paused boolean;
+    v_reason text;
 BEGIN
-    UPDATE organization SET last_seq = last_seq + 1 WHERE id = p_org RETURNING last_seq, out_of_credits_since IS NOT NULL INTO o_seq, v_broke;
+    UPDATE organization SET last_seq = last_seq + 1 WHERE id = p_org RETURNING last_seq, asks_paused_since IS NOT NULL, asks_paused_reason INTO o_seq, v_paused, v_reason;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'no such org' USING CONSTRAINT = 'no_such_org';
-    ELSIF v_broke AND cardinality(p_open_ids) > 0 THEN
-        RAISE EXCEPTION 'the org is out of credits' USING CONSTRAINT = 'out_of_credits';
+    ELSIF v_paused AND cardinality(p_open_ids) > 0 THEN
+        RAISE EXCEPTION 'asking agents is paused in this org' USING CONSTRAINT = 'asks_paused', DETAIL = coalesce(v_reason, '');
     END IF;
     o_conversation := p_conversation;
     o_responsibility_key := p_responsibility_key;

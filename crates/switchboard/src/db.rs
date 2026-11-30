@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 pub type Pool = DeadPool<AsyncPgConnection>;
 
-diesel::table! { organization (id) { id -> Uuid, slug -> Text, name -> Text, last_seq -> Int8, out_of_credits_since -> Nullable<Timestamptz>, } }
+diesel::table! { organization (id) { id -> Uuid, slug -> Text, name -> Text, last_seq -> Int8, asks_paused_since -> Nullable<Timestamptz>, asks_paused_reason -> Nullable<Text>, } }
 diesel::table! { runner (id) { id -> Uuid, organization_id -> Uuid, name -> Text, stream -> Nullable<Uuid>, last_seen_at -> Nullable<Timestamptz>, } }
 diesel::table! { actor (id) { id -> Uuid, organization_id -> Uuid, kind -> Text, handle -> Text, name -> Text,
     owner_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, instructions -> Text, harness -> Nullable<Text>, model -> Nullable<Text>,
@@ -175,7 +175,7 @@ pub enum Refusal {
     TaskStarted,
     StopAsked,
     StopWhichTask,
-    OutOfCredits,
+    AsksPaused,
     SenderNotInConversation,
     AddresseeNotInConversation,
     UnknownMove,
@@ -190,6 +190,14 @@ pub enum Refusal {
 
 impl Refusal {
     /// The reason an error from `sb_append` names, if it names one.
+    /// What the schema added to a refusal, such as the reason asks are paused, if anything.
+    pub fn detail(e: &diesel::result::Error) -> Option<&str> {
+        match e {
+            diesel::result::Error::DatabaseError(_, info) => info.details().filter(|d| !d.is_empty()),
+            _ => None,
+        }
+    }
+
     pub fn of(e: &diesel::result::Error) -> Option<Refusal> {
         match e {
             diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::Unknown, info) => serde_json::from_value(Value::String(info.constraint_name()?.into())).ok(),
@@ -207,7 +215,7 @@ impl Refusal {
             Refusal::TaskStarted => (409, "the task was already started"),
             Refusal::StopAsked => (409, "the task was already asked to stop"),
             Refusal::StopWhichTask => (422, "say which task to stop"),
-            Refusal::OutOfCredits => (402, "this org is out of credits, so no agent can be asked anything until it has more"),
+            Refusal::AsksPaused => (423, "asking agents is paused in this org, so no agent can be asked anything until it resumes"),
             Refusal::SenderNotInConversation => (403, "the sender is not in that conversation"),
             Refusal::AddresseeNotInConversation => (422, "everyone a message is addressed to must be in the conversation"),
             Refusal::UnknownMove => (422, "a task can be started, closed or asked to stop, and nothing else"),
@@ -955,12 +963,17 @@ pub async fn runner_row(pool: &Pool, id: Uuid, silent: std::time::Duration) -> R
     runner::table.find(id).select((runner::organization_id, runner::id, runner::name, runner::last_seen_at, here)).first(&mut c).await.optional()
 }
 
-/// Mark the org out of credits, or not. Gives since when it has been, or `None`. `NotFound` if there is no such org.
-pub async fn set_out_of_credits(pool: &Pool, org: Uuid, out: bool) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
+/// Pause asking agents anything in the org, or resume. Pausing again keeps when it began and takes the new reason.
+/// Gives since when asks have been paused and why, both `None` once resumed. `NotFound` if there is no such org.
+pub async fn set_asks_paused(pool: &Pool, org: Uuid, paused: bool, reason: Option<&str>) -> Result<(Option<DateTime<Utc>>, Option<String>), diesel::result::Error> {
+    use organization::{asks_paused_reason as why, asks_paused_since as since};
     let mut c = pool.get().await.map_err(pool_error)?;
-    let since = organization::out_of_credits_since;
     let q = diesel::update(organization::table.find(org));
-    if out { q.set(since.eq(diesel::dsl::sql("coalesce(out_of_credits_since, now())"))).returning(since).get_result(&mut c).await } else { q.set(since.eq(None::<DateTime<Utc>>)).returning(since).get_result(&mut c).await }
+    if paused {
+        q.set((since.eq(diesel::dsl::sql("coalesce(asks_paused_since, now())")), why.eq(reason))).returning((since, why)).get_result(&mut c).await
+    } else {
+        q.set((since.eq(None::<DateTime<Utc>>), why.eq(None::<String>))).returning((since, why)).get_result(&mut c).await
+    }
 }
 
 /// Who holds a token, and so who is calling: a person or a runner, of the token's org.

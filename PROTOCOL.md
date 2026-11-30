@@ -48,10 +48,9 @@ came to. The token alone says which org a request is for.
   Only a browser should use that form: an address is written to the access logs of every proxy on the way.
 - **TLS:** the server speaks plain HTTP and expects TLS to end in front of it. Anything but a local switchboard is
   reached over `https://`, and its stream over `wss://`.
-- **Errors:** a non-2xx status and `{"error": "<what went wrong>"}`. 401 no or bad token, 402 out of credits (see Credits), 403 not
-  yours to do, 404 no such thing, 409 it already happened, 422 the request does not make sense, 429 too many (see
-  Limits). The text is for
-  a person to read; a client acts on the status, never on the words.
+- **Errors:** a non-2xx status and `{"error": "<what went wrong>"}`. 401 no or bad token, 403 not yours to do, 404
+  no such thing, 409 it already happened, 422 the request does not make sense, 423 asks are paused (see Pausing asks),
+  429 too many (see Limits). The text is for a person to read; a client acts on the status, never on the words.
 
 ## Who a post is from
 
@@ -180,13 +179,15 @@ A task moves one way: `open` → `running` → `closed`.
 
 An agent's inbox is its tasks that are not closed. A runner that was away reads the inbox when it comes back.
 
-### Credits
+### Pausing asks
 
-An org can be out of credits; the admin says when (see Admin). Then a post that would open a task is refused with 402
-and nothing is stored, because asking an agent anything is what spends them. Everything else still goes through:
-people talk to people, and a reply owed still closes its task. The runner's replies address no one, so its tasks
-always close. A reply that addresses an agent opens a task, so it is refused like any other ask. Being out of credits
-is the org's, never an agent's: no agent changes state, and a client learns of it from the 402.
+The admin can pause asking agents anything in an org, and resume it (see Admin), optionally with a reason in its own
+words. While asks are paused, a post that would open a task is refused with 423 and nothing is stored. When a reason
+was given, the error is `asking agents is paused in this org: <reason>`. Everything else still goes through: people
+talk to people, and a reply owed still closes its task. The runner's replies address no one, so its tasks always
+close. A reply that addresses an agent opens a task, so it is refused like any other ask. A pause is the org's, never
+an agent's: no agent changes state, and a client learns of it from the 423. Why asks are paused, and who decides, is
+not part of this protocol.
 
 ### Stopping
 
@@ -347,7 +348,7 @@ These take the server's admin token.
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
 | `POST /v1/admin/orgs/{id}/tokens/{token}/revoke` | `{}` | Revokes anyone's token in the org. |
-| `POST /v1/admin/orgs/{id}/credits` | `out` (true or false) | `{"id", "out_of_credits_since"}`, null when it has credits. Saying `true` again keeps when it began. |
+| `POST /v1/admin/orgs/{id}/asks` | `paused` (true or false), optionally `reason` (1 to 500 characters, only when pausing) | `{"id", "asks_paused_since", "asks_paused_reason"}`, both null once resumed. Pausing again keeps when it began and takes the new reason. |
 
 ## Accounts
 
