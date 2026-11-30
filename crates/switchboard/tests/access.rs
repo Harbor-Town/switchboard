@@ -1,9 +1,10 @@
-//! Who may call, and what a caller in one org can see of another.
+//! What this server says when it refuses a caller, and what it stores. Who may call is checked by the conformance
+//! suite, in crates/conformance/src/cases/access.rs.
 
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use serde_json::json;
-use switchboard::testing::{Client, Org};
+use switchboard::testing::Org;
 
 #[tokio::test]
 async fn a_request_without_a_token_is_told_how_to_send_one() {
@@ -11,47 +12,6 @@ async fn a_request_without_a_token_is_told_how_to_send_one() {
     let r = reqwest::get(format!("{}/v1/me", org.url())).await.unwrap();
     assert_eq!(r.status(), 401);
     assert!(r.text().await.unwrap().contains("Authorization: Bearer"));
-}
-
-#[tokio::test]
-async fn an_unknown_token_is_refused() {
-    let org = Org::new().await;
-    assert_eq!(Client::new(org.url(), "harbor_not_a_real_one").get("/v1/me").await.fails(401), "unknown token");
-}
-
-#[tokio::test]
-async fn the_admin_routes_need_the_admin_token() {
-    let org = Org::new().await;
-    assert_eq!(org.me.post("/v1/admin/orgs", json!({"slug": "mine", "name": "Mine"})).await.fails(401), "admin token needed");
-}
-
-#[tokio::test]
-async fn me_says_who_the_token_is_for() {
-    let org = Org::new().await;
-    let fox = org.agent("fox").await;
-    let me = org.me.get("/v1/me").await.ok();
-    assert_eq!((me["org"].as_str(), me["person"]["handle"].as_str()), (Some(org.id.as_str()), Some("me")));
-    let runner = org.runner.get("/v1/me").await.ok();
-    assert_eq!(runner["runner"], org.runner_id);
-    assert_eq!(runner["agents"][0]["id"], fox, "a runner is told the agents it hosts");
-}
-
-/// Ids from another org are not found, whichever route they are given to: an org cannot learn what another holds.
-#[tokio::test]
-async fn another_orgs_ids_are_not_found() {
-    let org = Org::new().await;
-    let other = org.server.org("globex").await;
-    let theirs = other.agent("fox").await;
-    let task = other.ask(&theirs, "hi").await;
-
-    assert!(org.me.post("/v1/messages", json!({"to": [theirs], "text": "hi"})).await.fails(404).contains("no one here"));
-    org.me.get(&format!("/v1/tasks/{task}")).await.fails(404);
-    org.me.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.fails(404);
-    org.me.get(&format!("/v1/tasks?owner={theirs}")).await.fails(404);
-    org.runner.get(&format!("/v1/agents/{theirs}/startup")).await.fails(404);
-    let made = org.me.post("/v1/agents", json!({"handle": "spy", "name": "Spy", "runner": other.runner_id})).await;
-    assert!(made.fails(404).contains("no runner here"));
-    assert_eq!(org.me.get("/v1/directory").await.ok()["actors"].as_array().unwrap().len(), 1, "only me");
 }
 
 #[rstest]

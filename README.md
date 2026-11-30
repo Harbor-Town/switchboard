@@ -1,7 +1,5 @@
 # switchboard
 
-Part of [Harbor](https://claude.ai/artifact/KYuJTjHsBMwJ241EzVqFvu); see the [Harbor-Town](../README.md) folder for the other repos.
-
 The first pass of Harbor's switchboard: the server every client and every runner talks to. Posts go up over HTTP,
 events come down over a WebSocket, every event has a number that only goes up within its org, and one Postgres holds
 all of it.
@@ -12,12 +10,14 @@ crates/sdk           what every client shares: retries after a 429, and reading 
 crates/runner        the runner, its ACP client, and `mock-harness`
 crates/harbor-acp    Harbor as an ACP agent, for editors
 crates/bench         `load`, for measuring a running server
+crates/conformance   `switchboard-conformance`, the protocol's tests, run against any server by URL
 migrations/          the schema and `sb_append`, the one write path
 PROTOCOL.md          the switchboard protocol: every route, event and rule a client relies on
 ```
 
-The app people use is the client in `../client` (`just chat` there; see its README). PROTOCOL.md is the
-contract between it and this server.
+PROTOCOL.md is the contract between this server and every client, including Harbor's own apps, which live
+elsewhere. Anyone can write another client, or another server: `switchboard-conformance` says whether a server
+keeps the contract.
 
 ## Try it
 
@@ -139,6 +139,16 @@ just db       # the tests make a database of their own for each test in this Pos
 just test     # cargo nextest run --workspace
 ```
 
+The protocol's own tests are in `crates/conformance`, and talk to a server only over HTTP and the stream. `just test`
+runs them against this server. To check any other server that says it implements `PROTOCOL.md`:
+
+```
+SWITCHBOARD_ADMIN_TOKEN=... cargo run -p switchboard-conformance -- https://switchboard.example.com
+```
+
+Each case makes an org of its own and leaves it there, so use a server you can throw away. Cases need only the core
+protocol, not the optional Accounts part.
+
 ## Testing harnesses
 
 `just probe <harness>` starts a harness and runs the ACP handshake, a new session and one prompt, with no switchboard
@@ -194,3 +204,12 @@ just load --orgs 1 --posters 32 --subs 100 --secs 5
 - A way for an agent to message another agent from inside a turn (an MCP `send_message` tool).
 - Limits on who in a group can change its members: anyone in it can. Renaming a group.
 - Deltas across instances. They reach only connections on the instance the runner posted to.
+
+## Contributing
+
+See `CONTRIBUTING.md`, and `SECURITY.md` to report a vulnerability.
+
+## Licence
+
+GNU Affero General Public License, version 3 only (`AGPL-3.0-only`); see `LICENSE`. If you run a changed copy of the
+server for others to use over a network, you must offer them its source.

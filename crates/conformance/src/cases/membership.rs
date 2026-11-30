@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
-use switchboard::testing::{Client, Org, opened};
+
+use crate::{Client, Org, Target, opened};
 
 /// A group `me` makes with these members. Gives its id.
 async fn group(org: &Org, members: &[&str]) -> String {
@@ -43,9 +44,8 @@ async fn listed(who: &Client, conversation: &str) -> Option<Value> {
     who.get("/v1/conversations").await.ok()["conversations"].as_array().unwrap().iter().find(|c| c["id"] == conversation).cloned()
 }
 
-#[tokio::test]
-async fn a_conversation_is_read_only_by_those_in_it() {
-    let org = Org::new().await;
+pub async fn a_conversation_is_read_only_by_those_in_it(t: Target) {
+    let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let (bob, _) = org.person("bob").await;
     let (other, _) = org.new_runner("other").await;
@@ -60,7 +60,9 @@ async fn a_conversation_is_read_only_by_those_in_it() {
     let made = |e: &Value| e["kind"] == "actor.changed" && e["body"]["id"] == owl.as_str();
 
     let mut seen = vec![];
-    while let e = mine.next().await && !made(&e) {
+    while let e = mine.next().await
+        && !made(&e)
+    {
         seen.extend(told(&e));
     }
     assert_eq!(seen, ["secret", "…typing"], "whoever is in it gets it all");
@@ -78,14 +80,13 @@ async fn a_conversation_is_read_only_by_those_in_it() {
     assert_eq!(read(&org.runner, "").await, ["secret"]);
 }
 
-#[tokio::test]
-async fn someone_added_reads_from_then_on() {
-    let org = Org::new().await;
+pub async fn someone_added_reads_from_then_on(t: Target) {
+    let org = Org::new(&t).await;
     let (bob, bob_id) = org.person("bob").await;
     let plan = group(&org, &[]).await;
     let mut bobs = bob.stream(None).await;
     say(&org.me, &plan, "before").await;
-    assert_eq!(bob.post("/v1/messages", json!({"conversation": plan, "text": "let me in"})).await.fails(403), "the sender is not in that conversation");
+    bob.post("/v1/messages", json!({"conversation": plan, "text": "let me in"})).await.fails(403);
 
     let added = add(&org, &plan, &bob_id).await;
     assert_eq!((&added["kind"], &added["body"], &added["actor"]), (&json!("member.changed"), &json!({"added": bob_id}), &json!(org.me_id)));
@@ -95,7 +96,7 @@ async fn someone_added_reads_from_then_on() {
     assert_eq!(told(&bobs.next().await), Some(joined.clone()), "the first thing they are sent is that they were added");
     assert_eq!(told(&bobs.next().await).as_deref(), Some("after"));
     assert_eq!(read(&bob, "").await, [joined.as_str(), "after"]);
-    assert_eq!(read(&bob, &format!("&conversation={plan}&before=9999")).await, [joined.as_str(), "after"], "nor by reading it backwards");
+    assert_eq!(read(&bob, &format!("&conversation={plan}&before=999999999")).await, [joined.as_str(), "after"], "nor by reading it backwards");
     assert_eq!(read(&org.me, "").await, ["before", joined.as_str(), "after"]);
 
     let theirs = listed(&bob, &plan).await.unwrap();
@@ -103,9 +104,8 @@ async fn someone_added_reads_from_then_on() {
     say(&bob, &plan, "thanks").await;
 }
 
-#[tokio::test]
-async fn someone_removed_reads_up_to_their_removal_and_nothing_after() {
-    let org = Org::new().await;
+pub async fn someone_removed_reads_up_to_their_removal_and_nothing_after(t: Target) {
+    let org = Org::new(&t).await;
     let (bob, bob_id) = org.person("bob").await;
     let plan = group(&org, &[&bob_id]).await;
     let mut bobs = bob.stream(None).await;
@@ -117,7 +117,9 @@ async fn someone_removed_reads_up_to_their_removal_and_nothing_after() {
 
     let gone = format!("-{bob_id}");
     let mut seen = vec![];
-    while let e = bobs.next().await && e["body"]["id"] != owl.as_str() {
+    while let e = bobs.next().await
+        && e["body"]["id"] != owl.as_str()
+    {
         seen.extend(told(&e));
     }
     assert_eq!(seen, ["one", gone.as_str()], "they are told they were removed, and then nothing");
@@ -125,7 +127,9 @@ async fn someone_removed_reads_up_to_their_removal_and_nothing_after() {
     assert_eq!(read(&bob, &format!("&conversation={plan}")).await, ["one", gone.as_str()]);
     let mut again = bob.stream(Some(0)).await;
     let mut replayed = vec![];
-    while let e = again.next().await && e["body"]["id"] != owl.as_str() {
+    while let e = again.next().await
+        && e["body"]["id"] != owl.as_str()
+    {
         replayed.extend(told(&e));
     }
     assert_eq!(replayed, ["one", gone.as_str()], "a stream read again from the start is no different");
@@ -133,13 +137,12 @@ async fn someone_removed_reads_up_to_their_removal_and_nothing_after() {
     let theirs = listed(&bob, &plan).await.unwrap();
     assert_eq!((&theirs["left"], &theirs["members"], &theirs["last_seq"]), (&json!(true), &json!([org.me_id]), &removed["seq"]), "it is listed as they left it");
     assert_eq!(listed(&org.me, &plan).await.unwrap().get("left"), None);
-    assert_eq!(bob.post("/v1/messages", json!({"conversation": plan, "text": "hello?"})).await.fails(403), "the sender is not in that conversation");
-    assert_eq!(bob.put(&format!("/v1/conversations/{plan}/read"), json!({"seq": 1})).await.fails(404), "no such conversation");
+    bob.post("/v1/messages", json!({"conversation": plan, "text": "hello?"})).await.fails(403);
+    bob.put(&format!("/v1/conversations/{plan}/read"), json!({"seq": 1})).await.fails(404);
 }
 
-#[tokio::test]
-async fn coming_back_gives_back_only_the_stays() {
-    let org = Org::new().await;
+pub async fn coming_back_gives_back_only_the_stays(t: Target) {
+    let org = Org::new(&t).await;
     let (bob, bob_id) = org.person("bob").await;
     let plan = group(&org, &[&bob_id]).await;
     say(&org.me, &plan, "one").await;
@@ -154,9 +157,8 @@ async fn coming_back_gives_back_only_the_stays() {
     assert_eq!((theirs.get("left"), &theirs["unread"]), (None, &json!(1)), "they are in it now, and only `three` is new to them");
 }
 
-#[tokio::test]
-async fn a_removed_agent_is_asked_to_stop_and_can_still_answer() {
-    let org = Org::new().await;
+pub async fn a_removed_agent_is_asked_to_stop_and_can_still_answer(t: Target) {
+    let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let plan = group(&org, &[&fox]).await;
     let mut runner = org.runner.stream(None).await;
@@ -169,8 +171,8 @@ async fn a_removed_agent_is_asked_to_stop_and_can_still_answer() {
     assert_eq!(org.task(&task).await["stop_seq"], stop["seq"]);
     assert_eq!(org.runner.get(&format!("/v1/tasks?owner={fox}")).await.ok()["tasks"].as_array().unwrap().len(), 1, "and finds it in the agent's inbox");
 
-    assert_eq!(org.me.post("/v1/messages", json!({"conversation": plan, "to": [fox], "text": "still there?"})).await.fails(422), "everyone a message is addressed to must be in the conversation");
-    assert_eq!(org.runner.post("/v1/messages", json!({"as": fox, "conversation": plan, "task": task, "text": "one more thing"})).await.fails(403), "the sender is not in that conversation");
+    org.me.post("/v1/messages", json!({"conversation": plan, "to": [fox], "text": "still there?"})).await.fails(422);
+    org.runner.post("/v1/messages", json!({"as": fox, "conversation": plan, "task": task, "text": "one more thing"})).await.fails(403);
     org.runner.post(&format!("/v1/tasks/{task}/steps"), json!({"as": fox, "step": {"type": "thought"}})).await.ok();
     let reply = org.runner.post("/v1/messages", json!({"as": fox, "closes": task, "stopped": true, "text": "as far as I got"})).await.ok();
     assert_eq!(org.task(&task).await["state"], "closed", "it can still close what it owed");
@@ -178,32 +180,32 @@ async fn a_removed_agent_is_asked_to_stop_and_can_still_answer() {
     assert!(read(&org.me, "").await.contains(&"as far as I got".to_owned()), "and those in the group read the reply");
 }
 
-#[tokio::test]
-async fn only_someone_in_a_group_changes_who_is_in_it() {
-    let org = Org::new().await;
+pub async fn only_someone_in_a_group_changes_who_is_in_it(t: Target) {
+    let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let (bob, bob_id) = org.person("bob").await;
     let plan = group(&org, &[]).await;
     let members = format!("/v1/conversations/{plan}/members");
-    assert_eq!(bob.post(&members, json!({"actor": bob_id})).await.fails(404), "no such conversation", "someone outside it cannot let themself in");
-    assert_eq!(bob.delete(&format!("{members}/{}", org.me_id)).await.fails(404), "no such conversation");
-    assert_eq!(org.runner.post(&members, json!({"actor": fox})).await.status, 422, "a person does this, not a runner");
+    // Someone outside it cannot let themself in, nor learn it is there.
+    bob.post(&members, json!({"actor": bob_id})).await.fails(404);
+    bob.delete(&format!("{members}/{}", org.me_id)).await.fails(404);
+    // A person does this, not a runner.
+    org.runner.post(&members, json!({"actor": fox})).await.fails(422);
     let before = org.log().await.len();
     org.me.post(&members, json!({"actor": fox})).await.ok();
-    assert_eq!(org.me.post(&members, json!({"actor": fox})).await.fails(409), "they are already in that conversation");
-    assert_eq!(org.me.delete(&format!("{members}/{bob_id}")).await.fails(404), "they are not in that conversation");
-    assert_eq!(org.me.post(&members, json!({"actor": uuid::Uuid::now_v7()})).await.status, 404);
+    org.me.post(&members, json!({"actor": fox})).await.fails(409);
+    org.me.delete(&format!("{members}/{bob_id}")).await.fails(404);
+    org.me.post(&members, json!({"actor": uuid::Uuid::now_v7()})).await.fails(404);
     assert_eq!(org.log().await.len(), before + 1, "a change refused stores nothing");
 
+    // A direct conversation is its two members, and no one is added to or removed from it.
     let dm = org.say(&fox, "hi").await["conversation"].as_str().unwrap().to_owned();
-    let why = org.me.post(&format!("/v1/conversations/{dm}/members"), json!({"actor": bob_id})).await.fails(422);
-    assert!(why.starts_with("a direct conversation is its two members"), "{why}");
-    assert_eq!(org.me.delete(&format!("/v1/conversations/{dm}/members/{fox}")).await.status, 422);
+    org.me.post(&format!("/v1/conversations/{dm}/members"), json!({"actor": bob_id})).await.fails(422);
+    org.me.delete(&format!("/v1/conversations/{dm}/members/{fox}")).await.fails(422);
 }
 
-#[tokio::test]
-async fn what_is_unread_is_kept_and_only_moves_forward() {
-    let org = Org::new().await;
+pub async fn what_is_unread_is_kept_and_only_moves_forward(t: Target) {
+    let org = Org::new(&t).await;
     let (bob, bob_id) = org.person("bob").await;
     let plan = group(&org, &[&bob_id]).await;
     let read_to = format!("/v1/conversations/{plan}/read");
@@ -221,12 +223,11 @@ async fn what_is_unread_is_kept_and_only_moves_forward() {
     assert_eq!(listed(&bob, &plan).await.unwrap()["unread"], 1, "each member has their own");
 
     let (eve, _) = org.person("eve").await;
-    assert_eq!(eve.put(&read_to, json!({"seq": 1})).await.fails(404), "no such conversation");
+    eve.put(&read_to, json!({"seq": 1})).await.fails(404);
 }
 
-#[tokio::test]
-async fn a_stream_opened_before_a_conversation_was_made_gets_it() {
-    let org = Org::new().await;
+pub async fn a_stream_opened_before_a_conversation_was_made_gets_it(t: Target) {
+    let org = Org::new(&t).await;
     let (bob, bob_id) = org.person("bob").await;
     let (eve, _) = org.person("eve").await;
     let (mut bobs, mut eves) = (bob.stream(None).await, eve.stream(None).await);
@@ -244,18 +245,20 @@ async fn a_stream_opened_before_a_conversation_was_made_gets_it() {
     assert_eq!(eves.within(Duration::from_millis(300)).await, None);
 }
 
-#[tokio::test]
-async fn what_fits_nowhere_is_refused_with_a_reason() {
-    let org = Org::new().await;
+pub async fn what_fits_nowhere_is_refused(t: Target) {
+    let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let task = org.ask(&fox, "hi").await;
+    // A title or a name is 1 to 100 characters, and not only spaces.
     for title in ["", "   ", &"x".repeat(101)] {
-        assert_eq!(org.me.post("/v1/conversations", json!({"title": title, "members": []})).await.fails(422), "a title is 1 to 100 characters, and not only spaces");
+        org.me.post("/v1/conversations", json!({"title": title, "members": []})).await.fails(422);
     }
-    assert_eq!(org.agent_with(json!({"handle": "owl", "name": " "})).await.fails(422), "a name is 1 to 100 characters, and not only spaces");
-    assert_eq!(org.me.post(&format!("/v1/agents/{fox}"), json!({"name": ""})).await.status, 422);
-    assert_eq!(org.agent_with(json!({"handle": "owl", "instructions": "x".repeat(262_145)})).await.status, 422);
-    assert_eq!(org.runner.post(&format!("/v1/tasks/{task}/steps"), json!({"as": fox, "step": "thinking"})).await.fails(422), "a step is a JSON object");
-    assert_eq!(org.me.post("/v1/messages", json!({"to": [fox], "text": "x", "idempotency_key": "k".repeat(201)})).await.fails(422), "an idempotency key is 1 to 200 bytes");
-    assert_eq!(org.me.post("/v1/messages", json!({"to": [fox], "text": "x", "responsibility_key": ""})).await.fails(422), "a responsibility key is 1 to 200 bytes");
+    org.agent_with(json!({"handle": "owl", "name": " "})).await.fails(422);
+    org.me.post(&format!("/v1/agents/{fox}"), json!({"name": ""})).await.fails(422);
+    org.agent_with(json!({"handle": "owl", "instructions": "x".repeat(262_145)})).await.fails(422);
+    // A step is a JSON object.
+    org.runner.post(&format!("/v1/tasks/{task}/steps"), json!({"as": fox, "step": "thinking"})).await.fails(422);
+    // An idempotency or responsibility key is 1 to 200 bytes.
+    org.me.post("/v1/messages", json!({"to": [fox], "text": "x", "idempotency_key": "k".repeat(201)})).await.fails(422);
+    org.me.post("/v1/messages", json!({"to": [fox], "text": "x", "responsibility_key": ""})).await.fails(422);
 }

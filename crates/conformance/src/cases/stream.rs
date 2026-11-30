@@ -1,14 +1,13 @@
 //! The stream: hello, the backlog after a seq, then live events in order.
 
-use std::time::Duration;
-
+use futures_util::StreamExt;
 use pretty_assertions::assert_eq;
 use serde_json::json;
-use switchboard::testing::{Client, Org};
 
-#[tokio::test]
-async fn a_stream_from_now_says_hello_with_the_orgs_seq_and_then_only_whats_new() {
-    let org = Org::new().await;
+use crate::{Client, Org, Target};
+
+pub async fn a_stream_from_now_says_hello_with_the_orgs_seq_and_then_only_whats_new(t: Target) {
+    let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     org.say(&fox, "before").await;
     let mut s = org.me.stream(None).await;
@@ -17,9 +16,8 @@ async fn a_stream_from_now_says_hello_with_the_orgs_seq_and_then_only_whats_new(
     assert_eq!(s.next().await, sent, "the live frame is the stored event");
 }
 
-#[tokio::test]
-async fn a_stream_from_a_seq_replays_everything_after_it_then_goes_live() {
-    let org = Org::new().await;
+pub async fn a_stream_from_a_seq_replays_everything_after_it_then_goes_live(t: Target) {
+    let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     for i in 0..5 {
         org.say(&fox, &i.to_string()).await;
@@ -33,14 +31,23 @@ async fn a_stream_from_a_seq_replays_everything_after_it_then_goes_live() {
     assert_eq!(s.next().await, live, "nothing was sent twice between the backlog and live");
 }
 
-/// More than the backlog reads in one go, which is 500.
-#[tokio::test]
-async fn a_long_backlog_arrives_whole_and_in_order() {
-    let org = Org::new().await;
-    let fox = org.agent("fox").await;
-    let posts = (0..1200).map(|i| org.me.post("/v1/messages", json!({"to": [fox], "text": format!("{i}")})));
-    futures_util::StreamExt::collect::<Vec<_>>(futures_util::StreamExt::buffer_unordered(futures_util::stream::iter(posts), 32)).await;
+/// More than a server is likely to read in one go. Spread over a dozen people so a server with per-person limits
+/// takes it at once, rather than over a minute.
+pub async fn a_long_backlog_arrives_whole_and_in_order(t: Target) {
+    let org = Org::new(&t).await;
+    let mut people = Vec::new();
+    for i in 0..12 {
+        people.push(org.person(&format!("p{i}")).await);
+    }
+    let ids: Vec<&String> = people.iter().map(|(_, id)| id).collect();
+    let plan = org.me.post("/v1/conversations", json!({"title": "backlog", "members": ids})).await.ok()["conversation"].clone();
+    let posts = people.iter().flat_map(|(who, _)| (0..50).map(move |i| (who, i))).map(|(who, i)| {
+        let plan = plan.clone();
+        async move { who.post("/v1/messages", json!({"conversation": plan, "text": format!("{i}")})).await.ok() }
+    });
+    futures_util::stream::iter(posts).buffer_unordered(32).collect::<Vec<_>>().await;
     let mut s = org.me.stream(Some(0)).await;
+    assert!(s.hello > 600, "{}", s.hello);
     let mut got = Vec::new();
     for _ in 0..s.hello {
         got.push(s.next().await["seq"].as_i64().unwrap());
@@ -48,9 +55,8 @@ async fn a_long_backlog_arrives_whole_and_in_order() {
     assert_eq!(got, (1..=s.hello).collect::<Vec<_>>());
 }
 
-#[tokio::test]
-async fn deltas_are_pushed_live_without_a_seq_and_never_stored() {
-    let org = Org::new().await;
+pub async fn deltas_are_pushed_live_without_a_seq_and_never_stored(t: Target) {
+    let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let task = org.ask(&fox, "hi").await;
     let mut s = org.me.stream(None).await;
@@ -66,9 +72,8 @@ async fn deltas_are_pushed_live_without_a_seq_and_never_stored() {
     assert!(!replayed.contains(&json!("delta")), "a stream opened later replays no deltas");
 }
 
-#[tokio::test]
-async fn steps_are_stored_and_streamed_on_their_task() {
-    let org = Org::new().await;
+pub async fn steps_are_stored_and_streamed_on_their_task(t: Target) {
+    let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let task = org.ask(&fox, "hi").await;
     let mut s = org.me.stream(None).await;
@@ -78,39 +83,24 @@ async fn steps_are_stored_and_streamed_on_their_task() {
     assert_eq!((&got["kind"], &got["task"], &got["body"]["title"]), (&json!("step"), &json!(task), &json!("Read README.md")));
 }
 
-#[tokio::test]
-async fn an_org_streams_only_its_own_events() {
-    let org = Org::new().await;
-    let other = org.server.org("globex").await;
+pub async fn an_org_streams_only_its_own_events(t: Target) {
+    let org = Org::new(&t).await;
+    let other = Org::new(&t).await;
     let (fox, theirs) = (org.agent("fox").await, other.agent("fox").await);
     let mut s = org.me.stream(None).await;
-    other.say(&theirs, "not for acme").await;
-    let mine = org.say(&fox, "for acme").await;
+    other.say(&theirs, "not for this org").await;
+    let mine = org.say(&fox, "for this org").await;
     assert_eq!(s.next().await, mine);
 }
 
-/// A post made on one instance reaches a stream open on another.
-#[tokio::test]
-async fn a_stream_on_another_instance_gets_the_post() {
-    let org = Org::new().await;
-    let fox = org.agent("fox").await;
-    let mut s = Client::new(&org.server.another().await, &org.me.token).stream(None).await;
-    let sent = org.say(&fox, "across").await;
-    assert_eq!(s.next().await, sent);
-    assert_eq!(s.within(Duration::from_millis(200)).await, None, "and only once");
-}
-
-#[tokio::test]
-async fn a_stream_needs_a_token() {
-    let org = Org::new().await;
-    assert_eq!(Client::new(org.url(), "harbor_nope").try_stream(None).await.err(), Some(401));
+pub async fn a_stream_needs_a_token(t: Target) {
+    assert_eq!(Client::new(&t.url, "harbor_nope").try_stream(None).await.err(), Some(401));
 }
 
 /// A runner's coming and going is pushed to every open stream, so no client polls the listing. The frame is not
 /// stored: it has no seq and a stream opened later does not replay it.
-#[tokio::test]
-async fn a_runner_coming_and_going_is_announced_on_the_stream() {
-    let org = Org::new().await;
+pub async fn a_runner_coming_and_going_is_announced_on_the_stream(t: Target) {
+    let org = Org::new(&t).await;
     let mut s = org.me.stream(None).await;
     let runner_stream = org.runner.stream(None).await;
     let came = s.until(|e| e["kind"] == "runner.changed").await;

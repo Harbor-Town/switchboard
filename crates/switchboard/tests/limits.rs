@@ -1,9 +1,11 @@
 //! Rate limits, on a server that has them. The buckets themselves are tested in limit.rs.
 
+use std::time::Duration;
+
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use switchboard::limit::{Limits, Rate};
-use switchboard::testing::{Client, TestServer};
+use switchboard::testing::{Client, Org, TestServer, opened};
 
 /// Slow enough that nothing refills while a test runs.
 const FIVE: Option<Rate> = Some(Rate { per_sec: 0.001, burst: 5.0 });
@@ -86,4 +88,43 @@ async fn a_caller_holds_only_so_many_streams_and_a_closed_one_frees_its_place() 
     })
     .await
     .expect("a place came free");
+}
+
+/// Each runner by name, and whether it is here.
+async fn here(org: &Org) -> Vec<(String, bool)> {
+    org.me.get("/v1/runners").await.ok()["runners"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap().to_owned(), r["here"] == true)).collect()
+}
+
+/// Wait until `local` is here, or is not.
+async fn until_here(org: &Org, want: bool) {
+    let deadline = tokio::time::Instant::now() + switchboard::testing::PATIENCE;
+    while here(org).await[0].1 != want {
+        assert!(tokio::time::Instant::now() < deadline, "local is still {}here", if want { "not " } else { "" });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A server that pings every 100 ms, so a stream that answers nothing is closed within 250 ms.
+async fn pinging() -> Org {
+    TestServer::with_limits(Limits { ping: Duration::from_millis(100), ..Limits::off() }).await.org("acme").await
+}
+
+/// Such as a machine that lost power: nothing says the stream ended, and nothing answers on it.
+#[tokio::test]
+async fn a_stream_that_answers_nothing_is_closed_and_its_runner_is_gone() {
+    let org = pinging().await;
+    let _unread = org.runner.stream(None).await;
+    until_here(&org, false).await;
+}
+
+#[tokio::test]
+async fn a_quiet_stream_that_answers_its_pings_stays_open() {
+    let org = pinging().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.runner.stream(None).await;
+    assert_eq!(stream.next().await["kind"], "runner.changed", "its own arrival is the only thing announced");
+    assert_eq!(stream.within(Duration::from_millis(600)).await, None, "nothing happens for longer than a stream may be silent");
+    assert_eq!(here(&org).await, [("local".to_owned(), true)]);
+    let task = org.ask(&fox, "still there?").await;
+    assert_eq!(opened(&stream.next().await), task);
 }

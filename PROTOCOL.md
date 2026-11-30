@@ -3,6 +3,11 @@
 Version 1, draft. This is everything a client, a runner or another service needs to talk to a Harbor switchboard. The
 server in `crates/switchboard` is one implementation of it; `harbor` (the command line), the runner and `harbor-acp` are three clients.
 
+A server implements this protocol when it passes `switchboard-conformance` (`crates/conformance`), which checks it
+from outside over HTTP and the stream. Where this document and the suite disagree, this document is right and the
+suite has a bug. The suite checks only statuses, never the words of an error, and leaves out the optional Accounts
+part.
+
 It is Harbor's own protocol. It is not ACP (the Agent Client Protocol, which the runner uses to drive harnesses and
 `harbor-acp` uses to face editors) and it is not A2A. Those link one client to one agent. This one carries what they
 leave out: orgs, several people, conversations, and who is waiting on whom.

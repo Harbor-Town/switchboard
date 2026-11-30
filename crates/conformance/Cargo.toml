@@ -1,0 +1,23 @@
+[package]
+name = "switchboard-conformance"
+description = "Checks that a server speaks the Harbor switchboard protocol, over HTTP and WebSocket only"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "switchboard-conformance"
+path = "src/main.rs"
+
+# Nothing from the server: this crate knows only PROTOCOL.md.
+[dependencies]
+tokio.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+pretty_assertions.workspace = true
+libtest-mimic.workspace = true

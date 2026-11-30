@@ -2,6 +2,8 @@
 name = "switchboard"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]
@@ -23,12 +25,19 @@ reqwest.workspace = true
 tokio-tungstenite.workspace = true
 jsonwebtoken.workspace = true
 tower-http.workspace = true
+switchboard-conformance = { path = "../conformance", optional = true }
 
 [features]
 # The `testing` module: a switchboard on a database of its own, for this crate's tests and the other crates'.
-testing = []
+testing = ["dep:switchboard-conformance"]
 
 [dev-dependencies]
 switchboard = { path = ".", features = ["testing"] }
 rstest.workspace = true
 pretty_assertions.workspace = true
+libtest-mimic.workspace = true
+
+# The conformance suite, run against a server of this crate's own for each case.
+[[test]]
+name = "conformance"
+harness = false

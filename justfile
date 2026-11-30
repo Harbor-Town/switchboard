@@ -55,6 +55,10 @@ probe-all:
 load *args:
     cargo run --release -p bench --bin load -- {{args}}
 
+# Check a running switchboard against the protocol: `just conformance http://127.0.0.1:4600`. Reads SWITCHBOARD_ADMIN_TOKEN.
+conformance url *args:
+    cargo run -q --release -p switchboard-conformance -- {{url}} {{args}}
+
 # Every test in the workspace. Needs `just db`: each test gets a database of its own in it.
 test *args:
     cargo nextest run --workspace {{args}}
