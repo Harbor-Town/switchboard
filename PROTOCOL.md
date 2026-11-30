@@ -395,7 +395,7 @@ Who signs in is decided by the email alone: the ID token's, or the invite's.
   as who they were, with the invite's role.
 - Anyone else needs an open invite for their email. It makes them a person with the invite's role. They must send
   `handle`: without it the answer is 422 with `"needs": "handle"`, and the invite is not used. A handle that is taken
-  is 409 with `"needs": "handle"`.
+  is 409 with `"needs": "handle"`. Both carry `org_slug` and `org_name`, to say which org the handle is for.
 - With no `org`, an email known to one org on the server signs in to it. Known to several, the answer is 409 with
   `"needs": "org"` and `"orgs": [{"id", "slug", "name"}]`. An email is known to an org if a person there has it or
   an invite is open for it.

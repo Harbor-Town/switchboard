@@ -119,13 +119,18 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         }
         done
     });
+    // Asked for a handle, the newcomer is told which org it is for: they may have reached it by its address alone.
+    let which = async || -> Result<Value, ApiError> {
+        let (org_slug, org_name) = db::org_info(&app.pool, org).await?;
+        Ok(json!({"org_slug": org_slug, "org_name": org_name}))
+    };
     let who = match done.await.map_err(|_| ApiError::new(500, "the write was cut short"))? {
         Ok(db::SignedIn::In(a)) => a,
-        Ok(db::SignedIn::NeedsHandle) => return Ok(needs(StatusCode::UNPROCESSABLE_ENTITY, "handle", "you are new here: send the `handle` you want to be known by", json!({}))),
+        Ok(db::SignedIn::NeedsHandle) => return Ok(needs(StatusCode::UNPROCESSABLE_ENTITY, "handle", "you are new here: send the `handle` you want to be known by", which().await?)),
         Ok(db::SignedIn::NotInvited) if by_invite.is_some() => return Err(bad_invite()),
         Ok(db::SignedIn::NotInvited) => return Err(not_invited()),
         Ok(db::SignedIn::Removed) => return Err(ApiError::new(403, "you were removed from this org; an admin can invite you back")),
-        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => return Ok(needs(StatusCode::CONFLICT, "handle", "that handle is taken; pick another", json!({}))),
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => return Ok(needs(StatusCode::CONFLICT, "handle", "that handle is taken; pick another", which().await?)),
         Err(e) => return Err(e.into()),
     };
     let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at).await?;

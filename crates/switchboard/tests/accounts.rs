@@ -58,8 +58,10 @@ async fn an_invited_email_signs_in_with_an_id_token_and_becomes_a_person() {
 
     let first = sign_in(&org, json!({"id_token": token})).await;
     assert_eq!((first.status, &first.body["needs"]), (422, &json!("handle")), "someone new says what to be called");
+    assert!(first.body["org_slug"].is_string() && first.body["org_name"].is_string(), "and for which org: {}", first.body);
     let taken = sign_in(&org, json!({"id_token": token, "handle": "me"})).await;
     assert_eq!((taken.status, &taken.body["needs"]), (409, &json!("handle")));
+    assert_eq!(taken.body["org_name"], first.body["org_name"]);
 
     let made = sign_in(&org, json!({"id_token": token, "handle": "bob", "name": "Bob"})).await.ok();
     assert_eq!((&made["org_slug"], &made["person"]["handle"], &made["person"]["role"], &made["person"]["email"]), (&json!("acme"), &json!("bob"), &json!("member"), &json!("bob@example.test")));
