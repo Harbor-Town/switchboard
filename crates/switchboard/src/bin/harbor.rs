@@ -65,14 +65,15 @@ async fn call(r: reqwest::RequestBuilder) -> Result<Value> {
 }
 
 /// Invite an email as whoever holds `token`, and say how the invited person gets in. On a server that trusts an
-/// issuer they sign in with that email. On one that trusts none the invite's code is the way in, as a link to paste
+/// issuer they sign in with that email, and the code is printed for a service that mails invites. On one that trusts none the invite's code is the way in, as a link to paste
 /// into the app: the code is after the `#`, which no browser or proxy sends anywhere.
 async fn invite(http: &reqwest::Client, url: &str, token: &str, email: &str, role: &str, days: Option<i64>) -> Result<String> {
     let i = call(http.post(format!("{url}/v1/invites")).bearer_auth(token).json(&json!({"email": email, "role": role, "days": days}))).await?;
     let accepts = call(http.get(format!("{url}/v1/sign-in"))).await?;
     let until = day(&i["expires_at"]).to_owned();
     Ok(match accepts["oidc"]["issuer"].as_str() {
-        Some(issuer) => format!("they sign in to the app at {url} with that email, through {issuer}, by {until}"),
+        // Nothing mails them from here. A service that mails invites takes the code, and checks it with this server.
+        Some(issuer) => format!("they sign in to the app at {url} with that email, through {issuer}, by {until}\na service that mails invites for this server is handed this code:\n{}", i["code"].as_str().unwrap_or_default()),
         None => format!("send them this link to paste into the app; it works once, until {until}:\n{url}/v1/sign-in#invite={}", i["code"].as_str().unwrap_or_default()),
     })
 }

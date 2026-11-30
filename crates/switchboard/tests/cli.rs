@@ -132,3 +132,18 @@ async fn init_with_an_email_prints_the_link_its_person_signs_in_with() {
     assert_eq!(people["people"].as_array().unwrap().len(), 1, "the link signs in the person init made, and makes no one");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn an_invite_on_a_server_with_an_issuer_prints_the_code_a_mailing_service_checks() {
+    let issuer = switchboard::issuer::Issuer::start();
+    let server = switchboard::testing::TestServer::with_oidc(&issuer.url, switchboard::issuer::AUDIENCE, None, &[]).await;
+    let org = server.org("acme").await;
+    let dir = folder(&org, "issuer", &org.me.token, &org.runner.token);
+    let printed = ran(&dir, &["invite", "bob@example.test"]).await;
+    assert!(printed.contains(&format!("through {}", issuer.url)) && !printed.contains("#invite="), "{printed}");
+
+    let code = printed.lines().find(|l| l.starts_with("harbor_invite_")).unwrap_or_else(|| panic!("no code in: {printed}"));
+    let checked = Client::new(org.url(), "").post("/v1/invites/check", json!({"code": code})).await.ok();
+    assert_eq!((&checked["open"], &checked["email"], &checked["org_slug"]), (&json!(true), &json!("bob@example.test"), &json!("acme")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
