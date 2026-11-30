@@ -5,8 +5,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::{Json, Router, routing::get};
+use axum::http::StatusCode;
+use axum::{Form, Json, Router, routing::{get, post}};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const KEY: &[u8] = include_bytes!("testing_issuer/key.der");
 const MODULUS: &str = include_str!("testing_issuer/modulus.txt");
@@ -27,9 +29,21 @@ impl Issuer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let found = json!({"issuer": url, "jwks_uri": format!("{url}/keys")});
+        let found = json!({"issuer": url, "jwks_uri": format!("{url}/keys"), "authorization_endpoint": format!("{url}/authorize"), "token_endpoint": format!("{url}/token")});
         let keys = json!({"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "test", "n": MODULUS.trim(), "e": "AQAB"}]});
         let app = Router::new().route("/.well-known/openid-configuration", get(move || async move { Json(found) })).route("/keys", get(move || async move { Json(keys) }));
+        // The code flow's last step, for a test that plays the browser: see `code`.
+        let named = url.clone();
+        let app = app.route("/token", post(move |Form(form): Form<std::collections::HashMap<String, String>>| async move {
+            let me = Self { url: named, stop: None, thread: None };
+            let field = |name: &str| form.get(name).cloned().unwrap_or_default();
+            let code = field("code");
+            let (challenge, email) = code.split_once(':').unwrap_or_default();
+            if field("grant_type") != "authorization_code" || email.is_empty() || challenged(&field("code_verifier")) != challenge {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"})));
+            }
+            (StatusCode::OK, Json(json!({"id_token": me.token(email), "token_type": "Bearer"})))
+        }));
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -60,6 +74,18 @@ impl Issuer {
     pub fn token(&self, email: &str) -> String {
         self.sign(&self.claims(email))
     }
+}
+
+/// What a code flow with PKCE sends as `code_challenge` for this verifier.
+fn challenged(verifier: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))
+}
+
+/// The code this issuer's `/token` swaps for an ID token for `email`, when it is shown the verifier of this
+/// `code_challenge`. There is no sign-in page: a test that plays the browser makes the code itself.
+pub fn code(challenge: &str, email: &str) -> String {
+    format!("{challenge}:{email}")
 }
 
 impl Drop for Issuer {

@@ -26,10 +26,12 @@ tokio-tungstenite.workspace = true
 jsonwebtoken.workspace = true
 tower-http.workspace = true
 switchboard-conformance = { path = "../conformance", optional = true }
+# The test issuer checks a code flow's verifier against its challenge.
+base64 = { workspace = true, optional = true }
 
 [features]
 # The `testing` module: a switchboard on a database of its own, for this crate's tests and the other crates'.
-testing = ["dep:switchboard-conformance"]
+testing = ["dep:switchboard-conformance", "dep:base64"]
 
 [dev-dependencies]
 switchboard = { path = ".", features = ["testing"] }
