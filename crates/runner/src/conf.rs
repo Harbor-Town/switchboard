@@ -53,9 +53,12 @@ impl Conf {
 
     /// Read the file again if it changed on disk. True if it did.
     pub fn reload(&self) -> bool {
+        self.read_again(&mut self.saved.lock().unwrap())
+    }
+
+    fn read_again(&self, saved: &mut (Settings, Option<SystemTime>)) -> bool {
         let Some(file) = &self.file else { return false };
         let at = changed_at(file);
-        let mut saved = self.saved.lock().unwrap();
         if at == saved.1 {
             return false;
         }
@@ -80,6 +83,9 @@ impl Conf {
             Some(cwd) => cwd.clone(),
             None => {
                 let mut saved = self.saved.lock().unwrap();
+                // What was changed in the file a moment ago, from the app or `runner config`, is kept: the file is
+                // written from what it says now, not from what it said when it was last looked at.
+                self.read_again(&mut saved);
                 let (folder, new) = saved.0.folder_of(id, handle);
                 if let (true, Some(file)) = (new, &self.file) {
                     saved.0.save(file).with_context(|| format!("could not write {}", file.display()))?;
@@ -197,6 +203,22 @@ mod tests {
         assert_eq!((fox.clone(), fox.is_dir()), (dir.join("agents/fox"), true));
         assert_eq!(conf.folder("a1", "vixen").unwrap(), fox, "a renamed agent keeps its folder");
         assert_eq!(Settings::load(&file).unwrap().agents["a1"].folder, fox);
+    }
+
+    #[test]
+    fn a_setting_changed_a_moment_before_an_agent_gets_its_folder_is_kept() {
+        let dir = tmp("kept");
+        let file = dir.join("runner.json");
+        Settings { folder: Some(dir.join("agents")), ..Settings::default() }.save(&file).unwrap();
+        let conf = Conf::new(Some(file.clone()), Settings::load(&file).unwrap(), vec![], None).unwrap();
+        // Changed from outside, and not yet seen by the runner when it writes the file itself.
+        command(&file, &words("set harness codex"), false).unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(2);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        conf.folder("a1", "fox").unwrap();
+        let saved = Settings::load(&file).unwrap();
+        assert_eq!((saved.harness.as_str(), saved.agents.len()), ("codex", 1));
+        assert_eq!(conf.now().unwrap().harness, "codex");
     }
 
     #[test]
