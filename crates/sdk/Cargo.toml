@@ -8,9 +8,14 @@ publish = false
 
 [dependencies]
 tokio.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
+
+# The Mac Keychain and the Windows Credential Manager. Elsewhere a token is kept in a file only its owner can read.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+keyring = "4"
 
 [dev-dependencies]
 rstest.workspace = true

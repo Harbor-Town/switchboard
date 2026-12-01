@@ -7,6 +7,9 @@
 //!
 //! A client acts on the status of an answer, never on its words. The words are kept only to show a person.
 
+pub mod secret;
+pub mod settings;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -135,6 +138,11 @@ impl Client {
 
     pub fn token(&self) -> String {
         self.token.lock().unwrap().clone()
+    }
+
+    /// Use this token from now on, in every clone: a new one made to replace one close to expiring.
+    pub fn set_token(&self, token: &str) {
+        *self.token.lock().unwrap() = token.to_owned();
     }
 
     /// Whether a refused token could ever be replaced: whether it came from a saved file.

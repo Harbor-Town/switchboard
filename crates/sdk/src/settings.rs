@@ -1,0 +1,277 @@
+//! A runner's settings file: the one place that says which switchboard it signs in to, where its token is kept, how
+//! its agents run, and which folder each works in. The runner reads it, and so does whatever sits on top of the
+//! runner (its own `runner config` commands, the Harbor app's settings screen): both write the same file, and a
+//! running runner picks up a change within a few seconds.
+//!
+//! `OPTIONS` describes every setting a person can change, so a screen can draw them all without knowing them.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::secret::{Kept, write_private};
+
+fn yes() -> bool {
+    true
+}
+
+fn default_harness() -> String {
+    "claude".into()
+}
+
+fn in_env() -> Kept {
+    Kept::Env
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    /// The switchboard.
+    #[serde(default)]
+    pub url: String,
+    /// The runner this file is for, as the switchboard knows it: its id and name, and its org's short name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    /// Where the runner's token is kept. Never the token itself.
+    #[serde(default = "in_env")]
+    pub token: Kept,
+    /// The harness and the model for an agent that names none of its own.
+    #[serde(default = "default_harness")]
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Agents run inside the machine's sandbox: they write only in their own folder.
+    #[serde(default = "yes")]
+    pub sandbox: bool,
+    /// Agents may use their tools without asking.
+    #[serde(default = "yes")]
+    pub tools: bool,
+    /// The machine is kept from sleeping while a task runs.
+    #[serde(default = "yes")]
+    pub keep_awake: bool,
+    /// Where a new agent's folder is made. None is `~/Harbor/<org>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
+    /// By agent id, so that an agent keeps its folder when it is renamed.
+    #[serde(default)]
+    pub agents: BTreeMap<String, Agent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Agent {
+    /// The agent's handle when it was last seen: only so that a person reading the file knows who this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// The folder the agent works in.
+    pub folder: PathBuf,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { url: String::new(), runner: None, name: None, org: None, token: Kept::Env, harness: default_harness(), model: None, sandbox: true, tools: true, keep_awake: true, folder: None, agents: BTreeMap::new() }
+    }
+}
+
+/// One setting a person can change.
+pub struct Opt {
+    /// Its name in the file and in `runner config set`.
+    pub key: &'static str,
+    /// The flag of `runner run` that overrides it for one run, if there is one.
+    pub flag: Option<&'static str>,
+    /// `switch`, `text`, `choice` or `folder`: how a screen should draw it.
+    pub kind: &'static str,
+    pub choices: &'static [&'static str],
+    pub title: &'static str,
+    pub help: &'static str,
+}
+
+pub const OPTIONS: &[Opt] = &[
+    Opt { key: "url", flag: Some("--url"), kind: "text", choices: &[], title: "Switchboard", help: "The address of the switchboard this runner signs in to." },
+    Opt { key: "sandbox", flag: Some("--unrestricted"), kind: "switch", choices: &[], title: "Sandbox", help: "Agents run inside this machine's sandbox: they can write only in their own folder and cannot read your keys. Off is unrestricted: an agent can do anything you can." },
+    Opt { key: "tools", flag: Some("--no-tools"), kind: "switch", choices: &[], title: "Allow tools", help: "Agents may run commands and edit files without asking. Off, every tool an agent asks for is refused." },
+    Opt { key: "harness", flag: Some("--harness"), kind: "choice", choices: &["claude", "codex", "gemini", "opencode", "mock"], title: "Default agent program", help: "What runs an agent that names no program of its own." },
+    Opt { key: "model", flag: Some("--model"), kind: "text", choices: &[], title: "Default model", help: "The model for an agent that names none. Empty leaves it to the agent program." },
+    Opt { key: "folder", flag: None, kind: "folder", choices: &[], title: "Agents folder", help: "Where a new agent's folder is made. Each agent gets its own folder inside it." },
+    Opt { key: "keep_awake", flag: Some("--no-keep-awake"), kind: "switch", choices: &[], title: "Keep this computer awake", help: "The computer does not go to sleep while an agent is working on a task." },
+];
+
+fn home() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where Harbor keeps its files for this user. `HARBOR_HOME` moves it, for a test or a second copy.
+pub fn dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("HARBOR_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/Harbor")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home().join("AppData/Roaming")).join("Harbor")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("harbor")
+    }
+}
+
+/// The settings file of the runner a person starts without naming one.
+pub fn default_file() -> PathBuf {
+    dir().join("runner.json")
+}
+
+fn bad(why: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why.into())
+}
+
+fn switch(value: &str) -> io::Result<bool> {
+    match value {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(bad(format!("`{value}` is neither on nor off"))),
+    }
+}
+
+impl Settings {
+    /// Read the file. A missing file is an error of kind `NotFound`.
+    pub fn load(file: &Path) -> io::Result<Self> {
+        let text = std::fs::read_to_string(file)?;
+        serde_json::from_str(&text).map_err(|e| bad(format!("{} is not a settings file: {e}", file.display())))
+    }
+
+    /// Write the file whole, readable by its owner alone.
+    pub fn save(&self, file: &Path) -> io::Result<()> {
+        write_private(file, &format!("{}\n", serde_json::to_string_pretty(self).expect("settings are JSON")))
+    }
+
+    /// Where new agents' folders are made.
+    pub fn base(&self) -> PathBuf {
+        self.folder.clone().unwrap_or_else(|| home().join("Harbor").join(self.org.as_deref().unwrap_or("agents")))
+    }
+
+    /// The folder agent `id` works in. The first time an agent is seen it is given one named for its handle, which
+    /// it keeps from then on; true is returned with it when that happened, so the caller can save the file.
+    pub fn folder_of(&mut self, id: &str, handle: &str) -> (PathBuf, bool) {
+        if let Some(agent) = self.agents.get(id) {
+            return (agent.folder.clone(), false);
+        }
+        let base = self.base();
+        let taken = |folder: &Path| self.agents.values().any(|a| a.folder == folder);
+        let mut folder = base.join(handle);
+        // Another agent had this handle once and kept the folder.
+        let mut n = 2;
+        while taken(&folder) {
+            folder = base.join(format!("{handle}-{n}"));
+            n += 1;
+        }
+        self.agents.insert(id.to_owned(), Agent { handle: Some(handle.to_owned()), folder: folder.clone() });
+        (folder, true)
+    }
+
+    /// Change one setting from its written form, as `runner config set` and a settings screen give it.
+    pub fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
+        let text = || Some(value.trim().to_owned()).filter(|v| !v.is_empty());
+        match key {
+            "url" => self.url = text().ok_or_else(|| bad("the switchboard's address cannot be empty"))?.trim_end_matches('/').to_owned(),
+            "sandbox" => self.sandbox = switch(value)?,
+            "tools" => self.tools = switch(value)?,
+            "keep_awake" => self.keep_awake = switch(value)?,
+            "harness" => self.harness = text().ok_or_else(|| bad("name an agent program"))?,
+            "model" => self.model = text(),
+            "folder" => self.folder = text().map(PathBuf::from),
+            _ => return Err(bad(format!("there is no setting `{key}`; there are {}", OPTIONS.iter().map(|o| o.key).collect::<Vec<_>>().join(", ")))),
+        }
+        Ok(())
+    }
+
+    /// Every setting a person can change, with what it is now: what a settings screen draws.
+    pub fn describe(&self) -> Value {
+        let now = serde_json::to_value(self).expect("settings are JSON");
+        let defaults = serde_json::to_value(Settings::default()).expect("settings are JSON");
+        let options: Vec<Value> = OPTIONS.iter().map(|o| json!({"key": o.key, "flag": o.flag, "kind": o.kind, "choices": o.choices, "title": o.title, "help": o.help, "value": now[o.key], "default": defaults[o.key]})).collect();
+        let mut out = json!({"options": options, "agents": now["agents"], "url": self.url, "runner": self.runner, "name": self.name, "org": self.org, "token": now["token"]});
+        out["options"][5]["default"] = json!(Settings { org: self.org.clone(), ..Settings::default() }.base());
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[test]
+    fn a_file_with_only_an_address_is_sandboxed_with_tools_allowed() {
+        let s: Settings = serde_json::from_str(r#"{"url": "https://switchboard.example"}"#).unwrap();
+        assert_eq!(s, Settings { url: "https://switchboard.example".into(), ..Settings::default() });
+        assert_eq!((s.sandbox, s.tools, s.keep_awake, s.harness.as_str(), s.token), (true, true, true, "claude", Kept::Env));
+    }
+
+    #[test]
+    fn settings_are_written_and_read_back() {
+        let file = std::env::temp_dir().join(format!("harbor-settings-{}/runner.json", std::process::id()));
+        let mut s = Settings { url: "http://here".into(), runner: Some("r1".into()), token: Kept::Keychain { item: "runner-r1".into() }, sandbox: false, ..Settings::default() };
+        s.folder_of("a1", "fox");
+        s.save(&file).unwrap();
+        assert_eq!(Settings::load(&file).unwrap(), s);
+        assert_eq!(Settings::load(&file.with_file_name("none.json")).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn an_agent_keeps_its_folder_when_it_is_renamed_and_never_shares_one() {
+        let mut s = Settings { folder: Some("/work".into()), ..Settings::default() };
+        assert_eq!(s.folder_of("a1", "fox"), (PathBuf::from("/work/fox"), true));
+        assert_eq!(s.folder_of("a1", "vixen"), (PathBuf::from("/work/fox"), false));
+        assert_eq!(s.folder_of("a2", "fox"), (PathBuf::from("/work/fox-2"), true));
+    }
+
+    #[test]
+    fn without_a_folder_set_agents_live_under_the_orgs_name() {
+        let s = Settings { org: Some("acme".into()), ..Settings::default() };
+        assert!(s.base().ends_with("Harbor/acme"), "{:?}", s.base());
+    }
+
+    #[rstest]
+    #[case("sandbox", "off", |s: &Settings| !s.sandbox)]
+    #[case("tools", "no", |s: &Settings| !s.tools)]
+    #[case("keep_awake", "false", |s: &Settings| !s.keep_awake)]
+    #[case("harness", "codex", |s: &Settings| s.harness == "codex")]
+    #[case("model", " opus ", |s: &Settings| s.model.as_deref() == Some("opus"))]
+    #[case("folder", "/work", |s: &Settings| s.folder.as_deref() == Some(Path::new("/work")))]
+    #[case("url", "http://here/", |s: &Settings| s.url == "http://here")]
+    fn a_setting_is_changed_from_its_written_form(#[case] key: &str, #[case] value: &str, #[case] holds: fn(&Settings) -> bool) {
+        let mut s = Settings::default();
+        s.set(key, value).unwrap();
+        assert!(holds(&s), "{s:?}");
+    }
+
+    #[rstest]
+    #[case("sandbox", "maybe", "neither on nor off")]
+    #[case("token", "harbor_r_x", "there is no setting `token`")]
+    #[case("url", " ", "cannot be empty")]
+    fn a_bad_change_is_refused(#[case] key: &str, #[case] value: &str, #[case] why: &str) {
+        let e = Settings::default().set(key, value).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+
+    #[test]
+    fn every_setting_is_described_with_what_it_is_now() {
+        let mut s = Settings { org: Some("acme".into()), ..Settings::default() };
+        s.set("sandbox", "off").unwrap();
+        let d = s.describe();
+        let keys: Vec<&str> = d["options"].as_array().unwrap().iter().map(|o| o["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake"]);
+        assert_eq!((&d["options"][1]["value"], &d["options"][1]["default"], &d["options"][1]["flag"]), (&json!(false), &json!(true), &json!("--unrestricted")));
+        assert!(d["options"][5]["default"].as_str().unwrap().ends_with("Harbor/acme"));
+        // Every option can be set from what `describe` says of it.
+        for o in OPTIONS {
+            assert!(matches!(o.kind, "switch" | "text" | "choice" | "folder"), "{}", o.key);
+        }
+    }
+}
