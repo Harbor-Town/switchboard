@@ -2078,6 +2078,7 @@ dependencies = [
  "harbor-sdk",
  "libc",
  "pretty_assertions",
+ "reqwest",
  "rstest",
  "serde",
  "serde_json",

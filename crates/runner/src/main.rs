@@ -5,6 +5,8 @@
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
 //!                 [--no-keep-awake] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
+//!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser] [--token-stdin] [--config FILE]
+//!   runner logout [--config FILE]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
 //!   runner --version [--json]
 //!
@@ -45,6 +47,7 @@
 
 mod acp;
 mod conf;
+mod login;
 mod procs;
 mod sandbox;
 
@@ -99,11 +102,16 @@ async fn main() -> Result<()> {
             }
             std::process::exit(if ok.is_ok() { 0 } else { 1 });
         }
+        Some("login") => {
+            let (url, org, name) = (args.value("--url"), args.value("--org"), args.value("--name"));
+            login::login(&conf::file(config), url, org, name, args.flag("--token-stdin"), args.flag("--no-browser")).await
+        }
+        Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
         Some("run") => {
             let parent_pipe = args.flag("--parent-pipe");
-            let (conf, api) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
-            let setup = Setup { conf: Arc::new(conf), changed: Arc::default(), names: Arc::default(), running: Arc::default() };
+            let (conf, api, renews) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
+            let setup = Setup { renews, conf: Arc::new(conf), changed: Arc::default(), names: Arc::default(), running: Arc::default() };
             let ended = tokio::select! {
                 ended = run(api.clone(), setup.clone()) => ended,
                 why = procs::quit(parent_pipe) => {
@@ -116,7 +124,7 @@ async fn main() -> Result<()> {
             procs::stop_all();
             ended
         }
-        _ => bail!("usage: runner run | runner config | runner probe <harness> | runner --version"),
+        _ => bail!("usage: runner login --url <switchboard> | runner run | runner config | runner logout | runner probe <harness> | runner --version"),
     }
 }
 
@@ -153,7 +161,7 @@ fn overrides(args: &mut Args) -> Vec<(&'static str, String)> {
 
 /// What `run` goes by and the switchboard it signs in to: from the settings file, or for a developer's runner from
 /// the flags, the variable and `.harbor.json`.
-fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: Option<String>) -> Result<(Conf, Client)> {
+fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: Option<String>) -> Result<(Conf, Client, bool)> {
     let dev = std::env::current_dir()?.join(".harbor.json");
     let saved = read_saved(&dev);
     let given = given.filter(|t| !t.is_empty());
@@ -162,7 +170,7 @@ fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: O
         let (url, token, from_file) = sign_in(args, &saved, given)?;
         let settings = Settings { url: url.clone(), harness: "mock".into(), ..Settings::default() };
         let conf = Conf::new(None, settings, overrides(args), Some(cwd.unwrap_or(std::env::current_dir()?)))?;
-        return Ok((conf, Client::new(&url, &token, from_file.then_some((dev, "runner_token")))));
+        return Ok((conf, Client::new(&url, &token, from_file.then_some((dev, "runner_token"))), false));
     }
     let file = conf::file(config);
     let settings = match Settings::load(&file) {
@@ -181,11 +189,13 @@ fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: O
     if now.url.is_empty() {
         bail!("{} names no switchboard: `runner config set url <address>`, or sign in with `runner login`", file.display());
     }
+    // A token the runner keeps for itself is one it can replace when it is close to running out.
+    let renews = given.is_none() && now.token.keeps();
     let token = match given {
         Some(token) => token,
         None => now.token.load().with_context(|| format!("could not read the runner's token from {}", now.token))?.with_context(|| format!("there is no token in {}: sign this runner in with `runner login`", now.token))?,
     };
-    Ok((conf, Client::new(&now.url, &token, None)))
+    Ok((conf, Client::new(&now.url, &token, None), renews))
 }
 
 /// The switchboard, from its flag, and the runner's token, from `HARBOR_RUNNER_TOKEN` as `given` (an empty one is
@@ -306,6 +316,8 @@ struct Job {
 struct Setup {
     /// The settings in force, and each agent's folder.
     conf: Arc<Conf>,
+    /// Whether the runner keeps its own token, and so replaces it before it runs out.
+    renews: bool,
     /// The ids of hosted agents that changed since their session began. Each begins its next turn in a new session,
     /// so new instructions, a new harness or a new model take effect then.
     changed: Arc<Mutex<HashSet<String>>>,
@@ -342,6 +354,20 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
             }
         }
     });
+    // A runner that stays connected for months is still looked at now and then, so its token does not run out.
+    if hosted.setup.renews {
+        let (api, conf) = (api.clone(), hosted.setup.conf.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                if let Ok(me) = api.get("/v1/me").await
+                    && let Err(e) = login::renew(&api, &conf, &me).await
+                {
+                    eprintln!("runner: its token is close to running out and could not be replaced: {e:#}");
+                }
+            }
+        });
+    }
     if hosted.queues.is_empty() {
         eprintln!("runner: hosting no agents yet; one made for this runner (`harbor agent <handle>`) is picked up as it is made");
     }
@@ -389,7 +415,15 @@ impl Hosted {
     async fn learn(&mut self) -> Result<()> {
         let me = self.api.get("/v1/me").await?;
         self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
+        let renewed = self.setup.renews
+            && login::renew(&self.api, &self.setup.conf, &me).await.unwrap_or_else(|e| {
+                eprintln!("runner: its token is close to running out and could not be replaced: {e:#}");
+                false
+            });
         let token = self.api.token();
+        if renewed {
+            self.warned = token.clone();
+        }
         if self.warned != token {
             if let Some(warning) = expiring(&me) {
                 eprintln!("runner: {warning}");
@@ -757,7 +791,7 @@ mod tests {
     fn hosted() -> Hosted {
         let api = Client::new("", "", None);
         let conf = Conf::new(None, Settings::default(), vec![], Some(PathBuf::new())).unwrap();
-        let setup = Setup { conf: Arc::new(conf), changed: Arc::default(), names: Arc::default(), running: Arc::default() };
+        let setup = Setup { renews: false, conf: Arc::new(conf), changed: Arc::default(), names: Arc::default(), running: Arc::default() };
         Hosted { api, setup, stops: watch::channel(HashSet::new()).0, runner: "r1".into(), queues: HashMap::new(), warned: String::new() }
     }
 

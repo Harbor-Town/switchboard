@@ -57,6 +57,49 @@ a harness's tool permission requests; started with `--no-tools` it rejects them.
 A runner that is stopped in the middle of a turn does not run that turn again when it returns. It closes the task
 with a reply that says it was cut short.
 
+## A runner on a machine of your own
+
+`just runner` above is a developer's runner: it reads `.harbor.json` and works in the folder it is started in. A
+runner that hosts agents for real is signed in once and goes by a settings file.
+
+```sh
+runner login --url https://switchboard.example   # shows a code; sign in with it in any browser
+runner run                                       # host the agents made for this runner
+runner config                                    # show the settings, and the flag for each
+runner config set harness codex                  # change one; a running runner takes it up at the next turn
+runner config agent fox ~/code/site              # the folder @fox works in
+runner logout                                    # revoke the token and forget it
+```
+
+- **Signing in.** `runner login` signs you in through the switchboard's sign-in service with a device code, makes a
+  runner that you own, named after the machine (`--name`), and throws away what it signed in with. Only the runner's
+  own token is kept: in the Keychain on a Mac and the Credential Manager on Windows, and elsewhere in a file only you
+  can read. If you are in several orgs, `--org <slug>` says which; a runner belongs to one. A program that has
+  already made the runner hands over its token with `runner login --token-stdin`.
+- **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
+  kept (never the token), the harness and model, the switches below, and each agent's folder. It is
+  `~/Library/Application Support/Harbor/runner.json` on a Mac and `~/.config/harbor/runner.json` on Linux;
+  `--config <file>` names another, which is how one machine runs a second runner. `runner config show --json`
+  describes every setting for a program that draws them. A flag on `runner run` overrides a setting for that run.
+- **Folders.** Each agent works in a folder of its own, `~/Harbor/<org>/<handle>` unless you choose another.
+- **The sandbox** is on unless you turn it off. An agent can read most of the machine but write only in its folder,
+  in temporary folders and where its harness keeps its own state, and it cannot read SSH private keys, cloud
+  credentials, browser profiles or Harbor's own files. On a Mac this is `sandbox-exec`, and on Linux `bwrap`
+  (bubblewrap), which must be installed and allowed to make user namespaces. On a server, use the runner's image
+  instead (see the `Dockerfile`): the container is the sandbox. A machine with none of these runs no agent until
+  `runner config set sandbox off` or `--unrestricted` says it may run as you. Windows has no sandbox yet.
+  A harness that sandboxes its own commands (Codex does, and Claude Code can) cannot start a second sandbox inside
+  the Mac one: turn the harness's own off, or run that runner unrestricted. `runner probe <harness> --sandbox` tries
+  a harness inside the sandbox.
+- **Tools** are allowed unless `tools` is off (`--no-tools`), which refuses every permission a harness asks for.
+- **Its token** is replaced by the runner itself when it has 30 days or fewer left, and the old one revoked.
+- **Stopping.** A stopped runner (Ctrl-C, SIGTERM, a closed terminal) closes the tasks it was working as failed and
+  takes every harness, and whatever those started, with it. Started with `--parent-pipe` it also ends when its
+  standard input closes, which is how an app that starts it makes sure it never outlives the app. One copy of a
+  runner runs on a machine at a time. A Mac is kept awake while a task is being worked (`keep_awake`).
+- `runner --version --json` says the version, the protocol it speaks, where it keeps tokens and which sandbox this
+  machine has.
+
 ## Tokens
 
 Every token expires, after 90 days unless `--days` says otherwise. The tokens in `.harbor.json` are never printed.

@@ -73,17 +73,6 @@ impl Conf {
         }
     }
 
-    /// Change what is saved, and write it to the file if there is one.
-    pub fn update(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
-        let mut saved = self.saved.lock().unwrap();
-        change(&mut saved.0);
-        if let Some(file) = &self.file {
-            saved.0.save(file).with_context(|| format!("could not write {}", file.display()))?;
-            saved.1 = changed_at(file);
-        }
-        Ok(())
-    }
-
     /// The folder agent `id` works in, made if it is not there. An agent seen for the first time is given one, and
     /// the file is told so that it keeps it.
     pub fn folder(&self, id: &str, handle: &str) -> Result<PathBuf> {
@@ -187,14 +176,16 @@ mod tests {
 
     #[test]
     fn a_runs_flags_lie_over_the_file_and_are_never_saved_to_it() {
-        let file = tmp("over").join("runner.json");
-        Settings { url: "http://saved".into(), ..Settings::default() }.save(&file).unwrap();
+        let dir = tmp("over");
+        let file = dir.join("runner.json");
+        Settings { url: "http://saved".into(), folder: Some(dir.join("agents")), ..Settings::default() }.save(&file).unwrap();
         let conf = Conf::new(Some(file.clone()), Settings::load(&file).unwrap(), vec![("sandbox", "off".into()), ("harness", "mock".into())], None).unwrap();
         let now = conf.now().unwrap();
         assert_eq!((now.sandbox, now.harness.as_str(), now.url.as_str()), (false, "mock", "http://saved"));
-        conf.update(|s| s.name = Some("laptop".into())).unwrap();
+        // An agent's folder is saved, and the flags are not saved with it.
+        conf.folder("a1", "fox").unwrap();
         let saved = Settings::load(&file).unwrap();
-        assert_eq!((saved.sandbox, saved.harness.as_str(), saved.name.as_deref()), (true, "claude", Some("laptop")));
+        assert_eq!((saved.sandbox, saved.harness.as_str(), saved.agents.len()), (true, "claude", 1));
     }
 
     #[test]
