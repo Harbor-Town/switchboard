@@ -5,12 +5,36 @@
 //!   MOCK_DELAY_MS          pause between words (default 15)
 //!   MOCK_TOOL=0            skip the tool call and the permission request
 //!   MOCK_IGNORE_CANCEL=1   go quiet and never answer when cancelled, like a harness that has hung
+//!
+//! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
+//! `!write PATH`, `!read PATH`, and `!spawn`, which starts a child that outlives the turn and gives its pid.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+
+/// Do what a `!` message asks, and say how it went.
+fn act(what: &str) -> Option<String> {
+    let (verb, path) = what.strip_prefix('!')?.split_once(' ').unwrap_or((&what[1..], ""));
+    Some(match verb {
+        "cwd" => format!("cwd {}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()),
+        "write" => match std::fs::write(path, "written by the mock harness") {
+            Ok(()) => format!("wrote {path}"),
+            Err(e) => format!("could not write {path}: {:?}", e.kind()),
+        },
+        "read" => match std::fs::read(path) {
+            Ok(_) => format!("read {path}"),
+            Err(e) => format!("could not read {path}: {:?}", e.kind()),
+        },
+        "spawn" => match std::process::Command::new("sleep").arg("300").spawn() {
+            Ok(child) => format!("spawned {}", child.id()),
+            Err(e) => format!("could not spawn: {e}"),
+        },
+        _ => return None,
+    })
+}
 
 fn send(v: Value) {
     let mut out = std::io::stdout().lock();
@@ -63,7 +87,8 @@ fn main() {
                 }
                 let last = text.lines().last().unwrap_or("");
                 let mut cancelled = false;
-                for word in format!("Mock turn {turns} (tool {allowed}). You said: {last}").split_inclusive(' ') {
+                let said = last.split_once(" says: ").and_then(|(_, what)| act(what)).unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
+                for word in said.split_inclusive(' ') {
                     // The pause between words is where a cancel is heard.
                     match lines.recv_timeout(delay) {
                         Ok(m) if m["method"] == "session/cancel" => {

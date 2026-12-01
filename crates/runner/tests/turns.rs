@@ -13,12 +13,49 @@ fn runner(org: &Org, flags: &[&str], delay_ms: u64, env: &[(&str, &str)]) -> Chi
         .args(["run", "--url", org.url()])
         .args(flags)
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
+        .env("HARBOR_HOME", home())
         .current_dir(std::env::temp_dir())
         .env("MOCK_DELAY_MS", delay_ms.to_string())
         .envs(env.iter().copied())
         .kill_on_drop(true)
         .spawn()
         .expect("the runner starts")
+}
+
+/// Where these runners keep their own files, instead of the real one of whoever runs the tests.
+fn home() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("harbor-home-{}", std::process::id()))
+}
+
+/// A new folder for one test.
+fn folder(name: &str, org: &Org) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("harbor-{name}-{}", org.runner_id));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+/// The runner for `org`'s runner `local`, as a person's own: going by a settings file in `dir`, its token kept in a
+/// file beside it.
+fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags: &[&str]) -> Child {
+    let mut all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock", "folder": dir.join("agents")});
+    all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+    std::fs::write(dir.join("runner.json"), all.to_string()).unwrap();
+    std::fs::write(dir.join("runner.token"), &org.runner.token).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_runner"))
+        .args(["run", "--config"])
+        .arg(dir.join("runner.json"))
+        .args(flags)
+        .env_remove("HARBOR_RUNNER_TOKEN")
+        .env("HARBOR_HOME", home())
+        .env("MOCK_DELAY_MS", "1")
+        .current_dir(std::env::temp_dir())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the runner starts")
+}
+
+fn config(dir: &std::path::Path, words: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_runner")).args(["config", "--config"]).arg(dir.join("runner.json")).args(words).output().unwrap()
 }
 
 /// Everything on the stream about `task`, up to and including the reply that closes it.
@@ -50,8 +87,8 @@ async fn ask_and_wait(org: &Org, stream: &mut Stream, agent: &str, text: &str) -
 }
 
 #[rstest]
-#[case::tools_refused(&[], "refused", "failed")]
-#[case::tools_allowed(&["--allow-tools"], "allowed", "completed")]
+#[case::tools_allowed(&[], "allowed", "completed")]
+#[case::tools_refused(&["--no-tools"], "refused", "failed")]
 #[tokio::test]
 async fn a_question_is_answered_with_the_harness_turn_on_the_stream(#[case] flags: &[&str], #[case] tool: &str, #[case] status: &str) {
     let org = Org::new().await;
@@ -79,7 +116,7 @@ async fn a_question_asked_while_the_runner_was_away_is_answered_when_it_starts()
     let mut stream = org.me.stream(None).await;
     let task = org.ask(&fox, "are you there").await;
     let _runner = runner(&org, &[], 1, &[]);
-    assert_eq!(stream.reply_to(&task).await["body"]["text"], "Mock turn 1 (tool refused). You said: @me says: are you there");
+    assert_eq!(stream.reply_to(&task).await["body"]["text"], "Mock turn 1 (tool allowed). You said: @me says: are you there");
 }
 
 #[tokio::test]
@@ -91,7 +128,7 @@ async fn an_agent_made_while_the_runner_runs_is_hosted_and_one_changed_begins_a_
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     // The runner has answered, so it is following the stream: what follows reaches it live.
     let owl = org.agent("owl").await;
-    assert_eq!(ask_and_wait(&org, &mut stream, &owl, "hi").await["text"], "Mock turn 1 (tool refused). You said: @me says: hi");
+    assert_eq!(ask_and_wait(&org, &mut stream, &owl, "hi").await["text"], "Mock turn 1 (tool allowed). You said: @me says: hi");
     assert!(ask_and_wait(&org, &mut stream, &fox, "two").await["text"].as_str().unwrap().starts_with("Mock turn 2 "), "an unchanged agent keeps its session");
     org.me.post(&format!("/v1/agents/{fox}"), json!({"instructions": "Be brief."})).await.ok();
     assert!(ask_and_wait(&org, &mut stream, &fox, "three").await["text"].as_str().unwrap().starts_with("Mock turn 1 "), "a changed agent begins again");
@@ -155,9 +192,73 @@ async fn a_task_stopped_before_its_turn_comes_is_closed_without_running() {
     assert!(!org.log().await.iter().any(|e| e["kind"] == "task.started" && e["task"] == second), "it never started");
 }
 
+/// A runner that goes by a settings file gives each agent a folder of its own, and keeps it in the file by the
+/// agent's id. A folder changed in the file, as `runner config` or the app does, is where the next turn runs.
+#[tokio::test]
+async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_the_next_turn() {
+    let org = Org::new().await;
+    let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
+    let dir = folder("settings", &org);
+    let mut stream = org.me.stream(None).await;
+    let _runner = runner_with_settings(&org, &dir, json!({"sandbox": false}), &[]);
+
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", dir.join("agents/fox").display()));
+    assert_eq!(ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"], format!("cwd {}", dir.join("agents/owl").display()));
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
+    assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents/fox")}));
+
+    let elsewhere = dir.join("elsewhere");
+    assert!(config(&dir, &["agent", "fox", elsewhere.to_str().unwrap()]).status.success());
+    // The runner looks at its file every two seconds.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", elsewhere.display()));
+    assert_eq!(ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"], format!("cwd {}", dir.join("agents/owl").display()));
+}
+
+/// The settings say whether tools are allowed, and a run's flag overrides them without changing the file.
+#[rstest]
+#[case::as_the_file_says(json!({"tools": false}), &[], "refused")]
+#[case::allowed_unless_it_says_otherwise(json!({}), &[], "allowed")]
+#[case::a_flag_over_the_file(json!({}), &["--no-tools"], "refused")]
+#[tokio::test]
+async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(#[case] settings: Value, #[case] flags: &[&str], #[case] tool: &str) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("tools", &org);
+    let mut stream = org.me.stream(None).await;
+    let mut settings = settings;
+    settings["sandbox"] = json!(false);
+    let _runner = runner_with_settings(&org, &dir, settings.clone(), flags);
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], format!("Mock turn 1 (tool {tool}). You said: @me says: hello"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
+    assert_eq!(saved["tools"], settings.get("tools").cloned().unwrap_or(json!(true)), "a flag is never written to the file");
+}
+
+#[test]
+fn a_runner_with_no_settings_says_how_to_sign_in() {
+    let dir = std::env::temp_dir().join(format!("harbor-none-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").env_remove("HARBOR_RUNNER_TOKEN").env("HARBOR_HOME", &dir).current_dir(&dir).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("runner login --url"), "{said}");
+}
+
+#[test]
+fn the_runner_says_its_version_and_shows_its_settings() {
+    let dir = std::env::temp_dir().join(format!("harbor-show-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let version = std::process::Command::new(env!("CARGO_BIN_EXE_runner")).arg("--version").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), format!("runner {} (protocol 1)", env!("CARGO_PKG_VERSION")));
+    assert!(config(&dir, &["set", "sandbox", "off"]).status.success());
+    let shown: Value = serde_json::from_slice(&config(&dir, &["show", "--json"]).stdout).unwrap();
+    assert_eq!((&shown["options"][1]["key"], &shown["options"][1]["value"]), (&json!("sandbox"), &json!(false)));
+    let refused = config(&dir, &["set", "sandbox", "perhaps"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("neither on nor off"));
+}
+
 /// The runner signed in from `.harbor.json` in `dir`, as `runner run` with no flags does.
 fn runner_from_file(dir: &std::path::Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").current_dir(dir).env("MOCK_DELAY_MS", "1").kill_on_drop(true).spawn().expect("the runner starts")
+    Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").current_dir(dir).env_remove("HARBOR_RUNNER_TOKEN").env("HARBOR_HOME", home()).env("MOCK_DELAY_MS", "1").kill_on_drop(true).spawn().expect("the runner starts")
 }
 
 /// What `harbor rotate` does for the runner: a new token, saved to the file if `save`, then the old one revoked with it.
@@ -230,8 +331,8 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     assert_eq!(stream.within(std::time::Duration::from_millis(1500)).await.filter(|e| e["body"]["closes"] == task), None, "no reply on a revoked token");
     std::fs::write(&file, json!({"url": org.url(), "runner_token": new}).to_string()).unwrap();
 
-    assert_eq!(stream.reply_to(&task).await["body"]["text"], "Mock turn 1 (tool refused). You said: @me says: hello");
-    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "again").await["text"], "Mock turn 2 (tool refused). You said: @me says: again", "and the runner carries on in the same session");
+    assert_eq!(stream.reply_to(&task).await["body"]["text"], "Mock turn 1 (tool allowed). You said: @me says: hello");
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "again").await["text"], "Mock turn 2 (tool allowed). You said: @me says: again", "and the runner carries on in the same session");
     assert_eq!(org.log().await.iter().filter(|e| e["body"]["closes"] == task).count(), 1, "the reply is stored once");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -249,6 +350,6 @@ async fn a_runner_told_to_slow_down_still_answers() {
     let task = org.ask(&fox, "hello").await;
     let events = turn(&mut stream, &task).await;
     assert_eq!(kinds(&events), vec!["task.started", "step", "step", "message"]);
-    assert_eq!(reply(&events)["text"], "Mock turn 1 (tool refused). You said: @me says: hello");
+    assert_eq!(reply(&events)["text"], "Mock turn 1 (tool allowed). You said: @me says: hello");
     assert_eq!(org.log().await.iter().filter(|e| e["body"]["closes"] == task).count(), 1);
 }

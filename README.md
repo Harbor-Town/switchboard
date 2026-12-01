@@ -51,8 +51,8 @@ git-ignored `.env` here or in the folder above:
 | `opencode` | none for its free models |
 
 The runner signs in with a harness's API-key method when it offers one. `--model <name>` asks the harness for one of
-the models it lists (`just runner gemini --model gemini-3.8-flash`); without it the harness picks. The runner rejects
-a harness's tool permission requests unless it is started with `--allow-tools`.
+the models it lists (`just runner gemini --model gemini-3.8-flash`); without it the harness picks. The runner allows
+a harness's tool permission requests; started with `--no-tools` it rejects them.
 
 A runner that is stopped in the middle of a turn does not run that turn again when it returns. It closes the task
 with a reply that says it was cut short.

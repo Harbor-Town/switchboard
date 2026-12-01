@@ -2,8 +2,19 @@
 //! message opens a task for one of the agents it hosts, it gives that agent's harness the turn and posts back what
 //! the harness says. When someone asks for a task to stop, it cancels that turn, or drops it if it has not begun.
 //!
-//!   runner run   [--harness mock] [--model M] [--url U] [--allow-tools] [--cwd DIR]
-//!   runner probe <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace]
+//!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
+//!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
+//!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace]
+//!   runner --version [--json]
+//!
+//! A runner goes by its settings file (`harbor_sdk::settings`): which switchboard, where its token is kept, how its
+//! agents run, and the folder each works in. `runner config` shows and edits it, and so does the Harbor app; a
+//! running runner reads it again when it changes. The flags of `run` override the file for that run and are never
+//! saved. Each agent works in a folder of its own, kept in the file by the agent's id; `--cwd` puts every agent in
+//! one folder for that run instead.
+//!
+//! Without `--config`, a runner started with `--url`, with `HARBOR_RUNNER_TOKEN`, or in a folder with a `.harbor.json`
+//! is the developer's: it has no settings file, saves nothing, and its agents work in the current folder.
 //!
 //! <harness> is mock, claude, codex, gemini, opencode, or any command line that speaks ACP on stdio. --model asks the
 //! harness for one of the models it lists at session/new; without it the harness uses its own default. For `run`
@@ -23,6 +34,7 @@
 //! worker for a new agent, and makes a changed one begin its next turn in a new session.
 
 mod acp;
+mod conf;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,10 +44,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use harbor_sdk::{Client, read_saved};
+use harbor_sdk::settings::Settings;
+use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
 use tokio::sync::{mpsc, watch};
 
 use acp::{Harness, Update};
+use conf::Conf;
 
 struct Args(Vec<String>);
 impl Args {
@@ -52,10 +66,17 @@ impl Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = Args(std::env::args().skip(1).collect());
-    let cwd = args.value("--cwd").map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-    let model = args.value("--model");
+    let json = args.flag("--json");
+    if args.flag("--version") || args.0.first().is_some_and(|a| a == "version") {
+        println!("{}", version(json));
+        return Ok(());
+    }
+    let cwd = args.value("--cwd").map(PathBuf::from);
+    let config = args.value("--config");
     match args.0.first().map(String::as_str) {
         Some("probe") => {
+            let cwd = cwd.unwrap_or(std::env::current_dir()?);
+            let model = args.value("--model");
             let prompt = args.value("--prompt").unwrap_or("Reply with exactly: harbor probe ok".into());
             let timeout = Duration::from_secs(args.value("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120));
             let (handshake_only, trace) = (args.flag("--handshake-only"), args.flag("--trace"));
@@ -66,16 +87,63 @@ async fn main() -> Result<()> {
             }
             std::process::exit(if ok.is_ok() { 0 } else { 1 });
         }
+        Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
         Some("run") => {
-            let file = std::env::current_dir()?.join(".harbor.json");
-            let (url, token, from_file) = sign_in(&mut args, &read_saved(&file), std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
-            let harness = args.value("--harness").unwrap_or("mock".into());
-            let allow_tools = args.flag("--allow-tools");
-            let api = Client::new(&url, &token, from_file.then_some((file, "runner_token")));
-            run(api, Setup { cmd: acp::command(&harness), model, cwd, allow_tools, changed: Arc::default(), names: Arc::default() }).await
+            let (conf, api) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
+            run(api, Setup { conf: Arc::new(conf), changed: Arc::default(), names: Arc::default() }).await
         }
-        _ => bail!("usage: runner run [--harness NAME] | runner probe <harness>"),
+        _ => bail!("usage: runner run | runner config | runner probe <harness> | runner --version"),
     }
+}
+
+/// What this build is: for a person, or as JSON for a program that starts it.
+fn version(json: bool) -> String {
+    if !json {
+        return format!("runner {VERSION} (protocol {PROTOCOL})");
+    }
+    let store = if harbor_sdk::secret::has_keychain() { "keychain" } else { "file" };
+    json!({"version": VERSION, "protocol": PROTOCOL, "harnesses": acp::HARNESSES.map(|(name, _)| name), "token_store": store, "settings": harbor_sdk::settings::default_file()}).to_string()
+}
+
+/// This run's flags that override a setting, taken out of `args`.
+fn overrides(args: &mut Args) -> Vec<(&'static str, String)> {
+    // Tools are allowed unless a run says otherwise; the flag from when they were not is still taken.
+    args.flag("--allow-tools");
+    conf::FLAGS.iter().filter_map(|(flag, key, value)| Some((*key, match value {
+        Some(value) => args.flag(flag).then(|| (*value).to_owned())?,
+        None => args.value(flag)?,
+    }))).collect()
+}
+
+/// What `run` goes by and the switchboard it signs in to: from the settings file, or for a developer's runner from
+/// the flags, the variable and `.harbor.json`.
+fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: Option<String>) -> Result<(Conf, Client)> {
+    let dev = std::env::current_dir()?.join(".harbor.json");
+    let saved = read_saved(&dev);
+    let given = given.filter(|t| !t.is_empty());
+    let developers = config.is_none() && (given.is_some() || args.0.iter().any(|a| a == "--url") || !saved.is_null());
+    if developers {
+        let (url, token, from_file) = sign_in(args, &saved, given)?;
+        let settings = Settings { url: url.clone(), harness: "mock".into(), ..Settings::default() };
+        let conf = Conf::new(None, settings, overrides(args), Some(cwd.unwrap_or(std::env::current_dir()?)))?;
+        return Ok((conf, Client::new(&url, &token, from_file.then_some((dev, "runner_token")))));
+    }
+    let file = conf::file(config);
+    let settings = match Settings::load(&file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("there are no settings at {}: sign this runner in with `runner login --url <switchboard>`", file.display()),
+        Err(e) => return Err(e.into()),
+    };
+    let conf = Conf::new(Some(file.clone()), settings, overrides(args), cwd)?;
+    let now = conf.now()?;
+    if now.url.is_empty() {
+        bail!("{} names no switchboard: `runner config set url <address>`, or sign in with `runner login`", file.display());
+    }
+    let token = match given {
+        Some(token) => token,
+        None => now.token.load().with_context(|| format!("could not read the runner's token from {}", now.token))?.with_context(|| format!("there is no token in {}: sign this runner in with `runner login`", now.token))?,
+    };
+    Ok((conf, Client::new(&now.url, &token, None)))
 }
 
 /// The switchboard, from its flag, and the runner's token, from `HARBOR_RUNNER_TOKEN` as `given` (an empty one is
@@ -192,11 +260,8 @@ struct Job {
 /// How this runner starts a harness session for each of its agents.
 #[derive(Clone)]
 struct Setup {
-    /// The harness and the model for an agent that names none of its own.
-    cmd: Vec<String>,
-    model: Option<String>,
-    cwd: PathBuf,
-    allow_tools: bool,
+    /// The settings in force, and each agent's folder.
+    conf: Arc<Conf>,
     /// The ids of hosted agents that changed since their session began. Each begins its next turn in a new session,
     /// so new instructions, a new harness or a new model take effect then.
     changed: Arc<Mutex<HashSet<String>>>,
@@ -215,6 +280,21 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     let stops: Stops = watch::channel(HashSet::new()).0;
     let mut hosted = Hosted { api: api.clone(), setup, stops, runner: String::new(), queues: HashMap::new(), warned: String::new() };
     hosted.learn().await.context("could not sign in to the switchboard")?;
+    if let Ok(v) = api.get("/v1/version").await
+        && let Some(theirs) = v["protocol"].as_u64().filter(|p| *p > u64::from(PROTOCOL))
+    {
+        eprintln!("runner: this switchboard speaks protocol {theirs}, newer than this runner's {PROTOCOL}; update the runner");
+    }
+    // The settings file is read again when it changes. Each agent takes what changed at its next turn.
+    let conf = hosted.setup.conf.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if conf.reload() {
+                eprintln!("runner: the settings changed; each agent takes them up at its next turn");
+            }
+        }
+    });
     if hosted.queues.is_empty() {
         eprintln!("runner: hosting no agents yet; one made for this runner (`harbor agent <handle>`) is picked up as it is made");
     }
@@ -279,7 +359,12 @@ impl Hosted {
     /// An actor as the directory or an `actor.changed` event gives it. A new agent this runner hosts gets a worker.
     fn actor(&mut self, a: &Value, changed: bool) {
         if let Some((id, jobs)) = self.note(a, changed) {
-            eprintln!("runner: hosting @{}", self.setup.name(&id));
+            let handle = self.setup.name(&id);
+            // Its folder is chosen now, so that it can be seen and changed before its first turn.
+            match self.setup.conf.folder(&id, &handle) {
+                Ok(folder) => eprintln!("runner: hosting @{handle} in {}", folder.display()),
+                Err(e) => eprintln!("runner: hosting @{handle}, whose folder is not ready: {e:#}"),
+            }
             tokio::spawn(worker(self.api.clone(), id, jobs, self.setup.clone(), self.stops.subscribe()));
         }
     }
@@ -370,7 +455,7 @@ type Stops = watch::Sender<HashSet<String>>;
 
 /// One agent's turns, one at a time. The switchboard is told the agent's id; its handle is only for this runner's log.
 async fn worker(api: Client, agent: String, mut jobs: mpsc::UnboundedReceiver<Job>, setup: Setup, stops: watch::Receiver<HashSet<String>>) {
-    let mut session: Option<(Harness, String)> = None;
+    let mut session: Option<Session> = None;
     while let Some(job) = jobs.recv().await {
         let (t0, handle) = (Instant::now(), setup.name(&agent));
         let (reply, how) = match turn(&api, &agent, &job, &mut session, &setup, &stops).await {
@@ -390,9 +475,16 @@ async fn worker(api: Client, agent: String, mut jobs: mpsc::UnboundedReceiver<Jo
     }
 }
 
+/// An agent's harness with a session open in it.
+struct Session {
+    harness: Harness,
+    id: String,
+    /// What it was started with: the folder and the settings that a harness takes only when it starts.
+    began_with: String,
+}
+
 /// Work one task. Returns the reply that closes it, and how it went, for the log.
-async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<(Harness, String)>, setup: &Setup, stops: &watch::Receiver<HashSet<String>>) -> Result<(Value, &'static str)> {
-    let cwd = &setup.cwd;
+async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<Session>, setup: &Setup, stops: &watch::Receiver<HashSet<String>>) -> Result<(Value, &'static str)> {
     // Asked to stop before its turn came: the task is closed and nothing is run.
     if stops.borrow().contains(&job.task) {
         return Ok((json!({"as": agent, "closes": job.task, "stopped": true, "text": "(Stopped before I started.)"}), "was stopped before answering"));
@@ -408,21 +500,28 @@ async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<(Harnes
     if setup.changed.lock().unwrap().remove(agent) {
         *session = None;
     }
+    // So do a folder or a setting changed since: the session begins again with what holds now.
+    let now = setup.conf.now()?;
+    let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
+    let began_with = format!("{cwd:?} {} {} {} {:?}", now.sandbox, now.tools, now.harness, now.model);
+    if session.as_ref().is_some_and(|s| s.began_with != began_with) {
+        *session = None;
+    }
     let mut prompt = String::new();
     if session.is_none() {
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
-        let mut h = Harness::spawn(&harness(&startup, &setup.cmd)?, cwd)?;
-        h.allow_tools = setup.allow_tools;
-        h.model = startup["model"].as_str().map(str::to_owned).or(setup.model.clone());
+        let mut h = Harness::spawn(&harness(&startup, &acp::command(&now.harness))?, cwd)?;
+        h.allow_tools = now.tools;
+        h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
         tokio::time::timeout(Duration::from_secs(60), h.initialize()).await.context("the harness did not answer initialize")??;
         let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd)).await.context("the harness did not open a session")??;
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
             prompt = format!("{text}\n\n");
         }
-        *session = Some((h, id));
+        *session = Some(Session { harness: h, id, began_with });
     }
-    let (harness, id) = session.as_mut().unwrap();
+    let Session { harness, id, .. } = session.as_mut().unwrap();
     prompt.push_str(&format!("@{} says: {}", job.from, job.text));
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
@@ -505,8 +604,8 @@ mod tests {
 
     #[test]
     fn a_flag_and_a_value_are_taken_out_wherever_they_are() {
-        let mut a = args("--allow-tools run --model m1 --cwd /tmp");
-        assert_eq!((a.flag("--allow-tools"), a.value("--model"), a.flag("--trace")), (true, Some("m1".into()), false));
+        let mut a = args("--no-tools run --model m1 --cwd /tmp");
+        assert_eq!((a.flag("--no-tools"), a.value("--model"), a.flag("--trace")), (true, Some("m1".into()), false));
         assert_eq!(a.0, vec!["run", "--cwd", "/tmp"]);
     }
 
@@ -527,6 +626,20 @@ mod tests {
         let saved = json!({"url": "http://saved", "person_token": "t-person", "runner_token": "t-runner"});
         let (url, token, from_file) = sign_in(&mut args(line), &saved, given.map(str::to_owned)).unwrap();
         assert_eq!((url.as_str(), token.as_str(), from_file), want);
+    }
+
+    #[test]
+    fn a_runs_flags_become_settings_for_that_run() {
+        let mut a = args("run --unrestricted --harness codex --allow-tools --no-keep-awake --model");
+        assert_eq!(overrides(&mut a), vec![("harness", "codex".to_owned()), ("sandbox", "off".to_owned()), ("keep_awake", "off".to_owned())]);
+        assert_eq!(a.0, vec!["run"]);
+    }
+
+    #[test]
+    fn the_version_says_the_protocol_too() {
+        assert_eq!(version(false), format!("runner {VERSION} (protocol {PROTOCOL})"));
+        let v: Value = serde_json::from_str(&version(true)).unwrap();
+        assert_eq!((&v["version"], &v["protocol"], &v["harnesses"][1]), (&json!(VERSION), &json!(PROTOCOL), &json!("claude")));
     }
 
     #[rstest]
@@ -588,7 +701,8 @@ mod tests {
 
     fn hosted() -> Hosted {
         let api = Client::new("", "", None);
-        let setup = Setup { cmd: vec![], model: None, cwd: PathBuf::new(), allow_tools: false, changed: Arc::default(), names: Arc::default() };
+        let conf = Conf::new(None, Settings::default(), vec![], Some(PathBuf::new())).unwrap();
+        let setup = Setup { conf: Arc::new(conf), changed: Arc::default(), names: Arc::default() };
         Hosted { api, setup, stops: watch::channel(HashSet::new()).0, runner: "r1".into(), queues: HashMap::new(), warned: String::new() }
     }
 
