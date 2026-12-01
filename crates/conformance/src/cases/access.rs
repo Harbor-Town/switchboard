@@ -12,6 +12,16 @@ pub async fn a_request_without_a_token_is_refused(t: Target) {
     assert!(body["error"].is_string(), "an error is {{\"error\": \"<text>\"}}, got {body}");
 }
 
+pub async fn a_server_says_which_protocol_it_speaks_to_anyone(t: Target) {
+    let r = reqwest::get(format!("{}/v1/version", t.url)).await.unwrap();
+    assert_eq!(r.status(), 200, "no token is needed");
+    let said: Value = r.json().await.unwrap();
+    assert_eq!(said["protocol"], 1, "this suite checks version 1: {said}");
+    assert!(said["version"].as_str().is_some_and(|v| !v.is_empty()), "a build has a version to show: {said}");
+    let org = Org::new(&t).await;
+    assert_eq!(org.me.stream(None).await.protocol, 1, "hello says the same");
+}
+
 pub async fn an_unknown_token_is_refused(t: Target) {
     let org = Org::new(&t).await;
     org.client("harbor_not_a_real_one").get("/v1/me").await.fails(401);

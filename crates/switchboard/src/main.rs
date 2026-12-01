@@ -17,6 +17,10 @@ use switchboard::limit::{Limits, Rate};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("switchboard {} (protocol {})", harbor_sdk::VERSION, harbor_sdk::PROTOCOL);
+        return Ok(());
+    }
     tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into())).init();
     let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.into());
     let d = Limits::default();
@@ -45,6 +49,6 @@ async fn main() -> anyhow::Result<()> {
         },
     };
     let listener = tokio::net::TcpListener::bind(env("SB_LISTEN", "127.0.0.1:4600")).await?;
-    tracing::info!("switchboard listening on http://{}", listener.local_addr()?);
+    tracing::info!("switchboard {} (protocol {}) listening on http://{}", harbor_sdk::VERSION, harbor_sdk::PROTOCOL, listener.local_addr()?);
     switchboard::serve(listener, cfg).await
 }

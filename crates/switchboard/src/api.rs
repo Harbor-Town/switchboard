@@ -9,6 +9,7 @@
 //!   GET  /v1/events?after=N        what I may read of the log after N, over plain HTTP; `conversation=id` for one
 //!                                  conversation's, and with it `before=N` for the newest before N
 //!   GET  /v1/stream?after=N        the same, then live, over a WebSocket
+//!   GET  /v1/version               this server's build and the protocol it speaks (no token)
 //!   GET  /v1/me, /v1/directory     who am I, who is in my org
 //!   GET  /v1/runners               my org's runners, and whether each is here now
 //!   GET  /v1/conversations         the conversations I am or was in, who is in each, and what I have not read
@@ -58,6 +59,7 @@ type Reply = Result<Json<Value>, ApiError>;
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/v1/version", get(version))
         .route("/v1/me", get(me))
         .route("/v1/directory", get(directory))
         .route("/v1/runners", get(runners))
@@ -107,6 +109,12 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
         .max_age(std::time::Duration::from_secs(600))
+}
+
+/// What this server is: its build, and the version of the protocol it speaks. Needs no token, so a client can tell
+/// it is too old or too new for a server before it signs in.
+async fn version() -> Json<Value> {
+    Json(json!({"version": harbor_sdk::VERSION, "protocol": harbor_sdk::PROTOCOL}))
 }
 
 fn bearer(parts: &Parts) -> Option<String> {
@@ -849,7 +857,7 @@ async fn pump(socket: WebSocket, app: Arc<App>, p: Principal, after: Option<i64>
     if let Who::Runner(id) = p.who {
         db::runner_opened(&app.pool, id, stream).await?;
     }
-    out.send(Message::Text(json!({"kind": "hello", "seq": now}).to_string().into())).await?;
+    out.send(Message::Text(json!({"kind": "hello", "seq": now, "protocol": harbor_sdk::PROTOCOL, "version": harbor_sdk::VERSION}).to_string().into())).await?;
     let mut scope = db::Scope::default();
     // Conversations that went by and are not the caller's, so each is asked about once.
     let mut strangers: std::collections::HashSet<Uuid> = Default::default();

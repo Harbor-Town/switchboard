@@ -15,6 +15,13 @@ use serde_json::Value;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 
+/// The version of the protocol this build speaks: the one PROTOCOL.md describes. A switchboard says its own in
+/// `GET /v1/version` and in `hello`. It goes up only when a client written for the one before would stop working.
+pub const PROTOCOL: u32 = 1;
+
+/// The version of this build. The switchboard, the runner and the SDK are built together and share it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The stream to a switchboard.
 pub type Stream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 

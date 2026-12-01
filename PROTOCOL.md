@@ -52,6 +52,14 @@ came to. The token alone says which org a request is for.
   no such thing, 409 it already happened, 422 the request does not make sense, 423 asks are paused (see Pausing asks),
   429 too many (see Limits). The text is for a person to read; a client acts on the status, never on the words.
 
+### Versions
+
+`GET /v1/version` needs no token and answers `{"version": "<the server's build>", "protocol": 1}`. `hello`, the first
+frame of every stream, carries the same two fields. `protocol` is a whole number, and this document describes 1. It
+goes up only when a client written for the number before would stop working: a new route, a new field or a new kind
+of event does not raise it, and a client ignores what it does not know. A client that speaks a different number than
+the server says so to its person, with which of the two to update, and does not go on. `version` is for showing.
+
 ## Who a post is from
 
 A person's token posts as that person. A runner's token must say which of its agents it posts as, with `"as":
@@ -76,7 +84,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
 | `delta` | no | the task | `{"text": "..."}`. It carries `conversation` and `actor` (the agent typing) as an event does. |
 | `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives or leaves, see below |
-| `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N}` |
+| `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N, "protocol": 1, "version": "..."}` (see Versions) |
 
 A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
 stored or replayed. The reply message that follows carries the full text, so a client that missed deltas loses nothing.

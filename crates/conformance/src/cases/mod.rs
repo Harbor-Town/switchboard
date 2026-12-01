@@ -22,6 +22,7 @@ macro_rules! cases {
 cases! {
     access: [
         a_request_without_a_token_is_refused,
+        a_server_says_which_protocol_it_speaks_to_anyone,
         an_unknown_token_is_refused,
         the_admin_routes_need_the_admin_token,
         me_says_who_the_token_is_for,

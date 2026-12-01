@@ -112,10 +112,11 @@ impl Client {
             Err(tokio_tungstenite::tungstenite::Error::Http(r)) => return Err(r.status().as_u16()),
             Err(e) => panic!("the stream could not connect: {e}"),
         };
-        let mut s = Stream { ws, hello: 0 };
+        let mut s = Stream { ws, hello: 0, protocol: 0 };
         let hello = s.next().await;
         assert_eq!(hello["kind"], "hello", "a stream starts with hello, got {hello}");
         s.hello = hello["seq"].as_i64().expect("hello carries the org's seq");
+        s.protocol = hello["protocol"].as_i64().expect("hello carries the protocol's version");
         Ok(s)
     }
 }
@@ -124,6 +125,8 @@ pub struct Stream {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     /// The org's seq when the stream opened.
     pub hello: i64,
+    /// The version of the protocol the server said it speaks.
+    pub protocol: i64,
 }
 
 impl Stream {
