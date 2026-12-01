@@ -12,6 +12,7 @@ fn runner(org: &Org, flags: &[&str], delay_ms: u64, env: &[(&str, &str)]) -> Chi
     Command::new(env!("CARGO_BIN_EXE_runner"))
         .args(["run", "--url", org.url()])
         .args(flags)
+        .args(NO_SANDBOX)
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
         .current_dir(std::env::temp_dir())
@@ -21,6 +22,10 @@ fn runner(org: &Org, flags: &[&str], delay_ms: u64, env: &[(&str, &str)]) -> Chi
         .spawn()
         .expect("the runner starts")
 }
+
+/// A Mac always has a sandbox, and these tests run their harnesses in it. Elsewhere there may be none, and a runner
+/// with none runs nothing until it is told it may.
+const NO_SANDBOX: &[&str] = if cfg!(target_os = "macos") { &[] } else { &["--unrestricted"] };
 
 /// Where these runners keep their own files, instead of the real one of whoever runs the tests.
 fn home() -> std::path::PathBuf {
@@ -270,6 +275,35 @@ async fn gone(pid: &str) -> bool {
     false
 }
 
+/// In the sandbox an agent writes in its own folder and nowhere else of its person's, and cannot read where keys
+/// are kept. Unrestricted, it can do what the person who started the runner can.
+#[cfg(target_os = "macos")]
+#[rstest]
+#[case::sandboxed(json!({}), "could not write", "could not read")]
+#[case::unrestricted(json!({"sandbox": false}), "wrote", "read")]
+#[tokio::test]
+async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(#[case] settings: Value, #[case] outside: &str, #[case] secret: &str) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("sandbox", &org);
+    let mut stream = org.me.stream(None).await;
+    // Somewhere of the person's that is neither the agent's folder nor a temporary one, and a file of Harbor's own.
+    let elsewhere = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("outside-{fox}.txt"));
+    std::fs::create_dir_all(home()).unwrap();
+    std::fs::write(home().join("some.token"), "harbor_r_secret").unwrap();
+    let token = home().canonicalize().unwrap().join("some.token");
+    let _runner = runner_with_settings(&org, &dir, settings, &[]);
+    let mut ask = async |text: String| ask_and_wait(&org, &mut stream, &fox, &text).await["text"].as_str().unwrap().to_owned();
+
+    let inside = dir.join("agents/fox/made.txt");
+    assert_eq!(ask(format!("!write {}", inside.display())).await, format!("wrote {}", inside.display()));
+    let said = ask(format!("!write {}", elsewhere.display())).await;
+    assert!(said.starts_with(outside), "{said}");
+    let said = ask(format!("!read {}", token.display())).await;
+    assert!(said.starts_with(secret), "{said}");
+    assert_eq!(ask("!read /etc/hosts".into()).await, "read /etc/hosts", "the rest of the machine can be read either way");
+}
+
 /// A harness runs in a process group of its own, so what it started and left running goes when the runner does.
 #[cfg(unix)]
 #[rstest]
@@ -358,7 +392,7 @@ async fn the_machine_is_kept_awake_while_a_task_runs_and_no_longer() {
 
 /// The runner signed in from `.harbor.json` in `dir`, as `runner run` with no flags does.
 fn runner_from_file(dir: &std::path::Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").current_dir(dir).env_remove("HARBOR_RUNNER_TOKEN").env("HARBOR_HOME", home()).env("MOCK_DELAY_MS", "1").kill_on_drop(true).spawn().expect("the runner starts")
+    Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").args(NO_SANDBOX).current_dir(dir).env_remove("HARBOR_RUNNER_TOKEN").env("HARBOR_HOME", home()).env("MOCK_DELAY_MS", "1").kill_on_drop(true).spawn().expect("the runner starts")
 }
 
 /// What `harbor rotate` does for the runner: a new token, saved to the file if `save`, then the old one revoked with it.

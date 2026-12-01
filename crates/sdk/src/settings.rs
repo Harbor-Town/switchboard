@@ -150,7 +150,9 @@ impl Settings {
 
     /// Where new agents' folders are made.
     pub fn base(&self) -> PathBuf {
-        self.folder.clone().unwrap_or_else(|| home().join("Harbor").join(self.org.as_deref().unwrap_or("agents")))
+        // `HARBOR_AGENTS` is for a machine set up for the purpose, such as the runner's container image.
+        let set_up = || std::env::var_os("HARBOR_AGENTS").filter(|d| !d.is_empty()).map(PathBuf::from);
+        self.folder.clone().or_else(set_up).unwrap_or_else(|| home().join("Harbor").join(self.org.as_deref().unwrap_or("agents")))
     }
 
     /// The folder agent `id` works in. The first time an agent is seen it is given one named for its handle, which

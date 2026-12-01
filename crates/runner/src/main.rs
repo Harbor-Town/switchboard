@@ -5,7 +5,7 @@
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
 //!                 [--no-keep-awake] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
-//!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace]
+//!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
 //!   runner --version [--json]
 //!
 //! A runner goes by its settings file (`harbor_sdk::settings`): which switchboard, where its token is kept, how its
@@ -27,6 +27,10 @@
 //! `harbor rotate` saved there. While the file holds nothing new it watches the file and calls no one. It warns at
 //! sign-in when 14 days or fewer are left on its token.
 //!
+//! A harness runs inside the machine's sandbox (see `sandbox`), where it writes only in its agent's folder and cannot
+//! read the places keys are kept. `--unrestricted`, or `sandbox` off in the settings, runs it as the person who
+//! started the runner. A machine with no sandbox runs no harness until that is chosen.
+//!
 //! Each harness runs in a process group of its own, and the whole group is stopped when its session ends and when
 //! the runner does: on SIGTERM, SIGINT or SIGHUP, and with `--parent-pipe` when the program that started the runner
 //! closes the runner's standard input or goes away. A turn cut short that way is closed as failed, so no one is left
@@ -42,6 +46,7 @@
 mod acp;
 mod conf;
 mod procs;
+mod sandbox;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -86,9 +91,9 @@ async fn main() -> Result<()> {
             let model = args.value("--model");
             let prompt = args.value("--prompt").unwrap_or("Reply with exactly: harbor probe ok".into());
             let timeout = Duration::from_secs(args.value("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120));
-            let (handshake_only, trace) = (args.flag("--handshake-only"), args.flag("--trace"));
+            let (handshake_only, trace, sandboxed) = (args.flag("--handshake-only"), args.flag("--trace"), args.flag("--sandbox"));
             let harness = args.0.get(1).context("say which harness: mock, claude, codex, gemini, opencode, or a command line")?.clone();
-            let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, timeout).await;
+            let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, sandboxed, timeout).await;
             if let Err(e) = &ok {
                 println!("  FAILED     {e:#}");
             }
@@ -133,7 +138,7 @@ fn version(json: bool) -> String {
         return format!("runner {VERSION} (protocol {PROTOCOL})");
     }
     let store = if harbor_sdk::secret::has_keychain() { "keychain" } else { "file" };
-    json!({"version": VERSION, "protocol": PROTOCOL, "harnesses": acp::HARNESSES.map(|(name, _)| name), "token_store": store, "settings": harbor_sdk::settings::default_file()}).to_string()
+    json!({"version": VERSION, "protocol": PROTOCOL, "harnesses": acp::HARNESSES.map(|(name, _)| name), "token_store": store, "sandbox": sandbox::kind().name(), "settings": harbor_sdk::settings::default_file()}).to_string()
 }
 
 /// This run's flags that override a setting, taken out of `args`.
@@ -162,10 +167,16 @@ fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: O
     let file = conf::file(config);
     let settings = match Settings::load(&file) {
         Ok(s) => s,
+        // Handed its token and told where the switchboard is, as a container is, a runner needs no file to begin with.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && given.is_some() => Settings::default(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("there are no settings at {}: sign this runner in with `runner login --url <switchboard>`", file.display()),
         Err(e) => return Err(e.into()),
     };
-    let conf = Conf::new(Some(file.clone()), settings, overrides(args), cwd)?;
+    let mut over = overrides(args);
+    if let Some(url) = std::env::var("HARBOR_URL").ok().filter(|u| !u.is_empty() && settings.url.is_empty() && !over.iter().any(|(key, _)| *key == "url")) {
+        over.push(("url", url));
+    }
+    let conf = Conf::new(Some(file.clone()), settings, over, cwd)?;
     let now = conf.now()?;
     if now.url.is_empty() {
         bail!("{} names no switchboard: `runner config set url <address>`, or sign in with `runner login`", file.display());
@@ -200,9 +211,11 @@ fn expiring(me: &Value) -> Option<String> {
 }
 
 /// Start a harness and check it end to end without a switchboard: the handshake, a session, one prompt.
-async fn probe(harness: &str, model: Option<String>, cwd: &Path, prompt: &str, handshake_only: bool, trace: bool, timeout: Duration) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn probe(harness: &str, model: Option<String>, cwd: &Path, prompt: &str, handshake_only: bool, trace: bool, sandboxed: bool, timeout: Duration) -> Result<()> {
     let cmd = acp::command(harness);
-    println!("{harness}: {}", cmd.join(" "));
+    println!("{harness}: {}{}", cmd.join(" "), if sandboxed { format!("  (in the {} sandbox)", sandbox::kind().name()) } else { String::new() });
+    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd)? } else { cmd };
     let t0 = Instant::now();
     let mut h = Harness::spawn(&cmd, cwd)?;
     h.trace = trace;
@@ -550,7 +563,8 @@ async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<Session
     if session.is_none() {
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
-        let mut h = Harness::spawn(&harness(&startup, &acp::command(&now.harness))?, cwd)?;
+        let cmd = harness(&startup, &acp::command(&now.harness))?;
+        let mut h = Harness::spawn(&if now.sandbox { sandbox::wrap(&cmd, cwd)? } else { cmd }, cwd)?;
         h.allow_tools = now.tools;
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
         tokio::time::timeout(Duration::from_secs(60), h.initialize()).await.context("the harness did not answer initialize")??;
