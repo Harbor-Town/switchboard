@@ -166,10 +166,13 @@ pub async fn login(file: &Path, url: Option<String>, org: Option<String>, name: 
 
     let kept = secret::place(&format!("runner-{id}"), &dir);
     kept.save(&token).with_context(|| format!("could not keep the runner's token in {kept}"))?;
-    settings.url = url;
-    settings.runner = Some(id.clone());
-    settings.token = kept.clone();
-    settings.save(file).with_context(|| format!("could not write {}", file.display()))?;
+    // Only what signing in says is written, over the file as it is now: a setting changed while this waited for the
+    // browser is kept.
+    let signed_in = |s: &mut Settings| {
+        (s.url, s.runner, s.token, s.name, s.org) = (url.clone(), Some(id.clone()), kept.clone(), settings.name.clone(), settings.org.clone());
+        Ok(())
+    };
+    Settings::change(file, true, signed_in).with_context(|| format!("could not write {}", file.display()))?;
     println!("Signed in as runner {} ({id}) of {}.\nIts token is kept in {kept}, and its settings in {}.\nStart it with `runner run`.", settings.name.as_deref().unwrap_or("?"), settings.org.as_deref().unwrap_or("?"), file.display());
     Ok(())
 }
@@ -189,8 +192,11 @@ pub async fn logout(file: &Path) -> Result<()> {
     }
     settings.token.forget().with_context(|| format!("could not remove the token from {}", settings.token))?;
     let name = settings.name.take().unwrap_or("?".into());
-    (settings.org, settings.token) = (None, secret::Kept::Env);
-    settings.save(file)?;
+    Settings::change(file, false, |s| {
+        (s.runner, s.name, s.org, s.token) = (None, None, None, secret::Kept::Env);
+        Ok(())
+    })
+    .with_context(|| format!("could not write {}", file.display()))?;
     let token = if revoked { "Its token was revoked and forgotten" } else { "Its token was forgotten here, but the switchboard could not be told to revoke it" };
     println!("Signed out runner {name} ({id}). {token}. The runner itself is still listed on the switchboard, with its agents: its owner removes it there.");
     Ok(())

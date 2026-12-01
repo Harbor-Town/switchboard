@@ -105,18 +105,35 @@ fn home() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Where Harbor keeps its files for this user. `HARBOR_HOME` moves it, for a test or a second copy.
+/// Where Harbor keeps its files for this user, the app and the runner alike: the app's sign-in, every runner's
+/// settings, and the tokens kept in files. It is the place each system gives an app's settings, named for the Mac
+/// app's bundle id: `~/Library/Application Support/town.harbor.Harbor` on a Mac, `~/.config/harbor` (or
+/// `$XDG_CONFIG_HOME/harbor`) on Linux, `%APPDATA%\harbor\Harbor\config` on Windows. `HARBOR_HOME` moves it, for a
+/// test or a second copy.
 pub fn dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HARBOR_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    if cfg!(target_os = "macos") {
-        home().join("Library/Application Support/Harbor")
-    } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| home().join("AppData/Roaming")).join("Harbor")
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("harbor")
+    directories::ProjectDirs::from("town", "harbor", "Harbor").map_or_else(|| home().join(".harbor"), |dirs| dirs.config_dir().to_owned())
+}
+
+/// Hold the lock on a settings file while it is read and written again, so that two programs changing it at once
+/// (the app, `runner config`, a running runner) each keep the other's change. It is a file beside it, released
+/// when what this returns is dropped.
+fn lock(file: &Path) -> io::Result<std::fs::File> {
+    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
     }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let held = options.open(file.with_extension("lock"))?;
+    held.lock()?;
+    Ok(held)
 }
 
 /// The settings file of the runner a person starts without naming one.
@@ -143,7 +160,21 @@ impl Settings {
         serde_json::from_str(&text).map_err(|e| bad(format!("{} is not a settings file: {e}", file.display())))
     }
 
-    /// Write the file whole, readable by its owner alone.
+    /// Change the file: read it as it is now, under its lock, let `change` change it, and write it back. A file that
+    /// cannot be read is left as it is and this fails, so a file someone is in the middle of editing is never written
+    /// over with settings older than theirs. A missing file starts from the defaults if `new`, and fails if not.
+    pub fn change<T>(file: &Path, new: bool, change: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
+        let _held = lock(file)?;
+        let mut s = match Self::load(file) {
+            Err(e) if new && e.kind() == io::ErrorKind::NotFound => Self::default(),
+            read => read?,
+        };
+        let out = change(&mut s)?;
+        s.save(file)?;
+        Ok(out)
+    }
+
+    /// Write the file whole, readable by its owner alone. Anything that may run beside another writer uses `change`.
     pub fn save(&self, file: &Path) -> io::Result<()> {
         write_private(file, &format!("{}\n", serde_json::to_string_pretty(self).expect("settings are JSON")))
     }
@@ -223,6 +254,34 @@ mod tests {
         s.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), s);
         assert_eq!(Settings::load(&file.with_file_name("none.json")).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn changes_made_at_once_are_all_kept() {
+        let file = std::env::temp_dir().join(format!("harbor-settings-{}-together/runner.json", std::process::id()));
+        Settings::default().save(&file).unwrap();
+        let writers: Vec<_> = (0..16)
+            .map(|n| {
+                let file = file.clone();
+                std::thread::spawn(move || Settings::change(&file, false, |s| Ok(_ = s.folder_of(&format!("a{n}"), &format!("agent{n}")))).unwrap())
+            })
+            .collect();
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        assert_eq!(Settings::load(&file).unwrap().agents.len(), 16, "no writer lost another's change");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over() {
+        let file = std::env::temp_dir().join(format!("harbor-settings-{}-broken/runner.json", std::process::id()));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"url\": \"http://half-typed").unwrap();
+        assert!(Settings::change(&file, true, |s| s.set("sandbox", "off")).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"url\": \"http://half-typed", "what someone is typing stays");
+        assert_eq!(Settings::change(&file.with_file_name("none.json"), false, |_| Ok(())).unwrap_err().kind(), io::ErrorKind::NotFound);
+        Settings::change(&file.with_file_name("new.json"), true, |s| s.set("sandbox", "off")).unwrap();
+        assert!(!Settings::load(&file.with_file_name("new.json")).unwrap().sandbox);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]

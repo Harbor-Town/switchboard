@@ -87,11 +87,29 @@ impl Conf {
                 // written from what it says now, not from what it said when it was last looked at.
                 self.read_again(&mut saved);
                 let (folder, new) = saved.0.folder_of(id, handle);
-                if let (true, Some(file)) = (new, &self.file) {
-                    saved.0.save(file).with_context(|| format!("could not write {}", file.display()))?;
-                    saved.1 = changed_at(file);
+                match (new, &self.file) {
+                    // Written under the file's lock, from what the file says then, so a change made at that moment
+                    // by the app or `runner config` is kept too.
+                    (true, Some(file)) => match Settings::change(file, false, |s| Ok((s.folder_of(id, handle).0, s.clone())))
+                        // No file yet: it is made from what this runner runs with, which now has the folder.
+                        .or_else(|e| match e.kind() {
+                            std::io::ErrorKind::NotFound => Settings::change(file, true, |s| {
+                                *s = saved.0.clone();
+                                Ok((folder.clone(), s.clone()))
+                            }),
+                            _ => Err(e),
+                        }) {
+                        Ok((kept, now)) => {
+                            *saved = (now, changed_at(file));
+                            kept
+                        }
+                        Err(e) => {
+                            eprintln!("runner: @{handle} works in {} for now; it could not be kept in {}: {e}", folder.display(), file.display());
+                            folder
+                        }
+                    },
+                    _ => folder,
                 }
-                folder
             }
         };
         std::fs::create_dir_all(&folder).with_context(|| format!("could not make the folder {}", folder.display()))?;
@@ -125,7 +143,7 @@ fn written(v: &serde_json::Value) -> String {
 
 /// `runner config [show [--json] | path | set KEY VALUE | agent ID FOLDER]`
 pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
-    let mut s = load_or_new(file)?;
+    let s = load_or_new(file)?;
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["show"] if json => println!("{}", serde_json::to_string_pretty(&s.describe())?),
         [] | ["show"] => {
@@ -144,20 +162,19 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
             }
         }
         ["path"] => println!("{}", file.display()),
-        ["set", key, value] => {
-            s.set(key, value)?;
-            s.save(file)?;
-        }
+        ["set", key, value] => Settings::change(file, true, |s| s.set(key, value))?,
         ["agent", who, folder] => {
             let folder = std::path::absolute(folder)?;
-            let id = s.agents.iter().find(|(id, a)| id == who || a.handle.as_deref() == Some(who.trim_start_matches('@'))).map(|(id, _)| id.clone());
-            match id {
-                Some(id) => s.agents.get_mut(&id).unwrap().folder = folder,
-                // Not hosted yet. An id is taken at its word, so a folder can be chosen before an agent's first turn.
-                None if who.len() == 36 && who.chars().all(|c| c.is_ascii_hexdigit() || c == '-') => _ = s.agents.insert(who.to_string(), harbor_sdk::settings::Agent { handle: None, folder }),
-                None => bail!("this runner has not hosted an agent called {who} yet; name it by its id"),
-            }
-            s.save(file)?;
+            Settings::change(file, true, |s| {
+                let id = s.agents.iter().find(|(id, a)| id == who || a.handle.as_deref() == Some(who.trim_start_matches('@'))).map(|(id, _)| id.clone());
+                match id {
+                    Some(id) => s.agents.get_mut(&id).unwrap().folder = folder,
+                    // Not hosted yet. An id is taken at its word, so a folder can be chosen before an agent's first turn.
+                    None if who.len() == 36 && who.chars().all(|c| c.is_ascii_hexdigit() || c == '-') => _ = s.agents.insert(who.to_string(), harbor_sdk::settings::Agent { handle: None, folder }),
+                    None => return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("this runner has not hosted an agent called {who} yet; name it by its id"))),
+                }
+                Ok(())
+            })?;
         }
         _ => bail!("usage: runner config [show [--json] | path | set <{}> <value> | agent <handle or id> <folder>]", OPTIONS.iter().map(|o| o.key).collect::<Vec<_>>().join("|")),
     }
