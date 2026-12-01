@@ -802,6 +802,8 @@ async fn issue(app: &App, org: Uuid, who: Who, label: &str, expires_at: chrono::
         diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => ApiError::new(404, "no one in that org has that id"),
         e => e.into(),
     })?;
+    // Removed between the look above and the writing: the removal has revoked every token, and this is not one more.
+    let t = t.ok_or_else(|| ApiError::new(403, if matches!(who, Who::Runner(_)) { "that runner was removed" } else { "that person was removed from the org" }))?;
     Ok((token, t))
 }
 

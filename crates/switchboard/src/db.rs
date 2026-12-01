@@ -963,7 +963,7 @@ pub async fn create_runner(pool: &Pool, org: Uuid, name: &str, owner: Option<Uui
             if let Some(owner) = owner {
                 // The owner's row is locked, so two requests from one person are counted one after the other.
                 let person = actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(owner)).filter(actor::kind.eq("person")).filter(actor::removed_at.is_null());
-                if person.select(actor::id).for_update().first::<Uuid>(c).await.optional()?.is_none() {
+                if person.select(actor::id).for_no_key_update().first::<Uuid>(c).await.optional()?.is_none() {
                     return Err(Stop::With(RunnerMade::NoSuchOwner));
                 }
                 let theirs: i64 = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(owner)).filter(runner::removed_at.is_null()).count().get_result(c).await?;
@@ -1113,22 +1113,37 @@ impl Token {
 }
 
 /// Store a new token's hash. `NotFound` or a foreign-key error if the holder is not in the org.
-pub async fn store_token(pool: &Pool, hash: &[u8], org: Uuid, who: Who, label: &str, expires_at: DateTime<Utc>) -> Result<Token, diesel::result::Error> {
+///
+/// None if whoever it is for was removed. Their row is held while the token is written: a removal revokes every
+/// token there is and waits for this one, so no token is made beside a removal and left working after it.
+pub async fn store_token(pool: &Pool, hash: &[u8], org: Uuid, who: Who, label: &str, expires_at: DateTime<Utc>) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let (person, runner) = who.columns();
-    diesel::insert_into(token::table)
-        .values((
-            token::id.eq(Uuid::now_v7()),
-            token::hash.eq(hash),
-            token::organization_id.eq(org),
-            token::person_id.eq(person),
-            token::runner_id.eq(runner),
-            token::label.eq(label),
-            token::expires_at.eq(expires_at),
-        ))
-        .returning(Token::as_returning())
-        .get_result(&mut c)
-        .await
+    c.transaction(async |c| {
+        // No row at all is left to the insert, which says so by its foreign key.
+        let removed: Option<Option<DateTime<Utc>>> = match who {
+            Who::Person(id) => actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(id)).select(actor::removed_at).for_share().first(c).await.optional()?,
+            Who::Runner(id) => runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id)).select(runner::removed_at).for_share().first(c).await.optional()?,
+        };
+        if removed.flatten().is_some() {
+            return Ok(None);
+        }
+        diesel::insert_into(token::table)
+            .values((
+                token::id.eq(Uuid::now_v7()),
+                token::hash.eq(hash),
+                token::organization_id.eq(org),
+                token::person_id.eq(person),
+                token::runner_id.eq(runner),
+                token::label.eq(label),
+                token::expires_at.eq(expires_at),
+            ))
+            .returning(Token::as_returning())
+            .get_result(c)
+            .await
+            .map(Some)
+    })
+    .await
 }
 
 /// The token with this hash, expired and revoked ones too, so the caller can be told which it is.
