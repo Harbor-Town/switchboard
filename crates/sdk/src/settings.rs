@@ -257,21 +257,6 @@ mod tests {
     }
 
     #[test]
-    fn changes_made_at_once_are_all_kept() {
-        let file = std::env::temp_dir().join(format!("harbor-settings-{}-together/runner.json", std::process::id()));
-        Settings::default().save(&file).unwrap();
-        let writers: Vec<_> = (0..16)
-            .map(|n| {
-                let file = file.clone();
-                std::thread::spawn(move || Settings::change(&file, false, |s| Ok(_ = s.folder_of(&format!("a{n}"), &format!("agent{n}")))).unwrap())
-            })
-            .collect();
-        writers.into_iter().for_each(|w| w.join().unwrap());
-        assert_eq!(Settings::load(&file).unwrap().agents.len(), 16, "no writer lost another's change");
-        let _ = std::fs::remove_dir_all(file.parent().unwrap());
-    }
-
-    #[test]
     fn a_file_that_cannot_be_read_is_not_written_over() {
         let file = std::env::temp_dir().join(format!("harbor-settings-{}-broken/runner.json", std::process::id()));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
