@@ -414,3 +414,17 @@ async fn a_removed_persons_runners_go_with_them() {
     mine.get("/v1/me").await.ok();
     assert!(org.server.admin().post(&format!("/v1/admin/orgs/{}/runners", org.id), json!({"name": "again", "owner": bob_id})).await.fails(404).contains("owner"));
 }
+
+#[tokio::test]
+async fn a_member_puts_agents_on_their_own_runner_and_not_on_the_orgs() {
+    let org = Org::new().await;
+    let (bob, bob_id) = member(&org, "bob").await;
+    let (_, bobs) = runner_of(&org, &bob, "bob's laptop").await;
+    assert!(bob.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": org.runner_id})).await.fails(403).contains("admin"));
+    assert!(org.agent_with(json!({"handle": "fox", "runner": bobs})).await.fails(403).contains("owner"));
+    let fox = bob.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": bobs})).await.ok();
+    assert!(bob.post(&format!("/v1/agents/{}", fox["id"].as_str().unwrap()), json!({"runner": org.runner_id})).await.fails(403).contains("admin"));
+    // Once an admin, the org's runner is theirs to fill too.
+    org.me.put(&format!("/v1/people/{bob_id}/role"), json!({"role": "admin"})).await.ok();
+    bob.post("/v1/agents", json!({"handle": "otter", "name": "Otter", "runner": org.runner_id})).await.ok();
+}

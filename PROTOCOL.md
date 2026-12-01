@@ -83,7 +83,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `actor.changed` | yes | | the actor as the directory now shows it, see The directory |
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
 | `delta` | no | the task | `{"text": "..."}`. It carries `conversation` and `actor` (the agent typing) as an event does. |
-| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it is made, arrives, leaves or is removed, see below |
+| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives, leaves or is removed, see below |
 | `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N, "protocol": 1, "version": "..."}` (see Versions) |
 
 A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
@@ -283,8 +283,8 @@ conversation listing again, as is an event in a conversation it does not know.
 | --- | --- | --- |
 | `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "name", "owner", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
 | `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
-| `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. |
-| `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model` | The agent, changed. For its owner. The id stays. |
+| `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. 403 unless the caller may put agents on that runner, see Runners and their owners. |
+| `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model`, `runner` | The agent, changed. For its owner. The id stays. `runner` moves it to another runner the caller may put agents on. |
 | `GET /v1/agents/{id}/startup` | | `{"handle", "name", "instructions", "harness", "model"}`. For the runner that hosts the agent. |
 | `POST /v1/conversations` | `title`, `members` (ids) | `{"conversation": "<uuid>"}`. The caller is a member too. |
 | `GET /v1/conversations` | | `{"conversations": [...]}`, oldest first: those the caller is or was in, see Conversations. |
@@ -305,11 +305,16 @@ that person's files and logins, so it belongs to one person:
 
 - A person makes a runner for a machine of theirs with `POST /v1/runners` and is its `owner`. A server caps how many
   one person has at once, at no fewer than 2 (this server: 10), and answers 409 past that.
-- A runner the admin makes without an `owner` is the org's own, and stands for a machine the org runs.
+- Only a runner's owner puts an agent on it, by making one there or moving one there, so nobody else decides what
+  runs on their machine. Anyone else gets a 403. Who may *ask* an agent is not limited by this: everyone in the org
+  can ask any agent, wherever it runs.
+- A runner the admin makes without an `owner` is the org's own, and stands for a machine the org runs. The org's
+  admins put agents on it.
 - A runner is in one org. A machine that serves two orgs has a runner in each, with a token for each.
 - Removing a runner is for good. Every token it holds is revoked, so its stream closes with `4001`; it is listed no
   more, no token can be made for it, and no agent can be put on it. A `runner.changed` frame with `removed_at` tells
-  open clients to drop it. The agents it hosted stay in the directory, still naming it as their `runner`.
+  open clients to drop it. The agents it hosted stay in the directory, still naming it as their `runner`, until
+  their owner moves each to another with `POST /v1/agents/{id}`.
 - When a person is removed from the org, their runners are removed with them.
 
 ### What a client can know about an agent

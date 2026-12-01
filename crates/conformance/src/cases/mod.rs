@@ -57,6 +57,8 @@ cases! {
         startup_gives_the_runner_the_instructions_the_directory_does_not_show,
         a_bad_change_changes_nothing_and_uses_no_seq,
         only_the_owner_changes_an_agent,
+        only_a_runners_owner_puts_an_agent_on_it,
+        an_agent_moves_to_another_runner_its_owner_may_use,
     ],
     conversations: [
         a_group_conversation_is_listed_with_its_title_and_members,

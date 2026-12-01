@@ -102,3 +102,46 @@ pub async fn only_the_owner_changes_an_agent(t: Target) {
     org.me.post(&format!("/v1/agents/{bob_id}"), json!({"name": "Bob"})).await.fails(404);
     org.runner.post(&format!("/v1/agents/{fox}"), json!({"name": "Mine"})).await.fails(403);
 }
+
+pub async fn only_a_runners_owner_puts_an_agent_on_it(t: Target) {
+    let org = Org::new(&t).await;
+    let (ann, ann_id) = org.person("ann").await;
+    let hers = ann.post("/v1/runners", json!({"name": "hers"})).await.ok()["id"].as_str().unwrap().to_owned();
+    // `me` is an admin of the org, and still does not decide what runs on her machine.
+    org.agent_with(json!({"handle": "fox", "runner": hers})).await.fails(403);
+    let fox = ann.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": hers})).await.ok();
+    assert_eq!((&fox["owner"], &fox["runner"]), (&json!(ann_id), &json!(hers)));
+    // Asking is for everyone: who may ask an agent does not follow from whose machine it is on.
+    org.ask(fox["id"].as_str().unwrap(), "hi").await;
+    // The org's own runner, which has no owner, is its admins' to fill.
+    ann.post("/v1/agents", json!({"handle": "otter", "name": "Otter", "runner": org.runner_id})).await.ok();
+}
+
+pub async fn an_agent_moves_to_another_runner_its_owner_may_use(t: Target) {
+    let org = Org::new(&t).await;
+    let (ann, _) = org.person("ann").await;
+    let hers = ann.post("/v1/runners", json!({"name": "hers"})).await.ok()["id"].as_str().unwrap().to_owned();
+    let mine = org.me.post("/v1/runners", json!({"name": "mine"})).await.ok();
+    let (mine_id, mine) = (mine["id"].as_str().unwrap().to_owned(), org.client(mine["token"].as_str().unwrap()));
+    let fox = org.agent("fox").await;
+    let path = format!("/v1/agents/{fox}");
+    org.me.post(&path, json!({"runner": hers})).await.fails(403);
+    org.me.post(&path, json!({"runner": uuid::Uuid::new_v4()})).await.fails(404);
+    org.me.post(&path, json!({"runner": "mine"})).await.fails(422);
+    let mut old = org.runner.stream(None).await;
+    let mut new = mine.stream(None).await;
+    let moved = org.me.post(&path, json!({"runner": mine_id})).await.ok();
+    assert_eq!((&moved["id"], &moved["runner"]), (&json!(fox), &json!(mine_id)));
+    for s in [&mut old, &mut new] {
+        assert_eq!(s.until(|e| e["kind"] == "actor.changed").await["body"]["runner"], json!(mine_id), "both runners hear of the move");
+    }
+    let hosted = |me: Value| me["agents"].as_array().unwrap().len();
+    assert_eq!((hosted(org.runner.get("/v1/me").await.ok()), hosted(mine.get("/v1/me").await.ok())), (0, 1));
+    let task = org.ask(&fox, "hi").await;
+    org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.fails(403);
+    mine.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
+    // A runner that was removed takes no agent, and one left on it moves away.
+    org.me.post(&format!("/v1/runners/{mine_id}/remove"), json!({})).await.ok();
+    org.me.post(&path, json!({"runner": mine_id})).await.fails(404);
+    assert_eq!(org.me.post(&path, json!({"runner": org.runner_id})).await.ok()["runner"], json!(org.runner_id));
+}

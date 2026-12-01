@@ -611,10 +611,15 @@ fn label<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
     if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a {what}: use up to 100 of letters, digits and _ - . / : @"))) }
 }
 
-/// Refuse unless the org has this runner and it has not been removed.
-async fn placeable(app: &App, p: Principal, runner: Uuid) -> Result<db::Runner, ApiError> {
+/// Refuse unless the caller may put an agent on this runner. A runner runs agents on its owner's machine, with the
+/// owner's files and logins, so only the owner decides what runs there; the org's own runners are its admins' to fill.
+async fn placeable(app: &App, p: Principal, runner: Uuid) -> Result<(), ApiError> {
     match db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await? {
-        Some(it) if it.removed_at.is_none() => Ok(it),
+        Some(it) if it.removed_at.is_none() => match runs(app, p, &it).await? {
+            true => Ok(()),
+            false if it.owner_id.is_some() => Err(ApiError::new(403, "only the runner's owner can put an agent on it")),
+            false => Err(ApiError::new(403, "this runner is the org's own: only an admin of the org can put an agent on it")),
+        },
         _ => Err(ApiError::new(404, format!("no runner here has the id {runner}"))),
     }
 }

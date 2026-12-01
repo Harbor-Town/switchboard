@@ -972,8 +972,8 @@ pub async fn create_runner(pool: &Pool, org: Uuid, name: &str, owner: Option<Uui
                 }
             }
             let id = Uuid::now_v7();
+            // Not announced: a runner is news to the org once it is here, and it says so itself by connecting.
             diesel::insert_into(runner::table).values((runner::id.eq(id), runner::organization_id.eq(org), runner::name.eq(name), runner::owner_id.eq(owner))).execute(c).await?;
-            announce_runner(c, id).await?;
             Ok(id)
         })
         .await;
