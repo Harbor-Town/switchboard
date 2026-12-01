@@ -46,6 +46,10 @@ impl Harness {
     pub fn spawn(cmd: &[String], cwd: &Path) -> Result<Self> {
         let mut command = Command::new(&cmd[0]);
         command.args(&cmd[1..]).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if std::env::var_os("RUNNER_HARNESS_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() });
+        // The runner's own secrets are not an agent's to read.
+        for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
+            command.env_remove(secret);
+        }
         crate::procs::own_group(&mut command);
         let mut child = command.spawn().with_context(|| format!("could not start `{}`", cmd.join(" ")))?;
         let group = crate::procs::Group::of(&child);

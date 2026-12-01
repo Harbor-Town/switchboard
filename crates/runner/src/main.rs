@@ -122,6 +122,13 @@ async fn main() -> Result<()> {
             };
             // However it ended, no harness is left behind.
             procs::stop_all();
+            if let Err(e) = &ended
+                && refusal(e).is_some()
+            {
+                // Said apart from every other ending, so that whoever keeps this runner up (the app) stops trying.
+                eprintln!("runner: {e:#}");
+                std::process::exit(REFUSED);
+            }
             ended
         }
         _ => bail!("usage: runner login --url <switchboard> | runner run | runner config | runner logout | runner probe <harness> | runner --version"),
@@ -266,6 +273,10 @@ async fn probe(harness: &str, model: Option<String>, cwd: &Path, prompt: &str, h
 /// How long the runner keeps trying to post the reply that closes a task.
 const CLOSE_FOR: Duration = Duration::from_secs(600);
 
+/// How the runner ends when the switchboard turns its token down and it has no way to a new one: it was revoked or
+/// removed, and starting it again changes nothing. The app knows this number (`REFUSED` in its hosting).
+const REFUSED: i32 = 77;
+
 /// The refusal in this error, if it is the switchboard turning the runner's token down.
 fn refusal(e: &anyhow::Error) -> Option<&harbor_sdk::Error> {
     e.downcast_ref::<harbor_sdk::Error>().filter(|e| matches!(e, harbor_sdk::Error::Refused(_)))
@@ -382,6 +393,11 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };
+        if api.token() != token {
+            // The runner replaced its own token while the stream was open, and the old one was revoked under it.
+            eprintln!("runner: signing in again with its new token");
+            continue;
+        }
         if !api.can_renew() {
             return Err(e.context("give the runner a new token in HARBOR_RUNNER_TOKEN"));
         }

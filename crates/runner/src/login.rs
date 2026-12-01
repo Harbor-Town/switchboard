@@ -47,6 +47,10 @@ fn machine() -> String {
 }
 
 fn open_in_browser(url: &str) {
+    // The address comes from the sign-in service. Only a web page is opened, and nothing a shell would read as more.
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(|c| c.is_whitespace() || c.is_control() || (cfg!(target_os = "windows") && "\"&|<>^".contains(c))) {
+        return;
+    }
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(target_os = "windows") {
@@ -205,7 +209,13 @@ pub async fn renew(api: &Client, conf: &Conf, me: &Value) -> Result<bool> {
     let new = api.post("/v1/tokens", &json!({"label": "runner, renewed by itself"})).await?;
     let token = new["token"].as_str().context("the switchboard's answer had no token in it")?;
     // Kept before it is used: a new token that is lost cannot be asked for again once the old one is gone.
-    kept.save(token).with_context(|| format!("could not keep the new token in {kept}"))?;
+    if let Err(e) = kept.save(token) {
+        // One that could not be kept is not left good, or each try would leave another behind.
+        if let Some(id) = new["id"].as_str() {
+            let _ = api.post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
+        }
+        return Err(e).with_context(|| format!("could not keep the new token in {kept}"));
+    }
     api.set_token(token);
     if let Some(old) = me["token"]["id"].as_str() {
         let _ = api.post(&format!("/v1/tokens/{old}/revoke"), &json!({})).await;

@@ -75,6 +75,7 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
     // The token that made the runner was Bob's for a moment, and is not left good.
     let tokens = bob_is.get("/v1/tokens").await.ok();
     let made_with: Vec<&Value> = tokens["tokens"].as_array().unwrap().iter().filter(|t| t["label"] == "runner login").collect();
+    assert!(!made_with.is_empty(), "{tokens}");
     assert!(made_with.iter().all(|t| !t["revoked_at"].is_null()), "{tokens}");
 
     let (ok, said) = ran(runner(&dir, &["login", "--url", org.url(), "--no-browser"]), None).await;
