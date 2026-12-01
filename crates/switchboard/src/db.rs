@@ -58,7 +58,7 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 }
 
 pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_membership", include_str!("../../../migrations/0002_membership.sql")), ("0003_identity", include_str!("../../../migrations/0003_identity.sql")), ("0004_runner_owner", include_str!("../../../migrations/0004_runner_owner.sql"))];
+    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_membership", include_str!("../../../migrations/0002_membership.sql")), ("0003_identity", include_str!("../../../migrations/0003_identity.sql")), ("0004_runner_owner", include_str!("../../../migrations/0004_runner_owner.sql")), ("0005_runner_name", include_str!("../../../migrations/0005_runner_name.sql"))];
 
 /// Apply any migration not yet recorded. An advisory lock keeps two instances that start together from racing.
 pub async fn migrate(url: &str) -> Result<()> {

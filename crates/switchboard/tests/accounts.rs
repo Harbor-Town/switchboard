@@ -393,7 +393,11 @@ async fn a_member_removes_only_their_own_runner() {
     assert!(cat.post(&format!("/v1/runners/{bobs}/remove"), json!({})).await.fails(403).contains("owner"));
     bob.post(&format!("/v1/runners/{}/remove", org.runner_id), json!({})).await.fails(403);
     org.runner.get("/v1/me").await.ok();
+    // Two runners that are in the org cannot share a name. One that was removed no longer holds its name.
+    assert!(bob.post("/v1/runners", json!({"name": "bob's laptop"})).await.fails(409).contains("already exists"));
     bob.post(&format!("/v1/runners/{bobs}/remove"), json!({})).await.ok();
+    let (_, again) = runner_of(&org, &bob, "bob's laptop").await;
+    assert_ne!(again, bobs);
 }
 
 #[tokio::test]

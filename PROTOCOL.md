@@ -292,8 +292,8 @@ conversation listing again, as is an event in a conversation it does not know.
 | `DELETE /v1/conversations/{id}/members/{actor}` | | The `member.changed` event. For a person in the group. 404 if they are not in it. |
 | `PUT /v1/conversations/{id}/read` | `seq` | `{"last_read_seq": N}`. For a person in the conversation. It only moves forward, and never past the org's newest `seq`. |
 | `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
-| `POST /v1/runners` | `name`, optionally `days` | `{"id", "name", "owner", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. 409 when they have as many as the server allows. |
-| `POST /v1/runners/{id}/remove` | `{}` | The runner, with `removed_at`. For its owner or an admin of the org. Removing it again keeps the first time. |
+| `POST /v1/runners` | `name`, optionally `days` | `{"id", "name", "owner", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. 409 when they have as many as the server allows, or the org has a runner of that name. |
+| `POST /v1/runners/{id}/remove` | `{}` | The runner, with `removed_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
 
 A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's
 `instructions` are at most 262144 bytes. Anything outside these is a 422.
