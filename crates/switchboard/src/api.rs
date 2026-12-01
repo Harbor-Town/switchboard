@@ -488,8 +488,7 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
     .map_err(|e| ApiError::new(500, format!("making the runner stopped: {e}")))?
 }
 
-/// Whether the caller may remove this runner, and put agents on it: its owner, or for a runner with no owner an
-/// admin of the org.
+/// Whether the caller may remove this runner: its owner, or for a runner with no owner an admin of the org.
 async fn runs(app: &App, p: Principal, runner: &db::Runner) -> Result<bool, ApiError> {
     let Who::Person(me) = p.who else { return Ok(false) };
     Ok(match runner.owner_id {
@@ -612,13 +611,15 @@ fn label<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
 }
 
 /// Refuse unless the caller may put an agent on this runner. A runner runs agents on its owner's machine, with the
-/// owner's files and logins, so only the owner decides what runs there; the org's own runners are its admins' to fill.
+/// owner's files and logins, so only the owner decides what runs there. The org's own runners hold nobody's files
+/// and logins, so everyone in the org may put agents on them.
 async fn placeable(app: &App, p: Principal, runner: Uuid) -> Result<(), ApiError> {
+    let Who::Person(me) = p.who else { return Err(ApiError::new(403, "an agent is put on a runner by a person")) };
     match db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await? {
-        Some(it) if it.removed_at.is_none() => match runs(app, p, &it).await? {
-            true => Ok(()),
-            false if it.owner_id.is_some() => Err(ApiError::new(403, "only the runner's owner can put an agent on it")),
-            false => Err(ApiError::new(403, "this runner is the org's own: only an admin of the org can put an agent on it")),
+        Some(it) if it.removed_at.is_none() => match it.owner_id {
+            None => Ok(()),
+            Some(owner) if owner == me => Ok(()),
+            Some(_) => Err(ApiError::new(403, "only the runner's owner can put an agent on it")),
         },
         _ => Err(ApiError::new(404, format!("no runner here has the id {runner}"))),
     }

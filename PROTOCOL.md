@@ -305,11 +305,12 @@ that person's files and logins, so it belongs to one person:
 
 - A person makes a runner for a machine of theirs with `POST /v1/runners` and is its `owner`. A server caps how many
   one person has at once, at no fewer than 2 (this server: 10), and answers 409 past that.
-- Only a runner's owner puts an agent on it, by making one there or moving one there, so nobody else decides what
+- Only a runner's owner puts an agent on a runner of theirs, by making one there or moving one there, so nobody else decides what
   runs on their machine. Anyone else gets a 403. Who may *ask* an agent is not limited by this: everyone in the org
   can ask any agent, wherever it runs.
-- A runner the admin makes without an `owner` is the org's own, and stands for a machine the org runs. The org's
-  admins put agents on it.
+- A runner the admin makes without an `owner` is the org's own, and stands for a machine the org runs, with nobody's
+  own files and logins on it. Everyone in the org puts agents on it, as many as they like. Only the org's admins
+  remove it.
 - A runner is in one org. A machine that serves two orgs has a runner in each, with a token for each.
 - Removing a runner is for good. Every token it holds is revoked, so its stream closes with `4001`; it is listed no
   more, no token can be made for it, and no agent can be put on it. A `runner.changed` frame with `removed_at` tells

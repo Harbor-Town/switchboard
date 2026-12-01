@@ -421,15 +421,17 @@ async fn a_removed_persons_runners_go_with_them() {
 }
 
 #[tokio::test]
-async fn a_member_puts_agents_on_their_own_runner_and_not_on_the_orgs() {
+async fn a_member_puts_agents_on_their_own_runner_and_on_the_orgs_but_not_on_anothers() {
     let org = Org::new().await;
-    let (bob, bob_id) = member(&org, "bob").await;
+    let (bob, _) = member(&org, "bob").await;
     let (_, bobs) = runner_of(&org, &bob, "bob's laptop").await;
-    assert!(bob.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": org.runner_id})).await.fails(403).contains("admin"));
+    // Another person's machine is theirs alone, even to an admin.
     assert!(org.agent_with(json!({"handle": "fox", "runner": bobs})).await.fails(403).contains("owner"));
     let fox = bob.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": bobs})).await.ok();
-    assert!(bob.post(&format!("/v1/agents/{}", fox["id"].as_str().unwrap()), json!({"runner": org.runner_id})).await.fails(403).contains("admin"));
-    // Once an admin, the org's runner is theirs to fill too.
-    org.me.put(&format!("/v1/people/{bob_id}/role"), json!({"role": "admin"})).await.ok();
+    // The org's own runner holds nobody's files: a member fills it, by making an agent there or moving one there.
     bob.post("/v1/agents", json!({"handle": "otter", "name": "Otter", "runner": org.runner_id})).await.ok();
+    let moved = bob.post(&format!("/v1/agents/{}", fox["id"].as_str().unwrap()), json!({"runner": org.runner_id})).await.ok();
+    assert_eq!(moved["runner"], json!(org.runner_id));
+    // Filling it is not running it: only an admin removes it.
+    bob.post(&format!("/v1/runners/{}/remove", org.runner_id), json!({})).await.fails(403);
 }

@@ -58,6 +58,7 @@ cases! {
         a_bad_change_changes_nothing_and_uses_no_seq,
         only_the_owner_changes_an_agent,
         only_a_runners_owner_puts_an_agent_on_it,
+        everyone_puts_agents_on_the_orgs_own_runner,
         an_agent_moves_to_another_runner_its_owner_may_use,
     ],
     conversations: [

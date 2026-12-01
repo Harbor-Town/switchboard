@@ -113,8 +113,24 @@ pub async fn only_a_runners_owner_puts_an_agent_on_it(t: Target) {
     assert_eq!((&fox["owner"], &fox["runner"]), (&json!(ann_id), &json!(hers)));
     // Asking is for everyone: who may ask an agent does not follow from whose machine it is on.
     org.ask(fox["id"].as_str().unwrap(), "hi").await;
-    // The org's own runner, which has no owner, is its admins' to fill.
-    ann.post("/v1/agents", json!({"handle": "otter", "name": "Otter", "runner": org.runner_id})).await.ok();
+}
+
+pub async fn everyone_puts_agents_on_the_orgs_own_runner(t: Target) {
+    let org = Org::new(&t).await;
+    let (ann, ann_id) = org.person("ann").await;
+    org.me.put(&format!("/v1/people/{ann_id}/role"), json!({"role": "member"})).await.ok();
+    // The org's own runner has no owner and nobody's files: a member, not only an admin, puts agents on it, many.
+    for handle in ["otter", "seal", "heron"] {
+        let made = ann.post("/v1/agents", json!({"handle": handle, "name": handle, "runner": org.runner_id})).await.ok();
+        assert_eq!((&made["owner"], &made["runner"]), (&json!(ann_id), &json!(org.runner_id)));
+    }
+    // And moves one there from a runner of her own.
+    let hers = ann.post("/v1/runners", json!({"name": "hers"})).await.ok()["id"].as_str().unwrap().to_owned();
+    let mink = ann.post("/v1/agents", json!({"handle": "mink", "name": "Mink", "runner": hers})).await.ok()["id"].as_str().unwrap().to_owned();
+    assert_eq!(ann.post(&format!("/v1/agents/{mink}"), json!({"runner": org.runner_id})).await.ok()["runner"], json!(org.runner_id));
+    // Filling it is not running it: a member does not remove the org's runner, and a runner puts no agent anywhere.
+    ann.post(&format!("/v1/runners/{}/remove", org.runner_id), json!({})).await.fails(403);
+    org.runner.post("/v1/agents", json!({"handle": "stoat", "name": "Stoat", "runner": org.runner_id})).await.fails(403);
 }
 
 pub async fn an_agent_moves_to_another_runner_its_owner_may_use(t: Target) {
