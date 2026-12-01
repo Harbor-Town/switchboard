@@ -83,7 +83,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `actor.changed` | yes | | the actor as the directory now shows it, see The directory |
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
 | `delta` | no | the task | `{"text": "..."}`. It carries `conversation` and `actor` (the agent typing) as an event does. |
-| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives or leaves, see below |
+| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it is made, arrives, leaves or is removed, see below |
 | `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N, "protocol": 1, "version": "..."}` (see Versions) |
 
 A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
@@ -281,7 +281,7 @@ conversation listing again, as is an event in a conversation it does not know.
 
 | Route | Body | Returns |
 | --- | --- | --- |
-| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
+| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "name", "owner", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
 | `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
 | `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. |
 | `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model` | The agent, changed. For its owner. The id stays. |
@@ -291,10 +291,26 @@ conversation listing again, as is an event in a conversation it does not know.
 | `POST /v1/conversations/{id}/members` | `actor` (its id) | The `member.changed` event. For a person in the group. 409 if they are in it already. |
 | `DELETE /v1/conversations/{id}/members/{actor}` | | The `member.changed` event. For a person in the group. 404 if they are not in it. |
 | `PUT /v1/conversations/{id}/read` | `seq` | `{"last_read_seq": N}`. For a person in the conversation. It only moves forward, and never past the org's newest `seq`. |
-| `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `last_seen_at` (null until it first connects) and `here`. |
+| `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
+| `POST /v1/runners` | `name`, optionally `days` | `{"id", "name", "owner", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. 409 when they have as many as the server allows. |
+| `POST /v1/runners/{id}/remove` | `{}` | The runner, with `removed_at`. For its owner or an admin of the org. Removing it again keeps the first time. |
 
 A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's
 `instructions` are at most 262144 bytes. Anything outside these is a 422.
+
+### Runners and their owners
+
+A runner is a machine that runs agents, signed in with a token of its own. It runs them as whoever started it, with
+that person's files and logins, so it belongs to one person:
+
+- A person makes a runner for a machine of theirs with `POST /v1/runners` and is its `owner`. A server caps how many
+  one person has at once, at no fewer than 2 (this server: 10), and answers 409 past that.
+- A runner the admin makes without an `owner` is the org's own, and stands for a machine the org runs.
+- A runner is in one org. A machine that serves two orgs has a runner in each, with a token for each.
+- Removing a runner is for good. Every token it holds is revoked, so its stream closes with `4001`; it is listed no
+  more, no token can be made for it, and no agent can be put on it. A `runner.changed` frame with `removed_at` tells
+  open clients to drop it. The agents it hosted stay in the directory, still naming it as their `runner`.
+- When a person is removed from the org, their runners are removed with them.
 
 ### What a client can know about an agent
 
@@ -305,7 +321,8 @@ facts, each written by the one party that knows it:
   the moment that stream ends, and within 25 seconds of a runner that went away without saying so, such as a machine
   that lost power. A runner that reconnects stays `here`: only the end of its newest stream counts. `last_seen_at` is
   when it last answered on its stream. An agent's runner is `runner` in the directory. A change is pushed to every
-  open stream as a `runner.changed` frame whose body is the runner as the listing shows it; like a `delta` it has no
+  open stream as a `runner.changed` frame whose body is the runner as the listing shows it (with `removed_at` once it
+  is removed); like a `delta` it has no
   `seq` and is never stored or replayed, so a client reads `GET /v1/runners` once after `hello` and keeps it right
   from the stream. (If a server instance dies outright, no frame marks its runners gone: a client that must not show
   a stale `here` for long re-reads the listing now and then, gently.)
@@ -340,7 +357,7 @@ holder's own name for it, at most 100 bytes.
 | Route | Body | Does |
 | --- | --- | --- |
 | `GET /v1/tokens` | | `{"tokens": [...]}`: the caller's own, newest first. The one the request came with has `"current": true`. |
-| `POST /v1/tokens` | optionally `label`, `days` | Another token for the caller, with `token`, the secret, in the answer. |
+| `POST /v1/tokens` | optionally `label`, `days`, `runner` | Another token for the caller, with `token`, the secret, in the answer. With `runner`, the id of a runner the caller owns, the token is that runner's: a runner whose token ran out cannot renew it, so its owner gives it another. 403 for anyone else's. |
 | `POST /v1/tokens/{id}/revoke` | `{}` | Stops one of the caller's tokens working. Revoking it again keeps the first time. 404 if it is not the caller's. |
 
 To move to a new token, make one, start using it, then revoke the old one. A revoked or expired token gets a 401 that
@@ -356,7 +373,7 @@ These take the server's admin token.
 | --- | --- | --- |
 | `POST /v1/admin/orgs` | `slug`, `name` | `{"id", "slug"}` |
 | `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
-| `POST /v1/admin/orgs/{id}/runners` | `name`, optionally `days` | `{"id", "name", "token", "expires_at"}` |
+| `POST /v1/admin/orgs/{id}/runners` | `name`, optionally `days`, `owner` (a person's id) | `{"id", "name", "owner", "token", "expires_at"}`. Without `owner` the runner is the org's own. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
 | `POST /v1/admin/orgs/{id}/tokens/{token}/revoke` | `{}` | Revokes anyone's token in the org. |
@@ -456,7 +473,7 @@ code out of it. The code is after the `#` so that opening the link by mistake se
 | --- | --- | --- | --- |
 | `GET /v1/people` | anyone in the org | | `{"people": [...]}`: the org's people as the directory has them, removed ones too. An admin sees everyone's `email`; anyone else sees their own, and null for the rest. |
 | `PUT /v1/people/{id}/role` | an admin | `role` | Makes them an `admin` or a `member`. |
-| `POST /v1/people/{id}/remove` | an admin | `{}` | Removes them. Every token of theirs is revoked, so their streams close with `4001`, and no new token can be made for them. What they said stays. |
+| `POST /v1/people/{id}/remove` | an admin | `{}` | Removes them. Every token of theirs is revoked, so their streams close with `4001`, and no new token can be made for them. Their runners are removed with them. What they said stays. |
 | `PUT /v1/people/{id}/email` | an admin | `email` (or null) | Says what their email is, for someone made without one. 409 if someone else in the org has it. |
 
 A change of role and a removal each write `actor.changed`. An org always has an admin: removing or demoting the only

@@ -11,7 +11,9 @@
 //!   GET  /v1/stream?after=N        the same, then live, over a WebSocket
 //!   GET  /v1/version               this server's build and the protocol it speaks (no token)
 //!   GET  /v1/me, /v1/directory     who am I, who is in my org
-//!   GET  /v1/runners               my org's runners, and whether each is here now
+//!   GET  /v1/runners               my org's runners, whose each is, and whether each is here now
+//!   POST /v1/runners               make a runner of my own, for a machine of mine; gives its first token
+//!   POST /v1/runners/{id}/remove   remove a runner for good and revoke its tokens (its owner, or an org admin)
 //!   GET  /v1/conversations         the conversations I am or was in, who is in each, and what I have not read
 //!   POST /v1/conversations, /v1/agents   make a group conversation; make an agent I own
 //!   POST /v1/conversations/{id}/members           add someone to a group I am in
@@ -62,7 +64,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/version", get(version))
         .route("/v1/me", get(me))
         .route("/v1/directory", get(directory))
-        .route("/v1/runners", get(runners))
+        .route("/v1/runners", get(runners).post(post_runner))
+        .route("/v1/runners/{id}/remove", post(remove_runner))
         .route("/v1/messages", post(post_message))
         .route("/v1/conversations", get(conversations).post(post_conversation))
         .route("/v1/conversations/{id}/members", post(add_member))
@@ -436,7 +439,8 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
             let dir = app.directory(p.org).await?;
             let mut agents: Vec<_> = dir.by_id.values().filter(|a| a.runner_id == Some(id)).collect();
             agents.sort_by(|a, b| a.handle.cmp(&b.handle));
-            json!({"org": p.org, "runner": id, "agents": agents})
+            let it = db::runner_by_id(&app.pool, p.org, id, app.limits.silent()).await?;
+            json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "agents": agents})
         }
     };
     me["org_slug"] = json!(org_slug);
@@ -455,9 +459,59 @@ async fn directory(State(app): Ctx, p: Principal) -> Reply {
 
 /// The org's runners. `here` is whether the runner holds a stream open now, which is the only way it hears of work.
 async fn runners(State(app): Ctx, p: Principal) -> Reply {
-    let rows = db::runners(&app.pool, p.org, app.limits.silent()).await?;
-    let runners: Vec<_> = rows.into_iter().map(|(id, name, seen, here)| json!({"id": id, "name": name, "last_seen_at": seen, "here": here})).collect();
-    Ok(Json(json!({"runners": runners})))
+    Ok(Json(json!({"runners": db::runners(&app.pool, p.org, app.limits.silent()).await?})))
+}
+
+/// How many runners one person can have at once. A runner is a machine of theirs, so this is far more than anyone
+/// needs, and few enough that a script gone wrong cannot fill the org's listing.
+pub const RUNNERS_EACH: i64 = 10;
+
+/// Make a runner of the caller's own. Its token is in the answer, once.
+async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) -> Reply {
+    let Who::Person(owner) = p.who else { return Err(ApiError::new(403, "a runner is made by the person whose machine it runs on")) };
+    if b.owner.is_some() {
+        return Err(ApiError::new(422, "a runner you make is yours: `owner` is for the server's admin"));
+    }
+    let runner_name = name("name", &b.name)?.to_owned();
+    let expires_at = expiry(b.days)?;
+    // The runner and its token are made even if the caller hangs up, so no runner is left without a token.
+    tokio::spawn(async move {
+        let id = match db::create_runner(&app.pool, p.org, &runner_name, Some(owner), Some(RUNNERS_EACH)).await? {
+            db::RunnerMade::Made(id) => id,
+            db::RunnerMade::TooMany => return Err(ApiError::new(409, format!("you already have {RUNNERS_EACH} runners: remove one you no longer use"))),
+            db::RunnerMade::NoSuchOwner => return Err(ApiError::new(403, "you were removed from the org")),
+        };
+        let (token, t) = issue(&app, p.org, Who::Runner(id), "", expires_at).await?;
+        Ok(Json(json!({"id": id, "name": runner_name, "owner": owner, "token": token, "expires_at": t.expires_at})))
+    })
+    .await
+    .map_err(|e| ApiError::new(500, format!("making the runner stopped: {e}")))?
+}
+
+/// Whether the caller may remove this runner, and put agents on it: its owner, or for a runner with no owner an
+/// admin of the org.
+async fn runs(app: &App, p: Principal, runner: &db::Runner) -> Result<bool, ApiError> {
+    let Who::Person(me) = p.who else { return Ok(false) };
+    Ok(match runner.owner_id {
+        Some(owner) => owner == me,
+        None => is_org_admin(app, p).await?,
+    })
+}
+
+/// Remove a runner for good. Its tokens stop working at once, on every instance, and its stream closes. The agents
+/// it hosted stay, and wait for their owner to move them to another runner.
+async fn remove_runner(State(app): Ctx, p: Principal, Path(runner): Path<String>) -> Reply {
+    let runner = id(&runner)?;
+    let gone = || ApiError::new(404, format!("no runner here has the id {runner}"));
+    let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
+    // An org admin can remove anyone's runner: a machine that should no longer be in the org is theirs to cut off.
+    if !runs(&app, p, &it).await? && !is_org_admin(&app, p).await? {
+        return Err(ApiError::new(403, "only the runner's owner or an admin of the org can remove it"));
+    }
+    let revoked = db::remove_runner(&app.pool, p.org, runner).await?.ok_or_else(gone)?;
+    revoked.into_iter().for_each(|t| app.forget_token(t));
+    let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
+    Ok(Json(json!(it)))
 }
 
 #[derive(Deserialize)]
@@ -557,12 +611,18 @@ fn label<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
     if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a {what}: use up to 100 of letters, digits and _ - . / : @"))) }
 }
 
+/// Refuse unless the org has this runner and it has not been removed.
+async fn placeable(app: &App, p: Principal, runner: Uuid) -> Result<db::Runner, ApiError> {
+    match db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await? {
+        Some(it) if it.removed_at.is_none() => Ok(it),
+        _ => Err(ApiError::new(404, format!("no runner here has the id {runner}"))),
+    }
+}
+
 async fn post_agent(State(app): Ctx, p: Principal, Json(b): Json<NewAgent>) -> Reply {
     let Who::Person(owner) = p.who else { return Err(ApiError::new(403, "an agent is made by the person who will own it")) };
     let runner = id(&b.runner)?;
-    if !db::runner_exists(&app.pool, p.org, runner).await? {
-        return Err(ApiError::new(404, format!("no runner here has the id {runner}")));
-    }
+    placeable(&app, p, runner).await?;
     let harness = b.harness.as_deref().filter(|h| !h.is_empty()).map(|h| label("harness", h)).transpose()?;
     let model = b.model.as_deref().filter(|m| !m.is_empty()).map(|m| label("model", m)).transpose()?;
     let n = db::NewActor { org: p.org, kind: "agent", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: Some(owner), runner: Some(runner), instructions: instructions(&b.instructions)?, harness, model, email: None, role: None };
@@ -579,9 +639,11 @@ struct AgentChange {
     /// Empty clears it, which leaves the choice to the runner again.
     harness: Option<String>,
     model: Option<String>,
+    /// The id of the runner to move it to.
+    runner: Option<String>,
 }
 
-/// Rename an agent, or change its instructions, harness or model. Its id stays, so nothing that points at it breaks.
+/// Rename an agent, change its instructions, harness or model, or move it to another runner. Its id stays, so nothing that points at it breaks.
 /// Its runner hears of the change on the stream and starts the agent's next turn in a new session.
 async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, Json(b): Json<AgentChange>) -> Reply {
     let Who::Person(owner) = p.who else { return Err(ApiError::new(403, "an agent is changed by the person who owns it")) };
@@ -592,9 +654,13 @@ async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, 
         instructions: b.instructions.as_deref().map(instructions).transpose()?,
         harness: b.harness.as_deref().map(|h| label("harness", h)).transpose()?,
         model: b.model.as_deref().map(|m| label("model", m)).transpose()?,
+        runner: b.runner.as_deref().map(id).transpose()?,
     };
-    if ch.handle.is_none() && ch.name.is_none() && ch.instructions.is_none() && ch.harness.is_none() && ch.model.is_none() {
-        return Err(ApiError::new(422, "say what to change: handle, name, instructions, harness or model"));
+    if ch.handle.is_none() && ch.name.is_none() && ch.instructions.is_none() && ch.harness.is_none() && ch.model.is_none() && ch.runner.is_none() {
+        return Err(ApiError::new(422, "say what to change: handle, name, instructions, harness, model or runner"));
+    }
+    if let Some(runner) = ch.runner {
+        placeable(&app, p, runner).await?;
     }
     match db::update_agent(&app.pool, p.org, agent, owner, ch).await? {
         Some(a) => {
@@ -680,14 +746,21 @@ struct NewRunner {
     name: String,
     /// How many days the runner's first token lasts.
     days: Option<i64>,
+    /// For the admin: the person whose runner it is. Without it the runner is the org's own.
+    owner: Option<String>,
 }
 
 async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewRunner>) -> Reply {
     let org = id(&org)?;
     let expires_at = expiry(b.days)?;
-    let id = db::create_runner(&app.pool, org, name("name", &b.name)?).await.map_err(|e| in_org(org, e))?;
+    let owner = b.owner.as_deref().map(id).transpose()?;
+    // The admin's runners are not capped: the cap is on what a person can make for themself.
+    let id = match db::create_runner(&app.pool, org, name("name", &b.name)?, owner, None).await.map_err(|e| in_org(org, e))? {
+        db::RunnerMade::Made(id) => id,
+        _ => return Err(ApiError::new(404, "no person in that org has the owner's id")),
+    };
     let (token, t) = issue(&app, org, Who::Runner(id), "", expires_at).await?;
-    Ok(Json(json!({"id": id, "name": b.name, "token": token, "expires_at": t.expires_at})))
+    Ok(Json(json!({"id": id, "name": b.name, "owner": owner, "token": token, "expires_at": t.expires_at})))
 }
 
 /// When a token made now for this many days expires. Every token expires.
@@ -713,6 +786,11 @@ async fn issue(app: &App, org: Uuid, who: Who, label: &str, expires_at: chrono::
         && app.actor(org, person).await?.is_some_and(|a| a.removed_at.is_some())
     {
         return Err(ApiError::new(403, "that person was removed from the org"));
+    }
+    if let Who::Runner(runner) = who
+        && db::runner_by_id(&app.pool, org, runner, app.limits.silent()).await?.is_some_and(|r| r.removed_at.is_some())
+    {
+        return Err(ApiError::new(403, "that runner was removed"));
     }
     let token = new_token(who);
     let t = db::store_token(&app.pool, &hash_token(&token), org, who, label, expires_at).await.map_err(|e| match e {
@@ -775,13 +853,23 @@ async fn my_tokens(State(app): Ctx, p: Principal, Query(q): Query<Which>) -> Rep
     Ok(listed(db::tokens(&app.pool, p.org, (!all).then_some(p.who)).await?, Some(p.token)))
 }
 
-/// Another token for the caller, so they can move to it and revoke the old one.
+/// Another token for the caller, so they can move to it and revoke the old one; or one for a runner they own.
 async fn new_my_token(State(app): Ctx, p: Principal, b: Option<Json<NewToken>>) -> Reply {
     let b = b.map(|b| b.0).unwrap_or_default();
-    if b.person.is_some() || b.runner.is_some() {
-        return Err(ApiError::new(403, "a token is made for its caller; the admin makes them for others"));
-    }
-    let (token, t) = issue(&app, p.org, p.who, &b.label, expiry(b.days)?).await?;
+    let refused = || ApiError::new(403, "a token is made for its caller, or for a runner of theirs; the admin makes them for others");
+    // A runner whose token ran out cannot renew it, so its owner can give it another.
+    let who = match (b.person.as_deref(), b.runner.as_deref(), p.who) {
+        (None, None, _) => p.who,
+        (None, Some(runner), Who::Person(me)) => {
+            let runner = id(runner)?;
+            match db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await? {
+                Some(it) if it.owner_id == Some(me) => Who::Runner(runner),
+                _ => return Err(refused()),
+            }
+        }
+        _ => return Err(refused()),
+    };
+    let (token, t) = issue(&app, p.org, who, &b.label, expiry(b.days)?).await?;
     Ok(issued(token, &t))
 }
 

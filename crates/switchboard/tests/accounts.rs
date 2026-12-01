@@ -370,3 +370,47 @@ async fn a_page_at_an_allowed_origin_may_call_and_no_other() {
     let none = http.get(format!("{}/v1/sign-in", plain.url())).header("origin", ORIGIN).send().await.unwrap();
     assert_eq!(none.headers().get("access-control-allow-origin"), None, "a server told of no origins allows none");
 }
+
+/// A member who signed in with an invite, and their id.
+async fn member(org: &Org, handle: &str) -> (Client, String) {
+    let (_, code) = invite(&org.me, &format!("{handle}@example.test"), "member").await;
+    let made = sign_in(org, json!({"invite": code, "handle": handle})).await.ok();
+    (client(org, &made), made["person"]["id"].as_str().unwrap().to_owned())
+}
+
+/// `who` makes a runner of their own. Gives it signed in, and its id.
+async fn runner_of(org: &Org, who: &Client, name: &str) -> (Client, String) {
+    let r = who.post("/v1/runners", json!({"name": name})).await.ok();
+    (Client::new(org.url(), r["token"].as_str().unwrap()), r["id"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn a_member_removes_only_their_own_runner() {
+    let org = Org::new().await;
+    let (bob, _) = member(&org, "bob").await;
+    let (cat, _) = member(&org, "cat").await;
+    let (_, bobs) = runner_of(&org, &bob, "bob's laptop").await;
+    assert!(cat.post(&format!("/v1/runners/{bobs}/remove"), json!({})).await.fails(403).contains("owner"));
+    bob.post(&format!("/v1/runners/{}/remove", org.runner_id), json!({})).await.fails(403);
+    org.runner.get("/v1/me").await.ok();
+    bob.post(&format!("/v1/runners/{bobs}/remove"), json!({})).await.ok();
+}
+
+#[tokio::test]
+async fn a_removed_persons_runners_go_with_them() {
+    let org = Org::new().await;
+    let (bob, bob_id) = member(&org, "bob").await;
+    let (laptop, id) = runner_of(&org, &bob, "bob's laptop").await;
+    let (mine, _) = runner_of(&org, &org.me, "mine").await;
+    let mut its = Client::new(&org.server.another().await, &laptop.token).stream(None).await;
+    let mut watching = org.me.stream(None).await;
+    org.me.post(&format!("/v1/people/{bob_id}/remove"), json!({})).await.ok();
+    assert_eq!(its.closed().await.0, 4001, "the runner's stream closes, on whichever instance it is");
+    laptop.get("/v1/me").await.fails(401);
+    let told = watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(id)).await;
+    assert!(told["body"]["removed_at"].is_string(), "{told}");
+    let left: Vec<String> = org.me.get("/v1/runners").await.ok()["runners"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(left, ["local", "mine"]);
+    mine.get("/v1/me").await.ok();
+    assert!(org.server.admin().post(&format!("/v1/admin/orgs/{}/runners", org.id), json!({"name": "again", "owner": bob_id})).await.fails(404).contains("owner"));
+}

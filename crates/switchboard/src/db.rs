@@ -14,7 +14,8 @@ use uuid::Uuid;
 pub type Pool = DeadPool<AsyncPgConnection>;
 
 diesel::table! { organization (id) { id -> Uuid, slug -> Text, name -> Text, last_seq -> Int8, asks_paused_since -> Nullable<Timestamptz>, asks_paused_reason -> Nullable<Text>, } }
-diesel::table! { runner (id) { id -> Uuid, organization_id -> Uuid, name -> Text, stream -> Nullable<Uuid>, last_seen_at -> Nullable<Timestamptz>, } }
+diesel::table! { runner (id) { id -> Uuid, organization_id -> Uuid, name -> Text, stream -> Nullable<Uuid>, last_seen_at -> Nullable<Timestamptz>,
+    owner_id -> Nullable<Uuid>, removed_at -> Nullable<Timestamptz>, } }
 diesel::table! { actor (id) { id -> Uuid, organization_id -> Uuid, kind -> Text, handle -> Text, name -> Text,
     owner_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, instructions -> Text, harness -> Nullable<Text>, model -> Nullable<Text>,
     email -> Nullable<Text>, role -> Nullable<Text>, removed_at -> Nullable<Timestamptz>, } }
@@ -57,7 +58,7 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 }
 
 pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_membership", include_str!("../../../migrations/0002_membership.sql")), ("0003_identity", include_str!("../../../migrations/0003_identity.sql"))];
+    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_membership", include_str!("../../../migrations/0002_membership.sql")), ("0003_identity", include_str!("../../../migrations/0003_identity.sql")), ("0004_runner_owner", include_str!("../../../migrations/0004_runner_owner.sql"))];
 
 /// Apply any migration not yet recorded. An advisory lock keeps two instances that start together from racing.
 pub async fn migrate(url: &str) -> Result<()> {
@@ -838,8 +839,16 @@ pub async fn change_person(pool: &Pool, org: Uuid, by: Uuid, id: Uuid, change: P
                     let gone = diesel::update(actor::table.find(id)).set(actor::removed_at.eq(diesel::dsl::now)).returning(Actor::as_returning()).get_result(c).await?;
                     let theirs = token::table.filter(token::organization_id.eq(org)).filter(token::person_id.eq(id)).filter(token::revoked_at.is_null());
                     let revoked: Vec<Uuid> = diesel::update(theirs).set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
+                    let mut revoked = revoked;
                     for t in &revoked {
                         diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(t.to_string()).execute(c).await?;
+                    }
+                    // Their runners go with them: a machine of someone who left runs nothing for the org.
+                    let theirs = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(id)).filter(runner::removed_at.is_null());
+                    let runners: Vec<Uuid> = diesel::update(theirs).set((runner::removed_at.eq(diesel::dsl::now), runner::stream.eq(None::<Uuid>))).returning(runner::id).get_results(c).await?;
+                    for r in runners {
+                        revoked.extend(revoke_runner_tokens(c, org, r).await?);
+                        announce_runner(c, r).await?;
                     }
                     (gone, revoked)
                 }
@@ -877,6 +886,8 @@ pub struct AgentChange<'a> {
     pub instructions: Option<&'a str>,
     pub harness: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// The runner to move it to. The caller has checked that the owner may put agents on it.
+    pub runner: Option<Uuid>,
 }
 
 /// Change an agent, and log it. Only its owner's own agent is found; None means nothing was changed or logged.
@@ -894,6 +905,7 @@ pub async fn update_agent(pool: &Pool, org: Uuid, id: Uuid, owner: Uuid, ch: Age
                     ch.instructions.map(|i| actor::instructions.eq(i)),
                     ch.harness.map(|h| actor::harness.eq(clear(h))),
                     ch.model.map(|m| actor::model.eq(clear(m))),
+                    ch.runner.map(|r| actor::runner_id.eq(r)),
                 ))
                 .returning(Actor::as_returning())
                 .get_result(c)
@@ -909,24 +921,112 @@ pub async fn update_agent(pool: &Pool, org: Uuid, id: Uuid, owner: Uuid, ch: Age
     }
 }
 
-pub async fn create_runner(pool: &Pool, org: Uuid, name: &str) -> Result<Uuid, diesel::result::Error> {
-    let mut c = pool.get().await.map_err(pool_error)?;
-    let id = Uuid::now_v7();
-    diesel::insert_into(runner::table).values((runner::id.eq(id), runner::organization_id.eq(org), runner::name.eq(name))).execute(&mut c).await?;
-    Ok(id)
+/// A runner as the listing shows it. `here` is whether it holds a stream open and has answered on it lately.
+#[derive(Queryable, Serialize, Clone, Debug)]
+pub struct Runner {
+    #[serde(skip)]
+    pub organization_id: Uuid,
+    pub id: Uuid,
+    pub name: String,
+    /// The person whose runner it is. None for one the server's admin made for the org as a whole.
+    #[serde(rename = "owner")]
+    pub owner_id: Option<Uuid>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<DateTime<Utc>>,
+    pub here: bool,
 }
 
-pub async fn runner_exists(pool: &Pool, org: Uuid, id: Uuid) -> Result<bool, diesel::result::Error> {
-    let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::select(diesel::dsl::exists(runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id)))).get_result(&mut c).await
+type RunnerColumns = (runner::organization_id, runner::id, runner::name, runner::owner_id, runner::last_seen_at, runner::removed_at, diesel::expression::SqlLiteral<st::Bool>);
+
+/// The database's clock decides whether a runner is here, so the server's cannot skew it.
+fn runner_columns(silent: std::time::Duration) -> RunnerColumns {
+    // The number is this server's own setting, never a caller's.
+    let here = diesel::dsl::sql::<st::Bool>(&format!("stream IS NOT NULL AND last_seen_at > now() - make_interval(secs => {})", silent.as_secs_f64()));
+    (runner::organization_id, runner::id, runner::name, runner::owner_id, runner::last_seen_at, runner::removed_at, here)
 }
 
-/// The org's runners by name: id, name, when one last answered on its stream, and whether it is here: it holds a
-/// stream open and has answered on it within `silent`. The database's clock decides, so the server's cannot skew it.
-pub async fn runners(pool: &Pool, org: Uuid, silent: std::time::Duration) -> Result<Vec<(Uuid, String, Option<DateTime<Utc>>, bool)>, diesel::result::Error> {
+/// How making a runner went.
+pub enum RunnerMade {
+    Made(Uuid),
+    /// The owner already has `cap` runners.
+    TooMany,
+    /// The owner named is not a person of the org who is still in it.
+    NoSuchOwner,
+}
+
+/// Make a runner. With an owner and a cap, the owner can have at most that many that are not removed.
+pub async fn create_runner(pool: &Pool, org: Uuid, name: &str, owner: Option<Uuid>, cap: Option<i64>) -> Result<RunnerMade, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let here = diesel::dsl::sql::<diesel::sql_types::Bool>("stream IS NOT NULL AND last_seen_at > now() - make_interval(secs => ").bind::<diesel::sql_types::Double, _>(silent.as_secs_f64()).sql(")");
-    runner::table.filter(runner::organization_id.eq(org)).order(runner::name.asc()).select((runner::id, runner::name, runner::last_seen_at, here)).load(&mut c).await
+    let done = c
+        .transaction(async |c| {
+            if let Some(owner) = owner {
+                // The owner's row is locked, so two requests from one person are counted one after the other.
+                let person = actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(owner)).filter(actor::kind.eq("person")).filter(actor::removed_at.is_null());
+                if person.select(actor::id).for_update().first::<Uuid>(c).await.optional()?.is_none() {
+                    return Err(Stop::With(RunnerMade::NoSuchOwner));
+                }
+                let theirs: i64 = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(owner)).filter(runner::removed_at.is_null()).count().get_result(c).await?;
+                if cap.is_some_and(|cap| theirs >= cap) {
+                    return Err(Stop::With(RunnerMade::TooMany));
+                }
+            }
+            let id = Uuid::now_v7();
+            diesel::insert_into(runner::table).values((runner::id.eq(id), runner::organization_id.eq(org), runner::name.eq(name), runner::owner_id.eq(owner))).execute(c).await?;
+            announce_runner(c, id).await?;
+            Ok(id)
+        })
+        .await;
+    match done {
+        Ok(id) => Ok(RunnerMade::Made(id)),
+        Err(Stop::With(answer)) => Ok(answer),
+        Err(Stop::Db(e)) => Err(e),
+    }
+}
+
+/// The org's runners that have not been removed, by name.
+pub async fn runners(pool: &Pool, org: Uuid, silent: std::time::Duration) -> Result<Vec<Runner>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    runner::table.filter(runner::organization_id.eq(org)).filter(runner::removed_at.is_null()).order((runner::name.asc(), runner::id.asc())).select(runner_columns(silent)).load(&mut c).await
+}
+
+/// One runner of this org, removed or not.
+pub async fn runner_by_id(pool: &Pool, org: Uuid, id: Uuid, silent: std::time::Duration) -> Result<Option<Runner>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id)).select(runner_columns(silent)).first(&mut c).await.optional()
+}
+
+/// One runner, whatever its org, for pushing `runner.changed`.
+pub async fn runner_row(pool: &Pool, id: Uuid, silent: std::time::Duration) -> Result<Option<Runner>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    runner::table.find(id).select(runner_columns(silent)).first(&mut c).await.optional()
+}
+
+/// Remove a runner for good, and revoke every token it holds. Every instance is told, so its stream closes wherever
+/// it is open. Gives the tokens revoked now. None if the org has no such runner; removing one twice changes nothing.
+pub async fn remove_runner(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Vec<Uuid>>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let it = runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id));
+        let removed = diesel::update(it).set((runner::removed_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(removed_at, now())")), runner::stream.eq(None::<Uuid>))).execute(c).await?;
+        if removed == 0 {
+            return Ok(None);
+        }
+        let revoked = revoke_runner_tokens(c, org, id).await?;
+        announce_runner(c, id).await?;
+        Ok(Some(revoked))
+    })
+    .await
+}
+
+/// Revoke every token a runner holds that still works, and tell every instance of each.
+async fn revoke_runner_tokens(c: &mut AsyncPgConnection, org: Uuid, id: Uuid) -> Result<Vec<Uuid>, diesel::result::Error> {
+    let its = token::table.filter(token::organization_id.eq(org)).filter(token::runner_id.eq(id)).filter(token::revoked_at.is_null());
+    let revoked: Vec<Uuid> = diesel::update(its).set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
+    for t in &revoked {
+        diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(t.to_string()).execute(c).await?;
+    }
+    Ok(revoked)
 }
 
 /// Tell every instance a runner's comings and goings changed, so each pushes `runner.changed` to its org's streams.
@@ -938,7 +1038,7 @@ async fn announce_runner(c: &mut AsyncPgConnection, id: Uuid) -> Result<(), dies
 /// The runner opened `stream`, which is now the one that says it is here.
 pub async fn runner_opened(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::update(runner::table.find(id)).set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now))).execute(&mut c).await?;
+    diesel::update(runner::table.find(id).filter(runner::removed_at.is_null())).set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now))).execute(&mut c).await?;
     announce_runner(&mut c, id).await
 }
 
@@ -954,13 +1054,6 @@ pub async fn runner_left(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), dies
     let mut c = pool.get().await.map_err(pool_error)?;
     diesel::update(runner::table.find(id).filter(runner::stream.eq(stream))).set(runner::stream.eq(None::<Uuid>)).execute(&mut c).await?;
     announce_runner(&mut c, id).await
-}
-
-/// One runner as `GET /v1/runners` shows it, and whose org it is, for pushing `runner.changed`.
-pub async fn runner_row(pool: &Pool, id: Uuid, silent: std::time::Duration) -> Result<Option<(Uuid, Uuid, String, Option<DateTime<Utc>>, bool)>, diesel::result::Error> {
-    let mut c = pool.get().await.map_err(pool_error)?;
-    let here = diesel::dsl::sql::<diesel::sql_types::Bool>("stream IS NOT NULL AND last_seen_at > now() - make_interval(secs => ").bind::<diesel::sql_types::Double, _>(silent.as_secs_f64()).sql(")");
-    runner::table.find(id).select((runner::organization_id, runner::id, runner::name, runner::last_seen_at, here)).first(&mut c).await.optional()
 }
 
 /// Pause asking agents anything in the org, or resume. Pausing again keeps when it began and takes the new reason.

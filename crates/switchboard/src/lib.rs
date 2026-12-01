@@ -388,7 +388,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
                 // A runner arrived or left. Push it as the listing would show it, so no client needs to ask on a
                 // timer; like a delta, it is never stored or replayed.
                 Heard::Runner(id) => match db::runner_row(&app.pool, id, app.limits.silent()).await {
-                    Ok(Some((org, id, name, seen, here))) => app.hub.passing(org, None, None, serde_json::json!({"kind": "runner.changed", "body": {"id": id, "name": name, "last_seen_at": seen, "here": here}}).to_string()),
+                    Ok(Some(it)) => app.hub.passing(it.organization_id, None, None, serde_json::json!({"kind": "runner.changed", "body": it}).to_string()),
                     Ok(None) => {}
                     Err(e) => tracing::warn!("could not read runner {id} to announce it: {e}"),
                 },

@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
         let made = call(http.post(format!("{url}/v1/admin/orgs")).bearer_auth(&admin).json(&json!({"slug": org, "name": org}))).await?;
         let id = made["id"].as_str().unwrap_or_default();
         let p = call(http.post(format!("{url}/v1/admin/orgs/{id}/people")).bearer_auth(&admin).json(&json!({"handle": person, "name": person, "email": email, "days": days}))).await?;
-        let r = call(http.post(format!("{url}/v1/admin/orgs/{id}/runners")).bearer_auth(&admin).json(&json!({"name": "local", "days": days}))).await?;
+        let r = call(http.post(format!("{url}/v1/admin/orgs/{id}/runners")).bearer_auth(&admin).json(&json!({"name": "local", "days": days, "owner": p["id"]}))).await?;
         let saved = json!({"url": url, "org": org, "person": person, "person_token": p["token"], "runner": "local", "runner_token": r["token"]});
         save(&saved)?;
         println!("made org `{org}`, person @{person} and runner `local`; tokens saved to .harbor.json, good until {}", day(&p["expires_at"]));

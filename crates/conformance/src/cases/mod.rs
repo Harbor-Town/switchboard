@@ -102,6 +102,15 @@ cases! {
         a_stream_needs_a_token,
         a_runner_coming_and_going_is_announced_on_the_stream,
     ],
+    runners: [
+        a_person_makes_a_runner_of_their_own,
+        a_bad_runner_is_not_made,
+        a_person_has_only_so_many_runners,
+        a_removed_runner_is_gone_for_good,
+        a_runner_is_removed_by_its_owner_or_an_admin_of_the_org,
+        an_owner_gives_their_runner_another_token,
+        the_admin_makes_a_runner_for_a_person_or_for_the_org,
+    ],
     tokens: [
         a_token_lasts_ninety_days_unless_its_maker_says_otherwise,
         a_token_says_whether_it_is_a_persons_or_a_runners,

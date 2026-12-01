@@ -103,7 +103,8 @@ pub async fn a_runner_coming_and_going_is_announced_on_the_stream(t: Target) {
     let org = Org::new(&t).await;
     let mut s = org.me.stream(None).await;
     let runner_stream = org.runner.stream(None).await;
-    let came = s.until(|e| e["kind"] == "runner.changed").await;
+    // A runner is also announced when it is made, not yet here.
+    let came = s.until(|e| e["kind"] == "runner.changed" && e["body"]["here"] == true).await;
     assert_eq!((&came["body"]["name"], &came["body"]["here"]), (&json!("local"), &json!(true)));
     assert_eq!(came.get("seq"), None, "pushed like a delta, never stored");
     drop(runner_stream);
