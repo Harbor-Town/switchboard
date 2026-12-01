@@ -1,0 +1,161 @@
+# What a server needs to run Harbor, built where anyone can see how: the runner for Linux, and the two Docker images
+# (the switchboard, and a runner that is its own sandbox). Each comes with a checksum and with build provenance: a
+# signed statement by GitHub that this file came from this commit of this repository, which anyone can check with
+#
+#   gh attestation verify runner-x86_64-linux.tar.gz --repo Harbor-Town/switchboard
+#   gh attestation verify oci://ghcr.io/harbor-town/runner:0.1.0 --repo Harbor-Town/switchboard
+#
+# A tag like v0.1.0 publishes: the files go on the tag's GitHub release and the images to ghcr.io. Started by hand,
+# it builds everything and keeps the files with the run, and publishes nothing.
+#
+# The Mac app is not built here: it is built and signed on a Mac, with `just release` in the folder that holds the
+# repositories.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io/harbor-town
+
+jobs:
+  runner:
+    name: runner (${{ matrix.arch }}-linux)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu GitHub offers, so that the runner starts on machines with an older C library.
+          - { arch: x86_64, on: ubuntu-22.04 }
+          - { arch: aarch64, on: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.on }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --locked -p runner
+      - name: Pack
+        run: |
+          name=runner-${{ matrix.arch }}-linux
+          mkdir "$name"
+          cp target/release/runner LICENSE "$name/"
+          "$name/runner" --version
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: runner-${{ matrix.arch }}-linux.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runner-${{ matrix.arch }}-linux
+          path: runner-${{ matrix.arch }}-linux.tar.gz*
+          if-no-files-found: error
+
+  # Each image is built on a machine of its own kind, which is many times faster than pretending to be one, and
+  # pushed under a tag that names the kind. `images` then joins the two under one tag.
+  image:
+    name: ${{ matrix.image }} image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [switchboard, runner]
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.ref_type == 'tag'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          # The switchboard is the file's last stage, which is what no target means.
+          target: ${{ matrix.image == 'runner' && 'runner' || '' }}
+          platforms: linux/${{ matrix.arch }}
+          push: ${{ github.ref_type == 'tag' }}
+          tags: ${{ env.REGISTRY }}/${{ matrix.image }}:${{ github.ref_name }}-${{ matrix.arch }}
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+
+  images:
+    name: ${{ matrix.image }} image
+    if: github.ref_type == 'tag'
+    needs: image
+    strategy:
+      matrix:
+        image: [switchboard, runner]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Join the two kinds under one tag
+        id: join
+        run: |
+          image=$REGISTRY/${{ matrix.image }}
+          version=${GITHUB_REF_NAME#v}
+          docker buildx imagetools create -t "$image:$version" -t "$image:latest" "$image:$GITHUB_REF_NAME-amd64" "$image:$GITHUB_REF_NAME-arm64"
+          digest=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "$image:$version $digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ matrix.image }}
+          subject-digest: ${{ steps.join.outputs.digest }}
+          push-to-registry: true
+
+  publish:
+    name: files on the release
+    if: github.ref_type == 'tag'
+    needs: [runner, images]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Checksums in one file
+        working-directory: files
+        run: |
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          sha256sum --check SHA256SUMS
+      - name: Put them on the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --draft
+          gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
