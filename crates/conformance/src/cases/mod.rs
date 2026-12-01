@@ -104,6 +104,7 @@ cases! {
     ],
     tokens: [
         a_token_lasts_ninety_days_unless_its_maker_says_otherwise,
+        a_token_says_whether_it_is_a_persons_or_a_runners,
         a_holder_moves_to_a_new_token_and_revokes_the_old_one,
         revoking_twice_keeps_the_first_time,
         a_holder_cannot_see_or_revoke_anyone_elses_token,

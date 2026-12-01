@@ -326,6 +326,10 @@ know the name. After any change to an agent, its runner starts the next turn in 
 Every token belongs to one person or one runner, and every token expires: after 90 days unless its maker asks for 1
 to 365 (`days`; 422 outside that). A token is shown once, when it is made. The server keeps only its hash.
 
+A person's token starts with `harbor_p_` and a runner's with `harbor_r_`, so whoever finds one knows what it is. The
+prefix is a label and nothing more: a client sends the whole token, and the server knows whose it is from what it
+stored. (Tokens made before the prefixes start with `harbor_` alone, and hold until they expire.)
+
 ```json
 {"id": "<uuid>", "person": "<uuid>", "label": "zed on my laptop", "created_at": "...", "expires_at": "...", "revoked_at": null, "state": "active"}
 ```

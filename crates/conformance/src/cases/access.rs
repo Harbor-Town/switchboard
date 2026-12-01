@@ -26,6 +26,7 @@ pub async fn an_unknown_token_is_refused(t: Target) {
     let org = Org::new(&t).await;
     org.client("harbor_not_a_real_one").get("/v1/me").await.fails(401);
     org.client(&format!("harbor_{}", "0".repeat(64))).get("/v1/me").await.fails(401);
+    org.client(&format!("harbor_p_{}", "0".repeat(64))).get("/v1/me").await.fails(401);
 }
 
 pub async fn the_admin_routes_need_the_admin_token(t: Target) {

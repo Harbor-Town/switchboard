@@ -714,7 +714,7 @@ async fn issue(app: &App, org: Uuid, who: Who, label: &str, expires_at: chrono::
     {
         return Err(ApiError::new(403, "that person was removed from the org"));
     }
-    let token = new_token();
+    let token = new_token(who);
     let t = db::store_token(&app.pool, &hash_token(&token), org, who, label, expires_at).await.map_err(|e| match e {
         diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => ApiError::new(404, "no one in that org has that id"),
         e => e.into(),

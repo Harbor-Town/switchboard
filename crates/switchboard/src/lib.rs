@@ -98,13 +98,24 @@ pub fn hash_token(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-pub fn new_token() -> String {
-    format!("harbor_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+/// A new token for this holder: 256 random bits after a prefix that says whose it is, `harbor_p_` for a person and
+/// `harbor_r_` for a runner. The prefix is for whoever finds one, a person or a secret scanner, to know what it is.
+/// The server never reads it: who a token is for is what was stored with its hash.
+pub fn new_token(who: Who) -> String {
+    let prefix = match who {
+        Who::Person(_) => "harbor_p_",
+        Who::Runner(_) => "harbor_r_",
+    };
+    format!("{prefix}{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-/// Whether this has the shape `new_token` makes. Nothing else was ever issued, so nothing else is looked up.
+/// Whether this has a shape `new_token` makes, or the one it made before tokens said whose they were (`harbor_`
+/// and nothing more), which still holds until each such token expires. Nothing else was ever issued, so nothing
+/// else is looked up.
 fn token_shaped(token: &str) -> bool {
-    token.strip_prefix("harbor_").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    let Some(rest) = token.strip_prefix("harbor_") else { return false };
+    let hex = rest.strip_prefix("p_").or_else(|| rest.strip_prefix("r_")).unwrap_or(rest);
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl App {
@@ -477,7 +488,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::issued(&new_token(), true)]
+    #[case::a_persons(&new_token(Who::Person(Uuid::nil())), true)]
+    #[case::a_runners(&new_token(Who::Runner(Uuid::nil())), true)]
+    #[case::one_from_before_the_prefixes(&format!("harbor_{}", "a".repeat(64)), true)]
+    #[case::another_prefix(&format!("harbor_x_{}", "a".repeat(64)), false)]
+    #[case::a_prefix_twice(&format!("harbor_p_r_{}", "a".repeat(62)), false)]
     #[case::empty("", false)]
     #[case::no_prefix(&"a".repeat(64), false)]
     #[case::short("harbor_abc", false)]
@@ -492,13 +507,13 @@ mod tests {
     async fn a_token_of_the_wrong_shape_is_refused_without_a_read() {
         let app = app_without_a_database();
         assert_eq!(status(app.principal("not a token").await), 401);
-        assert_eq!(status(app.principal(&new_token()).await), 500, "one of the right shape is looked up");
+        assert_eq!(status(app.principal(&new_token(Who::Person(Uuid::nil()))).await), 500, "one of the right shape is looked up");
     }
 
     #[tokio::test]
     async fn a_token_known_to_be_dead_is_refused_without_a_read() {
         let app = app_without_a_database();
-        let token = new_token();
+        let token = new_token(Who::Person(Uuid::nil()));
         app.dead.lock().unwrap().insert(hash_token(&token), "this token was revoked".into());
         let refused = app.principal(&token).await.unwrap_err();
         assert_eq!((refused.0.as_u16(), refused.1.as_str()), (401, "this token was revoked"));
@@ -509,7 +524,7 @@ mod tests {
     async fn a_signed_in_caller_does_not_wait_behind_other_lookups() {
         let app = app_without_a_database();
         let _taken = app.lookups.acquire_many(app.lookups.available_permits() as u32).await.unwrap();
-        let hash = hash_token(&new_token());
+        let hash = hash_token(&new_token(Who::Person(Uuid::nil())));
         app.tokens.lock().unwrap().insert(hash, (someone(hash), Instant::now()));
         assert_eq!(status(app.check(&hash).await), 200, "within `KEEP` it is answered from memory");
 
@@ -517,7 +532,7 @@ mod tests {
         app.tokens.lock().unwrap().insert(hash, (someone(hash), due));
         assert_eq!(status(app.check(&hash).await), 500, "once due it is read again, though every lookup is taken");
 
-        let never_seen = hash_token(&new_token());
+        let never_seen = hash_token(&new_token(Who::Person(Uuid::nil())));
         let waits = tokio::time::timeout(Duration::from_millis(50), app.check(&never_seen)).await;
         assert!(waits.is_err(), "one never seen waits for a lookup");
     }

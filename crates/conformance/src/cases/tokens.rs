@@ -16,6 +16,14 @@ pub async fn a_token_lasts_ninety_days_unless_its_maker_says_otherwise(t: Target
     assert_eq!(org.client(short["token"].as_str().unwrap()).get("/v1/me").await.ok()["token"]["expires_in_days"], 7);
 }
 
+pub async fn a_token_says_whether_it_is_a_persons_or_a_runners(t: Target) {
+    let org = Org::new(&t).await;
+    assert!(org.me.token.starts_with("harbor_p_"), "a person's token starts with harbor_p_");
+    assert!(org.runner.token.starts_with("harbor_r_"), "a runner's token starts with harbor_r_");
+    let again = org.runner.post("/v1/tokens", json!({})).await.ok();
+    assert!(again["token"].as_str().unwrap().starts_with("harbor_r_"), "and so does the next one it makes for itself");
+}
+
 pub async fn a_holder_moves_to_a_new_token_and_revokes_the_old_one(t: Target) {
     let org = Org::new(&t).await;
     let old = token_id(&org.me.get("/v1/me").await.ok());
