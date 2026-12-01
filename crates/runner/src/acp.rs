@@ -25,6 +25,8 @@ pub enum Update {
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
 pub struct Harness {
+    /// Dropped with the harness, which stops it and everything it started.
+    _group: crate::procs::Group,
     _child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
@@ -42,18 +44,14 @@ pub struct Harness {
 
 impl Harness {
     pub fn spawn(cmd: &[String], cwd: &Path) -> Result<Self> {
-        let mut child = Command::new(&cmd[0])
-            .args(&cmd[1..])
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if std::env::var_os("RUNNER_HARNESS_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() })
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("could not start `{}`", cmd.join(" ")))?;
+        let mut command = Command::new(&cmd[0]);
+        command.args(&cmd[1..]).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if std::env::var_os("RUNNER_HARNESS_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() });
+        crate::procs::own_group(&mut command);
+        let mut child = command.spawn().with_context(|| format!("could not start `{}`", cmd.join(" ")))?;
+        let group = crate::procs::Group::of(&child);
         let stdin = child.stdin.take().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        Ok(Self { _child: child, stdin, lines, next: 0, allow_tools: false, trace: false, auth_methods: Vec::new(), signed_in_with: None, model: None })
+        Ok(Self { _group: group, _child: child, stdin, lines, next: 0, allow_tools: false, trace: false, auth_methods: Vec::new(), signed_in_with: None, model: None })
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {

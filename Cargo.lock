@@ -2076,6 +2076,7 @@ dependencies = [
  "anyhow",
  "futures-util",
  "harbor-sdk",
+ "libc",
  "pretty_assertions",
  "rstest",
  "serde",

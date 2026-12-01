@@ -3,6 +3,7 @@
 //! the harness says. When someone asks for a task to stop, it cancels that turn, or drops it if it has not begun.
 //!
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
+//!                 [--no-keep-awake] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace]
 //!   runner --version [--json]
@@ -26,6 +27,11 @@
 //! `harbor rotate` saved there. While the file holds nothing new it watches the file and calls no one. It warns at
 //! sign-in when 14 days or fewer are left on its token.
 //!
+//! Each harness runs in a process group of its own, and the whole group is stopped when its session ends and when
+//! the runner does: on SIGTERM, SIGINT or SIGHUP, and with `--parent-pipe` when the program that started the runner
+//! closes the runner's standard input or goes away. A turn cut short that way is closed as failed, so no one is left
+//! waiting. Only one copy of a runner runs on a machine, and on a Mac the machine is kept awake while a task runs.
+//!
 //! A turn's reply closes its task, so the runner keeps trying to post it for `CLOSE_FOR`: through a switchboard that
 //! is busy, restarting or out of reach, and through a refused token while a new one may be saved. The reply carries a
 //! `idempotency_key`, so however many times it is sent it is stored once.
@@ -35,6 +41,7 @@
 
 mod acp;
 mod conf;
+mod procs;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -89,11 +96,35 @@ async fn main() -> Result<()> {
         }
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
         Some("run") => {
+            let parent_pipe = args.flag("--parent-pipe");
             let (conf, api) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
-            run(api, Setup { conf: Arc::new(conf), changed: Arc::default(), names: Arc::default() }).await
+            let setup = Setup { conf: Arc::new(conf), changed: Arc::default(), names: Arc::default(), running: Arc::default() };
+            let ended = tokio::select! {
+                ended = run(api.clone(), setup.clone()) => ended,
+                why = procs::quit(parent_pipe) => {
+                    eprintln!("runner: stopping, because {why}");
+                    interrupt(&api, &setup).await;
+                    Ok(())
+                }
+            };
+            // However it ended, no harness is left behind.
+            procs::stop_all();
+            ended
         }
         _ => bail!("usage: runner run | runner config | runner probe <harness> | runner --version"),
     }
+}
+
+/// The runner is stopping with turns under way. Each is closed as failed, so that whoever asked is not left waiting
+/// on a runner that may not come back; there are a few seconds for it, and what is not closed now is closed when the
+/// runner next starts.
+async fn interrupt(api: &Client, setup: &Setup) {
+    let running: Vec<(String, String)> = setup.running.lock().unwrap().drain().collect();
+    let all = running.into_iter().map(|(task, agent)| async move {
+        let reply = json!({"as": agent, "closes": task, "failed": true, "text": "My runner was stopped while I was working on this, so I did not finish. Ask me again when it is back."});
+        let _ = close(api, reply, Duration::from_secs(3)).await;
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(4), futures_util::future::join_all(all)).await;
 }
 
 /// What this build is: for a person, or as JSON for a program that starts it.
@@ -265,6 +296,8 @@ struct Setup {
     /// The ids of hosted agents that changed since their session began. Each begins its next turn in a new session,
     /// so new instructions, a new harness or a new model take effect then.
     changed: Arc<Mutex<HashSet<String>>>,
+    /// The turns under way, task to agent, for closing them if the runner is stopped.
+    running: Arc<Mutex<HashMap<String, String>>>,
     /// Everyone in the org, id to handle, as the stream last gave them. For telling an agent who wrote to it.
     names: Arc<Mutex<HashMap<String, String>>>,
 }
@@ -280,6 +313,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     let stops: Stops = watch::channel(HashSet::new()).0;
     let mut hosted = Hosted { api: api.clone(), setup, stops, runner: String::new(), queues: HashMap::new(), warned: String::new() };
     hosted.learn().await.context("could not sign in to the switchboard")?;
+    let _only = procs::only_copy(&hosted.runner)?;
     if let Ok(v) = api.get("/v1/version").await
         && let Some(theirs) = v["protocol"].as_u64().filter(|p| *p > u64::from(PROTOCOL))
     {
@@ -458,6 +492,7 @@ async fn worker(api: Client, agent: String, mut jobs: mpsc::UnboundedReceiver<Jo
     let mut session: Option<Session> = None;
     while let Some(job) = jobs.recv().await {
         let (t0, handle) = (Instant::now(), setup.name(&agent));
+        setup.running.lock().unwrap().insert(job.task.clone(), agent.clone());
         let (reply, how) = match turn(&api, &agent, &job, &mut session, &setup, &stops).await {
             Ok(done) => done,
             Err(e) => {
@@ -468,6 +503,10 @@ async fn worker(api: Client, agent: String, mut jobs: mpsc::UnboundedReceiver<Jo
                 (json!({"as": agent, "closes": job.task, "failed": true, "text": format!("My harness failed on this turn: {e:#}")}), "failed a turn for")
             }
         };
+        // The runner is stopping and has closed this task itself.
+        if setup.running.lock().unwrap().remove(&job.task).is_none() {
+            continue;
+        }
         match close(&api, reply, CLOSE_FOR).await {
             Ok(()) => eprintln!("runner: @{handle} {how} @{} in {} ms", job.from, t0.elapsed().as_millis()),
             Err(e) => eprintln!("runner: @{handle} could not post its reply to @{}, so task {} stays open until this runner is started again: {e}", job.from, job.task),
@@ -552,7 +591,9 @@ async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<Session
             std::future::pending::<()>().await;
         }
     };
+    let awake = now.keep_awake.then(procs::awake);
     let ended = tokio::time::timeout(Duration::from_secs(1800), harness.prompt(id, &prompt, &tx, asked)).await.context("the turn ran past 30 minutes")?;
+    drop(awake);
     drop(tx);
     let full = relay.await?;
     let stopped = match ended {
@@ -702,7 +743,7 @@ mod tests {
     fn hosted() -> Hosted {
         let api = Client::new("", "", None);
         let conf = Conf::new(None, Settings::default(), vec![], Some(PathBuf::new())).unwrap();
-        let setup = Setup { conf: Arc::new(conf), changed: Arc::default(), names: Arc::default() };
+        let setup = Setup { conf: Arc::new(conf), changed: Arc::default(), names: Arc::default(), running: Arc::default() };
         Hosted { api, setup, stops: watch::channel(HashSet::new()).0, runner: "r1".into(), queues: HashMap::new(), warned: String::new() }
     }
 

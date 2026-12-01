@@ -256,6 +256,106 @@ fn the_runner_says_its_version_and_shows_its_settings() {
     assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("neither on nor off"));
 }
 
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+async fn gone(pid: &str) -> bool {
+    for _ in 0..100 {
+        if !alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// A harness runs in a process group of its own, so what it started and left running goes when the runner does.
+#[cfg(unix)]
+#[rstest]
+#[case::asked_to_stop("-TERM")]
+#[case::interrupted("-INT")]
+#[tokio::test]
+async fn a_stopped_runner_takes_its_harnesses_and_what_they_started_with_it(#[case] signal: &str) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let mut runner = runner(&org, &["--unrestricted"], 1, &[]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "!spawn").await["text"].as_str().unwrap().to_owned();
+    let left_running = said.strip_prefix("spawned ").unwrap_or_else(|| panic!("{said}"));
+    assert!(alive(left_running));
+
+    std::process::Command::new("kill").args([signal, &runner.id().unwrap().to_string()]).status().unwrap();
+    assert!(runner.wait().await.unwrap().success(), "a runner asked to stop ends well");
+    assert!(gone(left_running).await, "what the harness started is stopped too");
+}
+
+/// The app starts its runner with `--parent-pipe` and holds the other end of its standard input. When the app goes,
+/// however it goes, the runner follows; a turn it was working is closed as failed so no one waits on it.
+#[tokio::test]
+async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let mut runner = Command::new(env!("CARGO_BIN_EXE_runner"))
+        .args(["run", "--url", org.url(), "--unrestricted", "--parent-pipe"])
+        .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
+        .env("HARBOR_HOME", home())
+        .env("MOCK_DELAY_MS", "300")
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let task = org.ask(&fox, "a long answer please").await;
+    loop {
+        let e = stream.next().await;
+        if e["kind"] == "task.started" && e["task"] == task {
+            break;
+        }
+    }
+    drop(runner.stdin.take());
+    let body = stream.reply_to(&task).await["body"].clone();
+    assert_eq!((&body["failed"], body["text"].as_str().unwrap().starts_with("My runner was stopped")), (&json!(true), true), "{body}");
+    assert!(runner.wait().await.unwrap().success());
+    assert_eq!(org.task(&task).await["state"], "closed");
+}
+
+/// Two copies of one runner would each answer every task.
+#[tokio::test]
+async fn a_second_copy_of_a_runner_on_the_same_machine_does_not_start() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let _first = runner(&org, &[], 1, &[]);
+    ask_and_wait(&org, &mut stream, &fox, "hello").await;
+    let second = runner(&org, &[], 1, &[]).wait_with_output().await.unwrap();
+    assert!(!second.status.success());
+    ask_and_wait(&org, &mut stream, &fox, "still there").await;
+}
+
+/// A Mac that sleeps drops the turn it was working.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_machine_is_kept_awake_while_a_task_runs_and_no_longer() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let runner = runner(&org, &[], 150, &[]);
+    let keeping = || std::process::Command::new("pgrep").args(["-f", &format!("caffeinate -i -w {}", runner.id().unwrap())]).output().unwrap().status.success();
+    let task = org.ask(&fox, "take your time").await;
+    loop {
+        let e = stream.next().await;
+        if e["kind"] == "delta" && e["task"] == task {
+            break;
+        }
+    }
+    assert!(keeping(), "awake while the turn runs");
+    stream.reply_to(&task).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!keeping(), "and free to sleep after it");
+}
+
 /// The runner signed in from `.harbor.json` in `dir`, as `runner run` with no flags does.
 fn runner_from_file(dir: &std::path::Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").current_dir(dir).env_remove("HARBOR_RUNNER_TOKEN").env("HARBOR_HOME", home()).env("MOCK_DELAY_MS", "1").kill_on_drop(true).spawn().expect("the runner starts")
