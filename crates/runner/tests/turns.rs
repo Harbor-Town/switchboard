@@ -104,8 +104,11 @@ async fn a_question_is_answered_with_the_harness_turn_on_the_stream(#[case] flag
     let events = turn(&mut stream, &task).await;
 
     assert_eq!(kinds(&events), vec!["task.started", "step", "step", "message"]);
-    assert_eq!(events[1]["body"], json!({"type": "tool_call", "id": "call-1", "title": "Look around", "kind": "read", "status": "pending"}));
-    assert_eq!(events[2]["body"], json!({"type": "tool_call_update", "id": "call-1", "status": status}));
+    // A delta has no place among the events (PROTOCOL.md), so it may come between the two steps: they are found
+    // among the stored events only.
+    let stored: Vec<&Value> = events.iter().filter(|e| e["kind"] != "delta").collect();
+    assert_eq!(stored[1]["body"], json!({"type": "tool_call", "id": "call-1", "title": "Look around", "kind": "read", "status": "pending"}));
+    assert_eq!(stored[2]["body"], json!({"type": "tool_call_update", "id": "call-1", "status": status}));
     let text = reply(&events)["text"].as_str().unwrap();
     assert_eq!(text, format!("Mock turn 1 (tool {tool}). You said: @me says: hello"));
     let typed: String = events.iter().filter(|e| e["kind"] == "delta").map(|e| e["body"]["text"].as_str().unwrap()).collect();

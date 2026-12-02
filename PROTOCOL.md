@@ -88,6 +88,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 
 A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
 stored or replayed. The reply message that follows carries the full text, so a client that missed deltas loses nothing.
+Having no `seq`, a delta is in no order with events: it can arrive before a `step` the runner posted just ahead of it.
 
 In a message body, `to` is the ids of the actors addressed, `opens` is a list of `{"task", "owner"}` for each task the
 message opened, and `closes` is the id of the task the message is the reply to. `stopped: true` on a reply says the
