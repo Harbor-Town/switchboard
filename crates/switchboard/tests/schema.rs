@@ -127,3 +127,18 @@ async fn someone_can_be_in_a_conversation_again_after_leaving_it() {
     let back = diesel::sql_query("INSERT INTO conversation_member (organization_id, conversation_id, actor_id, joined_seq) SELECT organization_id, conversation_id, actor_id, 2 FROM conversation_member").execute(&mut c).await.unwrap();
     assert_eq!(back, 2);
 }
+
+/// src/schema.rs is what diesel print-schema makes of the migrations, so the table definitions cannot drift from the SQL.
+/// Skipped where diesel_cli is not installed.
+#[tokio::test]
+async fn schema_rs_is_generated_from_the_migrations() {
+    let server = switchboard::testing::TestServer::start().await;
+    let out = match std::process::Command::new("diesel").args(["print-schema", "--except-tables", "_migration", "--database-url", server.database_url()]).output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return eprintln!("skipped: diesel_cli is not installed"),
+        Err(e) => panic!("could not run diesel: {e}"),
+    };
+    assert!(out.status.success(), "diesel print-schema failed: {}", String::from_utf8_lossy(&out.stderr));
+    let committed = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/schema.rs")).unwrap();
+    assert!(String::from_utf8(out.stdout).unwrap() == committed, "src/schema.rs is out of date with the migrations: run `just schema`");
+}

@@ -13,26 +13,8 @@ use uuid::Uuid;
 
 pub type Pool = DeadPool<AsyncPgConnection>;
 
-diesel::table! { organization (id) { id -> Uuid, slug -> Text, name -> Text, last_seq -> Int8, asks_paused_since -> Nullable<Timestamptz>, asks_paused_reason -> Nullable<Text>, } }
-diesel::table! { runner (id) { id -> Uuid, organization_id -> Uuid, name -> Text, stream -> Nullable<Uuid>, last_seen_at -> Nullable<Timestamptz>,
-    owner_id -> Nullable<Uuid>, removed_at -> Nullable<Timestamptz>, } }
-diesel::table! { actor (id) { id -> Uuid, organization_id -> Uuid, kind -> Text, handle -> Text, name -> Text,
-    owner_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, instructions -> Text, harness -> Nullable<Text>, model -> Nullable<Text>,
-    email -> Nullable<Text>, role -> Nullable<Text>, removed_at -> Nullable<Timestamptz>, } }
-diesel::table! { invite (id) { id -> Uuid, organization_id -> Uuid, email -> Text, role -> Text, invited_by -> Uuid, code_hash -> Bytea,
-    created_at -> Timestamptz, expires_at -> Timestamptz, accepted_at -> Nullable<Timestamptz>, accepted_by -> Nullable<Uuid>, revoked_at -> Nullable<Timestamptz>, } }
-diesel::table! { token (id) { id -> Uuid, hash -> Bytea, organization_id -> Uuid, person_id -> Nullable<Uuid>, runner_id -> Nullable<Uuid>, label -> Text,
-    created_at -> Timestamptz, expires_at -> Timestamptz, revoked_at -> Nullable<Timestamptz>, } }
-diesel::table! { conversation (id) { id -> Uuid, organization_id -> Uuid, kind -> Text, title -> Nullable<Text>, dm_low_id -> Nullable<Uuid>, dm_high_id -> Nullable<Uuid>, } }
-diesel::table! { conversation_member (id) { id -> Uuid, organization_id -> Uuid, conversation_id -> Uuid, actor_id -> Uuid,
-    joined_seq -> Int8, left_seq -> Nullable<Int8>, last_read_seq -> Int8, } }
-diesel::table! { event (id) { id -> Uuid, organization_id -> Uuid, seq -> Int8, kind -> Text, conversation_id -> Nullable<Uuid>,
-    actor_id -> Uuid, task_id -> Nullable<Uuid>, responsibility_key -> Nullable<Text>, idempotency_key -> Nullable<Text>,
-    body -> Jsonb, created_at -> Timestamptz, } }
-diesel::table! { task (id) { id -> Uuid, organization_id -> Uuid, conversation_id -> Uuid, waiter_id -> Uuid, owner_id -> Uuid,
-    parent_id -> Nullable<Uuid>, responsibility_key -> Nullable<Text>, state -> Text, opened_seq -> Int8,
-    closed_seq -> Nullable<Int8>, opened_at -> Timestamptz, closed_at -> Nullable<Timestamptz>, stop_seq -> Nullable<Int8>, } }
-diesel::allow_tables_to_appear_in_same_query!(event, task);
+/// The tables, generated from the migrations by `just schema`.
+pub use crate::schema::*;
 
 diesel::define_sql_function! {
     /// The single write path for the log; see migrations/0001_init.sql. Calling it through the query builder (rather
@@ -57,45 +39,66 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
     Ok(Pool::builder(manager).max_size(size).build()?)
 }
 
+/// The schema, in the order it is applied. A migration is never changed once committed: a change to the schema is a
+/// new one at the end. `migrations/sha256sums` holds each one's hash, and a test fails when a file no longer matches.
 pub(crate) const MIGRATIONS: &[(&str, &str)] =
     &[("0001_init", include_str!("../../../migrations/0001_init.sql"))];
 
+fn sha256(sql: &str) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(sql.as_bytes()).to_vec()
+}
+
+/// The table that records which migrations a database has had. Test templates are keyed on it as well as on the
+/// migrations, so a change here makes them again.
+pub const MIGRATION_TABLE: &str = "CREATE TABLE IF NOT EXISTS _migration (id uuid PRIMARY KEY DEFAULT uuidv7(), \
+    name text NOT NULL UNIQUE, sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32), applied_at timestamptz NOT NULL DEFAULT now())";
+
 /// Apply any migration not yet recorded. An advisory lock keeps two instances that start together from racing.
+///
+/// Each one is recorded with the SHA-256 of what was applied. A database that holds a migration this switchboard does
+/// not have, or one whose file has changed since, is refused: the schema it has is not the one the code expects, and
+/// running on it would fail later, at some query, instead of now.
 pub async fn migrate(url: &str) -> Result<()> {
     let mut c = AsyncPgConnection::establish(url).await.context("connecting to Postgres")?;
-    c.batch_execute("SELECT pg_advisory_lock(7306001); CREATE TABLE IF NOT EXISTS _migration (id uuid PRIMARY KEY DEFAULT uuidv7(), name text NOT NULL UNIQUE, applied_at timestamptz NOT NULL DEFAULT now())")
-        .await?;
-    // The migrations were once five, and were made one 0001_init on 2026-12-01. A database made by the five records
-    // names this list no longer has, and its 0001 is not this one: start on it and it would be taken as up to date.
-    let unknown: Vec<String> = diesel::sql_query("SELECT name FROM _migration ORDER BY name")
-        .load::<Named>(&mut c)
+    c.batch_execute(&format!("SELECT pg_advisory_lock(7306001); {MIGRATION_TABLE}")).await?;
+    let hashed: i64 = diesel::sql_query("SELECT count(*) AS n FROM information_schema.columns WHERE table_name = '_migration' AND column_name = 'sha256' AND table_schema = current_schema()")
+        .get_result::<Count>(&mut c)
         .await?
-        .into_iter()
-        .map(|r| r.name)
-        .filter(|n| !MIGRATIONS.iter().any(|(m, _)| m == n))
-        .collect();
-    if !unknown.is_empty() {
-        anyhow::bail!("this database has migrations this switchboard does not know ({}): it was made by an older schema; make it again", unknown.join(", "));
+        .n;
+    if hashed == 0 {
+        anyhow::bail!("this database was made by a switchboard from before migrations were checked: make it again");
+    }
+    let applied = diesel::sql_query("SELECT name, sha256 FROM _migration ORDER BY name").load::<Applied>(&mut c).await?;
+    for a in &applied {
+        match MIGRATIONS.iter().find(|(name, _)| *name == a.name) {
+            None => anyhow::bail!("this database has migration {}, which this switchboard does not: it was made by another schema; make it again", a.name),
+            Some((name, sql)) if sha256(sql) != a.sha256 => {
+                anyhow::bail!("migrations/{name}.sql has changed since it was applied to this database. A migration is never edited once committed: put it back, and make the change a new migration")
+            }
+            Some(_) => {}
+        }
     }
     for (name, sql) in MIGRATIONS {
-        let done: i64 = diesel::sql_query("SELECT count(*) AS n FROM _migration WHERE name = $1")
-            .bind::<st::Text, _>(name)
-            .get_result::<Count>(&mut c)
-            .await?
-            .n;
-        if done == 0 {
-            c.batch_execute(&format!("BEGIN; {sql}; INSERT INTO _migration (name) VALUES ('{name}'); COMMIT")).await.with_context(|| format!("migration {name}"))?;
-            tracing::info!("applied migration {name}");
+        if applied.iter().any(|a| a.name == *name) {
+            continue;
         }
+        let hash: String = sha256(sql).iter().map(|b| format!("{b:02x}")).collect();
+        c.batch_execute(&format!("BEGIN; {sql}; INSERT INTO _migration (name, sha256) VALUES ('{name}', '\\x{hash}'); COMMIT"))
+            .await
+            .with_context(|| format!("migration {name}"))?;
+        tracing::info!("applied migration {name}");
     }
     c.batch_execute("SELECT pg_advisory_unlock(7306001)").await?;
     Ok(())
 }
 
 #[derive(QueryableByName)]
-struct Named {
+struct Applied {
     #[diesel(sql_type = st::Text)]
     name: String,
+    #[diesel(sql_type = st::Bytea)]
+    sha256: Vec<u8>,
 }
 
 #[derive(QueryableByName)]
@@ -1239,4 +1242,45 @@ pub async fn listen(url: String, heard: tokio::sync::mpsc::UnboundedSender<Heard
 
 fn pool_error(e: diesel_async::pooled_connection::deadpool::PoolError) -> diesel::result::Error {
     diesel::result::Error::QueryBuilderError(format!("no database connection: {e}").into())
+}
+
+#[cfg(test)]
+mod migrations {
+    use super::{MIGRATIONS, sha256};
+
+    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../migrations");
+
+    /// Every migration is applied, in the order of its number, and none is left out.
+    #[test]
+    fn every_file_in_migrations_is_applied_in_order() {
+        let mut files: Vec<String> = std::fs::read_dir(DIR)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter_map(|f| f.strip_suffix(".sql").map(str::to_owned))
+            .collect();
+        files.sort();
+        let applied: Vec<&str> = MIGRATIONS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(files, applied, "MIGRATIONS in db.rs lists every file in migrations/, in order");
+    }
+
+    /// A committed migration is never edited. Databases that applied it would keep the old one, and the switchboard
+    /// refuses to start on them. A change to the schema is a new migration, with a new line in `sha256sums`.
+    #[test]
+    fn no_committed_migration_has_changed() {
+        let sums = std::fs::read_to_string(format!("{DIR}/sha256sums")).unwrap();
+        let listed: Vec<(&str, &str)> = sums.lines().filter_map(|l| l.split_once("  ")).map(|(h, f)| (f, h)).collect();
+        for (name, sql) in MIGRATIONS {
+            let file = format!("{name}.sql");
+            let hash: String = sha256(sql).iter().map(|b| format!("{b:02x}")).collect();
+            match listed.iter().find(|(f, _)| *f == file) {
+                None => panic!("migrations/{file} is new: add its line to migrations/sha256sums (`shasum -a 256 {file} >> sha256sums` in migrations/)"),
+                Some((_, h)) => assert_eq!(
+                    *h, hash,
+                    "migrations/{file} has changed. A committed migration is never edited: put it back (`git checkout migrations/{file}`) \
+                     and make the change a new migration. Don't update its line in sha256sums."
+                ),
+            }
+        }
+        assert_eq!(listed.len(), MIGRATIONS.len(), "every line in migrations/sha256sums has its migration: none is ever removed");
+    }
 }

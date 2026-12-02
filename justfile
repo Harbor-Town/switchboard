@@ -13,6 +13,14 @@ db:
 db-reset:
     docker exec -i {{pg}} psql -U harbor -q -d postgres -c 'DROP DATABASE IF EXISTS switchboard WITH (FORCE)' -c 'CREATE DATABASE switchboard'
 
+# Write crates/switchboard/src/schema.rs from the migrations, applied to a scratch database. Run it after adding a
+# migration; a test fails until you do. Needs diesel_cli: cargo install diesel_cli --no-default-features --features postgres-bundled
+schema:
+    docker exec -i {{pg}} psql -U harbor -q -d postgres -c 'DROP DATABASE IF EXISTS sb_schema WITH (FORCE)' -c 'CREATE DATABASE sb_schema'
+    cat migrations/*.sql | docker exec -i {{pg}} psql -U harbor -q -v ON_ERROR_STOP=1 -d sb_schema
+    diesel print-schema --database-url postgres://harbor:harbor@127.0.0.1:54329/sb_schema > crates/switchboard/src/schema.rs
+    docker exec -i {{pg}} psql -U harbor -q -d postgres -c 'DROP DATABASE sb_schema WITH (FORCE)'
+
 psql:
     docker exec -it {{pg}} psql -U harbor -d switchboard
 

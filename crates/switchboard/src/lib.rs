@@ -7,6 +7,7 @@ pub mod hub;
 pub mod issuer;
 pub mod limit;
 pub mod oidc;
+pub mod schema;
 #[cfg(feature = "testing")]
 pub mod testing;
 

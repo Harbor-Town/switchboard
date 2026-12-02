@@ -39,7 +39,7 @@ struct Name {
 /// A new database, copied from the template for the current migrations, which is made first if there is none yet.
 async fn fresh_database() -> String {
     let mut c = admin_connection().await;
-    let hash = Sha256::digest(crate::db::MIGRATIONS.iter().map(|(_, sql)| *sql).collect::<String>());
+    let hash = Sha256::digest(crate::db::MIGRATIONS.iter().map(|(_, sql)| *sql).chain([crate::db::MIGRATION_TABLE]).collect::<String>());
     let template = format!("sb_template_{}", &format!("{hash:x}")[..16]);
     // nextest runs each test in a process of its own, and they start together: one makes the template, the rest wait.
     c.batch_execute("SELECT pg_advisory_lock(7306002)").await.unwrap();
@@ -173,6 +173,11 @@ impl TestServer {
     /// This server, as the conformance suite is pointed at one.
     pub fn target(&self) -> switchboard_conformance::Target {
         switchboard_conformance::Target::new(self.url(), ADMIN_TOKEN)
+    }
+
+    /// This server's database, for tools that connect to it themselves.
+    pub fn database_url(&self) -> &str {
+        &self.0.database_url
     }
 
     /// A pool on this server's database, for looking at what was stored.
