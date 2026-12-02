@@ -1,15 +1,20 @@
-# What a server needs to run Harbor, built where anyone can see how: the runner for Linux, and the two Docker images
-# (the switchboard, and a runner that is its own sandbox). Each comes with a checksum and with build provenance: a
-# signed statement by GitHub that this file came from this commit of this repository, which anyone can check with
+# What a server needs to run Harbor: the runner for Linux, and the two Docker images (the switchboard, and a runner
+# that is its own sandbox), for x86 and arm machines alike, with their checksums.
+#
+# A tag like v0.1.0 publishes: the files go on the tag's GitHub release, a draft until a person publishes it, and the
+# images to ghcr.io as harbor-town/<image>:0.1.0 and :latest. Started by hand, it builds everything, keeps the files
+# with the run, and publishes nothing. The tag must name the version in Cargo.toml.
+#
+# Everything is built on GitHub's ordinary x86 machines, the arm builds cross-compiled: arm machines, like build
+# provenance, are free only while the repository is public. Once it is, each file and image also gets provenance:
+# a statement signed by GitHub that it came from this commit of this repository, which anyone can check with
 #
 #   gh attestation verify runner-x86_64-linux.tar.gz --repo Harbor-Town/switchboard
 #   gh attestation verify oci://ghcr.io/harbor-town/runner:0.1.0 --repo Harbor-Town/switchboard
 #
-# A tag like v0.1.0 publishes: the files go on the tag's GitHub release and the images to ghcr.io. Started by hand,
-# it builds everything and keeps the files with the run, and publishes nothing.
-#
-# The Mac app is not built here: it is built and signed on a Mac, with `just release` in the folder that holds the
-# repositories.
+# The Mac runner is not built here: it is built inside the Mac app and signed with it, by the client's
+# mac-release.yml, and is on the client's release. If this release already has files (the Mac runner put there by
+# hand, say), they stay, and so do their lines in SHA256SUMS.
 name: release
 
 on:
@@ -20,142 +25,178 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io/harbor-town
+  # Provenance needs GitHub Enterprise while the repository is private.
+  ATTEST: ${{ !github.event.repository.private }}
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   runner:
     name: runner (${{ matrix.arch }}-linux)
+    needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The oldest Ubuntu GitHub offers, so that the runner starts on machines with an older C library.
-          - { arch: x86_64, on: ubuntu-22.04 }
-          - { arch: aarch64, on: ubuntu-22.04-arm }
-    runs-on: ${{ matrix.on }}
+          - { arch: x86_64, deb: amd64 }
+          - { arch: aarch64, deb: arm64 }
+    # The oldest Ubuntu GitHub offers, so that the runner starts on machines with an older C library.
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
       id-token: write
       attestations: write
+    env:
+      TRIPLE: ${{ matrix.arch }}-unknown-linux-gnu
+      NAME: runner-${{ matrix.arch }}-linux
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cross tools
+        if: matrix.arch != 'x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-${{ matrix.arch }}-linux-gnu libc6-dev-${{ matrix.deb }}-cross qemu-user
+          upper=$(echo "$TRIPLE" | tr 'a-z-' 'A-Z_')
+          echo "CARGO_TARGET_${upper}_LINKER=${{ matrix.arch }}-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CC_${TRIPLE//-/_}=${{ matrix.arch }}-linux-gnu-gcc" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: runner-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: runner-${{ matrix.arch }}-
       - name: Build
-        run: cargo build --release --locked -p runner
+        run: |
+          rustup target add "$TRIPLE"
+          cargo build --release --locked --target "$TRIPLE" -p runner
       - name: Pack
         run: |
-          name=runner-${{ matrix.arch }}-linux
-          mkdir "$name"
-          cp target/release/runner LICENSE "$name/"
-          "$name/runner" --version
-          tar -czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
-          cat "$name.tar.gz.sha256"
-      - uses: actions/attest-build-provenance@v2
+          mkdir "$NAME"
+          cp "target/$TRIPLE/release/runner" LICENSE "$NAME/"
+          # The arm build is run under emulation, once, to see that it starts.
+          if [ "${{ matrix.arch }}" = x86_64 ]; then "$NAME/runner" --version; else qemu-aarch64 -L /usr/aarch64-linux-gnu "$NAME/runner" --version; fi
+          tar -czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          cat "$NAME.tar.gz.sha256"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.ref_type == 'tag' && env.ATTEST == 'true'
         with:
-          subject-path: runner-${{ matrix.arch }}-linux.tar.gz
-      - uses: actions/upload-artifact@v4
+          subject-path: ${{ env.NAME }}.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: runner-${{ matrix.arch }}-linux
-          path: runner-${{ matrix.arch }}-linux.tar.gz*
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}.tar.gz*
           if-no-files-found: error
 
-  # Each image is built on a machine of its own kind, which is many times faster than pretending to be one, and
-  # pushed under a tag that names the kind. `images` then joins the two under one tag.
+  # Both kinds of each image in one build: the programs are cross-compiled (see the Dockerfile), and only the few
+  # commands that set up the final image run under emulation.
   image:
-    name: ${{ matrix.image }} image (${{ matrix.arch }})
+    name: ${{ matrix.image }} image
+    needs: version
     strategy:
       fail-fast: false
       matrix:
         image: [switchboard, runner]
-        arch: [amd64, arm64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.ref_type == 'tag'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           # The switchboard is the file's last stage, which is what no target means.
           target: ${{ matrix.image == 'runner' && 'runner' || '' }}
-          platforms: linux/${{ matrix.arch }}
+          platforms: linux/amd64,linux/arm64
           push: ${{ github.ref_type == 'tag' }}
-          tags: ${{ env.REGISTRY }}/${{ matrix.image }}:${{ github.ref_name }}-${{ matrix.arch }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ matrix.image }}:${{ needs.version.outputs.version }}
+            ${{ env.REGISTRY }}/${{ matrix.image }}:latest
           provenance: mode=max
           sbom: true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
             org.opencontainers.image.licenses=AGPL-3.0-only
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
-
-  images:
-    name: ${{ matrix.image }} image
-    if: github.ref_type == 'tag'
-    needs: image
-    strategy:
-      matrix:
-        image: [switchboard, runner]
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Join the two kinds under one tag
-        id: join
-        run: |
-          image=$REGISTRY/${{ matrix.image }}
-          version=${GITHUB_REF_NAME#v}
-          docker buildx imagetools create -t "$image:$version" -t "$image:latest" "$image:$GITHUB_REF_NAME-amd64" "$image:$GITHUB_REF_NAME-arm64"
-          digest=$(docker buildx imagetools inspect "$image:$version" --format '{{json .Manifest}}' | jq -r .digest)
-          echo "$image:$version $digest"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/attest-build-provenance@v2
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.ref_type == 'tag' && env.ATTEST == 'true'
         with:
           subject-name: ${{ env.REGISTRY }}/${{ matrix.image }}
-          subject-digest: ${{ steps.join.outputs.digest }}
+          subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
   publish:
     name: files on the release
     if: github.ref_type == 'tag'
-    needs: [runner, images]
-    runs-on: ubuntu-22.04
+    needs: [version, runner, image]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: files
+          pattern: runner-*-linux
           merge-multiple: true
-      - name: Checksums in one file
-        working-directory: files
-        run: |
-          cat ./*.sha256 > SHA256SUMS
-          rm ./*.sha256
-          sha256sum --check SHA256SUMS
-      - name: Put them on the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: The release, made as a draft if there is none
         run: |
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --draft
-          gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+                 --title "Harbor ${{ needs.version.outputs.version }}" --generate-notes
+      - name: Checksums in one file, with those already on the release
+        working-directory: files
+        run: |
+          cat ./*.sha256 > ours
+          rm ./*.sha256
+          sha256sum --check ours
+          touch theirs
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output theirs --clobber 2>/dev/null || true
+          # A file built again here replaces its old line; every other line stays.
+          awk 'NR == FNR { ours[$2] = 1; print; next } !($2 in ours)' ours theirs | sort -k2 > SHA256SUMS
+          rm ours theirs
+          cat SHA256SUMS
+      - name: Put them on the release
+        run: gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
