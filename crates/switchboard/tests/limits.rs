@@ -109,9 +109,11 @@ async fn until_here(org: &Org, want: bool) {
     }
 }
 
-/// A server that pings every 100 ms, so a stream that answers nothing is closed within 250 ms.
+/// A server that pings every 400 ms, so a stream that answers nothing is closed within a second. Any shorter and a
+/// stream that does answer is closed too, on a machine busy enough to keep either end from running for that long: a
+/// CI machine running every test at once is.
 async fn pinging() -> Org {
-    TestServer::with_limits(Limits { ping: Duration::from_millis(100), ..Limits::off() }).await.org("acme").await
+    TestServer::with_limits(Limits { ping: Duration::from_millis(400), ..Limits::off() }).await.org("acme").await
 }
 
 /// Such as a machine that lost power: nothing says the stream ended, and nothing answers on it.
@@ -129,7 +131,7 @@ async fn a_quiet_stream_that_answers_its_pings_stays_open() {
     let mut stream = org.runner.stream(None).await;
     assert_eq!(stream.next().await["kind"], "runner.changed", "its own arrival is the only thing announced");
     assert_eq!(
-        stream.within(Duration::from_millis(600)).await,
+        stream.within(Duration::from_millis(2500)).await,
         None,
         "nothing happens for longer than a stream may be silent"
     );
