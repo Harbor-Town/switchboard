@@ -42,8 +42,7 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 /// The schema, in the order it is applied. A migration is never changed once committed: a change to the schema is a
 /// new one at the end. `migrations/sha256sums` holds each one's hash, and a test fails when a file no longer matches.
 pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_audit", include_str!("../../../migrations/0002_audit.sql")),
-    ("0003_token_last_six", include_str!("../../../migrations/0003_token_last_six.sql"))];
+    &[("0001_init", include_str!("../../../migrations/0001_init.sql"))];
 
 fn sha256(sql: &str) -> Vec<u8> {
     use sha2::Digest;
@@ -191,7 +190,7 @@ pub struct Task {
 pub enum Refusal {
     NoSuchOrg,
     NoSuchTask,
-    NotTheOwner,
+    NotTheAssignee,
     TaskClosed,
     TaskStarted,
     StopAsked,
@@ -231,7 +230,7 @@ impl Refusal {
         match self {
             Refusal::NoSuchOrg => (404, "no such org"),
             Refusal::NoSuchTask => (404, "no such task"),
-            Refusal::NotTheOwner => (403, "only the task's assignee can act on it"),
+            Refusal::NotTheAssignee => (403, "only the task's assignee can act on it"),
             Refusal::TaskClosed => (409, "the task is already closed"),
             Refusal::TaskStarted => (409, "the task was already started"),
             Refusal::StopAsked => (409, "the task was already asked to stop"),

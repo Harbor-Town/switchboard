@@ -125,10 +125,10 @@ diesel::table! {
         person_id -> Nullable<Uuid>,
         runner_id -> Nullable<Uuid>,
         label -> Text,
+        last_six -> Nullable<Text>,
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
-        last_six -> Nullable<Text>,
     }
 }
 
