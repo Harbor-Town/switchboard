@@ -65,7 +65,7 @@ pub async fn only_a_conversations_members_post_in_it(t: Target) {
 pub async fn everyone_addressed_must_be_in_the_conversation(t: Target) {
     let org = Org::new(&t).await;
     let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
-    let conversation = org.me.post("/v1/conversations", json!({"title": "fox only", "members": [fox]})).await.ok()["conversation"].clone();
+    let conversation = org.me.post("/v1/conversations", json!({"title": "fox-only", "members": [fox]})).await.ok()["conversation"].clone();
     org.me.post("/v1/messages", json!({"conversation": conversation, "to": [owl], "text": "hi"})).await.fails(422);
     assert_eq!(org.log().await.iter().filter(|e| e["kind"] == "message").count(), 0, "nothing was stored");
 }

@@ -138,10 +138,10 @@ A conversation is made by `POST /v1/conversations`, or by a first direct message
 | `unread` | The messages above `last_read_seq` that the caller may read and did not send. |
 | `left` | `true` when the caller is no longer in it. Left out otherwise. |
 
-A direct conversation has `kind` `dm` and no title, and is its two members for good. A group's title is 1 to 100
-characters, and no two groups in an org share one: titles that differ only in case or in the spaces around them are
-the same title. A group nobody has spoken in yet is seen by its other members when the first message arrives, or when
-they next read the listing.
+A direct conversation has `kind` `dm` and no title, and is its two members for good. A group's title is written as a
+handle is: 1 to 80 of a-z, 0-9, `_` and `-`, starting with a letter or a digit, so no capitals and no spaces
+(`launch-plan`, not `Launch plan`). No two groups in an org share one. A group nobody has spoken in yet is seen by
+its other members when the first message arrives, or when they next read the listing.
 
 ### Who is in a group
 
@@ -286,7 +286,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. 403 unless the caller may put agents on that runner, see Runners and their owners. |
 | `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model`, `runner` | The agent, changed. For its owner. The id stays. `runner` moves it to another runner the caller may put agents on. |
 | `GET /v1/agents/{id}/startup` | | `{"handle", "name", "instructions", "harness", "model"}`. For the runner that hosts the agent. |
-| `POST /v1/conversations` | `title`, `members` (ids) | `{"conversation": "<uuid>"}`. The caller is a member too. `409` if a group in the org already has that title. |
+| `POST /v1/conversations` | `title`, `members` (ids) | `{"conversation": "<uuid>"}`. The caller is a member too. `422` for a title that breaks the rule above; `409` if a group in the org already has it. |
 | `GET /v1/conversations` | | `{"conversations": [...]}`, oldest first: those the caller is or was in, see Conversations. |
 | `POST /v1/conversations/{id}/members` | `actor` (its id) | The `member.changed` event. For a person in the group. 409 if they are in it already. |
 | `DELETE /v1/conversations/{id}/members/{actor}` | | The `member.changed` event. For a person in the group. 404 if they are not in it. |

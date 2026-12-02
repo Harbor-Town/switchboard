@@ -249,8 +249,9 @@ pub async fn what_fits_nowhere_is_refused(t: Target) {
     let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let task = org.ask(&fox, "hi").await;
-    // A title or a name is 1 to 100 characters, and not only spaces.
-    for title in ["", "   ", &"x".repeat(101)] {
+    // A group's title is 1 to 80 of a-z, 0-9, _ and -, starting with a letter or a digit. A name is 1 to 100
+    // characters, and not only spaces.
+    for title in ["", "   ", &"x".repeat(81), "Plan", "the plan", "-plan", "plan!"] {
         org.me.post("/v1/conversations", json!({"title": title, "members": []})).await.fails(422);
     }
     org.agent_with(json!({"handle": "owl", "name": " "})).await.fails(422);

@@ -162,6 +162,13 @@ fn handle(s: &str) -> Result<&str, ApiError> {
     if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a handle: use 1 to 32 of a-z, 0-9, _ and -, starting with a letter or a digit"))) }
 }
 
+/// A group's title is written as a handle is, only longer: 1 to 80 of a-z, 0-9, _ and -, starting with a letter or a
+/// digit. No capitals and no spaces. The database holds the same rule.
+fn group_title(s: &str) -> Result<&str, ApiError> {
+    let ok = (1..=80).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') && s.as_bytes()[0].is_ascii_alphanumeric();
+    if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a group's title: use 1 to 80 of a-z, 0-9, _ and -, starting with a letter or a digit (no capitals, no spaces)"))) }
+}
+
 /// An org's slug is one DNS label, so it can be the org's name in an address: 1 to 63 of a-z, 0-9 and `-`, with a
 /// letter or a digit at each end. The database holds the same rule.
 fn slug(s: &str) -> Result<&str, ApiError> {
@@ -509,7 +516,7 @@ struct NewConversation {
 
 async fn post_conversation(State(app): Ctx, p: Principal, Json(b): Json<NewConversation>) -> Reply {
     let from = sender(&app, p, None).await?;
-    name("title", &b.title)?;
+    group_title(&b.title)?;
     let mut members = vec![from.id];
     for member in &b.members {
         let member = id(member)?;
@@ -522,7 +529,7 @@ async fn post_conversation(State(app): Ctx, p: Principal, Json(b): Json<NewConve
     }
     // The group's id is new and its members are listed once each, so the only thing that can be taken is its title.
     match db::group_conversation(&app.pool, p.org, &b.title, &members).await {
-        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => Err(ApiError::new(409, format!("a group in this org is already called {:?}; pick another title", b.title.trim()))),
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => Err(ApiError::new(409, format!("there is already a group called `{}` in this org; pick another title", b.title))),
         made => Ok(Json(json!({"conversation": made?}))),
     }
 }

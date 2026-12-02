@@ -172,8 +172,9 @@ CREATE TABLE conversation (
     id              uuid PRIMARY KEY,
     organization_id uuid NOT NULL REFERENCES organization (id),
     kind            text NOT NULL CHECK (kind IN ('dm', 'group')),
-    -- A group has a title. A direct message has none: it is shown by who is in it.
-    title           text CONSTRAINT conversation_title_check CHECK (btrim(title) <> '' AND char_length(title) <= 100),
+    -- A group has a title, written as a handle is: 1 to 80 of a-z, 0-9, _ and -, starting with a letter or a digit, so
+    -- no capitals and no spaces. A direct message has none: it is shown by who is in it.
+    title           text CONSTRAINT conversation_title_check CHECK (title ~ '^[a-z0-9][a-z0-9_-]{0,79}$'),
     -- For a direct message: the two actors, the smaller id first, so the same pair always finds the same conversation.
     -- They are the same actor in someone's conversation with themself.
     dm_low_id       uuid,
@@ -181,6 +182,8 @@ CREATE TABLE conversation (
     created_at      timestamptz NOT NULL DEFAULT now(),
     UNIQUE (organization_id, id),
     UNIQUE (organization_id, dm_low_id, dm_high_id),
+    -- No two groups in an org share a title. A direct message's is NULL, and NULLs are never the same.
+    CONSTRAINT conversation_group_title UNIQUE (organization_id, title),
     FOREIGN KEY (organization_id, dm_low_id) REFERENCES actor (organization_id, id),
     FOREIGN KEY (organization_id, dm_high_id) REFERENCES actor (organization_id, id),
     CHECK ((kind = 'group') = (title IS NOT NULL)),
@@ -188,10 +191,6 @@ CREATE TABLE conversation (
     CHECK ((kind = 'dm') = (dm_high_id IS NOT NULL)),
     CHECK (dm_low_id <= dm_high_id)
 );
-
--- No two groups in an org have the same title, whatever its case or the spaces around it. A direct message has no
--- title, so this is about groups only.
-CREATE UNIQUE INDEX conversation_group_title ON conversation (organization_id, lower(btrim(title))) WHERE kind = 'group';
 
 -- Who is in a conversation can change, and a conversation is read only by those who were in it at the time.
 --
