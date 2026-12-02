@@ -74,7 +74,20 @@ pub struct Agent {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { url: String::new(), runner: None, name: None, org: None, token: Kept::Env, harness: default_harness(), model: None, sandbox: true, tools: true, keep_awake: true, folder: None, agents: BTreeMap::new() }
+        Self {
+            url: String::new(),
+            runner: None,
+            name: None,
+            org: None,
+            token: Kept::Env,
+            harness: default_harness(),
+            model: None,
+            sandbox: true,
+            tools: true,
+            keep_awake: true,
+            folder: None,
+            agents: BTreeMap::new(),
+        }
     }
 }
 
@@ -92,17 +105,68 @@ pub struct Opt {
 }
 
 pub const OPTIONS: &[Opt] = &[
-    Opt { key: "url", flag: Some("--url"), kind: "text", choices: &[], title: "Switchboard", help: "The address of the switchboard this runner signs in to." },
-    Opt { key: "sandbox", flag: Some("--unrestricted"), kind: "switch", choices: &[], title: "Sandbox", help: "Agents run inside this machine's sandbox: they can write only in their own folder and cannot read your keys. Off is unrestricted: an agent can do anything you can." },
-    Opt { key: "tools", flag: Some("--no-tools"), kind: "switch", choices: &[], title: "Allow tools", help: "Agents may run commands and edit files without asking. Off, every tool an agent asks for is refused." },
-    Opt { key: "harness", flag: Some("--harness"), kind: "choice", choices: &["claude", "codex", "gemini", "opencode", "mock"], title: "Default agent program", help: "What runs an agent that names no program of its own." },
-    Opt { key: "model", flag: Some("--model"), kind: "text", choices: &[], title: "Default model", help: "The model for an agent that names none. Empty leaves it to the agent program." },
-    Opt { key: "folder", flag: None, kind: "folder", choices: &[], title: "Agents folder", help: "Where a new agent's folder is made. Each agent gets its own folder inside it." },
-    Opt { key: "keep_awake", flag: Some("--no-keep-awake"), kind: "switch", choices: &[], title: "Keep this computer awake", help: "The computer does not go to sleep while an agent is working on a task." },
+    Opt {
+        key: "url",
+        flag: Some("--url"),
+        kind: "text",
+        choices: &[],
+        title: "Switchboard",
+        help: "The address of the switchboard this runner signs in to.",
+    },
+    Opt {
+        key: "sandbox",
+        flag: Some("--unrestricted"),
+        kind: "switch",
+        choices: &[],
+        title: "Sandbox",
+        help: "Agents run inside this machine's sandbox: they can write only in their own folder and cannot read your keys. Off is unrestricted: an agent can do anything you can.",
+    },
+    Opt {
+        key: "tools",
+        flag: Some("--no-tools"),
+        kind: "switch",
+        choices: &[],
+        title: "Allow tools",
+        help: "Agents may run commands and edit files without asking. Off, every tool an agent asks for is refused.",
+    },
+    Opt {
+        key: "harness",
+        flag: Some("--harness"),
+        kind: "choice",
+        choices: &["claude", "codex", "gemini", "opencode", "mock"],
+        title: "Default agent program",
+        help: "What runs an agent that names no program of its own.",
+    },
+    Opt {
+        key: "model",
+        flag: Some("--model"),
+        kind: "text",
+        choices: &[],
+        title: "Default model",
+        help: "The model for an agent that names none. Empty leaves it to the agent program.",
+    },
+    Opt {
+        key: "folder",
+        flag: None,
+        kind: "folder",
+        choices: &[],
+        title: "Agents folder",
+        help: "Where a new agent's folder is made. Each agent gets its own folder inside it.",
+    },
+    Opt {
+        key: "keep_awake",
+        flag: Some("--no-keep-awake"),
+        kind: "switch",
+        choices: &[],
+        title: "Keep this computer awake",
+        help: "The computer does not go to sleep while an agent is working on a task.",
+    },
 ];
 
 fn home() -> PathBuf {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Where Harbor keeps its files for this user, the app and the runner alike: the app's sign-in, every runner's
@@ -114,7 +178,8 @@ pub fn dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HARBOR_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    directories::ProjectDirs::from("town", "harbor", "Harbor").map_or_else(|| home().join(".harbor"), |dirs| dirs.config_dir().to_owned())
+    directories::ProjectDirs::from("town", "harbor", "Harbor")
+        .map_or_else(|| home().join(".harbor"), |dirs| dirs.config_dir().to_owned())
 }
 
 /// Hold the lock on a settings file while it is read and written again, so that two programs changing it at once
@@ -183,7 +248,10 @@ impl Settings {
     pub fn base(&self) -> PathBuf {
         // `HARBOR_AGENTS` is for a machine set up for the purpose, such as the runner's container image.
         let set_up = || std::env::var_os("HARBOR_AGENTS").filter(|d| !d.is_empty()).map(PathBuf::from);
-        self.folder.clone().or_else(set_up).unwrap_or_else(|| home().join("Harbor").join(self.org.as_deref().unwrap_or("agents")))
+        self.folder
+            .clone()
+            .or_else(set_up)
+            .unwrap_or_else(|| home().join("Harbor").join(self.org.as_deref().unwrap_or("agents")))
     }
 
     /// The folder agent `id` works in. The first time an agent is seen it is given one named for its handle, which
@@ -209,14 +277,24 @@ impl Settings {
     pub fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
         let text = || Some(value.trim().to_owned()).filter(|v| !v.is_empty());
         match key {
-            "url" => self.url = text().ok_or_else(|| bad("the switchboard's address cannot be empty"))?.trim_end_matches('/').to_owned(),
+            "url" => {
+                self.url = text()
+                    .ok_or_else(|| bad("the switchboard's address cannot be empty"))?
+                    .trim_end_matches('/')
+                    .to_owned()
+            }
             "sandbox" => self.sandbox = switch(value)?,
             "tools" => self.tools = switch(value)?,
             "keep_awake" => self.keep_awake = switch(value)?,
             "harness" => self.harness = text().ok_or_else(|| bad("name an agent program"))?,
             "model" => self.model = text(),
             "folder" => self.folder = text().map(PathBuf::from),
-            _ => return Err(bad(format!("there is no setting `{key}`; there are {}", OPTIONS.iter().map(|o| o.key).collect::<Vec<_>>().join(", ")))),
+            _ => {
+                return Err(bad(format!(
+                    "there is no setting `{key}`; there are {}",
+                    OPTIONS.iter().map(|o| o.key).collect::<Vec<_>>().join(", ")
+                )));
+            }
         }
         Ok(())
     }
@@ -243,13 +321,22 @@ mod tests {
     fn a_file_with_only_an_address_is_sandboxed_with_tools_allowed() {
         let s: Settings = serde_json::from_str(r#"{"url": "https://switchboard.example"}"#).unwrap();
         assert_eq!(s, Settings { url: "https://switchboard.example".into(), ..Settings::default() });
-        assert_eq!((s.sandbox, s.tools, s.keep_awake, s.harness.as_str(), s.token), (true, true, true, "claude", Kept::Env));
+        assert_eq!(
+            (s.sandbox, s.tools, s.keep_awake, s.harness.as_str(), s.token),
+            (true, true, true, "claude", Kept::Env)
+        );
     }
 
     #[test]
     fn settings_are_written_and_read_back() {
         let file = std::env::temp_dir().join(format!("harbor-settings-{}/runner.json", std::process::id()));
-        let mut s = Settings { url: "http://here".into(), runner: Some("r1".into()), token: Kept::Keychain { item: "runner-r1".into() }, sandbox: false, ..Settings::default() };
+        let mut s = Settings {
+            url: "http://here".into(),
+            runner: Some("r1".into()),
+            token: Kept::Keychain { item: "runner-r1".into() },
+            sandbox: false,
+            ..Settings::default()
+        };
         s.folder_of("a1", "fox");
         s.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), s);
@@ -262,8 +349,15 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "{\"url\": \"http://half-typed").unwrap();
         assert!(Settings::change(&file, true, |s| s.set("sandbox", "off")).is_err());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"url\": \"http://half-typed", "what someone is typing stays");
-        assert_eq!(Settings::change(&file.with_file_name("none.json"), false, |_| Ok(())).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "{\"url\": \"http://half-typed",
+            "what someone is typing stays"
+        );
+        assert_eq!(
+            Settings::change(&file.with_file_name("none.json"), false, |_| Ok(())).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         Settings::change(&file.with_file_name("new.json"), true, |s| s.set("sandbox", "off")).unwrap();
         assert!(!Settings::load(&file.with_file_name("new.json")).unwrap().sandbox);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
@@ -291,7 +385,11 @@ mod tests {
     #[case("model", " opus ", |s: &Settings| s.model.as_deref() == Some("opus"))]
     #[case("folder", "/work", |s: &Settings| s.folder.as_deref() == Some(Path::new("/work")))]
     #[case("url", "http://here/", |s: &Settings| s.url == "http://here")]
-    fn a_setting_is_changed_from_its_written_form(#[case] key: &str, #[case] value: &str, #[case] holds: fn(&Settings) -> bool) {
+    fn a_setting_is_changed_from_its_written_form(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] holds: fn(&Settings) -> bool,
+    ) {
         let mut s = Settings::default();
         s.set(key, value).unwrap();
         assert!(holds(&s), "{s:?}");
@@ -313,7 +411,10 @@ mod tests {
         let d = s.describe();
         let keys: Vec<&str> = d["options"].as_array().unwrap().iter().map(|o| o["key"].as_str().unwrap()).collect();
         assert_eq!(keys, vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake"]);
-        assert_eq!((&d["options"][1]["value"], &d["options"][1]["default"], &d["options"][1]["flag"]), (&json!(false), &json!(true), &json!("--unrestricted")));
+        assert_eq!(
+            (&d["options"][1]["value"], &d["options"][1]["default"], &d["options"][1]["flag"]),
+            (&json!(false), &json!(true), &json!("--unrestricted"))
+        );
         assert!(d["options"][5]["default"].as_str().unwrap().ends_with("Harbor/acme"));
         // Every option can be set from what `describe` says of it.
         for o in OPTIONS {

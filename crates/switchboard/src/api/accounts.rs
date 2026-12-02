@@ -29,12 +29,18 @@ fn new_code() -> String {
 /// at sign-in. The database holds the same rule.
 fn email(s: &str) -> Result<String, ApiError> {
     let e = s.trim().to_lowercase();
-    let ok = e.len() <= 254 && !e.contains(char::is_whitespace) && e.split_once('@').is_some_and(|(name, host)| !name.is_empty() && !host.is_empty() && !host.contains('@'));
+    let ok = e.len() <= 254
+        && !e.contains(char::is_whitespace)
+        && e.split_once('@').is_some_and(|(name, host)| !name.is_empty() && !host.is_empty() && !host.contains('@'));
     if ok { Ok(e) } else { Err(ApiError::new(422, format!("`{s}` is not an email address"))) }
 }
 
 fn role(s: &str) -> Result<&str, ApiError> {
-    if matches!(s, "admin" | "member") { Ok(s) } else { Err(ApiError::new(422, format!("a role is `admin` or `member`, not `{s}`"))) }
+    if matches!(s, "admin" | "member") {
+        Ok(s)
+    } else {
+        Err(ApiError::new(422, format!("a role is `admin` or `member`, not `{s}`")))
+    }
 }
 
 /// The caller, who must be an admin of their org.
@@ -82,9 +88,15 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
     let new_handle = b.handle.as_deref().map(handle).transpose()?;
     let mut new_name = b.name.as_deref().map(|n| name("name", n)).transpose()?.map(str::to_owned);
     let (org, address, by_invite) = match (&b.id_token, &b.invite, &app.oidc) {
-        (Some(_), Some(_), _) | (None, None, _) => return Err(ApiError::new(422, "send an `id_token` or an `invite`, one of them")),
-        (Some(_), None, None) => return Err(ApiError::new(403, "this server trusts no issuer; sign in with an invite")),
-        (None, Some(_), Some(_)) => return Err(ApiError::new(403, "this server signs people in through its issuer, not by an invite's code")),
+        (Some(_), Some(_), _) | (None, None, _) => {
+            return Err(ApiError::new(422, "send an `id_token` or an `invite`, one of them"));
+        }
+        (Some(_), None, None) => {
+            return Err(ApiError::new(403, "this server trusts no issuer; sign in with an invite"));
+        }
+        (None, Some(_), Some(_)) => {
+            return Err(ApiError::new(403, "this server signs people in through its issuer, not by an invite's code"));
+        }
         (Some(id_token), None, Some(oidc)) => {
             let proved = oidc.prove(id_token).await?;
             new_name = new_name.or(proved.name.filter(|n| name("name", n).is_ok()));
@@ -96,8 +108,16 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                         0 => return Err(not_invited()),
                         1 => orgs.remove(0).0,
                         _ => {
-                            let orgs: Vec<Value> = orgs.into_iter().map(|(id, slug, name)| json!({"id": id, "slug": slug, "name": name})).collect();
-                            return Ok(needs(StatusCode::CONFLICT, "org", "that email is in more than one org here; say which", json!({"orgs": orgs})));
+                            let orgs: Vec<Value> = orgs
+                                .into_iter()
+                                .map(|(id, slug, name)| json!({"id": id, "slug": slug, "name": name}))
+                                .collect();
+                            return Ok(needs(
+                                StatusCode::CONFLICT,
+                                "org",
+                                "that email is in more than one org here; say which",
+                                json!({"orgs": orgs}),
+                            ));
                         }
                     }
                 }
@@ -105,7 +125,10 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
             (org, proved.email, None)
         }
         (None, Some(code), None) => {
-            let i = db::invite_by_hash(&app.pool, &hash_token(code)).await?.filter(|i| i.state() == "open").ok_or_else(bad_invite)?;
+            let i = db::invite_by_hash(&app.pool, &hash_token(code))
+                .await?
+                .filter(|i| i.state() == "open")
+                .ok_or_else(bad_invite)?;
             (i.organization_id, i.email, Some(i.id))
         }
     };
@@ -125,12 +148,23 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         Ok(json!({"org_slug": org_slug, "org_name": org_name}))
     };
     let who = match done.await.map_err(|_| ApiError::new(500, "the write was cut short"))? {
-        Ok(db::SignedIn::In(a)) => a,
-        Ok(db::SignedIn::NeedsHandle) => return Ok(needs(StatusCode::UNPROCESSABLE_ENTITY, "handle", "you are new here: send the `handle` you want to be known by", which().await?)),
+        Ok(db::SignedIn::In(a)) => *a,
+        Ok(db::SignedIn::NeedsHandle) => {
+            return Ok(needs(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "handle",
+                "you are new here: send the `handle` you want to be known by",
+                which().await?,
+            ));
+        }
         Ok(db::SignedIn::NotInvited) if by_invite.is_some() => return Err(bad_invite()),
         Ok(db::SignedIn::NotInvited) => return Err(not_invited()),
-        Ok(db::SignedIn::Removed) => return Err(ApiError::new(403, "you were removed from this org; an admin can invite you back")),
-        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => return Ok(needs(StatusCode::CONFLICT, "handle", "that handle is taken; pick another", which().await?)),
+        Ok(db::SignedIn::Removed) => {
+            return Err(ApiError::new(403, "you were removed from this org; an admin can invite you back"));
+        }
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
+            return Ok(needs(StatusCode::CONFLICT, "handle", "that handle is taken; pick another", which().await?));
+        }
         Err(e) => return Err(e.into()),
     };
     let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at).await?;
@@ -162,7 +196,9 @@ pub(super) async fn people(State(app): Ctx, p: Principal) -> Reply {
     let all = matches!(p.who, Who::Person(me) if dir.by_id.get(&me).is_some_and(|a| a.is_admin()));
     let mut people: Vec<_> = dir.by_id.values().filter(|a| a.kind == "person").collect();
     people.sort_by(|a, b| a.handle.cmp(&b.handle));
-    Ok(Json(json!({"people": people.into_iter().map(|a| person(a, all || p.who == Who::Person(a.id))).collect::<Vec<_>>()})))
+    Ok(Json(
+        json!({"people": people.into_iter().map(|a| person(a, all || p.who == Who::Person(a.id))).collect::<Vec<_>>()}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -188,7 +224,16 @@ pub(super) async fn new_invite(State(app): Ctx, p: Principal, Json(b): Json<NewI
         d => return Err(ApiError::new(422, format!("an invite stays open 1 to {INVITE_DAYS_MAX} days, not {d}"))),
     };
     let code = new_code();
-    let i = db::create_invite(&app.pool, p.org, by.id, &address, role(b.role.as_deref().unwrap_or("member"))?, &hash_token(&code), expires_at).await?;
+    let i = db::create_invite(
+        &app.pool,
+        p.org,
+        by.id,
+        &address,
+        role(b.role.as_deref().unwrap_or("member"))?,
+        &hash_token(&code),
+        expires_at,
+    )
+    .await?;
     let mut v = invited(&i);
     v["code"] = json!(code);
     Ok(Json(v))
@@ -202,7 +247,9 @@ pub(super) async fn invites(State(app): Ctx, p: Principal) -> Reply {
 pub(super) async fn revoke_invite(State(app): Ctx, p: Principal, Path(invite): Path<String>) -> Reply {
     org_admin(&app, p).await?;
     let invite = id(&invite)?;
-    let i = db::revoke_invite(&app.pool, p.org, invite).await?.ok_or(ApiError::new(404, format!("no invite that can be revoked has the id {invite}")))?;
+    let i = db::revoke_invite(&app.pool, p.org, invite)
+        .await?
+        .ok_or(ApiError::new(404, format!("no invite that can be revoked has the id {invite}")))?;
     Ok(Json(invited(&i)))
 }
 
@@ -218,7 +265,9 @@ pub(super) async fn check_invite(State(app): Ctx, Json(b): Json<Code>) -> Reply 
         return Ok(Json(json!({"open": false})));
     };
     let (org_slug, org_name) = db::org_info(&app.pool, i.organization_id).await?;
-    Ok(Json(json!({"open": true, "email": i.email, "role": i.role, "org": i.organization_id, "org_slug": org_slug, "org_name": org_name, "expires_at": i.expires_at})))
+    Ok(Json(
+        json!({"open": true, "email": i.email, "role": i.role, "org": i.organization_id, "org_slug": org_slug, "org_name": org_name, "expires_at": i.expires_at}),
+    ))
 }
 
 /// Remove a person or change their role, and wake the org's tail for the event that says so.
@@ -239,7 +288,9 @@ async fn change_person(app: Arc<App>, p: Principal, them: &str, change: db::Pers
     match done {
         db::PersonChanged::Done(a, _) | db::PersonChanged::Same(a) => Ok(Json(person(&a, true))),
         db::PersonChanged::NoSuchPerson => Err(ApiError::new(404, format!("no person in this org has the id {them}"))),
-        db::PersonChanged::LastAdmin => Err(ApiError::new(409, "they are the org's only admin; make someone else an admin first")),
+        db::PersonChanged::LastAdmin => {
+            Err(ApiError::new(409, "they are the org's only admin; make someone else an admin first"))
+        }
     }
 }
 
@@ -268,12 +319,19 @@ pub(super) struct NewEmail {
 }
 
 /// Say what a person's email is, so that they can sign in with it. For people made before emails, or by handle alone.
-pub(super) async fn set_email(State(app): Ctx, p: Principal, Path(them): Path<String>, Json(b): Json<NewEmail>) -> Reply {
+pub(super) async fn set_email(
+    State(app): Ctx,
+    p: Principal,
+    Path(them): Path<String>,
+    Json(b): Json<NewEmail>,
+) -> Reply {
     org_admin(&app, p).await?;
     let them = id(&them)?;
     let address = b.email.as_deref().map(email).transpose()?;
     let a = db::set_email(&app.pool, p.org, them, address.as_deref()).await.map_err(|e| match e {
-        diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _) => ApiError::new(409, "someone else in this org has that email"),
+        diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _) => {
+            ApiError::new(409, "someone else in this org has that email")
+        }
         e => e.into(),
     })?;
     app.forget_directory(p.org);

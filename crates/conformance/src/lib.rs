@@ -76,9 +76,20 @@ pub struct Org {
 impl Org {
     pub async fn new(target: &Target) -> Self {
         let slug = format!("conformance-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let id = target.admin().post("/v1/admin/orgs", json!({"slug": slug, "name": slug})).await.ok()["id"].as_str().expect("an org has an id").to_owned();
+        let id = target.admin().post("/v1/admin/orgs", json!({"slug": slug, "name": slug})).await.ok()["id"]
+            .as_str()
+            .expect("an org has an id")
+            .to_owned();
         let none = target.client("");
-        let mut org = Org { target: target.clone(), id, slug, me: none.clone(), me_id: String::new(), runner: none, runner_id: String::new() };
+        let mut org = Org {
+            target: target.clone(),
+            id,
+            slug,
+            me: none.clone(),
+            me_id: String::new(),
+            runner: none,
+            runner_id: String::new(),
+        };
         (org.me, org.me_id) = org.person("me").await;
         (org.runner, org.runner_id) = org.new_runner("local").await;
         org
@@ -94,7 +105,11 @@ impl Org {
 
     /// Another person in the org, signed in, and their id.
     pub async fn person(&self, handle: &str) -> (Client, String) {
-        let p = self.admin().post(&format!("/v1/admin/orgs/{}/people", self.id), json!({"handle": handle, "name": handle})).await.ok();
+        let p = self
+            .admin()
+            .post(&format!("/v1/admin/orgs/{}/people", self.id), json!({"handle": handle, "name": handle}))
+            .await
+            .ok();
         (self.target.client(p["token"].as_str().unwrap()), p["id"].as_str().unwrap().to_owned())
     }
 
@@ -145,7 +160,9 @@ impl Org {
 /// Each case as a test for `libtest-mimic`, run on a runtime of its own against the target `start` gives. `start` is
 /// called once per case, so a harness can start a server for each; what it gives besides the target is kept until
 /// the case is done.
-pub fn trials<S: 'static>(start: impl Fn() -> Pin<Box<dyn Future<Output = (Target, S)>>> + Clone + Send + 'static) -> Vec<libtest_mimic::Trial> {
+pub fn trials<S: 'static>(
+    start: impl Fn() -> Pin<Box<dyn Future<Output = (Target, S)>>> + Clone + Send + 'static,
+) -> Vec<libtest_mimic::Trial> {
     cases()
         .into_iter()
         .map(|case| {

@@ -13,7 +13,8 @@ use tokio::process::Command;
 
 /// A folder for one test's settings, named for the test and the org's server.
 fn folder(name: &str, org: &Org) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("login-{name}-{}", org.url().rsplit(':').next().unwrap()));
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("login-{name}-{}", org.url().rsplit(':').next().unwrap()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -23,7 +24,12 @@ fn folder(name: &str, org: &Org) -> PathBuf {
 fn runner(dir: &Path, words: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_runner"));
     cmd.args(words).arg("--config").arg(dir.join("runner.json"));
-    cmd.env("HARBOR_TOKEN_STORE", "file").env("HARBOR_HOME", dir).env_remove("HARBOR_RUNNER_TOKEN").env("MOCK_DELAY_MS", "1").current_dir(std::env::temp_dir()).kill_on_drop(true);
+    cmd.env("HARBOR_TOKEN_STORE", "file")
+        .env("HARBOR_HOME", dir)
+        .env_remove("HARBOR_RUNNER_TOKEN")
+        .env("MOCK_DELAY_MS", "1")
+        .current_dir(std::env::temp_dir())
+        .kill_on_drop(true);
     cmd
 }
 
@@ -48,10 +54,16 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
     let dir = folder("device", &org);
     // Bob was invited and has joined, as the app has him do.
     org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
-    let bob = Client::new(org.url(), "").post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test"), "handle": "bob"})).await.ok();
+    let bob = Client::new(org.url(), "")
+        .post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test"), "handle": "bob"}))
+        .await
+        .ok();
     let bob_is = Client::new(org.url(), bob["token"].as_str().unwrap());
 
-    let mut login = runner(&dir, &["login", "--url", org.url(), "--name", "laptop", "--no-browser"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut login = runner(&dir, &["login", "--url", org.url(), "--name", "laptop", "--no-browser"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut lines = BufReader::new(login.stdout.take().unwrap()).lines();
     // It shows a code and waits. Bob signs in with it in a browser.
     let code = loop {
@@ -68,13 +80,21 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
     let saved = settings(&dir);
     let id = saved["runner"].as_str().unwrap();
     let token_file = dir.join(format!("runner-{id}.token"));
-    assert_eq!((&saved["name"], &saved["org"], &saved["url"], &saved["token"]), (&json!("laptop"), &json!("acme"), &json!(org.url()), &json!({"in": "file", "path": token_file})));
+    assert_eq!(
+        (&saved["name"], &saved["org"], &saved["url"], &saved["token"]),
+        (&json!("laptop"), &json!("acme"), &json!(org.url()), &json!({"in": "file", "path": token_file}))
+    );
     let token = std::fs::read_to_string(&token_file).unwrap();
     let me = Client::new(org.url(), &token).get("/v1/me").await.ok();
-    assert_eq!((&me["runner"], &me["name"], &me["owner"]), (&json!(id), &json!("laptop"), &bob["person"]["id"]), "the runner is the one who signed in's");
+    assert_eq!(
+        (&me["runner"], &me["name"], &me["owner"]),
+        (&json!(id), &json!("laptop"), &bob["person"]["id"]),
+        "the runner is the one who signed in's"
+    );
     // The token that made the runner was Bob's for a moment, and is not left good.
     let tokens = bob_is.get("/v1/tokens").await.ok();
-    let made_with: Vec<&Value> = tokens["tokens"].as_array().unwrap().iter().filter(|t| t["label"] == "runner login").collect();
+    let made_with: Vec<&Value> =
+        tokens["tokens"].as_array().unwrap().iter().filter(|t| t["label"] == "runner login").collect();
     assert!(!made_with.is_empty(), "{tokens}");
     assert!(made_with.iter().all(|t| !t["revoked_at"].is_null()), "{tokens}");
 
@@ -85,7 +105,11 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
     assert!(ok && said.contains("revoked"), "{said}");
     assert_eq!(Client::new(org.url(), &token).get("/v1/me").await.status, 401);
     let saved = settings(&dir);
-    assert_eq!((saved.get("runner"), &saved["token"], &saved["url"], token_file.exists()), (None, &json!({"in": "env"}), &json!(org.url()), false), "signed out, with its other settings kept");
+    assert_eq!(
+        (saved.get("runner"), &saved["token"], &saved["url"], token_file.exists()),
+        (None, &json!({"in": "env"}), &json!(org.url()), false),
+        "signed out, with its other settings kept"
+    );
 }
 
 #[tokio::test]
@@ -96,10 +120,17 @@ async fn someone_in_two_orgs_says_which_the_runner_is_for() {
     let dir = folder("orgs", &acme);
     for org in [&acme, &other] {
         org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
-        Client::new(org.url(), "").post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test"), "handle": "bob", "org": org.id})).await.ok();
+        Client::new(org.url(), "")
+            .post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test"), "handle": "bob", "org": org.id}))
+            .await
+            .ok();
     }
     let sign_in = async |flags: &[&str]| {
-        let mut login = runner(&dir, &[&["login", "--url", acme.url(), "--no-browser"], flags].concat()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut login = runner(&dir, &[&["login", "--url", acme.url(), "--no-browser"], flags].concat())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut lines = BufReader::new(login.stdout.take().unwrap()).lines();
         while let Some(line) = lines.next_line().await.unwrap() {
             if line.trim().starts_with("TEST-") {
@@ -120,14 +151,23 @@ async fn someone_in_two_orgs_says_which_the_runner_is_for() {
 async fn a_program_hands_a_runner_its_token_on_standard_input() {
     let org = Org::new().await;
     let dir = folder("stdin", &org);
-    let (ok, said) = ran(runner(&dir, &["login", "--url", org.url(), "--token-stdin"]), Some(&format!("{}\n", org.runner.token))).await;
+    let (ok, said) =
+        ran(runner(&dir, &["login", "--url", org.url(), "--token-stdin"]), Some(&format!("{}\n", org.runner.token)))
+            .await;
     assert!(ok, "{said}");
     assert!(!said.contains(&org.runner.token), "the token is never shown");
     let saved = settings(&dir);
-    assert_eq!((&saved["runner"], &saved["name"], &saved["org"]), (&json!(org.runner_id), &json!("local"), &json!("acme")));
+    assert_eq!(
+        (&saved["runner"], &saved["name"], &saved["org"]),
+        (&json!(org.runner_id), &json!("local"), &json!("acme"))
+    );
     assert_eq!(std::fs::read_to_string(dir.join(format!("runner-{}.token", org.runner_id))).unwrap(), org.runner.token);
 
-    let (ok, said) = ran(runner(&folder("stdin-person", &org), &["login", "--url", org.url(), "--token-stdin"]), Some(&org.me.token)).await;
+    let (ok, said) = ran(
+        runner(&folder("stdin-person", &org), &["login", "--url", org.url(), "--token-stdin"]),
+        Some(&org.me.token),
+    )
+    .await;
     assert!(!ok && said.contains("a person's, not a runner's"), "{said}");
 }
 
@@ -137,7 +177,10 @@ async fn a_program_hands_a_runner_its_token_on_standard_input() {
 #[case::kept_by_the_runner(false, true)]
 #[case::handed_to_it(true, false)]
 #[tokio::test]
-async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(#[case] by_variable: bool, #[case] replaced: bool) {
+async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(
+    #[case] by_variable: bool,
+    #[case] replaced: bool,
+) {
     let org = Org::new().await;
     let dir = folder(if by_variable { "renew-env" } else { "renew" }, &org);
     let made = org.me.post("/v1/runners", json!({"name": "short", "days": 5})).await.ok();
@@ -159,7 +202,16 @@ async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(#[ca
         tokio::time::sleep(Duration::from_millis(if replaced { 100 } else { 20 })).await;
     }
     assert_eq!(kept() != old, replaced);
-    assert_eq!(Client::new(org.url(), old).get("/v1/me").await.status, if replaced { 401 } else { 200 }, "the old token is revoked once the new one is kept");
+    // The runner keeps the new token before it revokes the old, so the revoke can come a moment later.
+    let mut status = 0;
+    for _ in 0..50 {
+        status = Client::new(org.url(), old).get("/v1/me").await.status;
+        if !replaced || status == 401 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, if replaced { 401 } else { 200 }, "the old token is revoked once the new one is kept");
     if replaced {
         let me = Client::new(org.url(), &kept()).get("/v1/me").await.ok();
         assert_eq!(me["runner"], id);

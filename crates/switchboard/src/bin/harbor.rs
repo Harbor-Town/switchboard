@@ -67,14 +67,32 @@ async fn call(r: reqwest::RequestBuilder) -> Result<Value> {
 /// Invite an email as whoever holds `token`, and say how the invited person gets in. On a server that trusts an
 /// issuer they sign in with that email, and the code is printed for a service that mails invites. On one that trusts none the invite's code is the way in, as a link to paste
 /// into the app: the code is after the `#`, which no browser or proxy sends anywhere.
-async fn invite(http: &reqwest::Client, url: &str, token: &str, email: &str, role: &str, days: Option<i64>) -> Result<String> {
-    let i = call(http.post(format!("{url}/v1/invites")).bearer_auth(token).json(&json!({"email": email, "role": role, "days": days}))).await?;
+async fn invite(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    email: &str,
+    role: &str,
+    days: Option<i64>,
+) -> Result<String> {
+    let i = call(
+        http.post(format!("{url}/v1/invites"))
+            .bearer_auth(token)
+            .json(&json!({"email": email, "role": role, "days": days})),
+    )
+    .await?;
     let accepts = call(http.get(format!("{url}/v1/sign-in"))).await?;
     let until = day(&i["expires_at"]).to_owned();
     Ok(match accepts["oidc"]["issuer"].as_str() {
         // Nothing mails them from here. A service that mails invites takes the code, and checks it with this server.
-        Some(issuer) => format!("they sign in to the app at {url} with that email, through {issuer}, by {until}\na service that mails invites for this server is handed this code:\n{}", i["code"].as_str().unwrap_or_default()),
-        None => format!("send them this link to paste into the app; it works once, until {until}:\n{url}/v1/sign-in#invite={}", i["code"].as_str().unwrap_or_default()),
+        Some(issuer) => format!(
+            "they sign in to the app at {url} with that email, through {issuer}, by {until}\na service that mails invites for this server is handed this code:\n{}",
+            i["code"].as_str().unwrap_or_default()
+        ),
+        None => format!(
+            "send them this link to paste into the app; it works once, until {until}:\n{url}/v1/sign-in#invite={}",
+            i["code"].as_str().unwrap_or_default()
+        ),
     })
 }
 
@@ -89,23 +107,45 @@ async fn main() -> Result<()> {
         let org = take(&mut args, "--org").unwrap_or("demo".into());
         let person = take(&mut args, "--person").unwrap_or("me".into());
         let email = take(&mut args, "--email");
-        let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+        let days: Option<i64> =
+            take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
         let admin = std::env::var("SB_ADMIN_TOKEN").unwrap_or("dev-admin".into());
-        let made = call(http.post(format!("{url}/v1/admin/orgs")).bearer_auth(&admin).json(&json!({"slug": org, "name": org}))).await?;
+        let made = call(
+            http.post(format!("{url}/v1/admin/orgs")).bearer_auth(&admin).json(&json!({"slug": org, "name": org})),
+        )
+        .await?;
         let id = made["id"].as_str().unwrap_or_default();
-        let p = call(http.post(format!("{url}/v1/admin/orgs/{id}/people")).bearer_auth(&admin).json(&json!({"handle": person, "name": person, "email": email, "days": days}))).await?;
-        let r = call(http.post(format!("{url}/v1/admin/orgs/{id}/runners")).bearer_auth(&admin).json(&json!({"name": "local", "days": days, "owner": p["id"]}))).await?;
+        let p = call(
+            http.post(format!("{url}/v1/admin/orgs/{id}/people"))
+                .bearer_auth(&admin)
+                .json(&json!({"handle": person, "name": person, "email": email, "days": days})),
+        )
+        .await?;
+        let r = call(
+            http.post(format!("{url}/v1/admin/orgs/{id}/runners"))
+                .bearer_auth(&admin)
+                .json(&json!({"name": "local", "days": days, "owner": p["id"]})),
+        )
+        .await?;
         let saved = json!({"url": url, "org": org, "person": person, "person_token": p["token"], "runner": "local", "runner_token": r["token"]});
         save(&saved)?;
-        println!("made org `{org}`, person @{person} and runner `local`; tokens saved to .harbor.json, good until {}", day(&p["expires_at"]));
+        println!(
+            "made org `{org}`, person @{person} and runner `local`; tokens saved to .harbor.json, good until {}",
+            day(&p["expires_at"])
+        );
         if let Some(email) = email {
             // The person exists already, so this invite makes no one: it signs them in to the app.
-            println!("@{person} is {email}: {}", invite(&http, &url, p["token"].as_str().unwrap_or_default(), &email, "admin", None).await?);
+            println!(
+                "@{person} is {email}: {}",
+                invite(&http, &url, p["token"].as_str().unwrap_or_default(), &email, "admin", None).await?
+            );
         }
         return Ok(());
     }
 
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(".harbor.json").context("no .harbor.json here; run `harbor init` first")?)?;
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(".harbor.json").context("no .harbor.json here; run `harbor init` first")?,
+    )?;
     let (url, token) = (saved["url"].as_str().unwrap_or_default(), saved["person_token"].as_str().unwrap_or_default());
     let runner_token = saved["runner_token"].as_str().unwrap_or_default();
     // The token goes in a header. In the address it would be written to the access logs on the way.
@@ -118,7 +158,13 @@ async fn main() -> Result<()> {
     // A person types a handle; the switchboard is sent the id the directory gives for it.
     let id_of = async |handle: &str| {
         let dir = call(http.get(format!("{url}/v1/directory")).bearer_auth(token)).await?;
-        let id = dir["actors"].as_array().into_iter().flatten().find(|a| a["handle"] == handle).with_context(|| format!("no one here is called {handle}"))?["id"].clone();
+        let id = dir["actors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["handle"] == handle)
+            .with_context(|| format!("no one here is called {handle}"))?["id"]
+            .clone();
         Ok::<_, anyhow::Error>(id.as_str().unwrap_or_default().to_owned())
     };
 
@@ -137,12 +183,21 @@ async fn main() -> Result<()> {
             let handle = args.first().context("harbor set <handle> [--instructions TEXT] [--harness H] [--model M]")?;
             let id = id_of(handle).await?;
             let a = call(http.post(format!("{url}/v1/agents/{id}")).bearer_auth(token).json(&change)).await?;
-            println!("@{handle} runs on harness {} and model {}; its next turn starts a new session", a["harness"].as_str().unwrap_or("(its runner's)"), a["model"].as_str().unwrap_or("(its runner's)"));
+            println!(
+                "@{handle} runs on harness {} and model {}; its next turn starts a new session",
+                a["harness"].as_str().unwrap_or("(its runner's)"),
+                a["model"].as_str().unwrap_or("(its runner's)")
+            );
         }
         "rename" => {
             let [old, new] = args.as_slice() else { bail!("harbor rename <handle> <new handle>") };
             let id = id_of(old).await?;
-            call(http.post(format!("{url}/v1/agents/{id}")).bearer_auth(token).json(&json!({"handle": new, "name": new}))).await?;
+            call(
+                http.post(format!("{url}/v1/agents/{id}"))
+                    .bearer_auth(token)
+                    .json(&json!({"handle": new, "name": new})),
+            )
+            .await?;
             println!("@{old} is now @{new}");
         }
         "stop" => {
@@ -150,7 +205,13 @@ async fn main() -> Result<()> {
             let e = call(http.post(format!("{url}/v1/tasks/{task}/stop")).bearer_auth(token).json(&json!({}))).await?;
             println!("asked as #{}; the task closes when its owner has stopped", e["seq"]);
         }
-        "get" => println!("{}", serde_json::to_string_pretty(&call(http.get(format!("{url}{}", args.first().context("harbor get <path>")?)).bearer_auth(token)).await?)?),
+        "get" => println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &call(http.get(format!("{url}{}", args.first().context("harbor get <path>")?)).bearer_auth(token))
+                    .await?
+            )?
+        ),
         "tail" => {
             let mut ws = stream().await?;
             while let Some(frame) = ws.next().await {
@@ -165,8 +226,16 @@ async fn main() -> Result<()> {
             let to = id_of(&handle).await?;
             // Open the stream before posting, so nothing about the turn can be missed.
             let mut ws = stream().await?;
-            let sent = call(http.post(format!("{url}/v1/messages")).bearer_auth(token).json(&json!({"to": [to], "text": args.join(" ")}))).await?;
-            let task = sent["body"]["opens"][0]["task"].as_str().context("that handle is not an agent, so no reply is owed")?.to_owned();
+            let sent = call(
+                http.post(format!("{url}/v1/messages"))
+                    .bearer_auth(token)
+                    .json(&json!({"to": [to], "text": args.join(" ")})),
+            )
+            .await?;
+            let task = sent["body"]["opens"][0]["task"]
+                .as_str()
+                .context("that handle is not an agent, so no reply is owed")?
+                .to_owned();
             println!("sent as #{}; @{handle} owes a reply on task {task}", sent["seq"]);
             let mut typed = false;
             loop {
@@ -185,7 +254,9 @@ async fn main() -> Result<()> {
                 }
                 match e["kind"].as_str() {
                     Some("task.started") => println!("#{} started", e["seq"]),
-                    Some("task.stop") => println!("{}#{} asked to stop", if std::mem::take(&mut typed) { "\n" } else { "" }, e["seq"]),
+                    Some("task.stop") => {
+                        println!("{}#{} asked to stop", if std::mem::take(&mut typed) { "\n" } else { "" }, e["seq"])
+                    }
                     Some("step") => println!("#{} step {}", e["seq"], e["body"]),
                     Some("delta") => {
                         print!("{}", e["body"]["text"].as_str().unwrap_or_default());
@@ -196,7 +267,12 @@ async fn main() -> Result<()> {
                         if typed {
                             println!();
                         }
-                        println!("#{} @{handle}{}: {}", e["seq"], if e["body"]["stopped"] == true { " (stopped)" } else { "" }, e["body"]["text"].as_str().unwrap_or_default());
+                        println!(
+                            "#{} @{handle}{}: {}",
+                            e["seq"],
+                            if e["body"]["stopped"] == true { " (stopped)" } else { "" },
+                            e["body"]["text"].as_str().unwrap_or_default()
+                        );
                         break;
                     }
                     _ => {}
@@ -208,32 +284,55 @@ async fn main() -> Result<()> {
             let list = call(http.get(format!("{url}/v1/tokens")).bearer_auth(holder)).await?;
             for t in list["tokens"].as_array().into_iter().flatten() {
                 let state = t["state"].as_str().unwrap_or_default();
-                let when = if state == "revoked" { format!("revoked {}", day(&t["revoked_at"])) } else { format!("{} {}", if state == "expired" { "expired" } else { "expires" }, day(&t["expires_at"])) };
+                let when = if state == "revoked" {
+                    format!("revoked {}", day(&t["revoked_at"]))
+                } else {
+                    format!("{} {}", if state == "expired" { "expired" } else { "expires" }, day(&t["expires_at"]))
+                };
                 let label = t["label"].as_str().filter(|l| !l.is_empty()).map(|l| format!("  {l}")).unwrap_or_default();
                 let ends = t["last_six"].as_str().map(|l| format!("  …{l}")).unwrap_or_default();
-                println!("{}  {state:<7}  {when}{ends}{label}{}", t["id"].as_str().unwrap_or_default(), if t["current"] == true { "  (in .harbor.json)" } else { "" });
+                println!(
+                    "{}  {state:<7}  {when}{ends}{label}{}",
+                    t["id"].as_str().unwrap_or_default(),
+                    if t["current"] == true { "  (in .harbor.json)" } else { "" }
+                );
             }
         }
         "token" => match args.first().map(String::as_str) {
             Some("new") => {
                 let label = take(&mut args, "--label").unwrap_or_default();
-                let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
-                let t = call(http.post(format!("{url}/v1/tokens")).bearer_auth(token).json(&json!({"label": label, "days": days}))).await?;
+                let days: Option<i64> =
+                    take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+                let t = call(
+                    http.post(format!("{url}/v1/tokens"))
+                        .bearer_auth(token)
+                        .json(&json!({"label": label, "days": days})),
+                )
+                .await?;
                 // A token made here is for somewhere else, so it is shown once. Nothing keeps it.
                 println!("{}", t["token"].as_str().unwrap_or_default());
-                eprintln!("token {} for @{}, good until {}; it is not saved anywhere", t["id"].as_str().unwrap_or_default(), saved["person"].as_str().unwrap_or_default(), day(&t["expires_at"]));
+                eprintln!(
+                    "token {} for @{}, good until {}; it is not saved anywhere",
+                    t["id"].as_str().unwrap_or_default(),
+                    saved["person"].as_str().unwrap_or_default(),
+                    day(&t["expires_at"])
+                );
             }
             Some("revoke") => {
                 let holder = if take_flag(&mut args, "--runner") { runner_token } else { token };
                 let id = args.get(1).context("harbor token revoke <id> [--runner]")?;
-                let t = call(http.post(format!("{url}/v1/tokens/{id}/revoke")).bearer_auth(holder).json(&json!({}))).await?;
+                let t = call(http.post(format!("{url}/v1/tokens/{id}/revoke")).bearer_auth(holder).json(&json!({})))
+                    .await?;
                 println!("token {id} revoked {}", day(&t["revoked_at"]));
             }
             _ => bail!("harbor token new [--label L] [--days N] | harbor token revoke <id> [--runner]"),
         },
         "rotate" => {
-            let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
-            let revoke = async |with: &str, id: &str| call(http.post(format!("{url}/v1/tokens/{id}/revoke")).bearer_auth(with).json(&json!({}))).await;
+            let days: Option<i64> =
+                take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+            let revoke = async |with: &str, id: &str| {
+                call(http.post(format!("{url}/v1/tokens/{id}/revoke")).bearer_auth(with).json(&json!({}))).await
+            };
             // New tokens are saved before the old ones are revoked, so a failure on the way leaves a file that works.
             let mut next = saved.clone();
             // The new tokens: (key, secret, id, expires_at, the id of the one it replaces).
@@ -241,10 +340,23 @@ async fn main() -> Result<()> {
             let all_made: Result<()> = async {
                 for key in ["person_token", "runner_token"] {
                     let current = saved[key].as_str().unwrap_or_default();
-                    let me = call(http.get(format!("{url}/v1/me")).bearer_auth(current)).await.with_context(|| format!("the {key} in .harbor.json"))?;
-                    let new = call(http.post(format!("{url}/v1/tokens")).bearer_auth(current).json(&json!({"label": "harbor rotate", "days": days}))).await?;
+                    let me = call(http.get(format!("{url}/v1/me")).bearer_auth(current))
+                        .await
+                        .with_context(|| format!("the {key} in .harbor.json"))?;
+                    let new = call(
+                        http.post(format!("{url}/v1/tokens"))
+                            .bearer_auth(current)
+                            .json(&json!({"label": "harbor rotate", "days": days})),
+                    )
+                    .await?;
                     next[key] = new["token"].clone();
-                    made.push((key, new["token"].as_str().unwrap_or_default().to_owned(), new["id"].as_str().unwrap_or_default().to_owned(), new["expires_at"].clone(), me["token"]["id"].as_str().unwrap_or_default().to_owned()));
+                    made.push((
+                        key,
+                        new["token"].as_str().unwrap_or_default().to_owned(),
+                        new["id"].as_str().unwrap_or_default().to_owned(),
+                        new["expires_at"].clone(),
+                        me["token"]["id"].as_str().unwrap_or_default().to_owned(),
+                    ));
                 }
                 save(&next)
             }
@@ -257,45 +369,79 @@ async fn main() -> Result<()> {
                         left.push(id.as_str());
                     }
                 }
-                let kept = if left.is_empty() { String::new() } else { format!(" A new token could not be taken back and is still active; revoke it by id: {}.", left.join(", ")) };
-                return Err(e.context(format!("nothing was rotated: .harbor.json and the tokens in it are as they were.{kept}")));
+                let kept = if left.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " A new token could not be taken back and is still active; revoke it by id: {}.",
+                        left.join(", ")
+                    )
+                };
+                return Err(e.context(format!(
+                    "nothing was rotated: .harbor.json and the tokens in it are as they were.{kept}"
+                )));
             }
             for (key, secret, _, until, old) in &made {
                 revoke(secret, old).await.with_context(|| format!("the new tokens are saved in .harbor.json and work, but the old {key}, {old}, could not be revoked; do it with `harbor token revoke {old}{}`", if *key == "runner_token" { " --runner" } else { "" }))?;
-                println!("{}: new token saved to .harbor.json, good until {}; the old one, {old}, is revoked", key.trim_end_matches("_token"), day(until));
+                println!(
+                    "{}: new token saved to .harbor.json, good until {}; the old one, {old}, is revoked",
+                    key.trim_end_matches("_token"),
+                    day(until)
+                );
             }
             println!("a runner or an editor that is running signs in again with the new token");
         }
         "invite" if args.first().map(String::as_str) == Some("revoke") => {
             let id = args.get(1).context("harbor invite revoke <id>")?;
-            let i = call(http.post(format!("{url}/v1/invites/{id}/revoke")).bearer_auth(token).json(&json!({}))).await?;
+            let i =
+                call(http.post(format!("{url}/v1/invites/{id}/revoke")).bearer_auth(token).json(&json!({}))).await?;
             println!("the invite for {} is revoked", i["email"].as_str().unwrap_or_default());
         }
         "invite" => {
             let role = if take_flag(&mut args, "--admin") { "admin" } else { "member" };
-            let days: Option<i64> = take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+            let days: Option<i64> =
+                take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
             let email = args.first().context("harbor invite <email> [--admin] [--days N]")?;
-            println!("invited {email} as {}: {}", if role == "admin" { "an admin" } else { "a member" }, invite(&http, url, token, email, role, days).await?);
+            println!(
+                "invited {email} as {}: {}",
+                if role == "admin" { "an admin" } else { "a member" },
+                invite(&http, url, token, email, role, days).await?
+            );
         }
         "invites" => {
             let list = call(http.get(format!("{url}/v1/invites")).bearer_auth(token)).await?;
             for i in list["invites"].as_array().into_iter().flatten() {
                 let state = i["state"].as_str().unwrap_or_default();
                 let when = if state == "open" { format!("until {}", day(&i["expires_at"])) } else { String::new() };
-                println!("{}  {state:<8}  {:<6}  {}  {when}", i["id"].as_str().unwrap_or_default(), i["role"].as_str().unwrap_or_default(), i["email"].as_str().unwrap_or_default());
+                println!(
+                    "{}  {state:<8}  {:<6}  {}  {when}",
+                    i["id"].as_str().unwrap_or_default(),
+                    i["role"].as_str().unwrap_or_default(),
+                    i["email"].as_str().unwrap_or_default()
+                );
             }
         }
         "people" => {
             let list = call(http.get(format!("{url}/v1/people")).bearer_auth(token)).await?;
             for p in list["people"].as_array().into_iter().flatten() {
-                let removed = if p["removed_at"].is_string() { format!("  removed {}", day(&p["removed_at"])) } else { String::new() };
-                println!("@{:<32}  {:<6}  {}{removed}", p["handle"].as_str().unwrap_or_default(), p["role"].as_str().unwrap_or_default(), p["email"].as_str().unwrap_or(""));
+                let removed = if p["removed_at"].is_string() {
+                    format!("  removed {}", day(&p["removed_at"]))
+                } else {
+                    String::new()
+                };
+                println!(
+                    "@{:<32}  {:<6}  {}{removed}",
+                    p["handle"].as_str().unwrap_or_default(),
+                    p["role"].as_str().unwrap_or_default(),
+                    p["email"].as_str().unwrap_or("")
+                );
             }
         }
         "role" => {
             let [handle, role] = args.as_slice() else { bail!("harbor role <handle> admin|member") };
             let id = id_of(handle).await?;
-            call(http.put(format!("{url}/v1/people/{id}/role")).bearer_auth(token).json(&json!({"role": role}))).await?;
+            call(http.put(format!("{url}/v1/people/{id}/role")).bearer_auth(token).json(&json!({"role": role})))
+                .await?;
             println!("@{handle} is now {}", if role == "admin" { "an admin" } else { "a member" });
         }
         "remove" => {
@@ -304,7 +450,9 @@ async fn main() -> Result<()> {
             call(http.post(format!("{url}/v1/people/{id}/remove")).bearer_auth(token).json(&json!({}))).await?;
             println!("@{handle} is removed from the org; their tokens no longer work");
         }
-        _ => bail!("usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate"),
+        _ => bail!(
+            "usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate"
+        ),
     }
     Ok(())
 }

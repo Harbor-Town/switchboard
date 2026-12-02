@@ -45,7 +45,12 @@ pub struct Harness {
 impl Harness {
     pub fn spawn(cmd: &[String], cwd: &Path) -> Result<Self> {
         let mut command = Command::new(&cmd[0]);
-        command.args(&cmd[1..]).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if std::env::var_os("RUNNER_HARNESS_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() });
+        command
+            .args(&cmd[1..])
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if std::env::var_os("RUNNER_HARNESS_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() });
         // The runner's own secrets are not an agent's to read.
         for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
             command.env_remove(secret);
@@ -55,7 +60,18 @@ impl Harness {
         let group = crate::procs::Group::of(&child);
         let stdin = child.stdin.take().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        Ok(Self { _group: group, _child: child, stdin, lines, next: 0, allow_tools: false, trace: false, auth_methods: Vec::new(), signed_in_with: None, model: None })
+        Ok(Self {
+            _group: group,
+            _child: child,
+            stdin,
+            lines,
+            next: 0,
+            allow_tools: false,
+            trace: false,
+            auth_methods: Vec::new(),
+            signed_in_with: None,
+            model: None,
+        })
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {
@@ -70,13 +86,24 @@ impl Harness {
     }
 
     /// Send a request and read until its answer, handling whatever the harness sends in between.
-    pub async fn request(&mut self, method: &str, params: Value, updates: Option<&UnboundedSender<Update>>) -> Result<Value> {
+    pub async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        updates: Option<&UnboundedSender<Update>>,
+    ) -> Result<Value> {
         self.exchange(method, params, updates, std::future::pending()).await
     }
 
     /// The same, for a request that can be stopped. When `stop` finishes, the harness is sent session/cancel and has
     /// `STOP_GRACE` to answer the request. It is an error if it does not.
-    async fn exchange(&mut self, method: &str, params: Value, updates: Option<&UnboundedSender<Update>>, stop: impl Future<Output = ()>) -> Result<Value> {
+    async fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        updates: Option<&UnboundedSender<Update>>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Value> {
         self.next += 1;
         let id = self.next;
         let session = params["sessionId"].clone();
@@ -91,7 +118,8 @@ impl Harness {
                 _ = tokio::time::sleep_until(give_up.unwrap_or_else(tokio::time::Instant::now)), if give_up.is_some() => bail!("the harness did not stop within {} seconds of being asked", STOP_GRACE.as_secs()),
             };
             let Some(line) = line else {
-                self.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})).await?;
+                self.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}))
+                    .await?;
                 give_up = Some(tokio::time::Instant::now() + STOP_GRACE);
                 continue;
             };
@@ -110,7 +138,11 @@ impl Harness {
                 }
                 (Some("session/request_permission"), Some(req)) => {
                     // ACP: once a turn is cancelled, every permission request still open is answered `cancelled`.
-                    let outcome = if give_up.is_some() { json!({"outcome": "cancelled"}) } else { permission(&msg["params"]["options"], self.allow_tools) };
+                    let outcome = if give_up.is_some() {
+                        json!({"outcome": "cancelled"})
+                    } else {
+                        permission(&msg["params"]["options"], self.allow_tools)
+                    };
                     self.send(json!({"jsonrpc": "2.0", "id": req, "result": {"outcome": outcome}})).await?;
                 }
                 // This client offers no file or terminal access, so any other request is one it does not serve.
@@ -135,7 +167,12 @@ impl Harness {
             "clientInfo": {"name": "harbor-runner", "title": "Harbor runner", "version": env!("CARGO_PKG_VERSION")},
         });
         let info = self.request("initialize", params, None).await?;
-        self.auth_methods = info["authMethods"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
+        self.auth_methods = info["authMethods"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+            .collect();
         Ok(info)
     }
 
@@ -144,7 +181,8 @@ impl Harness {
     /// sign-in and then hang on the first prompt, so the sign-in cannot wait for session/new to fail.
     pub async fn new_session(&mut self, cwd: &Path) -> Result<String> {
         let mut signin_error = None;
-        if let Some(method) = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned() {
+        if let Some(method) = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned()
+        {
             match self.request("authenticate", json!({"methodId": method}), None).await {
                 Ok(_) => self.signed_in_with = Some(method),
                 // No key set is fine if the harness is signed in another way, so this is only reported if session/new fails too.
@@ -159,9 +197,17 @@ impl Harness {
         let id = r["sessionId"].as_str().map(str::to_owned).context("session/new gave no sessionId")?;
         if let Some(model) = self.model.clone() {
             // The config option is the current way to choose a model; set_model is the older, unstable one.
-            let set = self.request("session/set_config_option", json!({"sessionId": id, "configId": "model", "value": model}), None).await;
+            let set = self
+                .request(
+                    "session/set_config_option",
+                    json!({"sessionId": id, "configId": "model", "value": model}),
+                    None,
+                )
+                .await;
             if let Err(e) = set {
-                self.request("session/set_model", json!({"sessionId": id, "modelId": model}), None).await.with_context(|| format!("{e:#}; the harness would not use model `{model}`"))?;
+                self.request("session/set_model", json!({"sessionId": id, "modelId": model}), None)
+                    .await
+                    .with_context(|| format!("{e:#}; the harness would not use model `{model}`"))?;
             }
         }
         Ok(id)
@@ -169,8 +215,21 @@ impl Harness {
 
     /// One turn. Returns why the harness stopped, which is `cancelled` when `stop` finished first and the harness
     /// obeyed.
-    pub async fn prompt(&mut self, session: &str, text: &str, updates: &UnboundedSender<Update>, stop: impl Future<Output = ()>) -> Result<String> {
-        let r = self.exchange("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}), Some(updates), stop).await?;
+    pub async fn prompt(
+        &mut self,
+        session: &str,
+        text: &str,
+        updates: &UnboundedSender<Update>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<String> {
+        let r = self
+            .exchange(
+                "session/prompt",
+                json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
+                Some(updates),
+                stop,
+            )
+            .await?;
         Ok(r["stopReason"].as_str().unwrap_or("unknown").to_owned())
     }
 }
@@ -189,9 +248,13 @@ fn permission(options: &Value, allow: bool) -> Value {
 fn update(u: &Value) -> Option<Update> {
     match u["sessionUpdate"].as_str()? {
         "agent_message_chunk" => u["content"]["text"].as_str().map(|t| Update::Text(t.to_owned())),
-        "tool_call" => Some(Update::Step(json!({"type": "tool_call", "id": u["toolCallId"], "title": u["title"], "kind": u["kind"], "status": u["status"]}))),
+        "tool_call" => Some(Update::Step(
+            json!({"type": "tool_call", "id": u["toolCallId"], "title": u["title"], "kind": u["kind"], "status": u["status"]}),
+        )),
         // Only a change of status is kept. The output that arrives with it stays on this machine.
-        "tool_call_update" if u["status"].is_string() => Some(Update::Step(json!({"type": "tool_call_update", "id": u["toolCallId"], "status": u["status"]}))),
+        "tool_call_update" if u["status"].is_string() => {
+            Some(Update::Step(json!({"type": "tool_call_update", "id": u["toolCallId"], "status": u["status"]})))
+        }
         "plan" => Some(Update::Step(json!({"type": "plan", "entries": u["entries"]}))),
         _ => None,
     }
@@ -252,25 +315,39 @@ mod tests {
 
     #[test]
     fn a_text_chunk_is_a_piece_of_the_reply() {
-        assert_eq!(update(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi "}})), Some(Update::Text("hi ".into())));
+        assert_eq!(
+            update(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi "}})),
+            Some(Update::Text("hi ".into()))
+        );
     }
 
     #[test]
     fn a_tool_call_keeps_its_title_and_status_but_not_its_input() {
         let u = json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Read a.txt", "kind": "read", "status": "pending", "rawInput": {"path": "a.txt"}, "content": [{"type": "text"}]});
-        assert_eq!(update(&u), Some(Update::Step(json!({"type": "tool_call", "id": "c1", "title": "Read a.txt", "kind": "read", "status": "pending"}))));
+        assert_eq!(
+            update(&u),
+            Some(Update::Step(
+                json!({"type": "tool_call", "id": "c1", "title": "Read a.txt", "kind": "read", "status": "pending"})
+            ))
+        );
     }
 
     #[test]
     fn a_tool_call_update_keeps_its_status_but_not_its_output() {
         let u = json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "secret"}}]});
-        assert_eq!(update(&u), Some(Update::Step(json!({"type": "tool_call_update", "id": "c1", "status": "completed"}))));
+        assert_eq!(
+            update(&u),
+            Some(Update::Step(json!({"type": "tool_call_update", "id": "c1", "status": "completed"})))
+        );
     }
 
     #[test]
     fn a_plan_is_a_step() {
         let entries = json!([{"content": "look", "status": "pending"}]);
-        assert_eq!(update(&json!({"sessionUpdate": "plan", "entries": entries})), Some(Update::Step(json!({"type": "plan", "entries": entries}))));
+        assert_eq!(
+            update(&json!({"sessionUpdate": "plan", "entries": entries})),
+            Some(Update::Step(json!({"type": "plan", "entries": entries})))
+        );
     }
 
     #[rstest]

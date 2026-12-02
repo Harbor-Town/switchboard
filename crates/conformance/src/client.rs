@@ -34,7 +34,10 @@ impl Reply {
     #[track_caller]
     pub fn fails(self, status: u16) -> String {
         assert_eq!(self.status, status, "expected {status}, got {} {}", self.status, self.body);
-        self.body["error"].as_str().unwrap_or_else(|| panic!("an error is {{\"error\": \"<text>\"}}, got {}", self.body)).to_owned()
+        self.body["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("an error is {{\"error\": \"<text>\"}}, got {}", self.body))
+            .to_owned()
     }
 }
 
@@ -51,7 +54,12 @@ pub struct Client {
 impl Client {
     /// A client that gives back every answer as it came, 429s included.
     pub fn new(url: &str, token: &str) -> Self {
-        Self { http: reqwest::Client::new(), url: url.trim_end_matches('/').into(), token: token.into(), patient: false }
+        Self {
+            http: reqwest::Client::new(),
+            url: url.trim_end_matches('/').into(),
+            token: token.into(),
+            patient: false,
+        }
     }
 
     /// The same client, but one that waits out a 429 and sends again, so a server with limits on can be checked.
@@ -179,5 +187,8 @@ impl Stream {
 /// The task a message opened for the first agent it was addressed to.
 #[track_caller]
 pub fn opened(message: &Value) -> String {
-    message["body"]["opens"][0]["task"].as_str().unwrap_or_else(|| panic!("the message opened no task: {message}")).to_owned()
+    message["body"]["opens"][0]["task"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the message opened no task: {message}"))
+        .to_owned()
 }

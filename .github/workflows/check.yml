@@ -1,0 +1,43 @@
+# `just check` on a pull request: formatting, clippy and every test, against Postgres as `just db` starts it.
+# Run `just check` before pushing and this only says the same.
+#
+# Minutes are kept for the Mac builds, so a pull request never compiles the dependencies: it starts from the build
+# main keeps in the cache, and only the switchboard's own crates are built. Main rebuilds that cache when Cargo.lock
+# changes (or by hand), and is the only one that saves it. A newer push to a pull request cancels the run still going.
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, .github/workflows/check.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      # No debug info: faster links that need less memory, and a smaller cache.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: just,cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: just db
+      - run: just check

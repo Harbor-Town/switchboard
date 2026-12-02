@@ -64,16 +64,30 @@ fn refused(why: impl std::fmt::Display) -> ApiError {
 
 impl Oidc {
     pub fn new(cfg: OidcConfig) -> Self {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("an HTTP client can be made");
+        let http =
+            reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("an HTTP client can be made");
         Self { cfg, http, keys: Default::default() }
     }
 
     async fn read_keys(&self) -> anyhow::Result<Vec<Jwk>> {
-        let found: Value = self.http.get(format!("{}/.well-known/openid-configuration", self.cfg.issuer.trim_end_matches('/'))).send().await?.error_for_status()?.json().await?;
-        let uri = found["jwks_uri"].as_str().ok_or_else(|| anyhow::anyhow!("the discovery document names no jwks_uri"))?;
+        let found: Value = self
+            .http
+            .get(format!("{}/.well-known/openid-configuration", self.cfg.issuer.trim_end_matches('/')))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let uri =
+            found["jwks_uri"].as_str().ok_or_else(|| anyhow::anyhow!("the discovery document names no jwks_uri"))?;
         let set: Value = self.http.get(uri).send().await?.error_for_status()?.json().await?;
         // One at a time, so a key of a kind this server does not know does not cost it the ones it does.
-        Ok(set["keys"].as_array().into_iter().flatten().filter_map(|k| serde_json::from_value(k.clone()).ok()).collect())
+        Ok(set["keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| serde_json::from_value(k.clone()).ok())
+            .collect())
     }
 
     /// The issuer's key with this id, or its only key if the token names none. Keys are kept; a key that is not

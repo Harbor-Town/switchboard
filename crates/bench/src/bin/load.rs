@@ -33,7 +33,8 @@ async fn post(http: &reqwest::Client, url: String, token: &str, body: Value) -> 
 #[tokio::main]
 async fn main() -> Result<()> {
     let url: String = arg("--url", "http://127.0.0.1:4600".to_owned());
-    let (orgs, posters, subs, secs): (usize, usize, usize, u64) = (arg("--orgs", 1), arg("--posters", 32), arg("--subs", 100), arg("--secs", 5));
+    let (orgs, posters, subs, secs): (usize, usize, usize, u64) =
+        (arg("--orgs", 1), arg("--posters", 32), arg("--subs", 100), arg("--secs", 5));
     let admin = std::env::var("SB_ADMIN_TOKEN").unwrap_or("dev-admin".into());
     let http = reqwest::Client::new();
     let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
@@ -44,13 +45,22 @@ async fn main() -> Result<()> {
     let (mut post_tasks, mut sub_tasks) = (Vec::new(), Vec::new());
     for o in 0..orgs {
         let slug = format!("load-{run}-{o}");
-        let org = post(&http, format!("{url}/v1/admin/orgs"), &admin, json!({"slug": slug, "name": slug})).await?["id"].as_str().unwrap_or_default().to_owned();
-        let a = post(&http, format!("{url}/v1/admin/orgs/{org}/people"), &admin, json!({"handle": "a", "name": "A"})).await?;
-        let b = post(&http, format!("{url}/v1/admin/orgs/{org}/people"), &admin, json!({"handle": "b", "name": "B"})).await?["id"].clone();
+        let org = post(&http, format!("{url}/v1/admin/orgs"), &admin, json!({"slug": slug, "name": slug})).await?["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let a = post(&http, format!("{url}/v1/admin/orgs/{org}/people"), &admin, json!({"handle": "a", "name": "A"}))
+            .await?;
+        let b = post(&http, format!("{url}/v1/admin/orgs/{org}/people"), &admin, json!({"handle": "b", "name": "B"}))
+            .await?["id"]
+            .clone();
         let token = a["token"].as_str().unwrap().to_owned();
 
         for _ in 0..subs {
-            let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("{}/v1/stream", url.replacen("http", "ws", 1)))?;
+            let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+                "{}/v1/stream",
+                url.replacen("http", "ws", 1)
+            ))?;
             req.headers_mut().insert("authorization", format!("Bearer {token}").parse()?);
             let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
             let (stop, received) = (stop.clone(), received.clone());
@@ -107,7 +117,12 @@ async fn main() -> Result<()> {
     println!("{orgs} org(s) x {posters} posters x {subs} listeners, {secs} s");
     println!("  posts       {:>9.0} /s   ({} posts)", took.len() as f64 / elapsed, took.len());
     println!("  post call   p50 {:>7.2} ms   p99 {:>7.2} ms", pct(&took, 0.5), pct(&took, 0.99));
-    println!("  deliveries  {:>9.0} /s   ({} of {} expected)", lat.len() as f64 / elapsed, received.load(Ordering::Relaxed), expected);
+    println!(
+        "  deliveries  {:>9.0} /s   ({} of {} expected)",
+        lat.len() as f64 / elapsed,
+        received.load(Ordering::Relaxed),
+        expected
+    );
     println!("  post to listener   p50 {:>7.2} ms   p99 {:>7.2} ms", pct(&lat, 0.5), pct(&lat, 0.99));
     Ok(())
 }

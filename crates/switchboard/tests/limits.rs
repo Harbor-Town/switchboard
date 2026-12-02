@@ -92,7 +92,12 @@ async fn a_caller_holds_only_so_many_streams_and_a_closed_one_frees_its_place() 
 
 /// Each runner by name, and whether it is here.
 async fn here(org: &Org) -> Vec<(String, bool)> {
-    org.me.get("/v1/runners").await.ok()["runners"].as_array().unwrap().iter().map(|r| (r["name"].as_str().unwrap().to_owned(), r["here"] == true)).collect()
+    org.me.get("/v1/runners").await.ok()["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap().to_owned(), r["here"] == true))
+        .collect()
 }
 
 /// Wait until `local` is here, or is not.
@@ -123,7 +128,11 @@ async fn a_quiet_stream_that_answers_its_pings_stays_open() {
     let fox = org.agent("fox").await;
     let mut stream = org.runner.stream(None).await;
     assert_eq!(stream.next().await["kind"], "runner.changed", "its own arrival is the only thing announced");
-    assert_eq!(stream.within(Duration::from_millis(600)).await, None, "nothing happens for longer than a stream may be silent");
+    assert_eq!(
+        stream.within(Duration::from_millis(600)).await,
+        None,
+        "nothing happens for longer than a stream may be silent"
+    );
     assert_eq!(here(&org).await, [("local".to_owned(), true)]);
     let task = org.ask(&fox, "still there?").await;
     assert_eq!(opened(&stream.next().await), task);

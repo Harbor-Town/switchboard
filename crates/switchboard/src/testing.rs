@@ -27,7 +27,9 @@ fn postgres() -> String {
 
 async fn admin_connection() -> AsyncPgConnection {
     let url = format!("{}/postgres", postgres());
-    AsyncPgConnection::establish(&url).await.unwrap_or_else(|e| panic!("tests need Postgres at {url} (start it with `just db`): {e}"))
+    AsyncPgConnection::establish(&url)
+        .await
+        .unwrap_or_else(|e| panic!("tests need Postgres at {url} (start it with `just db`): {e}"))
 }
 
 #[derive(diesel::QueryableByName)]
@@ -39,18 +41,25 @@ struct Name {
 /// A new database, copied from the template for the current migrations, which is made first if there is none yet.
 async fn fresh_database() -> String {
     let mut c = admin_connection().await;
-    let hash = Sha256::digest(crate::db::MIGRATIONS.iter().map(|(_, sql)| *sql).chain([crate::db::MIGRATION_TABLE]).collect::<String>());
+    let hash = Sha256::digest(
+        crate::db::MIGRATIONS.iter().map(|(_, sql)| *sql).chain([crate::db::MIGRATION_TABLE]).collect::<String>(),
+    );
     let template = format!("sb_template_{}", &format!("{hash:x}")[..16]);
     // nextest runs each test in a process of its own, and they start together: one makes the template, the rest wait.
     c.batch_execute("SELECT pg_advisory_lock(7306002)").await.unwrap();
-    let names: Vec<Name> = diesel::sql_query("SELECT datname FROM pg_database WHERE datname LIKE 'sb\\_template\\_%'").load(&mut c).await.unwrap();
+    let names: Vec<Name> = diesel::sql_query("SELECT datname FROM pg_database WHERE datname LIKE 'sb\\_template\\_%'")
+        .load(&mut c)
+        .await
+        .unwrap();
     if !names.iter().any(|n| n.datname == template) {
         // Templates for older migrations are no use to anyone now.
         for old in &names {
             c.batch_execute(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", old.datname)).await.unwrap();
         }
         c.batch_execute(&format!("CREATE DATABASE {template}")).await.unwrap();
-        crate::db::migrate(&format!("{}/{template}", postgres())).await.expect("the migrations apply to an empty database");
+        crate::db::migrate(&format!("{}/{template}", postgres()))
+            .await
+            .expect("the migrations apply to an empty database");
     }
     c.batch_execute("SELECT pg_advisory_unlock(7306002)").await.unwrap();
 
@@ -59,7 +68,9 @@ async fn fresh_database() -> String {
     for attempt in 0.. {
         match c.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE {template}")).await {
             Ok(()) => break,
-            Err(e) if attempt < 50 && e.to_string().contains("being accessed by other users") => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e) if attempt < 50 && e.to_string().contains("being accessed by other users") => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
             Err(e) => panic!("could not copy the template database: {e}"),
         }
     }
@@ -104,7 +115,10 @@ impl Drop for Server {
         // the test itself still holds.
         let _ = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-                let _ = admin_connection().await.batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).await;
+                let _ = admin_connection()
+                    .await
+                    .batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
+                    .await;
             })
         })
         .join();
@@ -116,7 +130,14 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let cfg = crate::Config { database_url: database_url.into(), admin_token: ADMIN_TOKEN.into(), pool: 8, limits, oidc: accounts.oidc, allowed_origins: accounts.origins };
+    let cfg = crate::Config {
+        database_url: database_url.into(),
+        admin_token: ADMIN_TOKEN.into(),
+        pool: 8,
+        limits,
+        oidc: accounts.oidc,
+        allowed_origins: accounts.origins,
+    };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -145,7 +166,11 @@ impl TestServer {
     /// A server that trusts this issuer's ID tokens for this audience and lets pages at `origins` call it.
     pub async fn with_oidc(issuer: &str, audience: &str, amr: Option<&str>, origins: &[&str]) -> Self {
         let oidc = crate::OidcConfig { issuer: issuer.into(), audience: audience.into(), amr: amr.map(Into::into) };
-        Self::with(crate::limit::Limits::off(), Accounts { oidc: Some(oidc), origins: origins.iter().map(|o| (*o).into()).collect() }).await
+        Self::with(
+            crate::limit::Limits::off(),
+            Accounts { oidc: Some(oidc), origins: origins.iter().map(|o| (*o).into()).collect() },
+        )
+        .await
     }
 
     async fn with(limits: crate::limit::Limits, accounts: Accounts) -> Self {
@@ -187,9 +212,19 @@ impl TestServer {
 
     /// An org with one person, `me`, and one runner, `local`.
     pub async fn org(&self, slug: &str) -> Org {
-        let id = self.admin().post("/v1/admin/orgs", json!({"slug": slug, "name": slug})).await.ok()["id"].as_str().unwrap().to_owned();
+        let id = self.admin().post("/v1/admin/orgs", json!({"slug": slug, "name": slug})).await.ok()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let none = Client::new(self.url(), "");
-        let mut org = Org { server: self.clone(), id, me: none.clone(), me_id: String::new(), runner: none, runner_id: String::new() };
+        let mut org = Org {
+            server: self.clone(),
+            id,
+            me: none.clone(),
+            me_id: String::new(),
+            runner: none,
+            runner_id: String::new(),
+        };
         (org.me, org.me_id) = org.person("me").await;
         (org.runner, org.runner_id) = org.new_runner("local").await;
         org
@@ -218,13 +253,19 @@ impl Org {
 
     /// Another person in the org, signed in, and their id.
     pub async fn person(&self, handle: &str) -> (Client, String) {
-        let p = self.server.admin().post(&format!("/v1/admin/orgs/{}/people", self.id), json!({"handle": handle, "name": handle})).await.ok();
+        let p = self
+            .server
+            .admin()
+            .post(&format!("/v1/admin/orgs/{}/people", self.id), json!({"handle": handle, "name": handle}))
+            .await
+            .ok();
         (Client::new(self.url(), p["token"].as_str().unwrap()), p["id"].as_str().unwrap().to_owned())
     }
 
     /// Another runner in the org, signed in, and its id.
     pub async fn new_runner(&self, name: &str) -> (Client, String) {
-        let r = self.server.admin().post(&format!("/v1/admin/orgs/{}/runners", self.id), json!({"name": name})).await.ok();
+        let r =
+            self.server.admin().post(&format!("/v1/admin/orgs/{}/runners", self.id), json!({"name": name})).await.ok();
         (Client::new(self.url(), r["token"].as_str().unwrap()), r["id"].as_str().unwrap().to_owned())
     }
 

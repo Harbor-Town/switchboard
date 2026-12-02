@@ -29,9 +29,21 @@ async fn a_holder_cannot_see_or_revoke_anyone_elses_token() {
     org.me.put(&format!("/v1/people/{bob_id}/role"), json!({"role": "member"})).await.ok();
     let mine = token_id(&org.me.get("/v1/me").await.ok());
     let runners = token_id(&org.runner.get("/v1/me").await.ok());
-    assert!(bob.post(&format!("/v1/tokens/{mine}/revoke"), json!({})).await.fails(404).starts_with("you have no token"));
-    assert!(bob.post(&format!("/v1/tokens/{runners}/revoke"), json!({})).await.fails(404).starts_with("you have no token"), "nor a runner's");
-    assert!(org.runner.post(&format!("/v1/tokens/{mine}/revoke"), json!({})).await.fails(404).starts_with("you have no token"), "nor a runner a person's");
+    assert!(
+        bob.post(&format!("/v1/tokens/{mine}/revoke"), json!({})).await.fails(404).starts_with("you have no token")
+    );
+    assert!(
+        bob.post(&format!("/v1/tokens/{runners}/revoke"), json!({})).await.fails(404).starts_with("you have no token"),
+        "nor a runner's"
+    );
+    assert!(
+        org.runner
+            .post(&format!("/v1/tokens/{mine}/revoke"), json!({}))
+            .await
+            .fails(404)
+            .starts_with("you have no token"),
+        "nor a runner a person's"
+    );
     assert_eq!(bob.get("/v1/tokens").await.ok()["tokens"].as_array().unwrap().len(), 1);
     org.me.get("/v1/me").await.ok();
 }

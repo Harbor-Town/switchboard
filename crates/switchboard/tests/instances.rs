@@ -79,5 +79,9 @@ async fn a_stream_closes_when_its_token_is_revoked_on_any_instance() {
     assert_eq!(code, 4001);
     assert!(why.starts_with("this token was revoked at"), "{why}");
     let fox = org.agent("fox").await;
-    assert_eq!(untouched.until(|e| e["kind"] == "actor.changed").await["body"]["id"], fox, "a stream on another token stays open");
+    assert_eq!(
+        untouched.until(|e| e["kind"] == "actor.changed").await["body"]["id"],
+        fox,
+        "a stream on another token stays open"
+    );
 }

@@ -153,33 +153,72 @@ impl FromRequestParts<Arc<App>> for Admin {
 
 /// An id as a request gave it. A handle or a name here gets a 422 that says where ids come from.
 fn id(s: &str) -> Result<Uuid, ApiError> {
-    s.parse().map_err(|_| ApiError::new(422, format!("`{s}` is not an id; a request names actors and runners by id, and GET /v1/directory lists them")))
+    s.parse().map_err(|_| {
+        ApiError::new(
+            422,
+            format!("`{s}` is not an id; a request names actors and runners by id, and GET /v1/directory lists them"),
+        )
+    })
 }
 
 /// A handle is 1 to 32 of a-z, 0-9, `_` and `-`, starting with a letter or a digit. The database holds the same rule.
 fn handle(s: &str) -> Result<&str, ApiError> {
-    let ok = (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') && s.as_bytes()[0].is_ascii_alphanumeric();
-    if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a handle: use 1 to 32 of a-z, 0-9, _ and -, starting with a letter or a digit"))) }
+    let ok = (1..=32).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && s.as_bytes()[0].is_ascii_alphanumeric();
+    if ok {
+        Ok(s)
+    } else {
+        Err(ApiError::new(
+            422,
+            format!("`{s}` cannot be a handle: use 1 to 32 of a-z, 0-9, _ and -, starting with a letter or a digit"),
+        ))
+    }
 }
 
 /// A group's title is written as a handle is, only longer: 1 to 80 of a-z, 0-9, _ and -, starting with a letter or a
 /// digit. No capitals and no spaces. The database holds the same rule.
 fn group_title(s: &str) -> Result<&str, ApiError> {
-    let ok = (1..=80).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') && s.as_bytes()[0].is_ascii_alphanumeric();
-    if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a group's title: use 1 to 80 of a-z, 0-9, _ and -, starting with a letter or a digit (no capitals, no spaces)"))) }
+    let ok = (1..=80).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && s.as_bytes()[0].is_ascii_alphanumeric();
+    if ok {
+        Ok(s)
+    } else {
+        Err(ApiError::new(
+            422,
+            format!(
+                "`{s}` cannot be a group's title: use 1 to 80 of a-z, 0-9, _ and -, starting with a letter or a digit (no capitals, no spaces)"
+            ),
+        ))
+    }
 }
 
 /// An org's slug is one DNS label, so it can be the org's name in an address: 1 to 63 of a-z, 0-9 and `-`, with a
 /// letter or a digit at each end. The database holds the same rule.
 fn slug(s: &str) -> Result<&str, ApiError> {
     let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    let ok = (1..=63).contains(&s.len()) && s.bytes().all(|b| edge(b) || b == b'-') && edge(s.as_bytes()[0]) && edge(s.as_bytes()[s.len() - 1]);
-    if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a slug: use 1 to 63 of a-z, 0-9 and -, with a letter or a digit at each end"))) }
+    let ok = (1..=63).contains(&s.len())
+        && s.bytes().all(|b| edge(b) || b == b'-')
+        && edge(s.as_bytes()[0])
+        && edge(s.as_bytes()[s.len() - 1]);
+    if ok {
+        Ok(s)
+    } else {
+        Err(ApiError::new(
+            422,
+            format!("`{s}` cannot be a slug: use 1 to 63 of a-z, 0-9 and -, with a letter or a digit at each end"),
+        ))
+    }
 }
 
 /// A name or a title: something to show, and not without end. The database holds the same rule.
 fn name<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
-    if !s.trim().is_empty() && s.chars().count() <= 100 { Ok(s) } else { Err(ApiError::new(422, format!("a {what} is 1 to 100 characters, and not only spaces"))) }
+    if !s.trim().is_empty() && s.chars().count() <= 100 {
+        Ok(s)
+    } else {
+        Err(ApiError::new(422, format!("a {what} is 1 to 100 characters, and not only spaces")))
+    }
 }
 
 /// A key a caller makes up: 1 to 200 bytes. The database holds the same rule.
@@ -194,14 +233,20 @@ fn key(what: &str, s: Option<String>) -> Result<Option<String>, ApiError> {
 const INSTRUCTIONS_MAX: usize = 262_144;
 
 fn instructions(s: &str) -> Result<&str, ApiError> {
-    if s.len() <= INSTRUCTIONS_MAX { Ok(s) } else { Err(ApiError::new(422, format!("an agent's instructions are at most {INSTRUCTIONS_MAX} bytes"))) }
+    if s.len() <= INSTRUCTIONS_MAX {
+        Ok(s)
+    } else {
+        Err(ApiError::new(422, format!("an agent's instructions are at most {INSTRUCTIONS_MAX} bytes")))
+    }
 }
 
 /// Whose eyes the caller reads with: a person's own, or for a runner those of the agents it hosts.
 async fn readers(app: &App, p: Principal) -> Result<Vec<Uuid>, ApiError> {
     Ok(match p.who {
         Who::Person(id) => vec![id],
-        Who::Runner(r) => app.directory(p.org).await?.by_id.values().filter(|a| a.runner_id == Some(r)).map(|a| a.id).collect(),
+        Who::Runner(r) => {
+            app.directory(p.org).await?.by_id.values().filter(|a| a.runner_id == Some(r)).map(|a| a.id).collect()
+        }
     })
 }
 
@@ -212,7 +257,11 @@ fn no_one(id: Uuid) -> ApiError {
 /// Who a post is from. A person posts as themself. A runner posts as one of the agents it hosts, whose id is in `as`.
 async fn sender(app: &App, p: Principal, as_: Option<&str>) -> Result<Arc<db::Actor>, ApiError> {
     match (p.who, as_) {
-        (Who::Person(id), None) => app.actor(p.org, id).await?.filter(|a| a.removed_at.is_none()).ok_or(ApiError::new(401, "that person is gone")),
+        (Who::Person(id), None) => app
+            .actor(p.org, id)
+            .await?
+            .filter(|a| a.removed_at.is_none())
+            .ok_or(ApiError::new(401, "that person is gone")),
         (Who::Person(_), Some(_)) => Err(ApiError::new(403, "a person posts as themself")),
         (Who::Runner(_), None) => Err(ApiError::new(422, "a runner must say which agent it posts as")),
         (Who::Runner(r), Some(agent)) => {
@@ -281,9 +330,15 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
         (Some(closes), _) => (None, Some(closes), Some("closed")),
         (None, Some(conversation)) => (Some(conversation), m.task, None),
         (None, None) if to.len() == 1 => (Some(app.dm(p.org, from.id, to[0].id).await?), m.task, None),
-        (None, None) => return Err(ApiError::new(422, "say which conversation, or address exactly one actor for a direct message")),
+        (None, None) => {
+            return Err(ApiError::new(
+                422,
+                "say which conversation, or address exactly one actor for a direct message",
+            ));
+        }
     };
-    let open: Vec<(Uuid, Uuid)> = to.iter().filter(|a| a.kind == "agent" && a.id != from.id).map(|a| (Uuid::now_v7(), a.id)).collect();
+    let open: Vec<(Uuid, Uuid)> =
+        to.iter().filter(|a| a.kind == "agent" && a.id != from.id).map(|a| (Uuid::now_v7(), a.id)).collect();
     let body = body::json(body::Message {
         text: m.text,
         to: to.iter().map(|a| a.id).collect(),
@@ -309,7 +364,9 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
         // If this sender already stored a post under this idempotency key, the first try went through and its answer was lost,
         // and this one failed for that reason (the key is taken, or the task it replied to is closed). Give that answer.
         Err(e) => match idempotency_key {
-            Some(c) => db::event_by_idempotency_key(&app.pool, p.org, from.id, &c).await?.map(|e| Json(json!(e))).ok_or(e),
+            Some(c) => {
+                db::event_by_idempotency_key(&app.pool, p.org, from.id, &c).await?.map(|e| Json(json!(e))).ok_or(e)
+            }
             None => Err(e),
         },
     }
@@ -323,7 +380,17 @@ struct As {
 
 async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
     let from = sender(&app, p, b.as_.as_deref()).await?;
-    let a = db::Append { org: p.org, actor: from.id, kind: "task.started", conversation: None, task: Some(id), mv: Some("running"), open: vec![], idempotency_key: None, body: body::json(body::Empty {}) };
+    let a = db::Append {
+        org: p.org,
+        actor: from.id,
+        kind: "task.started",
+        conversation: None,
+        task: Some(id),
+        mv: Some("running"),
+        open: vec![],
+        idempotency_key: None,
+        body: body::json(body::Empty {}),
+    };
     Ok(Json(json!(append(&app, p.org, a).await?)))
 }
 
@@ -331,7 +398,17 @@ async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b)
 /// The task is not closed here: its owner closes it, with whatever it had so far.
 async fn stop_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
     let from = sender(&app, p, b.as_.as_deref()).await?;
-    let a = db::Append { org: p.org, actor: from.id, kind: "task.stop", conversation: None, task: Some(id), mv: Some("stop"), open: vec![], idempotency_key: None, body: body::json(body::Empty {}) };
+    let a = db::Append {
+        org: p.org,
+        actor: from.id,
+        kind: "task.stop",
+        conversation: None,
+        task: Some(id),
+        mv: Some("stop"),
+        open: vec![],
+        idempotency_key: None,
+        body: body::json(body::Empty {}),
+    };
     Ok(Json(json!(append(&app, p.org, a).await?)))
 }
 
@@ -349,7 +426,17 @@ async fn post_step(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b):
     if !b.step.is_object() {
         return Err(ApiError::new(422, "a step is a JSON object"));
     }
-    let a = db::Append { org: p.org, actor: from.id, kind: "step", conversation: None, task: Some(id), mv: None, open: vec![], idempotency_key: None, body: b.step };
+    let a = db::Append {
+        org: p.org,
+        actor: from.id,
+        kind: "step",
+        conversation: None,
+        task: Some(id),
+        mv: None,
+        open: vec![],
+        idempotency_key: None,
+        body: b.step,
+    };
     Ok(Json(json!(append(&app, p.org, a).await?)))
 }
 
@@ -415,9 +502,16 @@ async fn events(State(app): Ctx, p: Principal, Query(q): Query<EventsQuery>) -> 
     let readers = readers(&app, p).await?;
     let rows = match (q.conversation, q.before) {
         (None, None) => db::events_for(&app.pool, p.org, &readers, q.after.unwrap_or(0), None, limit).await?,
-        (None, Some(_)) => return Err(ApiError::new(422, "`before` reads one conversation backwards; say which with `conversation`")),
-        (Some(_), Some(_)) if q.after.is_some() => return Err(ApiError::new(422, "give `after` or `before`, not both")),
-        (Some(conversation), before) => db::conversation_events(&app.pool, p.org, &readers, conversation, q.after.unwrap_or(0), before, limit).await?,
+        (None, Some(_)) => {
+            return Err(ApiError::new(422, "`before` reads one conversation backwards; say which with `conversation`"));
+        }
+        (Some(_), Some(_)) if q.after.is_some() => {
+            return Err(ApiError::new(422, "give `after` or `before`, not both"));
+        }
+        (Some(conversation), before) => {
+            db::conversation_events(&app.pool, p.org, &readers, conversation, q.after.unwrap_or(0), before, limit)
+                .await?
+        }
     };
     Ok(Json(json!({"events": rows})))
 }
@@ -440,7 +534,8 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
     };
     me["org_slug"] = json!(org_slug);
     me["org_name"] = json!(org_name);
-    me["token"] = json!({"id": p.token, "expires_at": p.expires_at, "expires_in_days": days_left(p.expires_at - Utc::now())});
+    me["token"] =
+        json!({"id": p.token, "expires_at": p.expires_at, "expires_in_days": days_left(p.expires_at - Utc::now())});
     Ok(Json(me))
 }
 
@@ -450,7 +545,6 @@ async fn directory(State(app): Ctx, p: Principal) -> Reply {
     actors.sort_by(|a, b| a.handle.cmp(&b.handle));
     Ok(Json(json!({"actors": actors})))
 }
-
 
 /// The org's runners. `here` is whether the runner holds a stream open now, which is the only way it hears of work.
 async fn runners(State(app): Ctx, p: Principal) -> Reply {
@@ -463,7 +557,9 @@ pub const RUNNERS_EACH: i64 = 10;
 
 /// Make a runner of the caller's own. Its token is in the answer, once.
 async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) -> Reply {
-    let Who::Person(owner) = p.who else { return Err(ApiError::new(403, "a runner is made by the person whose machine it runs on")) };
+    let Who::Person(owner) = p.who else {
+        return Err(ApiError::new(403, "a runner is made by the person whose machine it runs on"));
+    };
     if b.owner.is_some() {
         return Err(ApiError::new(422, "a runner you make is yours: `owner` is for the server's admin"));
     }
@@ -473,7 +569,12 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
     tokio::spawn(async move {
         let id = match db::create_runner(&app.pool, p.org, &runner_name, Some(owner), Some(RUNNERS_EACH)).await? {
             db::RunnerMade::Made(id) => id,
-            db::RunnerMade::TooMany => return Err(ApiError::new(409, format!("you already have {RUNNERS_EACH} runners: remove one you no longer use"))),
+            db::RunnerMade::TooMany => {
+                return Err(ApiError::new(
+                    409,
+                    format!("you already have {RUNNERS_EACH} runners: remove one you no longer use"),
+                ));
+            }
             db::RunnerMade::NoSuchOwner => return Err(ApiError::new(403, "you were removed from the org")),
         };
         let (token, t) = issue(&app, p.org, Who::Runner(id), "", expires_at).await?;
@@ -529,7 +630,12 @@ async fn post_conversation(State(app): Ctx, p: Principal, Json(b): Json<NewConve
     }
     // The group's id is new and its members are listed once each, so the only thing that can be taken is its title.
     match db::group_conversation(&app.pool, p.org, &b.title, &members).await {
-        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => Err(ApiError::new(409, format!("there is already a group called `{}` in this org; pick another title", b.title))),
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
+            Err(ApiError::new(
+                409,
+                format!("there is already a group called `{}` in this org; pick another title", b.title),
+            ))
+        }
         made => Ok(Json(json!({"conversation": made?}))),
     }
 }
@@ -606,7 +712,11 @@ struct NewAgent {
 /// A harness or a model as an agent names it: a short label for its runner to look up, never a command line.
 fn label<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
     let ok = s.len() <= 100 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-./:@".contains(&b));
-    if ok { Ok(s) } else { Err(ApiError::new(422, format!("`{s}` cannot be a {what}: use up to 100 of letters, digits and _ - . / : @"))) }
+    if ok {
+        Ok(s)
+    } else {
+        Err(ApiError::new(422, format!("`{s}` cannot be a {what}: use up to 100 of letters, digits and _ - . / : @")))
+    }
 }
 
 /// Refuse unless the caller may put an agent on this runner. A runner runs agents on its owner's machine, with the
@@ -625,12 +735,26 @@ async fn placeable(app: &App, p: Principal, runner: Uuid) -> Result<(), ApiError
 }
 
 async fn post_agent(State(app): Ctx, p: Principal, Json(b): Json<NewAgent>) -> Reply {
-    let Who::Person(owner) = p.who else { return Err(ApiError::new(403, "an agent is made by the person who will own it")) };
+    let Who::Person(owner) = p.who else {
+        return Err(ApiError::new(403, "an agent is made by the person who will own it"));
+    };
     let runner = id(&b.runner)?;
     placeable(&app, p, runner).await?;
     let harness = b.harness.as_deref().filter(|h| !h.is_empty()).map(|h| label("harness", h)).transpose()?;
     let model = b.model.as_deref().filter(|m| !m.is_empty()).map(|m| label("model", m)).transpose()?;
-    let n = db::NewActor { org: p.org, kind: "agent", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: Some(owner), runner: Some(runner), instructions: instructions(&b.instructions)?, harness, model, email: None, role: None };
+    let n = db::NewActor {
+        org: p.org,
+        kind: "agent",
+        handle: handle(&b.handle)?,
+        name: name("name", &b.name)?,
+        owner: Some(owner),
+        runner: Some(runner),
+        instructions: instructions(&b.instructions)?,
+        harness,
+        model,
+        email: None,
+        role: None,
+    };
     let made = db::create_actor(&app.pool, n).await?;
     app.directory_changed(p.org);
     Ok(Json(json!(made)))
@@ -651,7 +775,9 @@ struct AgentChange {
 /// Rename an agent, change its instructions, harness or model, or move it to another runner. Its id stays, so nothing that points at it breaks.
 /// Its runner hears of the change on the stream and starts the agent's next turn in a new session.
 async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, Json(b): Json<AgentChange>) -> Reply {
-    let Who::Person(owner) = p.who else { return Err(ApiError::new(403, "an agent is changed by the person who owns it")) };
+    let Who::Person(owner) = p.who else {
+        return Err(ApiError::new(403, "an agent is changed by the person who owns it"));
+    };
     let agent = id(&agent)?;
     let ch = db::AgentChange {
         handle: b.handle.as_deref().map(handle).transpose()?,
@@ -661,7 +787,13 @@ async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, 
         model: b.model.as_deref().map(|m| label("model", m)).transpose()?,
         runner: b.runner.as_deref().map(id).transpose()?,
     };
-    if ch.handle.is_none() && ch.name.is_none() && ch.instructions.is_none() && ch.harness.is_none() && ch.model.is_none() && ch.runner.is_none() {
+    if ch.handle.is_none()
+        && ch.name.is_none()
+        && ch.instructions.is_none()
+        && ch.harness.is_none()
+        && ch.model.is_none()
+        && ch.runner.is_none()
+    {
         return Err(ApiError::new(422, "say what to change: handle, name, instructions, harness, model or runner"));
     }
     if let Some(runner) = ch.runner {
@@ -672,7 +804,9 @@ async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, 
             app.directory_changed(p.org);
             Ok(Json(json!(a)))
         }
-        None if app.actor(p.org, agent).await?.is_some_and(|a| a.kind == "agent") => Err(ApiError::new(403, "only the agent's owner can change it")),
+        None if app.actor(p.org, agent).await?.is_some_and(|a| a.kind == "agent") => {
+            Err(ApiError::new(403, "only the agent's owner can change it"))
+        }
         None => Err(ApiError::new(404, format!("no agent here has the id {agent}"))),
     }
 }
@@ -682,7 +816,9 @@ async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, 
 /// with the rendered layers.
 async fn startup(State(app): Ctx, p: Principal, Path(agent): Path<String>) -> Reply {
     let agent = sender(&app, p, Some(&agent)).await?;
-    Ok(Json(json!({"handle": agent.handle, "name": agent.name, "instructions": agent.instructions, "harness": agent.harness, "model": agent.model})))
+    Ok(Json(
+        json!({"handle": agent.handle, "name": agent.name, "instructions": agent.instructions, "harness": agent.harness, "model": agent.model}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -728,7 +864,10 @@ struct NewPerson {
 /// Why making something in an org failed, when the org itself may be what is missing.
 fn in_org(org: Uuid, e: diesel::result::Error) -> ApiError {
     match e {
-        diesel::result::Error::NotFound | diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => ApiError::new(404, format!("no org has the id {org}")),
+        diesel::result::Error::NotFound
+        | diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => {
+            ApiError::new(404, format!("no org has the id {org}"))
+        }
         e => e.into(),
     }
 }
@@ -738,7 +877,19 @@ async fn admin_person(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
     let email = accounts::given(b.email.as_deref())?;
     // Whoever the server's admin makes is an admin of their org: the first person of one must be, and can then
     // invite the rest as members.
-    let n = db::NewActor { org, kind: "person", handle: handle(&b.handle)?, name: name("name", &b.name)?, owner: None, runner: None, instructions: "", harness: None, model: None, email: email.as_deref(), role: Some("admin") };
+    let n = db::NewActor {
+        org,
+        kind: "person",
+        handle: handle(&b.handle)?,
+        name: name("name", &b.name)?,
+        owner: None,
+        runner: None,
+        instructions: "",
+        harness: None,
+        model: None,
+        email: email.as_deref(),
+        role: Some("admin"),
+    };
     let expires_at = expiry(b.days)?;
     let made = db::create_actor(&app.pool, n).await.map_err(|e| in_org(org, e))?;
     app.directory_changed(org);
@@ -760,7 +911,10 @@ async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
     let expires_at = expiry(b.days)?;
     let owner = b.owner.as_deref().map(id).transpose()?;
     // The admin's runners are not capped: the cap is on what a person can make for themself.
-    let id = match db::create_runner(&app.pool, org, name("name", &b.name)?, owner, None).await.map_err(|e| in_org(org, e))? {
+    let id = match db::create_runner(&app.pool, org, name("name", &b.name)?, owner, None)
+        .await
+        .map_err(|e| in_org(org, e))?
+    {
         db::RunnerMade::Made(id) => id,
         _ => return Err(ApiError::new(404, "no person in that org has the owner's id")),
     };
@@ -783,7 +937,13 @@ fn days_left(left: chrono::Duration) -> i64 {
 }
 
 /// Make a token. The secret is in the answer and nowhere else: only its hash is stored.
-async fn issue(app: &App, org: Uuid, who: Who, label: &str, expires_at: chrono::DateTime<Utc>) -> Result<(String, db::Token), ApiError> {
+async fn issue(
+    app: &App,
+    org: Uuid,
+    who: Who,
+    label: &str,
+    expires_at: chrono::DateTime<Utc>,
+) -> Result<(String, db::Token), ApiError> {
     if label.len() > 100 {
         return Err(ApiError::new(422, "a token's label is at most 100 bytes"));
     }
@@ -798,12 +958,25 @@ async fn issue(app: &App, org: Uuid, who: Who, label: &str, expires_at: chrono::
         return Err(ApiError::new(403, "that runner was removed"));
     }
     let token = new_token(who);
-    let t = db::store_token(&app.pool, &hash_token(&token), &token[token.len() - 6..], org, who, label, expires_at).await.map_err(|e| match e {
-        diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => ApiError::new(404, "no one in that org has that id"),
-        e => e.into(),
-    })?;
+    let t = db::store_token(&app.pool, &hash_token(&token), &token[token.len() - 6..], org, who, label, expires_at)
+        .await
+        .map_err(|e| match e {
+            diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => {
+                ApiError::new(404, "no one in that org has that id")
+            }
+            e => e.into(),
+        })?;
     // Removed between the look above and the writing: the removal has revoked every token, and this is not one more.
-    let t = t.ok_or_else(|| ApiError::new(403, if matches!(who, Who::Runner(_)) { "that runner was removed" } else { "that person was removed from the org" }))?;
+    let t = t.ok_or_else(|| {
+        ApiError::new(
+            403,
+            if matches!(who, Who::Runner(_)) {
+                "that runner was removed"
+            } else {
+                "that person was removed from the org"
+            },
+        )
+    })?;
     Ok((token, t))
 }
 
@@ -821,7 +994,13 @@ fn listed(tokens: Vec<db::Token>, current: Option<Uuid>) -> Json<Value> {
         .into_iter()
         .map(|t| {
             let mut v = json!(t);
-            v["state"] = json!(if t.revoked_at.is_some() { "revoked" } else if t.expires_at <= now { "expired" } else { "active" });
+            v["state"] = json!(if t.revoked_at.is_some() {
+                "revoked"
+            } else if t.expires_at <= now {
+                "expired"
+            } else {
+                "active"
+            });
             if Some(t.id) == current {
                 v["current"] = json!(true);
             }
@@ -863,7 +1042,9 @@ async fn my_tokens(State(app): Ctx, p: Principal, Query(q): Query<Which>) -> Rep
 /// Another token for the caller, so they can move to it and revoke the old one; or one for a runner they own.
 async fn new_my_token(State(app): Ctx, p: Principal, b: Option<Json<NewToken>>) -> Reply {
     let b = b.map(|b| b.0).unwrap_or_default();
-    let refused = || ApiError::new(403, "a token is made for its caller, or for a runner of theirs; the admin makes them for others");
+    let refused = || {
+        ApiError::new(403, "a token is made for its caller, or for a runner of theirs; the admin makes them for others")
+    };
     // A runner whose token ran out cannot renew it, so its owner can give it another.
     let who = match (b.person.as_deref(), b.runner.as_deref(), p.who) {
         (None, None, _) => p.who,
@@ -884,7 +1065,9 @@ async fn revoke_my_token(State(app): Ctx, p: Principal, Path(token): Path<String
     let token = id(&token)?;
     // An org admin can revoke anyone's in the org. Everyone else, only their own.
     let whose = if is_org_admin(&app, p).await? { None } else { Some(p.who) };
-    let t = db::revoke_token(&app.pool, p.org, token, whose).await?.ok_or(ApiError::new(404, format!("you have no token with the id {token}")))?;
+    let t = db::revoke_token(&app.pool, p.org, token, whose)
+        .await?
+        .ok_or(ApiError::new(404, format!("you have no token with the id {token}")))?;
     app.forget_token(t.id);
     Ok(Json(json!(t)))
 }
@@ -911,12 +1094,19 @@ async fn admin_new_token(State(app): Ctx, _: Admin, Path(org): Path<String>, Jso
 
 async fn admin_revoke_token(State(app): Ctx, _: Admin, Path((org, token)): Path<(String, String)>) -> Reply {
     let (org, token) = (id(&org)?, id(&token)?);
-    let t = db::revoke_token(&app.pool, org, token, None).await?.ok_or(ApiError::new(404, format!("that org has no token with the id {token}")))?;
+    let t = db::revoke_token(&app.pool, org, token, None)
+        .await?
+        .ok_or(ApiError::new(404, format!("that org has no token with the id {token}")))?;
     app.forget_token(t.id);
     Ok(Json(json!(t)))
 }
 
-async fn stream(State(app): Ctx, p: Principal, Query(q): Query<After>, ws: WebSocketUpgrade) -> Result<Response, ApiError> {
+async fn stream(
+    State(app): Ctx,
+    p: Principal,
+    Query(q): Query<After>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
     let open = app.open_stream(p.who)?;
     Ok(ws.on_upgrade(move |socket| async move {
         let stream = Uuid::now_v7();
@@ -952,7 +1142,12 @@ async fn pump(socket: WebSocket, app: Arc<App>, p: Principal, after: Option<i64>
     if let Who::Runner(id) = p.who {
         db::runner_opened(&app.pool, id, stream).await?;
     }
-    out.send(Message::Text(json!({"kind": "hello", "seq": now, "protocol": harbor_sdk::PROTOCOL, "version": harbor_sdk::VERSION}).to_string().into())).await?;
+    out.send(Message::Text(
+        json!({"kind": "hello", "seq": now, "protocol": harbor_sdk::PROTOCOL, "version": harbor_sdk::VERSION})
+            .to_string()
+            .into(),
+    ))
+    .await?;
     let mut scope = db::Scope::default();
     // Conversations that went by and are not the caller's, so each is asked about once.
     let mut strangers: std::collections::HashSet<Uuid> = Default::default();
@@ -1175,7 +1370,9 @@ mod tests {
     #[case(Some(-5), Err(()))]
     #[case(Some(TOKEN_DAYS_MAX + 1), Err(()))]
     fn token_lifetimes(#[case] days: Option<i64>, #[case] want: Result<i64, ()>) {
-        let got = expiry(days).map(|at| (at - Utc::now() + chrono::Duration::minutes(1)).num_days()).map_err(|e| assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY));
+        let got = expiry(days)
+            .map(|at| (at - Utc::now() + chrono::Duration::minutes(1)).num_days())
+            .map_err(|e| assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY));
         assert_eq!(got, want);
     }
 }

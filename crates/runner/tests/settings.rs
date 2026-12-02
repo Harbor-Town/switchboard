@@ -18,7 +18,10 @@ fn folder(name: &str) -> PathBuf {
 fn config(dir: &Path, words: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_runner"));
     cmd.arg("config").args(words).arg("--config").arg(dir.join("runner.json"));
-    cmd.env("HARBOR_HOME", dir).env_remove("HARBOR_RUNNER_TOKEN").current_dir(std::env::temp_dir()).stdin(Stdio::null());
+    cmd.env("HARBOR_HOME", dir)
+        .env_remove("HARBOR_RUNNER_TOKEN")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null());
     cmd
 }
 
@@ -45,14 +48,23 @@ fn programs_changing_the_file_at_once_each_keep_the_others_changes() {
     }
     let now = settings(&dir);
     assert_eq!(now["agents"].as_object().unwrap().len(), 8, "every agent's folder is kept: {now}");
-    assert_eq!((now["model"].as_str(), now["harness"].as_str(), now["sandbox"].as_bool(), now["tools"].as_bool()), (Some("tiny"), Some("mock"), Some(false), Some(false)), "every setting is kept: {now}");
+    assert_eq!(
+        (now["model"].as_str(), now["harness"].as_str(), now["sandbox"].as_bool(), now["tools"].as_bool()),
+        (Some("tiny"), Some("mock"), Some(false), Some(false)),
+        "every setting is kept: {now}"
+    );
 }
 
 #[test]
 fn with_nothing_said_the_settings_are_in_the_one_folder_the_system_gives_harbor() {
     let home = folder("home");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_runner"));
-    cmd.args(["config", "path"]).env_remove("HARBOR_HOME").env_remove("XDG_CONFIG_HOME").env("HOME", &home).env("USERPROFILE", &home).env("APPDATA", home.join("AppData/Roaming"));
+    cmd.args(["config", "path"])
+        .env_remove("HARBOR_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("APPDATA", home.join("AppData/Roaming"));
     let out = cmd.output().unwrap();
     let path = String::from_utf8(out.stdout).unwrap();
     let path = Path::new(path.trim());

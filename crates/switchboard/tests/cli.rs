@@ -12,7 +12,11 @@ use switchboard::testing::{Client, Org};
 fn folder(org: &Org, name: &str, person: &str, runner: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("harbor-cli-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(".harbor.json"), json!({"url": org.url(), "person_token": person, "runner_token": runner}).to_string()).unwrap();
+    std::fs::write(
+        dir.join(".harbor.json"),
+        json!({"url": org.url(), "person_token": person, "runner_token": runner}).to_string(),
+    )
+    .unwrap();
     dir
 }
 
@@ -22,7 +26,13 @@ fn saved(dir: &std::path::Path) -> Value {
 
 /// Run `harbor` with these arguments in `dir`. Gives whether it succeeded, and everything it printed.
 async fn harbor(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
-    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_harbor")).args(args).env("SB_ADMIN_TOKEN", "test-admin").current_dir(dir).output().await.expect("harbor runs");
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_harbor"))
+        .args(args)
+        .env("SB_ADMIN_TOKEN", "test-admin")
+        .current_dir(dir)
+        .output()
+        .await
+        .expect("harbor runs");
     (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
@@ -40,7 +50,9 @@ async fn rotate(dir: &std::path::Path) -> (bool, String) {
 /// The invite code in the link a command printed: what follows `#invite=` on the line that is the link.
 fn code_in(printed: &str, url: &str) -> String {
     let link = printed.lines().find(|l| l.starts_with(url)).unwrap_or_else(|| panic!("no link in: {printed}"));
-    link.strip_prefix(&format!("{url}/v1/sign-in#invite=")).unwrap_or_else(|| panic!("not an invite link: {link}")).to_owned()
+    link.strip_prefix(&format!("{url}/v1/sign-in#invite="))
+        .unwrap_or_else(|| panic!("not an invite link: {link}"))
+        .to_owned()
 }
 
 /// How many of the caller's tokens are in each state.
@@ -79,7 +91,11 @@ async fn a_rotate_that_fails_partway_changes_nothing_and_takes_back_what_it_made
     assert!(!ok && printed.contains("nothing was rotated") && !printed.contains("still active"), "{printed}");
 
     assert_eq!(saved(&dir), before, "the file is as it was");
-    assert_eq!(states(&org.me).await, (1, 1), "the person's old token works, and the new one made on the way is revoked");
+    assert_eq!(
+        states(&org.me).await,
+        (1, 1),
+        "the person's old token works, and the new one made on the way is revoked"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -92,7 +108,10 @@ async fn an_admin_invites_lists_promotes_and_removes_from_the_command_line() {
     assert!(printed.contains("invited Bob@Example.test as a member") && printed.contains("works once"), "{printed}");
     let code = code_in(&printed, org.url());
     let listed = ran(&dir, &["invites"]).await;
-    assert!(listed.contains("bob@example.test") && listed.contains("open") && !listed.contains("harbor_invite_"), "{listed}");
+    assert!(
+        listed.contains("bob@example.test") && listed.contains("open") && !listed.contains("harbor_invite_"),
+        "{listed}"
+    );
 
     let bob = Client::new(org.url(), "").post("/v1/sign-in", json!({"invite": code, "handle": "bob"})).await.ok();
     let bob = Client::new(org.url(), bob["token"].as_str().unwrap());
@@ -111,9 +130,20 @@ async fn an_admin_invites_lists_promotes_and_removes_from_the_command_line() {
 
     let printed = ran(&dir, &["invite", "cat@example.test", "--admin", "--days", "2"]).await;
     assert!(printed.contains("as an admin"), "{printed}");
-    let id = ran(&dir, &["invites"]).await.lines().find(|l| l.contains("cat@example.test")).unwrap().split_whitespace().next().unwrap().to_owned();
+    let id = ran(&dir, &["invites"])
+        .await
+        .lines()
+        .find(|l| l.contains("cat@example.test"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
     assert!(ran(&dir, &["invite", "revoke", &id]).await.contains("cat@example.test is revoked"));
-    Client::new(org.url(), "").post("/v1/sign-in", json!({"invite": code_in(&printed, org.url()), "handle": "cat"})).await.fails(401);
+    Client::new(org.url(), "")
+        .post("/v1/sign-in", json!({"invite": code_in(&printed, org.url()), "handle": "cat"}))
+        .await
+        .fails(401);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -122,28 +152,45 @@ async fn init_with_an_email_prints_the_link_its_person_signs_in_with() {
     let server = switchboard::testing::TestServer::start().await;
     let dir = std::env::temp_dir().join(format!("harbor-cli-init-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let printed = ran(&dir, &["init", "--url", server.url(), "--org", "acme", "--person", "ann", "--email", "ann@example.test"]).await;
+    let printed =
+        ran(&dir, &["init", "--url", server.url(), "--org", "acme", "--person", "ann", "--email", "ann@example.test"])
+            .await;
     assert!(printed.contains("@ann is ann@example.test"), "{printed}");
     assert!(!printed.contains(saved(&dir)["person_token"].as_str().unwrap()), "a token is never printed");
 
-    let ann = Client::new(server.url(), "").post("/v1/sign-in", json!({"invite": code_in(&printed, server.url())})).await.ok();
-    assert_eq!((&ann["person"]["handle"], &ann["person"]["role"], &ann["org_slug"]), (&json!("ann"), &json!("admin"), &json!("acme")));
+    let ann = Client::new(server.url(), "")
+        .post("/v1/sign-in", json!({"invite": code_in(&printed, server.url())}))
+        .await
+        .ok();
+    assert_eq!(
+        (&ann["person"]["handle"], &ann["person"]["role"], &ann["org_slug"]),
+        (&json!("ann"), &json!("admin"), &json!("acme"))
+    );
     let people = Client::new(server.url(), ann["token"].as_str().unwrap()).get("/v1/people").await.ok();
-    assert_eq!(people["people"].as_array().unwrap().len(), 1, "the link signs in the person init made, and makes no one");
+    assert_eq!(
+        people["people"].as_array().unwrap().len(),
+        1,
+        "the link signs in the person init made, and makes no one"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
 async fn an_invite_on_a_server_with_an_issuer_prints_the_code_a_mailing_service_checks() {
     let issuer = switchboard::issuer::Issuer::start();
-    let server = switchboard::testing::TestServer::with_oidc(&issuer.url, switchboard::issuer::AUDIENCE, None, &[]).await;
+    let server =
+        switchboard::testing::TestServer::with_oidc(&issuer.url, switchboard::issuer::AUDIENCE, None, &[]).await;
     let org = server.org("acme").await;
     let dir = folder(&org, "issuer", &org.me.token, &org.runner.token);
     let printed = ran(&dir, &["invite", "bob@example.test"]).await;
     assert!(printed.contains(&format!("through {}", issuer.url)) && !printed.contains("#invite="), "{printed}");
 
-    let code = printed.lines().find(|l| l.starts_with("harbor_invite_")).unwrap_or_else(|| panic!("no code in: {printed}"));
+    let code =
+        printed.lines().find(|l| l.starts_with("harbor_invite_")).unwrap_or_else(|| panic!("no code in: {printed}"));
     let checked = Client::new(org.url(), "").post("/v1/invites/check", json!({"code": code})).await.ok();
-    assert_eq!((&checked["open"], &checked["email"], &checked["org_slug"]), (&json!(true), &json!("bob@example.test"), &json!("acme")));
+    assert_eq!(
+        (&checked["open"], &checked["email"], &checked["org_slug"]),
+        (&json!(true), &json!("bob@example.test"), &json!("acme"))
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

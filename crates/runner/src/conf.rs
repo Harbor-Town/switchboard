@@ -35,7 +35,12 @@ fn changed_at(file: &Path) -> Option<SystemTime> {
 }
 
 impl Conf {
-    pub fn new(file: Option<PathBuf>, saved: Settings, over: Vec<(&'static str, String)>, cwd: Option<PathBuf>) -> Result<Self> {
+    pub fn new(
+        file: Option<PathBuf>,
+        saved: Settings,
+        over: Vec<(&'static str, String)>,
+        cwd: Option<PathBuf>,
+    ) -> Result<Self> {
         let at = file.as_deref().and_then(changed_at);
         let conf = Self { file, saved: Mutex::new((saved, at)), over, cwd };
         conf.now()?;
@@ -69,7 +74,9 @@ impl Conf {
                 differs
             }
             Err(e) => {
-                eprintln!("runner: the settings file changed and cannot be read, so the settings stay as they were: {e}");
+                eprintln!(
+                    "runner: the settings file changed and cannot be read, so the settings stay as they were: {e}"
+                );
                 saved.1 = at;
                 false
             }
@@ -90,24 +97,30 @@ impl Conf {
                 match (new, &self.file) {
                     // Written under the file's lock, from what the file says then, so a change made at that moment
                     // by the app or `runner config` is kept too.
-                    (true, Some(file)) => match Settings::change(file, false, |s| Ok((s.folder_of(id, handle).0, s.clone())))
-                        // No file yet: it is made from what this runner runs with, which now has the folder.
-                        .or_else(|e| match e.kind() {
-                            std::io::ErrorKind::NotFound => Settings::change(file, true, |s| {
-                                *s = saved.0.clone();
-                                Ok((folder.clone(), s.clone()))
-                            }),
-                            _ => Err(e),
-                        }) {
-                        Ok((kept, now)) => {
-                            *saved = (now, changed_at(file));
-                            kept
+                    (true, Some(file)) => {
+                        match Settings::change(file, false, |s| Ok((s.folder_of(id, handle).0, s.clone())))
+                            // No file yet: it is made from what this runner runs with, which now has the folder.
+                            .or_else(|e| match e.kind() {
+                                std::io::ErrorKind::NotFound => Settings::change(file, true, |s| {
+                                    *s = saved.0.clone();
+                                    Ok((folder.clone(), s.clone()))
+                                }),
+                                _ => Err(e),
+                            }) {
+                            Ok((kept, now)) => {
+                                *saved = (now, changed_at(file));
+                                kept
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "runner: @{handle} works in {} for now; it could not be kept in {}: {e}",
+                                    folder.display(),
+                                    file.display()
+                                );
+                                folder
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("runner: @{handle} works in {} for now; it could not be kept in {}: {e}", folder.display(), file.display());
-                            folder
-                        }
-                    },
+                    }
                     _ => folder,
                 }
             }
@@ -149,13 +162,22 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
         [] | ["show"] => {
             println!("{}", file.display());
             match (&s.runner, &s.name) {
-                (Some(id), name) => println!("  signed in as runner {} ({id}) of {}, its token in {}", name.as_deref().unwrap_or("?"), s.org.as_deref().unwrap_or("?"), s.token),
+                (Some(id), name) => println!(
+                    "  signed in as runner {} ({id}) of {}, its token in {}",
+                    name.as_deref().unwrap_or("?"),
+                    s.org.as_deref().unwrap_or("?"),
+                    s.token
+                ),
                 _ => println!("  not signed in: `runner login --url <switchboard>`"),
             }
             let d = s.describe();
             for o in d["options"].as_array().into_iter().flatten() {
                 let flag = o["flag"].as_str().map(|f| format!("  [{f}]")).unwrap_or_default();
-                println!("  {:<11} {}{flag}", o["key"].as_str().unwrap_or_default(), written(if o["value"].is_null() && o["key"] == "folder" { &o["default"] } else { &o["value"] }));
+                println!(
+                    "  {:<11} {}{flag}",
+                    o["key"].as_str().unwrap_or_default(),
+                    written(if o["value"].is_null() && o["key"] == "folder" { &o["default"] } else { &o["value"] })
+                );
             }
             for (id, a) in &s.agents {
                 println!("  @{:<10} {}  ({id})", a.handle.as_deref().unwrap_or("?"), a.folder.display());
@@ -166,17 +188,31 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
         ["agent", who, folder] => {
             let folder = std::path::absolute(folder)?;
             Settings::change(file, true, |s| {
-                let id = s.agents.iter().find(|(id, a)| id == who || a.handle.as_deref() == Some(who.trim_start_matches('@'))).map(|(id, _)| id.clone());
+                let id = s
+                    .agents
+                    .iter()
+                    .find(|(id, a)| id == who || a.handle.as_deref() == Some(who.trim_start_matches('@')))
+                    .map(|(id, _)| id.clone());
                 match id {
                     Some(id) => s.agents.get_mut(&id).unwrap().folder = folder,
                     // Not hosted yet. An id is taken at its word, so a folder can be chosen before an agent's first turn.
-                    None if who.len() == 36 && who.chars().all(|c| c.is_ascii_hexdigit() || c == '-') => _ = s.agents.insert(who.to_string(), harbor_sdk::settings::Agent { handle: None, folder }),
-                    None => return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("this runner has not hosted an agent called {who} yet; name it by its id"))),
+                    None if who.len() == 36 && who.chars().all(|c| c.is_ascii_hexdigit() || c == '-') => {
+                        _ = s.agents.insert(who.to_string(), harbor_sdk::settings::Agent { handle: None, folder })
+                    }
+                    None => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("this runner has not hosted an agent called {who} yet; name it by its id"),
+                        ));
+                    }
                 }
                 Ok(())
             })?;
         }
-        _ => bail!("usage: runner config [show [--json] | path | set <{}> <value> | agent <handle or id> <folder>]", OPTIONS.iter().map(|o| o.key).collect::<Vec<_>>().join("|")),
+        _ => bail!(
+            "usage: runner config [show [--json] | path | set <{}> <value> | agent <handle or id> <folder>]",
+            OPTIONS.iter().map(|o| o.key).collect::<Vec<_>>().join("|")
+        ),
     }
     Ok(())
 }
@@ -201,8 +237,16 @@ mod tests {
     fn a_runs_flags_lie_over_the_file_and_are_never_saved_to_it() {
         let dir = tmp("over");
         let file = dir.join("runner.json");
-        Settings { url: "http://saved".into(), folder: Some(dir.join("agents")), ..Settings::default() }.save(&file).unwrap();
-        let conf = Conf::new(Some(file.clone()), Settings::load(&file).unwrap(), vec![("sandbox", "off".into()), ("harness", "mock".into())], None).unwrap();
+        Settings { url: "http://saved".into(), folder: Some(dir.join("agents")), ..Settings::default() }
+            .save(&file)
+            .unwrap();
+        let conf = Conf::new(
+            Some(file.clone()),
+            Settings::load(&file).unwrap(),
+            vec![("sandbox", "off".into()), ("harness", "mock".into())],
+            None,
+        )
+        .unwrap();
         let now = conf.now().unwrap();
         assert_eq!((now.sandbox, now.harness.as_str(), now.url.as_str()), (false, "mock", "http://saved"));
         // An agent's folder is saved, and the flags are not saved with it.
@@ -215,7 +259,13 @@ mod tests {
     fn an_agent_gets_a_folder_of_its_own_that_is_made_and_saved() {
         let dir = tmp("folder");
         let file = dir.join("runner.json");
-        let conf = Conf::new(Some(file.clone()), Settings { folder: Some(dir.join("agents")), ..Settings::default() }, vec![], None).unwrap();
+        let conf = Conf::new(
+            Some(file.clone()),
+            Settings { folder: Some(dir.join("agents")), ..Settings::default() },
+            vec![],
+            None,
+        )
+        .unwrap();
         let fox = conf.folder("a1", "fox").unwrap();
         assert_eq!((fox.clone(), fox.is_dir()), (dir.join("agents/fox"), true));
         assert_eq!(conf.folder("a1", "vixen").unwrap(), fox, "a renamed agent keeps its folder");
@@ -241,8 +291,12 @@ mod tests {
     #[test]
     fn with_one_folder_named_for_the_run_every_agent_works_there_and_nothing_is_saved() {
         let dir = tmp("cwd");
-        let conf = Conf::new(Some(dir.join("runner.json")), Settings::default(), vec![], Some(dir.join("here"))).unwrap();
-        assert_eq!((conf.folder("a1", "fox").unwrap(), conf.folder("a2", "owl").unwrap()), (dir.join("here"), dir.join("here")));
+        let conf =
+            Conf::new(Some(dir.join("runner.json")), Settings::default(), vec![], Some(dir.join("here"))).unwrap();
+        assert_eq!(
+            (conf.folder("a1", "fox").unwrap(), conf.folder("a2", "owl").unwrap()),
+            (dir.join("here"), dir.join("here"))
+        );
         assert!(!dir.join("runner.json").exists());
     }
 
@@ -267,8 +321,14 @@ mod tests {
         command(&file, &words("set sandbox off"), false).unwrap();
         command(&file, &words("agent 0190a0c8-1111-7222-8333-444455556666 /work/fox"), false).unwrap();
         let s = Settings::load(&file).unwrap();
-        assert_eq!((s.sandbox, s.agents["0190a0c8-1111-7222-8333-444455556666"].folder.clone()), (false, PathBuf::from("/work/fox")));
-        assert!(command(&file, &words("agent fox /work/other"), false).is_err(), "an agent never hosted is named by its id");
+        assert_eq!(
+            (s.sandbox, s.agents["0190a0c8-1111-7222-8333-444455556666"].folder.clone()),
+            (false, PathBuf::from("/work/fox"))
+        );
+        assert!(
+            command(&file, &words("agent fox /work/other"), false).is_err(),
+            "an agent never hosted is named by its id"
+        );
         assert!(command(&file, &words("set token harbor_r_x"), false).is_err());
     }
 }

@@ -73,21 +73,34 @@ fn main() {
             Some("session/prompt") => {
                 turns += 1;
                 let session = &msg["params"]["sessionId"];
-                let update = |u: Value| send(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": u}}));
+                let update = |u: Value| {
+                    send(
+                        json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": u}}),
+                    )
+                };
                 let text = msg["params"]["prompt"][0]["text"].as_str().unwrap_or("");
                 let mut allowed = "skipped";
                 if tool {
-                    update(json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Look around", "kind": "read", "status": "pending"}));
+                    update(
+                        json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Look around", "kind": "read", "status": "pending"}),
+                    );
                     let options = json!([{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]);
-                    send(json!({"jsonrpc": "2.0", "id": 9000 + turns, "method": "session/request_permission", "params": {"sessionId": session, "toolCall": {"toolCallId": "call-1"}, "options": options}}));
+                    send(
+                        json!({"jsonrpc": "2.0", "id": 9000 + turns, "method": "session/request_permission", "params": {"sessionId": session, "toolCall": {"toolCallId": "call-1"}, "options": options}}),
+                    );
                     // The next line in is the answer to the permission request.
                     let answer = lines.recv().unwrap_or(Value::Null);
                     allowed = if answer["result"]["outcome"]["optionId"] == "yes" { "allowed" } else { "refused" };
-                    update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": if allowed == "allowed" { "completed" } else { "failed" }}));
+                    update(
+                        json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": if allowed == "allowed" { "completed" } else { "failed" }}),
+                    );
                 }
                 let last = text.lines().last().unwrap_or("");
                 let mut cancelled = false;
-                let said = last.split_once(" says: ").and_then(|(_, what)| act(what)).unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
+                let said = last
+                    .split_once(" says: ")
+                    .and_then(|(_, what)| act(what))
+                    .unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
                 for word in said.split_inclusive(' ') {
                     // The pause between words is where a cancel is heard.
                     match lines.recv_timeout(delay) {
@@ -105,7 +118,9 @@ fn main() {
                 }
                 reply(json!({"stopReason": if cancelled { "cancelled" } else { "end_turn" }}));
             }
-            Some(_) if !id.is_null() => send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}})),
+            Some(_) if !id.is_null() => {
+                send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}}))
+            }
             _ => {}
         }
     }

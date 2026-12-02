@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
-use axum::{Form, Json, Router, routing::{get, post}};
+use axum::{
+    Form, Json, Router,
+    routing::{get, post},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -37,7 +40,9 @@ impl Issuer {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let found = json!({"issuer": url, "jwks_uri": format!("{url}/keys"), "authorization_endpoint": format!("{url}/authorize"), "token_endpoint": format!("{url}/token"), "device_authorization_endpoint": format!("{url}/device")});
         let keys = json!({"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "test", "n": MODULUS.trim(), "e": "AQAB"}]});
-        let app = Router::new().route("/.well-known/openid-configuration", get(move || async move { Json(found) })).route("/keys", get(move || async move { Json(keys) }));
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(move || async move { Json(found) }))
+            .route("/keys", get(move || async move { Json(keys) }));
         // The code flow's last step, for a test that plays the browser: see `code`.
         let named = url.clone();
         let devices = Devices::default();
@@ -53,24 +58,33 @@ impl Issuer {
             (StatusCode::OK, Json(json!({"device_code": format!("device-{code}"), "user_code": code, "verification_uri": format!("{at}/activate"), "verification_uri_complete": format!("{at}/activate?user_code={code}"), "expires_in": 300, "interval": 1})))
         }));
         let approved = devices.clone();
-        let app = app.route("/token", post(move |Form(form): Form<HashMap<String, String>>| async move {
-            let me = Self { url: named, devices: Devices::default(), stop: None, thread: None };
-            let field = |name: &str| form.get(name).cloned().unwrap_or_default();
-            if field("grant_type") == "urn:ietf:params:oauth:grant-type:device_code" {
-                let state = approved.lock().unwrap().get(field("device_code").trim_start_matches("device-")).cloned();
-                return match state {
-                    None => (StatusCode::BAD_REQUEST, Json(json!({"error": "expired_token"}))),
-                    Some(None) => (StatusCode::BAD_REQUEST, Json(json!({"error": "authorization_pending"}))),
-                    Some(Some(email)) => (StatusCode::OK, Json(json!({"id_token": me.token(&email), "token_type": "Bearer"}))),
-                };
-            }
-            let code = field("code");
-            let (challenge, email) = code.split_once(':').unwrap_or_default();
-            if field("grant_type") != "authorization_code" || email.is_empty() || challenged(&field("code_verifier")) != challenge {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"})));
-            }
-            (StatusCode::OK, Json(json!({"id_token": me.token(email), "token_type": "Bearer"})))
-        }));
+        let app = app.route(
+            "/token",
+            post(move |Form(form): Form<HashMap<String, String>>| async move {
+                let me = Self { url: named, devices: Devices::default(), stop: None, thread: None };
+                let field = |name: &str| form.get(name).cloned().unwrap_or_default();
+                if field("grant_type") == "urn:ietf:params:oauth:grant-type:device_code" {
+                    let state =
+                        approved.lock().unwrap().get(field("device_code").trim_start_matches("device-")).cloned();
+                    return match state {
+                        None => (StatusCode::BAD_REQUEST, Json(json!({"error": "expired_token"}))),
+                        Some(None) => (StatusCode::BAD_REQUEST, Json(json!({"error": "authorization_pending"}))),
+                        Some(Some(email)) => {
+                            (StatusCode::OK, Json(json!({"id_token": me.token(&email), "token_type": "Bearer"})))
+                        }
+                    };
+                }
+                let code = field("code");
+                let (challenge, email) = code.split_once(':').unwrap_or_default();
+                if field("grant_type") != "authorization_code"
+                    || email.is_empty()
+                    || challenged(&field("code_verifier")) != challenge
+                {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid_grant"})));
+                }
+                (StatusCode::OK, Json(json!({"id_token": me.token(email), "token_type": "Bearer"})))
+            }),
+        );
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -86,7 +100,8 @@ impl Issuer {
 
     /// Play the browser of a sign-in begun from a terminal: `email` signs in and agrees to the code it was shown.
     pub fn approve(&self, user_code: &str, email: &str) {
-        *self.devices.lock().unwrap().get_mut(user_code).expect("a sign-in was begun with that code") = Some(email.to_owned());
+        *self.devices.lock().unwrap().get_mut(user_code).expect("a sign-in was begun with that code") =
+            Some(email.to_owned());
     }
 
     /// The claims of a good token for this email: from this issuer, for `AUDIENCE`, made now, verified, by a code.
@@ -99,7 +114,8 @@ impl Issuer {
     pub fn sign(&self, claims: &Value) -> String {
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
         header.kid = Some("test".into());
-        jsonwebtoken::encode(&header, claims, &jsonwebtoken::EncodingKey::from_rsa_der(KEY)).expect("the test key signs")
+        jsonwebtoken::encode(&header, claims, &jsonwebtoken::EncodingKey::from_rsa_der(KEY))
+            .expect("the test key signs")
     }
 
     /// A good ID token for this email.

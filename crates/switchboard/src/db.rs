@@ -41,8 +41,7 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 
 /// The schema, in the order it is applied. A migration is never changed once committed: a change to the schema is a
 /// new one at the end. `migrations/sha256sums` holds each one's hash, and a test fails when a file no longer matches.
-pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../../migrations/0001_init.sql"))];
+pub(crate) const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("../../../migrations/0001_init.sql"))];
 
 fn sha256(sql: &str) -> Vec<u8> {
     use sha2::Digest;
@@ -69,12 +68,18 @@ pub async fn migrate(url: &str) -> Result<()> {
     if hashed == 0 {
         anyhow::bail!("this database was made by a switchboard from before migrations were checked: make it again");
     }
-    let applied = diesel::sql_query("SELECT name, sha256 FROM _migration ORDER BY name").load::<Applied>(&mut c).await?;
+    let applied =
+        diesel::sql_query("SELECT name, sha256 FROM _migration ORDER BY name").load::<Applied>(&mut c).await?;
     for a in &applied {
         match MIGRATIONS.iter().find(|(name, _)| *name == a.name) {
-            None => anyhow::bail!("this database has migration {}, which this switchboard does not: it was made by another schema; make it again", a.name),
+            None => anyhow::bail!(
+                "this database has migration {}, which this switchboard does not: it was made by another schema; make it again",
+                a.name
+            ),
             Some((name, sql)) if sha256(sql) != a.sha256 => {
-                anyhow::bail!("migrations/{name}.sql has changed since it was applied to this database. A migration is never edited once committed: put it back, and make the change a new migration")
+                anyhow::bail!(
+                    "migrations/{name}.sql has changed since it was applied to this database. A migration is never edited once committed: put it back, and make the change a new migration"
+                )
             }
             Some(_) => {}
         }
@@ -84,9 +89,11 @@ pub async fn migrate(url: &str) -> Result<()> {
             continue;
         }
         let hash: String = sha256(sql).iter().map(|b| format!("{b:02x}")).collect();
-        c.batch_execute(&format!("BEGIN; {sql}; INSERT INTO _migration (name, sha256) VALUES ('{name}', '\\x{hash}'); COMMIT"))
-            .await
-            .with_context(|| format!("migration {name}"))?;
+        c.batch_execute(&format!(
+            "BEGIN; {sql}; INSERT INTO _migration (name, sha256) VALUES ('{name}', '\\x{hash}'); COMMIT"
+        ))
+        .await
+        .with_context(|| format!("migration {name}"))?;
         tracing::info!("applied migration {name}");
     }
     c.batch_execute("SELECT pg_advisory_unlock(7306001)").await?;
@@ -220,7 +227,9 @@ impl Refusal {
 
     pub fn of(e: &diesel::result::Error) -> Option<Refusal> {
         match e {
-            diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::Unknown, info) => serde_json::from_value(Value::String(info.constraint_name()?.into())).ok(),
+            diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::Unknown, info) => {
+                serde_json::from_value(Value::String(info.constraint_name()?.into())).ok()
+            }
             _ => None,
         }
     }
@@ -235,9 +244,13 @@ impl Refusal {
             Refusal::TaskStarted => (409, "the task was already started"),
             Refusal::StopAsked => (409, "the task was already asked to stop"),
             Refusal::StopWhichTask => (422, "say which task to stop"),
-            Refusal::AsksPaused => (423, "asking agents is paused in this org, so no agent can be asked anything until it resumes"),
+            Refusal::AsksPaused => {
+                (423, "asking agents is paused in this org, so no agent can be asked anything until it resumes")
+            }
             Refusal::SenderNotInConversation => (403, "the sender is not in that conversation"),
-            Refusal::AddresseeNotInConversation => (422, "everyone a message is addressed to must be in the conversation"),
+            Refusal::AddresseeNotInConversation => {
+                (422, "everyone a message is addressed to must be in the conversation")
+            }
             Refusal::UnknownMove => (422, "a task can be started, closed or asked to stop, and nothing else"),
             Refusal::KindDoesNotFit => (422, "that kind of event does not make that move"),
             Refusal::OpenListsDiffer => (422, "each task a message opens needs its assignee"),
@@ -266,9 +279,28 @@ pub struct Append {
 pub async fn append(pool: &Pool, a: Append) -> Result<Event, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let (ids, owners): (Vec<Uuid>, Vec<Uuid>) = a.open.iter().copied().unzip();
-    let call = sb_append(a.org, a.actor, a.kind, a.conversation, a.task, a.mv, ids, owners, a.idempotency_key.as_deref(), &a.body);
+    let call = sb_append(
+        a.org,
+        a.actor,
+        a.kind,
+        a.conversation,
+        a.task,
+        a.mv,
+        ids,
+        owners,
+        a.idempotency_key.as_deref(),
+        &a.body,
+    );
     let (seq, created_at, conversation): (i64, DateTime<Utc>, Uuid) = diesel::select(call).get_result(&mut c).await?;
-    Ok(Event { seq, kind: a.kind.into(), conversation_id: Some(conversation), actor_id: a.actor, task_id: a.task, body: a.body, created_at })
+    Ok(Event {
+        seq,
+        kind: a.kind.into(),
+        conversation_id: Some(conversation),
+        actor_id: a.actor,
+        task_id: a.task,
+        body: a.body,
+        created_at,
+    })
 }
 
 /// An event as the org's tail reads it, with what a connection needs to decide whether it may send it on.
@@ -293,7 +325,12 @@ impl Tailed {
 }
 
 /// Up to `limit` events of an org after `after`, in order, whoever may read them: for the org's tail.
-pub async fn events_after(pool: &Pool, org: Uuid, after: i64, limit: i64) -> Result<Vec<Tailed>, diesel::result::Error> {
+pub async fn events_after(
+    pool: &Pool,
+    org: Uuid,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<Tailed>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let rows: Vec<(Event, Option<Uuid>)> = event::table
         .left_join(task::table.on(task::id.nullable().eq(event::task_id)))
@@ -321,7 +358,14 @@ fn readable(actors: &[Uuid]) -> Box<dyn BoxableExpression<event::table, diesel::
 }
 
 /// Up to `limit` events after `after` that `actors` may read, in order, and none past `upto` if it is given.
-pub async fn events_for(pool: &Pool, org: Uuid, actors: &[Uuid], after: i64, upto: Option<i64>, limit: i64) -> Result<Vec<Event>, diesel::result::Error> {
+pub async fn events_for(
+    pool: &Pool,
+    org: Uuid,
+    actors: &[Uuid],
+    after: i64,
+    upto: Option<i64>,
+    limit: i64,
+) -> Result<Vec<Event>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     event::table
         .filter(event::organization_id.eq(org))
@@ -337,9 +381,22 @@ pub async fn events_for(pool: &Pool, org: Uuid, actors: &[Uuid], after: i64, upt
 
 /// One conversation's events that `actors` may read, in order: up to `limit` after `after`, or with `before` the
 /// newest `limit` below it, which is how a client reads a conversation backwards without reading the org's whole log.
-pub async fn conversation_events(pool: &Pool, org: Uuid, actors: &[Uuid], conversation: Uuid, after: i64, before: Option<i64>, limit: i64) -> Result<Vec<Event>, diesel::result::Error> {
+pub async fn conversation_events(
+    pool: &Pool,
+    org: Uuid,
+    actors: &[Uuid],
+    conversation: Uuid,
+    after: i64,
+    before: Option<i64>,
+    limit: i64,
+) -> Result<Vec<Event>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let q = event::table.filter(event::organization_id.eq(org)).filter(event::conversation_id.eq(conversation)).filter(readable(actors)).select(Event::as_select()).limit(limit);
+    let q = event::table
+        .filter(event::organization_id.eq(org))
+        .filter(event::conversation_id.eq(conversation))
+        .filter(readable(actors))
+        .select(Event::as_select())
+        .limit(limit);
     match before {
         Some(before) => {
             let mut rows: Vec<Event> = q.filter(event::seq.lt(before)).order(event::seq.desc()).load(&mut c).await?;
@@ -369,7 +426,9 @@ impl Scope {
         let Some(conversation) = conversation else { return true };
         let at = if seq == 0 { i64::MAX } else { seq };
         task_owner.is_some_and(|o| self.actors.contains(&o))
-            || self.stays.get(&conversation).is_some_and(|stays| stays.iter().any(|(joined, left)| *joined <= at && left.is_none_or(|left| at <= left)))
+            || self.stays.get(&conversation).is_some_and(|stays| {
+                stays.iter().any(|(joined, left)| *joined <= at && left.is_none_or(|left| at <= left))
+            })
     }
 }
 
@@ -389,7 +448,12 @@ pub async fn scope(pool: &Pool, org: Uuid, actors: Vec<Uuid>) -> Result<Scope, d
 }
 
 /// The event a sender already posted under this idempotency key, for answering a retry.
-pub async fn event_by_idempotency_key(pool: &Pool, org: Uuid, actor: Uuid, key: &str) -> Result<Option<Event>, diesel::result::Error> {
+pub async fn event_by_idempotency_key(
+    pool: &Pool,
+    org: Uuid,
+    actor: Uuid,
+    key: &str,
+) -> Result<Option<Event>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     event::table
         .filter(event::organization_id.eq(org))
@@ -408,19 +472,35 @@ pub async fn org_seq(pool: &Pool, org: Uuid) -> Result<i64, diesel::result::Erro
 
 pub async fn actors(pool: &Pool, org: Uuid) -> Result<Vec<Actor>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    actor::table.filter(actor::organization_id.eq(org)).order(actor::handle).select(Actor::as_select()).load(&mut c).await
+    actor::table
+        .filter(actor::organization_id.eq(org))
+        .order(actor::handle)
+        .select(Actor::as_select())
+        .load(&mut c)
+        .await
 }
 
 /// Tasks that are not closed, oldest first, that `actors` may know of: those one of them owns, and those in a
 /// conversation one of them is in now. With `assignee`, only that actor's: its inbox.
-pub async fn inbox(pool: &Pool, org: Uuid, actors: &[Uuid], assignee: Option<Uuid>) -> Result<Vec<Task>, diesel::result::Error> {
+pub async fn inbox(
+    pool: &Pool,
+    org: Uuid,
+    actors: &[Uuid],
+    assignee: Option<Uuid>,
+) -> Result<Vec<Task>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let known = diesel::dsl::sql::<st::Bool>("(task.assignee_id = ANY(")
         .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
         .sql(") OR EXISTS (SELECT 1 FROM conversation_member m WHERE m.conversation_id = task.conversation_id AND m.left_seq IS NULL AND m.actor_id = ANY(")
         .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
         .sql(")))");
-    let mut q = task::table.filter(task::organization_id.eq(org)).filter(task::state.ne("closed")).filter(known).order(task::opened_seq).select(Task::as_select()).into_boxed();
+    let mut q = task::table
+        .filter(task::organization_id.eq(org))
+        .filter(task::state.ne("closed"))
+        .filter(known)
+        .order(task::opened_seq)
+        .select(Task::as_select())
+        .into_boxed();
     if let Some(assignee) = assignee {
         q = q.filter(task::assignee_id.eq(assignee));
     }
@@ -429,7 +509,13 @@ pub async fn inbox(pool: &Pool, org: Uuid, actors: &[Uuid], assignee: Option<Uui
 
 pub async fn task_by_id(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Task>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    task::table.filter(task::organization_id.eq(org)).filter(task::id.eq(id)).select(Task::as_select()).first(&mut c).await.optional()
+    task::table
+        .filter(task::organization_id.eq(org))
+        .filter(task::id.eq(id))
+        .select(Task::as_select())
+        .first(&mut c)
+        .await
+        .optional()
 }
 
 /// A conversation as the one listing it sees it.
@@ -463,7 +549,11 @@ pub struct Conversation {
 
 /// The conversations `actors` are or were in, oldest first (a conversation's id is a uuidv7, so id order is made
 /// order). Everything counted is counted by the reading rule, so someone who left sees the conversation as they left it.
-pub async fn conversations(pool: &Pool, org: Uuid, actors: &[Uuid]) -> Result<Vec<Conversation>, diesel::result::Error> {
+pub async fn conversations(
+    pool: &Pool,
+    org: Uuid,
+    actors: &[Uuid],
+) -> Result<Vec<Conversation>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     const MAY_READ: &str = "EXISTS (SELECT 1 FROM conversation_member m WHERE m.conversation_id = c.id AND m.actor_id = ANY($2) AND m.joined_seq <= e.seq AND (m.left_seq IS NULL OR e.seq <= m.left_seq))";
     diesel::sql_query(format!(
@@ -486,24 +576,57 @@ pub async fn conversations(pool: &Pool, org: Uuid, actors: &[Uuid]) -> Result<Ve
 }
 
 /// Add `actor` to a group or remove them from it, as `by`, who must be in it now. Gives the `member.changed` event.
-pub async fn change_member(pool: &Pool, org: Uuid, by: Uuid, conversation: Uuid, actor: Uuid, add: bool) -> Result<Event, diesel::result::Error> {
+pub async fn change_member(
+    pool: &Pool,
+    org: Uuid,
+    by: Uuid,
+    conversation: Uuid,
+    actor: Uuid,
+    add: bool,
+) -> Result<Event, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let (seq, created_at): (i64, DateTime<Utc>) = diesel::select(sb_member(org, by, conversation, actor, add)).get_result(&mut c).await?;
-    let body = crate::body::json(if add { crate::body::MemberChanged::Added(actor) } else { crate::body::MemberChanged::Removed(actor) });
-    Ok(Event { seq, kind: "member.changed".into(), conversation_id: Some(conversation), actor_id: by, task_id: None, body, created_at })
+    let (seq, created_at): (i64, DateTime<Utc>) =
+        diesel::select(sb_member(org, by, conversation, actor, add)).get_result(&mut c).await?;
+    let body = crate::body::json(if add {
+        crate::body::MemberChanged::Added(actor)
+    } else {
+        crate::body::MemberChanged::Removed(actor)
+    });
+    Ok(Event {
+        seq,
+        kind: "member.changed".into(),
+        conversation_id: Some(conversation),
+        actor_id: by,
+        task_id: None,
+        body,
+        created_at,
+    })
 }
 
 /// `actor` has read their conversation up to `seq`. It only moves forward, and never past the org's newest event.
 /// None if they are not in that conversation now.
-pub async fn mark_read(pool: &Pool, org: Uuid, conversation: Uuid, actor: Uuid, seq: i64) -> Result<Option<i64>, diesel::result::Error> {
+pub async fn mark_read(
+    pool: &Pool,
+    org: Uuid,
+    conversation: Uuid,
+    actor: Uuid,
+    seq: i64,
+) -> Result<Option<i64>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let mine = conversation_member::table
         .filter(conversation_member::organization_id.eq(org))
         .filter(conversation_member::conversation_id.eq(conversation))
         .filter(conversation_member::actor_id.eq(actor))
         .filter(conversation_member::left_seq.is_null());
-    let to = diesel::dsl::sql::<st::BigInt>("greatest(last_read_seq, least(").bind::<st::BigInt, _>(seq).sql(", (SELECT last_seq FROM organization WHERE id = conversation_member.organization_id)))");
-    diesel::update(mine).set(conversation_member::last_read_seq.eq(to)).returning(conversation_member::last_read_seq).get_result(&mut c).await.optional()
+    let to = diesel::dsl::sql::<st::BigInt>("greatest(last_read_seq, least(")
+        .bind::<st::BigInt, _>(seq)
+        .sql(", (SELECT last_seq FROM organization WHERE id = conversation_member.organization_id)))");
+    diesel::update(mine)
+        .set(conversation_member::last_read_seq.eq(to))
+        .returning(conversation_member::last_read_seq)
+        .get_result(&mut c)
+        .await
+        .optional()
 }
 
 /// The direct-message conversation between two actors, made on first use.
@@ -512,7 +635,13 @@ pub async fn dm_conversation(pool: &Pool, org: Uuid, a: Uuid, b: Uuid) -> Result
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
         let made: Option<Uuid> = diesel::insert_into(conversation::table)
-            .values((conversation::id.eq(Uuid::now_v7()), conversation::organization_id.eq(org), conversation::kind.eq("dm"), conversation::dm_low_id.eq(low), conversation::dm_high_id.eq(high)))
+            .values((
+                conversation::id.eq(Uuid::now_v7()),
+                conversation::organization_id.eq(org),
+                conversation::kind.eq("dm"),
+                conversation::dm_low_id.eq(low),
+                conversation::dm_high_id.eq(high),
+            ))
             .on_conflict((conversation::organization_id, conversation::dm_low_id, conversation::dm_high_id))
             .do_nothing()
             .returning(conversation::id)
@@ -522,22 +651,61 @@ pub async fn dm_conversation(pool: &Pool, org: Uuid, a: Uuid, b: Uuid) -> Result
         match made {
             Some(id) => {
                 let members: Vec<_> = if a == b { vec![a] } else { vec![a, b] };
-                let rows: Vec<_> = members.iter().map(|m| (conversation_member::organization_id.eq(org), conversation_member::conversation_id.eq(id), conversation_member::actor_id.eq(*m))).collect();
+                let rows: Vec<_> = members
+                    .iter()
+                    .map(|m| {
+                        (
+                            conversation_member::organization_id.eq(org),
+                            conversation_member::conversation_id.eq(id),
+                            conversation_member::actor_id.eq(*m),
+                        )
+                    })
+                    .collect();
                 diesel::insert_into(conversation_member::table).values(rows).execute(c).await?;
                 Ok(id)
             }
-            None => conversation::table.filter(conversation::organization_id.eq(org)).filter(conversation::dm_low_id.eq(low)).filter(conversation::dm_high_id.eq(high)).select(conversation::id).first(c).await,
+            None => {
+                conversation::table
+                    .filter(conversation::organization_id.eq(org))
+                    .filter(conversation::dm_low_id.eq(low))
+                    .filter(conversation::dm_high_id.eq(high))
+                    .select(conversation::id)
+                    .first(c)
+                    .await
+            }
         }
     })
     .await
 }
 
-pub async fn group_conversation(pool: &Pool, org: Uuid, title: &str, members: &[Uuid]) -> Result<Uuid, diesel::result::Error> {
+pub async fn group_conversation(
+    pool: &Pool,
+    org: Uuid,
+    title: &str,
+    members: &[Uuid],
+) -> Result<Uuid, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let id = Uuid::now_v7();
     c.transaction(async |c| {
-        diesel::insert_into(conversation::table).values((conversation::id.eq(id), conversation::organization_id.eq(org), conversation::kind.eq("group"), conversation::title.eq(title))).execute(c).await?;
-        let rows: Vec<_> = members.iter().map(|m| (conversation_member::organization_id.eq(org), conversation_member::conversation_id.eq(id), conversation_member::actor_id.eq(*m))).collect();
+        diesel::insert_into(conversation::table)
+            .values((
+                conversation::id.eq(id),
+                conversation::organization_id.eq(org),
+                conversation::kind.eq("group"),
+                conversation::title.eq(title),
+            ))
+            .execute(c)
+            .await?;
+        let rows: Vec<_> = members
+            .iter()
+            .map(|m| {
+                (
+                    conversation_member::organization_id.eq(org),
+                    conversation_member::conversation_id.eq(id),
+                    conversation_member::actor_id.eq(*m),
+                )
+            })
+            .collect();
         diesel::insert_into(conversation_member::table).values(rows).execute(c).await?;
         Ok(id)
     })
@@ -553,14 +721,21 @@ pub async fn org_info(pool: &Pool, org: Uuid) -> Result<(String, String), diesel
 pub async fn create_org(pool: &Pool, slug: &str, name: &str) -> Result<Uuid, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let id = Uuid::now_v7();
-    diesel::insert_into(organization::table).values((organization::id.eq(id), organization::slug.eq(slug), organization::name.eq(name))).execute(&mut c).await?;
+    diesel::insert_into(organization::table)
+        .values((organization::id.eq(id), organization::slug.eq(slug), organization::name.eq(name)))
+        .execute(&mut c)
+        .await?;
     Ok(id)
 }
 
 /// Take the org's next seq. This locks the org's row until the transaction ends, as `sb_append` does, so whatever is
 /// written under it has its place in the org's one order. `NotFound` if there is no such org.
 async fn next_seq(c: &mut AsyncPgConnection, org: Uuid) -> Result<i64, diesel::result::Error> {
-    diesel::update(organization::table.find(org)).set(organization::last_seq.eq(organization::last_seq + 1)).returning(organization::last_seq).get_result(c).await
+    diesel::update(organization::table.find(org))
+        .set(organization::last_seq.eq(organization::last_seq + 1))
+        .returning(organization::last_seq)
+        .get_result(c)
+        .await
 }
 
 /// Who is in an org is part of its log. Store an actor, new or changed, as an `actor.changed` event at `seq`, and
@@ -569,8 +744,20 @@ async fn next_seq(c: &mut AsyncPgConnection, org: Uuid) -> Result<i64, diesel::r
 /// order a post takes them in, so a change and a post cannot deadlock.
 async fn logged(c: &mut AsyncPgConnection, seq: i64, by: Uuid, a: &Actor) -> Result<(), diesel::result::Error> {
     let body = serde_json::to_value(a).expect("an actor is always JSON");
-    diesel::insert_into(event::table).values((event::organization_id.eq(a.organization_id), event::seq.eq(seq), event::kind.eq("actor.changed"), event::actor_id.eq(by), event::body.eq(body))).execute(c).await?;
-    diesel::sql_query("SELECT pg_notify('sb_directory', $1)").bind::<st::Text, _>(a.organization_id.to_string()).execute(c).await?;
+    diesel::insert_into(event::table)
+        .values((
+            event::organization_id.eq(a.organization_id),
+            event::seq.eq(seq),
+            event::kind.eq("actor.changed"),
+            event::actor_id.eq(by),
+            event::body.eq(body),
+        ))
+        .execute(c)
+        .await?;
+    diesel::sql_query("SELECT pg_notify('sb_directory', $1)")
+        .bind::<st::Text, _>(a.organization_id.to_string())
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -652,10 +839,22 @@ impl Invite {
 }
 
 /// Invite an email to the org, as `by`. An invite to it that was still waiting is revoked, so only the new code works.
-pub async fn create_invite(pool: &Pool, org: Uuid, by: Uuid, email: &str, role: &str, code_hash: &[u8], expires_at: DateTime<Utc>) -> Result<Invite, diesel::result::Error> {
+pub async fn create_invite(
+    pool: &Pool,
+    org: Uuid,
+    by: Uuid,
+    email: &str,
+    role: &str,
+    code_hash: &[u8],
+    expires_at: DateTime<Utc>,
+) -> Result<Invite, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
-        let waiting = invite::table.filter(invite::organization_id.eq(org)).filter(invite::email.eq(email)).filter(invite::accepted_at.is_null()).filter(invite::revoked_at.is_null());
+        let waiting = invite::table
+            .filter(invite::organization_id.eq(org))
+            .filter(invite::email.eq(email))
+            .filter(invite::accepted_at.is_null())
+            .filter(invite::revoked_at.is_null());
         diesel::update(waiting).set(invite::revoked_at.eq(diesel::dsl::now)).execute(c).await?;
         diesel::insert_into(invite::table)
             .values((
@@ -677,18 +876,29 @@ pub async fn create_invite(pool: &Pool, org: Uuid, by: Uuid, email: &str, role: 
 /// The org's invites, newest first.
 pub async fn invites(pool: &Pool, org: Uuid) -> Result<Vec<Invite>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    invite::table.filter(invite::organization_id.eq(org)).order(invite::id.desc()).select(Invite::as_select()).load(&mut c).await
+    invite::table
+        .filter(invite::organization_id.eq(org))
+        .order(invite::id.desc())
+        .select(Invite::as_select())
+        .load(&mut c)
+        .await
 }
 
 /// Revoke an invite that is neither accepted nor revoked yet. None if there is none to revoke.
 pub async fn revoke_invite(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Invite>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::update(invite::table.filter(invite::organization_id.eq(org)).filter(invite::id.eq(id)).filter(invite::accepted_at.is_null()).filter(invite::revoked_at.is_null()))
-        .set(invite::revoked_at.eq(diesel::dsl::now))
-        .returning(Invite::as_returning())
-        .get_result(&mut c)
-        .await
-        .optional()
+    diesel::update(
+        invite::table
+            .filter(invite::organization_id.eq(org))
+            .filter(invite::id.eq(id))
+            .filter(invite::accepted_at.is_null())
+            .filter(invite::revoked_at.is_null()),
+    )
+    .set(invite::revoked_at.eq(diesel::dsl::now))
+    .returning(Invite::as_returning())
+    .get_result(&mut c)
+    .await
+    .optional()
 }
 
 /// The invite with this code, whatever state it is in.
@@ -706,13 +916,18 @@ pub async fn orgs_of(pool: &Pool, email: &str) -> Result<Vec<(Uuid, String, Stri
         .sql(") OR EXISTS (SELECT 1 FROM invite i WHERE i.organization_id = organization.id AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now() AND i.email = ")
         .bind::<st::Text, _>(email)
         .sql("))");
-    organization::table.filter(known).order(organization::slug).select((organization::id, organization::slug, organization::name)).load(&mut c).await
+    organization::table
+        .filter(known)
+        .order(organization::slug)
+        .select((organization::id, organization::slug, organization::name))
+        .load(&mut c)
+        .await
 }
 
 /// How signing in to an org as an email went.
 pub enum SignedIn {
     /// They are in: someone who already was, someone an invite brought back, or someone an invite just made.
-    In(Actor),
+    In(Box<Actor>),
     /// An invite is open for them and they are new, so they need a handle to be known by.
     NeedsHandle,
     /// No one in the org has the email and no invite is open for it.
@@ -739,13 +954,26 @@ impl<T> From<diesel::result::Error> for Stop<T> {
 ///
 /// Someone already in the org is signed in as they are. Someone new, or removed, needs an open invite: it makes
 /// them, with `handle` and `name`, or brings them back, with the role the invite gives. An invite is used once.
-pub async fn sign_in(pool: &Pool, org: Uuid, email: &str, by_invite: Option<Uuid>, handle: Option<&str>, name: Option<&str>) -> Result<SignedIn, diesel::result::Error> {
+pub async fn sign_in(
+    pool: &Pool,
+    org: Uuid,
+    email: &str,
+    by_invite: Option<Uuid>,
+    handle: Option<&str>,
+    name: Option<&str>,
+) -> Result<SignedIn, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let done = c
         .transaction(async |c| {
             // The org's row is locked first, as a post locks it, and so two sign-ins with one invite take turns.
             let seq = next_seq(c, org).await?;
-            let known: Option<Actor> = actor::table.filter(actor::organization_id.eq(org)).filter(actor::email.eq(email)).select(Actor::as_select()).first(c).await.optional()?;
+            let known: Option<Actor> = actor::table
+                .filter(actor::organization_id.eq(org))
+                .filter(actor::email.eq(email))
+                .select(Actor::as_select())
+                .first(c)
+                .await
+                .optional()?;
             let mut open = invite::table
                 .filter(invite::organization_id.eq(org))
                 .filter(invite::email.eq(email))
@@ -759,7 +987,11 @@ pub async fn sign_in(pool: &Pool, org: Uuid, email: &str, by_invite: Option<Uuid
             }
             let invited: Option<Invite> = open.first(c).await.optional()?;
             let accept = async |c: &mut AsyncPgConnection, who: Uuid| match &invited {
-                Some(i) => diesel::update(invite::table.find(i.id)).set((invite::accepted_at.eq(diesel::dsl::now), invite::accepted_by.eq(who))).execute(c).await.map(|_| ()),
+                Some(i) => diesel::update(invite::table.find(i.id))
+                    .set((invite::accepted_at.eq(diesel::dsl::now), invite::accepted_by.eq(who)))
+                    .execute(c)
+                    .await
+                    .map(|_| ()),
                 None => Ok(()),
             };
             match (known, &invited) {
@@ -767,16 +999,23 @@ pub async fn sign_in(pool: &Pool, org: Uuid, email: &str, by_invite: Option<Uuid
                 (Some(_), None) if by_invite.is_some() => Err(Stop::With(SignedIn::NotInvited)),
                 (Some(a), _) if a.removed_at.is_none() => {
                     if invited.is_none() {
-                        return Err(Stop::With(SignedIn::In(a)));
+                        return Err(Stop::With(SignedIn::In(Box::new(a))));
                     }
                     accept(c, a.id).await?;
                     // Nothing about them changed, so nothing is logged, and the seq is given back.
-                    diesel::update(organization::table.find(org)).set(organization::last_seq.eq(organization::last_seq - 1)).execute(c).await?;
+                    diesel::update(organization::table.find(org))
+                        .set(organization::last_seq.eq(organization::last_seq - 1))
+                        .execute(c)
+                        .await?;
                     Ok(a)
                 }
                 (Some(_), None) => Err(Stop::With(SignedIn::Removed)),
                 (Some(a), Some(i)) => {
-                    let back: Actor = diesel::update(actor::table.find(a.id)).set((actor::removed_at.eq(None::<DateTime<Utc>>), actor::role.eq(&i.role))).returning(Actor::as_returning()).get_result(c).await?;
+                    let back: Actor = diesel::update(actor::table.find(a.id))
+                        .set((actor::removed_at.eq(None::<DateTime<Utc>>), actor::role.eq(&i.role)))
+                        .returning(Actor::as_returning())
+                        .get_result(c)
+                        .await?;
                     accept(c, back.id).await?;
                     logged(c, seq, back.id, &back).await?;
                     Ok(back)
@@ -805,7 +1044,7 @@ pub async fn sign_in(pool: &Pool, org: Uuid, email: &str, by_invite: Option<Uuid
         })
         .await;
     match done {
-        Ok(a) => Ok(SignedIn::In(a)),
+        Ok(a) => Ok(SignedIn::In(Box::new(a))),
         Err(Stop::With(answer)) => Ok(answer),
         Err(Stop::Db(e)) => Err(e),
     }
@@ -831,14 +1070,25 @@ pub enum PersonChanged {
 
 /// Remove a person or change their role, as `by`, and log it. Removing revokes every token they hold, and tells
 /// every instance, so they are signed out everywhere at once.
-pub async fn change_person(pool: &Pool, org: Uuid, by: Uuid, id: Uuid, change: PersonChange<'_>) -> Result<PersonChanged, diesel::result::Error> {
+pub async fn change_person(
+    pool: &Pool,
+    org: Uuid,
+    by: Uuid,
+    id: Uuid,
+    change: PersonChange<'_>,
+) -> Result<PersonChanged, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let done = c
         .transaction(async |c| {
             // The org's row is locked from here, so two admins demoting each other take turns and one is refused.
             let seq = next_seq(c, org).await?;
-            let people = actor::table.filter(actor::organization_id.eq(org)).filter(actor::kind.eq("person")).filter(actor::removed_at.is_null());
-            let Some(them) = people.filter(actor::id.eq(id)).select(Actor::as_select()).first::<Actor>(c).await.optional()? else {
+            let people = actor::table
+                .filter(actor::organization_id.eq(org))
+                .filter(actor::kind.eq("person"))
+                .filter(actor::removed_at.is_null());
+            let Some(them) =
+                people.filter(actor::id.eq(id)).select(Actor::as_select()).first::<Actor>(c).await.optional()?
+            else {
                 return Err(Stop::With(PersonChanged::NoSuchPerson));
             };
             let stays_admin = matches!(change, PersonChange::Role("admin"));
@@ -846,24 +1096,53 @@ pub async fn change_person(pool: &Pool, org: Uuid, by: Uuid, id: Uuid, change: P
                 return Err(Stop::With(PersonChanged::Same(them)));
             }
             if them.is_admin() && !stays_admin {
-                let others: i64 = people.filter(actor::role.eq("admin")).filter(actor::id.ne(id)).count().get_result(c).await?;
+                let others: i64 =
+                    people.filter(actor::role.eq("admin")).filter(actor::id.ne(id)).count().get_result(c).await?;
                 if others == 0 {
                     return Err(Stop::With(PersonChanged::LastAdmin));
                 }
             }
             let (changed, revoked): (Actor, Vec<Uuid>) = match change {
-                PersonChange::Role(role) => (diesel::update(actor::table.find(id)).set(actor::role.eq(role)).returning(Actor::as_returning()).get_result(c).await?, Vec::new()),
+                PersonChange::Role(role) => (
+                    diesel::update(actor::table.find(id))
+                        .set(actor::role.eq(role))
+                        .returning(Actor::as_returning())
+                        .get_result(c)
+                        .await?,
+                    Vec::new(),
+                ),
                 PersonChange::Remove => {
-                    let gone = diesel::update(actor::table.find(id)).set(actor::removed_at.eq(diesel::dsl::now)).returning(Actor::as_returning()).get_result(c).await?;
-                    let theirs = token::table.filter(token::organization_id.eq(org)).filter(token::person_id.eq(id)).filter(token::revoked_at.is_null());
-                    let revoked: Vec<Uuid> = diesel::update(theirs).set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
+                    let gone = diesel::update(actor::table.find(id))
+                        .set(actor::removed_at.eq(diesel::dsl::now))
+                        .returning(Actor::as_returning())
+                        .get_result(c)
+                        .await?;
+                    let theirs = token::table
+                        .filter(token::organization_id.eq(org))
+                        .filter(token::person_id.eq(id))
+                        .filter(token::revoked_at.is_null());
+                    let revoked: Vec<Uuid> = diesel::update(theirs)
+                        .set(token::revoked_at.eq(diesel::dsl::now))
+                        .returning(token::id)
+                        .get_results(c)
+                        .await?;
                     let mut revoked = revoked;
                     for t in &revoked {
-                        diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(t.to_string()).execute(c).await?;
+                        diesel::sql_query("SELECT pg_notify('sb_token', $1)")
+                            .bind::<st::Text, _>(t.to_string())
+                            .execute(c)
+                            .await?;
                     }
                     // Their runners go with them: a machine of someone who left runs nothing for the org.
-                    let theirs = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(id)).filter(runner::deleted_at.is_null());
-                    let runners: Vec<Uuid> = diesel::update(theirs).set((runner::deleted_at.eq(diesel::dsl::now), runner::stream.eq(None::<Uuid>))).returning(runner::id).get_results(c).await?;
+                    let theirs = runner::table
+                        .filter(runner::organization_id.eq(org))
+                        .filter(runner::owner_id.eq(id))
+                        .filter(runner::deleted_at.is_null());
+                    let runners: Vec<Uuid> = diesel::update(theirs)
+                        .set((runner::deleted_at.eq(diesel::dsl::now), runner::stream.eq(None::<Uuid>)))
+                        .returning(runner::id)
+                        .get_results(c)
+                        .await?;
                     for r in runners {
                         revoked.extend(revoke_runner_tokens(c, org, r).await?);
                         announce_runner(c, r).await?;
@@ -884,13 +1163,29 @@ pub async fn change_person(pool: &Pool, org: Uuid, by: Uuid, id: Uuid, change: P
 
 /// Give a person an email, or take it away. Nothing is logged: an email is not part of what the directory shows.
 /// None if no person of the org has that id.
-pub async fn set_email(pool: &Pool, org: Uuid, id: Uuid, email: Option<&str>) -> Result<Option<Actor>, diesel::result::Error> {
+pub async fn set_email(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+    email: Option<&str>,
+) -> Result<Option<Actor>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
-        let them = actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(id)).filter(actor::kind.eq("person"));
-        let changed = diesel::update(them).set(actor::email.eq(email)).returning(Actor::as_returning()).get_result(c).await.optional()?;
+        let them = actor::table
+            .filter(actor::organization_id.eq(org))
+            .filter(actor::id.eq(id))
+            .filter(actor::kind.eq("person"));
+        let changed = diesel::update(them)
+            .set(actor::email.eq(email))
+            .returning(Actor::as_returning())
+            .get_result(c)
+            .await
+            .optional()?;
         // Every instance keeps the directory, emails and all, so each must read it again.
-        diesel::sql_query("SELECT pg_notify('sb_directory', $1)").bind::<st::Text, _>(org.to_string()).execute(c).await?;
+        diesel::sql_query("SELECT pg_notify('sb_directory', $1)")
+            .bind::<st::Text, _>(org.to_string())
+            .execute(c)
+            .await?;
         Ok(changed)
     })
     .await
@@ -909,13 +1204,23 @@ pub struct AgentChange<'a> {
 }
 
 /// Change an agent, and log it. Only its owner's own agent is found; None means nothing was changed or logged.
-pub async fn update_agent(pool: &Pool, org: Uuid, id: Uuid, owner: Uuid, ch: AgentChange<'_>) -> Result<Option<Actor>, diesel::result::Error> {
+pub async fn update_agent(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+    owner: Uuid,
+    ch: AgentChange<'_>,
+) -> Result<Option<Actor>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let clear = |v: &'_ str| (!v.is_empty()).then(|| v.to_owned());
     let done = c
         .transaction(async |c| {
             let seq = next_seq(c, org).await?;
-            let mine = actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(id)).filter(actor::kind.eq("agent")).filter(actor::owner_id.eq(owner));
+            let mine = actor::table
+                .filter(actor::organization_id.eq(org))
+                .filter(actor::id.eq(id))
+                .filter(actor::kind.eq("agent"))
+                .filter(actor::owner_id.eq(owner));
             let changed: Actor = diesel::update(mine)
                 .set((
                     ch.handle.map(|h| actor::handle.eq(h)),
@@ -956,13 +1261,32 @@ pub struct Runner {
     pub here: bool,
 }
 
-type RunnerColumns = (runner::organization_id, runner::id, runner::name, runner::owner_id, runner::last_seen_at, runner::deleted_at, diesel::expression::SqlLiteral<st::Bool>);
+type RunnerColumns = (
+    runner::organization_id,
+    runner::id,
+    runner::name,
+    runner::owner_id,
+    runner::last_seen_at,
+    runner::deleted_at,
+    diesel::expression::SqlLiteral<st::Bool>,
+);
 
 /// The database's clock decides whether a runner is here, so the server's cannot skew it.
 fn runner_columns(silent: std::time::Duration) -> RunnerColumns {
     // The number is this server's own setting, never a caller's.
-    let here = diesel::dsl::sql::<st::Bool>(&format!("stream IS NOT NULL AND last_seen_at > now() - make_interval(secs => {})", silent.as_secs_f64()));
-    (runner::organization_id, runner::id, runner::name, runner::owner_id, runner::last_seen_at, runner::deleted_at, here)
+    let here = diesel::dsl::sql::<st::Bool>(&format!(
+        "stream IS NOT NULL AND last_seen_at > now() - make_interval(secs => {})",
+        silent.as_secs_f64()
+    ));
+    (
+        runner::organization_id,
+        runner::id,
+        runner::name,
+        runner::owner_id,
+        runner::last_seen_at,
+        runner::deleted_at,
+        here,
+    )
 }
 
 /// How making a runner went.
@@ -975,24 +1299,48 @@ pub enum RunnerMade {
 }
 
 /// Make a runner. With an owner and a cap, the owner can have at most that many that are not removed.
-pub async fn create_runner(pool: &Pool, org: Uuid, name: &str, owner: Option<Uuid>, cap: Option<i64>) -> Result<RunnerMade, diesel::result::Error> {
+pub async fn create_runner(
+    pool: &Pool,
+    org: Uuid,
+    name: &str,
+    owner: Option<Uuid>,
+    cap: Option<i64>,
+) -> Result<RunnerMade, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let done = c
         .transaction(async |c| {
             if let Some(owner) = owner {
                 // The owner's row is locked, so two requests from one person are counted one after the other.
-                let person = actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(owner)).filter(actor::kind.eq("person")).filter(actor::removed_at.is_null());
+                let person = actor::table
+                    .filter(actor::organization_id.eq(org))
+                    .filter(actor::id.eq(owner))
+                    .filter(actor::kind.eq("person"))
+                    .filter(actor::removed_at.is_null());
                 if person.select(actor::id).for_no_key_update().first::<Uuid>(c).await.optional()?.is_none() {
                     return Err(Stop::With(RunnerMade::NoSuchOwner));
                 }
-                let theirs: i64 = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(owner)).filter(runner::deleted_at.is_null()).count().get_result(c).await?;
+                let theirs: i64 = runner::table
+                    .filter(runner::organization_id.eq(org))
+                    .filter(runner::owner_id.eq(owner))
+                    .filter(runner::deleted_at.is_null())
+                    .count()
+                    .get_result(c)
+                    .await?;
                 if cap.is_some_and(|cap| theirs >= cap) {
                     return Err(Stop::With(RunnerMade::TooMany));
                 }
             }
             let id = Uuid::now_v7();
             // Not announced: a runner is news to the org once it is here, and it says so itself by connecting.
-            diesel::insert_into(runner::table).values((runner::id.eq(id), runner::organization_id.eq(org), runner::name.eq(name), runner::owner_id.eq(owner))).execute(c).await?;
+            diesel::insert_into(runner::table)
+                .values((
+                    runner::id.eq(id),
+                    runner::organization_id.eq(org),
+                    runner::name.eq(name),
+                    runner::owner_id.eq(owner),
+                ))
+                .execute(c)
+                .await?;
             Ok(id)
         })
         .await;
@@ -1004,19 +1352,44 @@ pub async fn create_runner(pool: &Pool, org: Uuid, name: &str, owner: Option<Uui
 }
 
 /// The org's runners that have not been removed, by name.
-pub async fn runners(pool: &Pool, org: Uuid, silent: std::time::Duration) -> Result<Vec<Runner>, diesel::result::Error> {
+pub async fn runners(
+    pool: &Pool,
+    org: Uuid,
+    silent: std::time::Duration,
+) -> Result<Vec<Runner>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    runner::table.filter(runner::organization_id.eq(org)).filter(runner::deleted_at.is_null()).order((runner::name.asc(), runner::id.asc())).select(runner_columns(silent)).load(&mut c).await
+    runner::table
+        .filter(runner::organization_id.eq(org))
+        .filter(runner::deleted_at.is_null())
+        .order((runner::name.asc(), runner::id.asc()))
+        .select(runner_columns(silent))
+        .load(&mut c)
+        .await
 }
 
 /// One runner of this org, removed or not.
-pub async fn runner_by_id(pool: &Pool, org: Uuid, id: Uuid, silent: std::time::Duration) -> Result<Option<Runner>, diesel::result::Error> {
+pub async fn runner_by_id(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+    silent: std::time::Duration,
+) -> Result<Option<Runner>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id)).select(runner_columns(silent)).first(&mut c).await.optional()
+    runner::table
+        .filter(runner::organization_id.eq(org))
+        .filter(runner::id.eq(id))
+        .select(runner_columns(silent))
+        .first(&mut c)
+        .await
+        .optional()
 }
 
 /// One runner, whatever its org, for pushing `runner.changed`.
-pub async fn runner_row(pool: &Pool, id: Uuid, silent: std::time::Duration) -> Result<Option<Runner>, diesel::result::Error> {
+pub async fn runner_row(
+    pool: &Pool,
+    id: Uuid,
+    silent: std::time::Duration,
+) -> Result<Option<Runner>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     runner::table.find(id).select(runner_columns(silent)).first(&mut c).await.optional()
 }
@@ -1027,7 +1400,13 @@ pub async fn remove_runner(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Ve
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
         let it = runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id));
-        let removed = diesel::update(it).set((runner::deleted_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(deleted_at, now())")), runner::stream.eq(None::<Uuid>))).execute(c).await?;
+        let removed = diesel::update(it)
+            .set((
+                runner::deleted_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(deleted_at, now())")),
+                runner::stream.eq(None::<Uuid>),
+            ))
+            .execute(c)
+            .await?;
         if removed == 0 {
             return Ok(None);
         }
@@ -1039,9 +1418,17 @@ pub async fn remove_runner(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Ve
 }
 
 /// Revoke every token a runner holds that still works, and tell every instance of each.
-async fn revoke_runner_tokens(c: &mut AsyncPgConnection, org: Uuid, id: Uuid) -> Result<Vec<Uuid>, diesel::result::Error> {
-    let its = token::table.filter(token::organization_id.eq(org)).filter(token::runner_id.eq(id)).filter(token::revoked_at.is_null());
-    let revoked: Vec<Uuid> = diesel::update(its).set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
+async fn revoke_runner_tokens(
+    c: &mut AsyncPgConnection,
+    org: Uuid,
+    id: Uuid,
+) -> Result<Vec<Uuid>, diesel::result::Error> {
+    let its = token::table
+        .filter(token::organization_id.eq(org))
+        .filter(token::runner_id.eq(id))
+        .filter(token::revoked_at.is_null());
+    let revoked: Vec<Uuid> =
+        diesel::update(its).set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
     for t in &revoked {
         diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(t.to_string()).execute(c).await?;
     }
@@ -1057,34 +1444,54 @@ async fn announce_runner(c: &mut AsyncPgConnection, id: Uuid) -> Result<(), dies
 /// The runner opened `stream`, which is now the one that says it is here.
 pub async fn runner_opened(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::update(runner::table.find(id).filter(runner::deleted_at.is_null())).set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now))).execute(&mut c).await?;
+    diesel::update(runner::table.find(id).filter(runner::deleted_at.is_null()))
+        .set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now)))
+        .execute(&mut c)
+        .await?;
     announce_runner(&mut c, id).await
 }
 
 /// The runner answered on `stream`. Nothing changes if it has opened a newer one since.
 pub async fn runner_seen(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::update(runner::table.find(id).filter(runner::stream.eq(stream))).set(runner::last_seen_at.eq(diesel::dsl::now)).execute(&mut c).await?;
+    diesel::update(runner::table.find(id).filter(runner::stream.eq(stream)))
+        .set(runner::last_seen_at.eq(diesel::dsl::now))
+        .execute(&mut c)
+        .await?;
     Ok(())
 }
 
 /// `stream` has ended. The runner is gone, unless it has opened a newer one since.
 pub async fn runner_left(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::update(runner::table.find(id).filter(runner::stream.eq(stream))).set(runner::stream.eq(None::<Uuid>)).execute(&mut c).await?;
+    diesel::update(runner::table.find(id).filter(runner::stream.eq(stream)))
+        .set(runner::stream.eq(None::<Uuid>))
+        .execute(&mut c)
+        .await?;
     announce_runner(&mut c, id).await
 }
 
 /// Pause asking agents anything in the org, or resume. Pausing again keeps when it began and takes the new reason.
 /// Gives since when asks have been paused and why, both `None` once resumed. `NotFound` if there is no such org.
-pub async fn set_asks_paused(pool: &Pool, org: Uuid, paused: bool, reason: Option<&str>) -> Result<(Option<DateTime<Utc>>, Option<String>), diesel::result::Error> {
+pub async fn set_asks_paused(
+    pool: &Pool,
+    org: Uuid,
+    paused: bool,
+    reason: Option<&str>,
+) -> Result<(Option<DateTime<Utc>>, Option<String>), diesel::result::Error> {
     use organization::{asks_paused_reason as why, asks_paused_since as since};
     let mut c = pool.get().await.map_err(pool_error)?;
     let q = diesel::update(organization::table.find(org));
     if paused {
-        q.set((since.eq(diesel::dsl::sql("coalesce(asks_paused_since, now())")), why.eq(reason))).returning((since, why)).get_result(&mut c).await
+        q.set((since.eq(diesel::dsl::sql("coalesce(asks_paused_since, now())")), why.eq(reason)))
+            .returning((since, why))
+            .get_result(&mut c)
+            .await
     } else {
-        q.set((since.eq(None::<DateTime<Utc>>), why.eq(None::<String>))).returning((since, why)).get_result(&mut c).await
+        q.set((since.eq(None::<DateTime<Utc>>), why.eq(None::<String>)))
+            .returning((since, why))
+            .get_result(&mut c)
+            .await
     }
 }
 
@@ -1138,14 +1545,36 @@ impl Token {
 ///
 /// None if whoever it is for was removed. Their row is held while the token is written: a removal revokes every
 /// token there is and waits for this one, so no token is made beside a removal and left working after it.
-pub async fn store_token(pool: &Pool, hash: &[u8], last_six: &str, org: Uuid, who: Who, label: &str, expires_at: DateTime<Utc>) -> Result<Option<Token>, diesel::result::Error> {
+pub async fn store_token(
+    pool: &Pool,
+    hash: &[u8],
+    last_six: &str,
+    org: Uuid,
+    who: Who,
+    label: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let (person, runner) = who.columns();
     c.transaction(async |c| {
         // No row at all is left to the insert, which says so by its foreign key.
         let removed: Option<Option<DateTime<Utc>>> = match who {
-            Who::Person(id) => actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(id)).select(actor::removed_at).for_share().first(c).await.optional()?,
-            Who::Runner(id) => runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id)).select(runner::deleted_at).for_share().first(c).await.optional()?,
+            Who::Person(id) => actor::table
+                .filter(actor::organization_id.eq(org))
+                .filter(actor::id.eq(id))
+                .select(actor::removed_at)
+                .for_share()
+                .first(c)
+                .await
+                .optional()?,
+            Who::Runner(id) => runner::table
+                .filter(runner::organization_id.eq(org))
+                .filter(runner::id.eq(id))
+                .select(runner::deleted_at)
+                .for_share()
+                .first(c)
+                .await
+                .optional()?,
         };
         if removed.flatten().is_some() {
             return Ok(None);
@@ -1189,16 +1618,28 @@ pub async fn tokens(pool: &Pool, org: Uuid, who: Option<Who>) -> Result<Vec<Toke
 
 /// Revoke a token of the org, or only if it is this holder's. Revoking one twice keeps the first time. Every
 /// instance is told, and stops trusting it. None if there is no such token, or it is not the holder's.
-pub async fn revoke_token(pool: &Pool, org: Uuid, id: Uuid, who: Option<Who>) -> Result<Option<Token>, diesel::result::Error> {
+pub async fn revoke_token(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+    who: Option<Who>,
+) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
-        let mut q = diesel::update(token::table).filter(token::organization_id.eq(org)).filter(token::id.eq(id)).into_boxed();
+        let mut q =
+            diesel::update(token::table).filter(token::organization_id.eq(org)).filter(token::id.eq(id)).into_boxed();
         match who {
             Some(Who::Person(a)) => q = q.filter(token::person_id.eq(a)),
             Some(Who::Runner(r)) => q = q.filter(token::runner_id.eq(r)),
             None => {}
         }
-        let Some(t) = q.set(token::revoked_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(revoked_at, now())"))).returning(Token::as_returning()).get_result(c).await.optional()? else {
+        let Some(t) = q
+            .set(token::revoked_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(revoked_at, now())")))
+            .returning(Token::as_returning())
+            .get_result(c)
+            .await
+            .optional()?
+        else {
             return Ok(None);
         };
         diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(id.to_string()).execute(c).await?;
@@ -1275,7 +1716,9 @@ mod migrations {
             let file = format!("{name}.sql");
             let hash: String = sha256(sql).iter().map(|b| format!("{b:02x}")).collect();
             match listed.iter().find(|(f, _)| *f == file) {
-                None => panic!("migrations/{file} is new: add its line to migrations/sha256sums (`shasum -a 256 {file} >> sha256sums` in migrations/)"),
+                None => panic!(
+                    "migrations/{file} is new: add its line to migrations/sha256sums (`shasum -a 256 {file} >> sha256sums` in migrations/)"
+                ),
                 Some((_, h)) => assert_eq!(
                     *h, hash,
                     "migrations/{file} has changed. A committed migration is never edited: put it back (`git checkout migrations/{file}`) \
@@ -1283,6 +1726,10 @@ mod migrations {
                 ),
             }
         }
-        assert_eq!(listed.len(), MIGRATIONS.len(), "every line in migrations/sha256sums has its migration: none is ever removed");
+        assert_eq!(
+            listed.len(),
+            MIGRATIONS.len(),
+            "every line in migrations/sha256sums has its migration: none is ever removed"
+        );
     }
 }

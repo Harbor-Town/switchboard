@@ -60,7 +60,12 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
 }
 
 fn config(dir: &std::path::Path, words: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_runner")).args(["config", "--config"]).arg(dir.join("runner.json")).args(words).output().unwrap()
+    std::process::Command::new(env!("CARGO_BIN_EXE_runner"))
+        .args(["config", "--config"])
+        .arg(dir.join("runner.json"))
+        .args(words)
+        .output()
+        .unwrap()
 }
 
 /// Everything on the stream about `task`, up to and including the reply that closes it.
@@ -95,7 +100,11 @@ async fn ask_and_wait(org: &Org, stream: &mut Stream, agent: &str, text: &str) -
 #[case::tools_allowed(&[], "allowed", "completed")]
 #[case::tools_refused(&["--no-tools"], "refused", "failed")]
 #[tokio::test]
-async fn a_question_is_answered_with_the_harness_turn_on_the_stream(#[case] flags: &[&str], #[case] tool: &str, #[case] status: &str) {
+async fn a_question_is_answered_with_the_harness_turn_on_the_stream(
+    #[case] flags: &[&str],
+    #[case] tool: &str,
+    #[case] status: &str,
+) {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
@@ -107,11 +116,15 @@ async fn a_question_is_answered_with_the_harness_turn_on_the_stream(#[case] flag
     // A delta has no place among the events (PROTOCOL.md), so it may come between the two steps: they are found
     // among the stored events only.
     let stored: Vec<&Value> = events.iter().filter(|e| e["kind"] != "delta").collect();
-    assert_eq!(stored[1]["body"], json!({"type": "tool_call", "id": "call-1", "title": "Look around", "kind": "read", "status": "pending"}));
+    assert_eq!(
+        stored[1]["body"],
+        json!({"type": "tool_call", "id": "call-1", "title": "Look around", "kind": "read", "status": "pending"})
+    );
     assert_eq!(stored[2]["body"], json!({"type": "tool_call_update", "id": "call-1", "status": status}));
     let text = reply(&events)["text"].as_str().unwrap();
     assert_eq!(text, format!("Mock turn 1 (tool {tool}). You said: @me says: hello"));
-    let typed: String = events.iter().filter(|e| e["kind"] == "delta").map(|e| e["body"]["text"].as_str().unwrap()).collect();
+    let typed: String =
+        events.iter().filter(|e| e["kind"] == "delta").map(|e| e["body"]["text"].as_str().unwrap()).collect();
     assert!(!typed.is_empty() && text.starts_with(&typed), "the deltas are the reply as it was typed: {typed:?}");
     assert_eq!((reply(&events).get("stopped"), events.last().unwrap()["actor"].as_str()), (None, Some(fox.as_str())));
     assert_eq!(org.task(&task).await["state"], "closed");
@@ -124,7 +137,10 @@ async fn a_question_asked_while_the_runner_was_away_is_answered_when_it_starts()
     let mut stream = org.me.stream(None).await;
     let task = org.ask(&fox, "are you there").await;
     let _runner = runner(&org, &[], 1, &[]);
-    assert_eq!(stream.reply_to(&task).await["body"]["text"], "Mock turn 1 (tool allowed). You said: @me says: are you there");
+    assert_eq!(
+        stream.reply_to(&task).await["body"]["text"],
+        "Mock turn 1 (tool allowed). You said: @me says: are you there"
+    );
 }
 
 #[tokio::test]
@@ -136,10 +152,19 @@ async fn an_agent_made_while_the_runner_runs_is_hosted_and_one_changed_begins_a_
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     // The runner has answered, so it is following the stream: what follows reaches it live.
     let owl = org.agent("owl").await;
-    assert_eq!(ask_and_wait(&org, &mut stream, &owl, "hi").await["text"], "Mock turn 1 (tool allowed). You said: @me says: hi");
-    assert!(ask_and_wait(&org, &mut stream, &fox, "two").await["text"].as_str().unwrap().starts_with("Mock turn 2 "), "an unchanged agent keeps its session");
+    assert_eq!(
+        ask_and_wait(&org, &mut stream, &owl, "hi").await["text"],
+        "Mock turn 1 (tool allowed). You said: @me says: hi"
+    );
+    assert!(
+        ask_and_wait(&org, &mut stream, &fox, "two").await["text"].as_str().unwrap().starts_with("Mock turn 2 "),
+        "an unchanged agent keeps its session"
+    );
     org.me.post(&format!("/v1/agents/{fox}"), json!({"instructions": "Be brief."})).await.ok();
-    assert!(ask_and_wait(&org, &mut stream, &fox, "three").await["text"].as_str().unwrap().starts_with("Mock turn 1 "), "a changed agent begins again");
+    assert!(
+        ask_and_wait(&org, &mut stream, &fox, "three").await["text"].as_str().unwrap().starts_with("Mock turn 1 "),
+        "a changed agent begins again"
+    );
 }
 
 /// The switchboard lets a harness label hold a path, so an agent can name a real program. The runner must not run it.
@@ -147,7 +172,8 @@ async fn an_agent_made_while_the_runner_runs_is_hosted_and_one_changed_begins_a_
 async fn an_agent_set_to_a_harness_the_runner_does_not_know_is_refused_and_nothing_runs() {
     let org = Org::new().await;
     let program = env!("CARGO_BIN_EXE_mock-harness");
-    let fox = org.agent_with(json!({"handle": "fox", "harness": program})).await.ok()["id"].as_str().unwrap().to_owned();
+    let fox =
+        org.agent_with(json!({"handle": "fox", "harness": program})).await.ok()["id"].as_str().unwrap().to_owned();
     let owl = org.agent_with(json!({"handle": "owl", "harness": "mock"})).await.ok()["id"].as_str().unwrap().to_owned();
     let mut stream = org.me.stream(None).await;
     let _runner = runner(&org, &[], 1, &[]);
@@ -158,7 +184,10 @@ async fn an_agent_set_to_a_harness_the_runner_does_not_know_is_refused_and_nothi
     let text = reply(&events)["text"].as_str().unwrap();
     assert!(text.contains(&format!("the harness `{program}`, which my runner does not know")), "{text}");
     assert_eq!(org.task(&task).await["state"], "closed", "the one who asked is not left waiting");
-    assert!(ask_and_wait(&org, &mut stream, &owl, "hello").await["text"].as_str().unwrap().starts_with("Mock turn 1 "), "a known label is looked up and run");
+    assert!(
+        ask_and_wait(&org, &mut stream, &owl, "hello").await["text"].as_str().unwrap().starts_with("Mock turn 1 "),
+        "a known label is looked up and run"
+    );
 }
 
 #[rstest]
@@ -210,8 +239,14 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
     let mut stream = org.me.stream(None).await;
     let _runner = runner_with_settings(&org, &dir, json!({"sandbox": false}), &[]);
 
-    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", dir.join("agents/fox").display()));
-    assert_eq!(ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"], format!("cwd {}", dir.join("agents/owl").display()));
+    assert_eq!(
+        ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"],
+        format!("cwd {}", dir.join("agents/fox").display())
+    );
+    assert_eq!(
+        ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
+        format!("cwd {}", dir.join("agents/owl").display())
+    );
     let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
     assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents/fox")}));
 
@@ -220,7 +255,10 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
     // The runner looks at its file every two seconds.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", elsewhere.display()));
-    assert_eq!(ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"], format!("cwd {}", dir.join("agents/owl").display()));
+    assert_eq!(
+        ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
+        format!("cwd {}", dir.join("agents/owl").display())
+    );
 }
 
 /// The settings say whether tools are allowed, and a run's flag overrides them without changing the file.
@@ -229,7 +267,11 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
 #[case::allowed_unless_it_says_otherwise(json!({}), &[], "allowed")]
 #[case::a_flag_over_the_file(json!({}), &["--no-tools"], "refused")]
 #[tokio::test]
-async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(#[case] settings: Value, #[case] flags: &[&str], #[case] tool: &str) {
+async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(
+    #[case] settings: Value,
+    #[case] flags: &[&str],
+    #[case] tool: &str,
+) {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let dir = folder("tools", &org);
@@ -237,16 +279,29 @@ async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(#[case] sett
     let mut settings = settings;
     settings["sandbox"] = json!(false);
     let _runner = runner_with_settings(&org, &dir, settings.clone(), flags);
-    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], format!("Mock turn 1 (tool {tool}). You said: @me says: hello"));
+    assert_eq!(
+        ask_and_wait(&org, &mut stream, &fox, "hello").await["text"],
+        format!("Mock turn 1 (tool {tool}). You said: @me says: hello")
+    );
     let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
-    assert_eq!(saved["tools"], settings.get("tools").cloned().unwrap_or(json!(true)), "a flag is never written to the file");
+    assert_eq!(
+        saved["tools"],
+        settings.get("tools").cloned().unwrap_or(json!(true)),
+        "a flag is never written to the file"
+    );
 }
 
 #[test]
 fn a_runner_with_no_settings_says_how_to_sign_in() {
     let dir = std::env::temp_dir().join(format!("harbor-none-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").env_remove("HARBOR_RUNNER_TOKEN").env("HARBOR_HOME", &dir).current_dir(&dir).output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_runner"))
+        .arg("run")
+        .env_remove("HARBOR_RUNNER_TOKEN")
+        .env("HARBOR_HOME", &dir)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("runner login --url"), "{said}");
 }
@@ -256,7 +311,10 @@ fn the_runner_says_its_version_and_shows_its_settings() {
     let dir = std::env::temp_dir().join(format!("harbor-show-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let version = std::process::Command::new(env!("CARGO_BIN_EXE_runner")).arg("--version").output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), format!("runner {} (protocol 1)", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("runner {} (protocol 1)", env!("CARGO_PKG_VERSION"))
+    );
     assert!(config(&dir, &["set", "sandbox", "off"]).status.success());
     let shown: Value = serde_json::from_slice(&config(&dir, &["show", "--json"]).stdout).unwrap();
     assert_eq!((&shown["options"][1]["key"], &shown["options"][1]["value"]), (&json!("sandbox"), &json!(false)));
@@ -285,7 +343,11 @@ async fn gone(pid: &str) -> bool {
 #[case::sandboxed(json!({}), "could not write", "could not read")]
 #[case::unrestricted(json!({"sandbox": false}), "wrote", "read")]
 #[tokio::test]
-async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(#[case] settings: Value, #[case] outside: &str, #[case] secret: &str) {
+async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
+    #[case] settings: Value,
+    #[case] outside: &str,
+    #[case] secret: &str,
+) {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let dir = folder("sandbox", &org);
@@ -296,7 +358,8 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(#[case
     std::fs::write(home().join("some.token"), "harbor_r_secret").unwrap();
     let token = home().canonicalize().unwrap().join("some.token");
     let _runner = runner_with_settings(&org, &dir, settings, &[]);
-    let mut ask = async |text: String| ask_and_wait(&org, &mut stream, &fox, &text).await["text"].as_str().unwrap().to_owned();
+    let mut ask =
+        async |text: String| ask_and_wait(&org, &mut stream, &fox, &text).await["text"].as_str().unwrap().to_owned();
 
     let inside = dir.join("agents/fox/made.txt");
     assert_eq!(ask(format!("!write {}", inside.display())).await, format!("wrote {}", inside.display()));
@@ -304,7 +367,11 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(#[case
     assert!(said.starts_with(outside), "{said}");
     let said = ask(format!("!read {}", token.display())).await;
     assert!(said.starts_with(secret), "{said}");
-    assert_eq!(ask("!read /etc/hosts".into()).await, "read /etc/hosts", "the rest of the machine can be read either way");
+    assert_eq!(
+        ask("!read /etc/hosts".into()).await,
+        "read /etc/hosts",
+        "the rest of the machine can be read either way"
+    );
 }
 
 /// A harness runs in a process group of its own, so what it started and left running goes when the runner does.
@@ -353,7 +420,11 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
     }
     drop(runner.stdin.take());
     let body = stream.reply_to(&task).await["body"].clone();
-    assert_eq!((&body["failed"], body["text"].as_str().unwrap().starts_with("My runner was stopped")), (&json!(true), true), "{body}");
+    assert_eq!(
+        (&body["failed"], body["text"].as_str().unwrap().starts_with("My runner was stopped")),
+        (&json!(true), true),
+        "{body}"
+    );
     assert!(runner.wait().await.unwrap().success());
     assert_eq!(org.task(&task).await["state"], "closed");
 }
@@ -379,7 +450,14 @@ async fn the_machine_is_kept_awake_while_a_task_runs_and_no_longer() {
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
     let runner = runner(&org, &[], 150, &[]);
-    let keeping = || std::process::Command::new("pgrep").args(["-f", &format!("caffeinate -i -w {}", runner.id().unwrap())]).output().unwrap().status.success();
+    let keeping = || {
+        std::process::Command::new("pgrep")
+            .args(["-f", &format!("caffeinate -i -w {}", runner.id().unwrap())])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
     let task = org.ask(&fox, "take your time").await;
     loop {
         let e = stream.next().await;
@@ -395,13 +473,25 @@ async fn the_machine_is_kept_awake_while_a_task_runs_and_no_longer() {
 
 /// The runner signed in from `.harbor.json` in `dir`, as `runner run` with no flags does.
 fn runner_from_file(dir: &std::path::Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").args(NO_SANDBOX).current_dir(dir).env_remove("HARBOR_RUNNER_TOKEN").env("HARBOR_HOME", home()).env("MOCK_DELAY_MS", "1").kill_on_drop(true).spawn().expect("the runner starts")
+    Command::new(env!("CARGO_BIN_EXE_runner"))
+        .arg("run")
+        .args(NO_SANDBOX)
+        .current_dir(dir)
+        .env_remove("HARBOR_RUNNER_TOKEN")
+        .env("HARBOR_HOME", home())
+        .env("MOCK_DELAY_MS", "1")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the runner starts")
 }
 
 /// What `harbor rotate` does for the runner: a new token, saved to the file if `save`, then the old one revoked with it.
 async fn rotate(org: &Org, file: &std::path::Path, save: bool) -> String {
     let old = org.runner.get("/v1/me").await.ok()["token"]["id"].as_str().unwrap().to_owned();
-    let new = org.runner.post("/v1/tokens", json!({"label": "harbor rotate"})).await.ok()["token"].as_str().unwrap().to_owned();
+    let new = org.runner.post("/v1/tokens", json!({"label": "harbor rotate"})).await.ok()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     if save {
         std::fs::write(file, json!({"url": org.url(), "runner_token": new}).to_string()).unwrap();
     }
@@ -429,7 +519,11 @@ async fn a_runner_whose_token_is_revoked_signs_in_with_the_new_one_in_its_file(#
     let new = rotate(&org, &file, saved_first).await;
     let task = org.ask(&fox, "two").await;
     if !saved_first {
-        assert_eq!(stream.within(std::time::Duration::from_millis(500)).await.filter(|e| e["body"]["closes"] == task), None, "no answer on a revoked token");
+        assert_eq!(
+            stream.within(std::time::Duration::from_millis(500)).await.filter(|e| e["body"]["closes"] == task),
+            None,
+            "no answer on a revoked token"
+        );
         std::fs::write(&file, json!({"url": org.url(), "runner_token": new}).to_string()).unwrap();
     }
     assert!(stream.reply_to(&task).await["body"]["text"].as_str().unwrap().contains("You said: @me says: two"));
@@ -445,7 +539,8 @@ async fn a_runner_given_its_token_by_variable_stops_when_it_is_revoked() {
     let mut runner = runner(&org, &[], 1, &[]);
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     rotate(&org, std::path::Path::new("unused"), false).await;
-    let status = tokio::time::timeout(switchboard::testing::PATIENCE, runner.wait()).await.expect("the runner stopped").unwrap();
+    let status =
+        tokio::time::timeout(switchboard::testing::PATIENCE, runner.wait()).await.expect("the runner stopped").unwrap();
     assert!(!status.success());
 }
 
@@ -460,16 +555,31 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     let file = dir.join(".harbor.json");
     std::fs::write(&file, json!({"url": org.url(), "runner_token": org.runner.token}).to_string()).unwrap();
     let mut stream = org.me.stream(None).await;
-    let _runner = Command::new(env!("CARGO_BIN_EXE_runner")).arg("run").current_dir(&dir).env_remove("HARBOR_RUNNER_TOKEN").env("MOCK_DELAY_MS", "60").kill_on_drop(true).spawn().expect("the runner starts");
+    let _runner = Command::new(env!("CARGO_BIN_EXE_runner"))
+        .arg("run")
+        .current_dir(&dir)
+        .env_remove("HARBOR_RUNNER_TOKEN")
+        .env("MOCK_DELAY_MS", "60")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the runner starts");
 
     let task = org.ask(&fox, "hello").await;
     stream.until(|e| e["kind"] == "delta" && e["task"] == task).await;
     let new = rotate(&org, &file, false).await;
-    assert_eq!(stream.within(std::time::Duration::from_millis(1500)).await.filter(|e| e["body"]["closes"] == task), None, "no reply on a revoked token");
+    assert_eq!(
+        stream.within(std::time::Duration::from_millis(1500)).await.filter(|e| e["body"]["closes"] == task),
+        None,
+        "no reply on a revoked token"
+    );
     std::fs::write(&file, json!({"url": org.url(), "runner_token": new}).to_string()).unwrap();
 
     assert_eq!(stream.reply_to(&task).await["body"]["text"], "Mock turn 1 (tool allowed). You said: @me says: hello");
-    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "again").await["text"], "Mock turn 2 (tool allowed). You said: @me says: again", "and the runner carries on in the same session");
+    assert_eq!(
+        ask_and_wait(&org, &mut stream, &fox, "again").await["text"],
+        "Mock turn 2 (tool allowed). You said: @me says: again",
+        "and the runner carries on in the same session"
+    );
     assert_eq!(org.log().await.iter().filter(|e| e["body"]["closes"] == task).count(), 1, "the reply is stored once");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -480,7 +590,13 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
 async fn a_runner_told_to_slow_down_still_answers() {
     use switchboard::limit::{Limits, Rate};
     // The runner needs a dozen requests to sign in and work one turn, so eight at once is sure to run out partway.
-    let org = switchboard::testing::TestServer::with_limits(Limits { runner: Some(Rate { per_sec: 2.0, burst: 8.0 }), ..Limits::off() }).await.org("acme").await;
+    let org = switchboard::testing::TestServer::with_limits(Limits {
+        runner: Some(Rate { per_sec: 2.0, burst: 8.0 }),
+        ..Limits::off()
+    })
+    .await
+    .org("acme")
+    .await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
     let _runner = runner(&org, &[], 1, &[]);

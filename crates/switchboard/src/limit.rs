@@ -138,7 +138,11 @@ mod tests {
         let (b, t0) = (Buckets::new(Some(TWO_A_SECOND)), Instant::now());
         taken(&b, "me", 3, t0);
         assert_eq!(taken(&b, "me", 10, t0 + Duration::from_millis(500)), 1, "half a second at 2 a second is one");
-        assert_eq!(taken(&b, "me", 10, t0 + Duration::from_secs(60)), 3, "a long rest fills it to the burst and no more");
+        assert_eq!(
+            taken(&b, "me", 10, t0 + Duration::from_secs(60)),
+            3,
+            "a long rest fills it to the burst and no more"
+        );
     }
 
     #[test]
@@ -146,7 +150,11 @@ mod tests {
         let (b, t0) = (Buckets::new(Some(TWO_A_SECOND)), Instant::now());
         taken(&b, "me", 3, t0);
         taken(&b, "me", 100, t0 + Duration::from_millis(100));
-        assert_eq!(taken(&b, "me", 10, t0 + Duration::from_millis(500)), 1, "the refused tries did not push the refill back");
+        assert_eq!(
+            taken(&b, "me", 10, t0 + Duration::from_millis(500)),
+            1,
+            "the refused tries did not push the refill back"
+        );
     }
 
     #[test]

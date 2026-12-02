@@ -69,4 +69,16 @@ conformance url *args:
 
 # Every test in the workspace. Needs `just db`: each test gets a database of its own in it.
 test *args:
-    cargo nextest run --workspace {{args}}
+    cargo nextest run --workspace --locked {{args}}
+
+# Format the workspace (rustfmt.toml).
+fmt:
+    cargo fmt --all
+
+# Formatting and clippy, with any warning an error. Needs no database.
+lint:
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# What CI runs on a pull request (.github/workflows/check.yml). Needs `just db`.
+check: lint test

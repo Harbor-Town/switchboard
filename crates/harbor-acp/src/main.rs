@@ -73,16 +73,26 @@ struct Settings {
 
 /// Each setting from its flag in `args`, else from the environment as `env` reads it (an empty variable is unset),
 /// else from the saved file, which `read` gives the text of.
-fn settings(args: &[String], env: impl Fn(&str) -> Option<String>, read: impl Fn(&str) -> Option<String>) -> Result<Settings> {
+fn settings(
+    args: &[String],
+    env: impl Fn(&str) -> Option<String>,
+    read: impl Fn(&str) -> Option<String>,
+) -> Result<Settings> {
     let flag = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1).cloned());
     let env = |name: &str| env(name).filter(|v| !v.is_empty());
     let config = flag("--config").or(env("HARBOR_CONFIG")).unwrap_or(".harbor.json".into());
     let saved: Value = read(&config).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
     let pick = |name: &str, var: &str, key: &str| flag(name).or(env(var)).or(saved[key].as_str().map(str::to_owned));
-    let url = pick("--url", "HARBOR_URL", "url").context("no switchboard address: set HARBOR_URL or pass --url")?.trim_end_matches('/').to_owned();
+    let url = pick("--url", "HARBOR_URL", "url")
+        .context("no switchboard address: set HARBOR_URL or pass --url")?
+        .trim_end_matches('/')
+        .to_owned();
     let (token, saved_in) = match env("HARBOR_TOKEN") {
         Some(given) => (given, None),
-        None => (saved["person_token"].as_str().context("no token: set HARBOR_TOKEN to a person's token")?.to_owned(), Some(PathBuf::from(&config))),
+        None => (
+            saved["person_token"].as_str().context("no token: set HARBOR_TOKEN to a person's token")?.to_owned(),
+            Some(PathBuf::from(&config)),
+        ),
     };
     Ok(Settings { url, token, agent: pick("--agent", "HARBOR_AGENT", "agent"), saved: saved_in })
 }
@@ -109,14 +119,24 @@ struct Actor {
 
 impl Actor {
     fn read(a: &Value) -> Option<Self> {
-        Some(Self { id: a["id"].as_str()?.to_owned(), handle: a["handle"].as_str()?.to_owned(), name: a["name"].as_str()?.to_owned(), agent: a["kind"] == "agent", runner: a["runner"].as_str().map(str::to_owned) })
+        Some(Self {
+            id: a["id"].as_str()?.to_owned(),
+            handle: a["handle"].as_str()?.to_owned(),
+            name: a["name"].as_str()?.to_owned(),
+            agent: a["kind"] == "agent",
+            runner: a["runner"].as_str().map(str::to_owned),
+        })
     }
 }
 
 impl Harbor {
     async fn connect(s: &Settings) -> Result<Self> {
         let (tx, events) = mpsc::unbounded_channel();
-        let h = Self { api: Client::new(&s.url, &s.token, s.saved.clone().map(|file| (file, "person_token"))), events, actors: Arc::default() };
+        let h = Self {
+            api: Client::new(&s.url, &s.token, s.saved.clone().map(|file| (file, "person_token"))),
+            events,
+            actors: Arc::default(),
+        };
         let me = h.api.get("/v1/me").await.context("could not sign in to the switchboard")?;
         if me["person"].is_null() {
             bail!("that token is not a person's; an editor talks to agents as a person");
@@ -125,7 +145,9 @@ impl Harbor {
         // who is here and nothing about a turn can be missed.
         let (ready_tx, mut ready) = watch::channel(false);
         tokio::spawn(follow(h.api.clone(), tx, ready_tx, h.actors.clone()));
-        tokio::time::timeout(Duration::from_secs(10), ready.wait_for(|r| *r)).await.context("the switchboard's stream did not open")??;
+        tokio::time::timeout(Duration::from_secs(10), ready.wait_for(|r| *r))
+            .await
+            .context("the switchboard's stream did not open")??;
         for a in h.api.get("/v1/directory").await?["actors"].as_array().into_iter().flatten().filter_map(Actor::read) {
             note(&h.actors, a);
         }
@@ -145,9 +167,15 @@ impl Harbor {
     /// `fixed` on its agent offers no other. One with no agent yet shows `NO_AGENT`, which cannot be prompted.
     fn options(&self, s: &Session) -> Value {
         let current = s.agent.as_deref().unwrap_or(NO_AGENT);
-        let none = s.agent.is_none().then(|| json!({"value": NO_AGENT, "name": "Pick an agent", "description": "This chat has no agent yet"}));
+        let none = s
+            .agent
+            .is_none()
+            .then(|| json!({"value": NO_AGENT, "name": "Pick an agent", "description": "This chat has no agent yet"}));
         let agents = self.agents();
-        let agents = agents.iter().filter(|a| !s.fixed || a.id == current).map(|a| json!({"value": a.id, "name": format!("@{}", a.handle), "description": a.name}));
+        let agents = agents
+            .iter()
+            .filter(|a| !s.fixed || a.id == current)
+            .map(|a| json!({"value": a.id, "name": format!("@{}", a.handle), "description": a.name}));
         json!([{"id": "agent", "name": "Agent", "description": "The Harbor agent this chat is with", "type": "select", "currentValue": current, "options": none.into_iter().chain(agents).collect::<Vec<_>>()}])
     }
 
@@ -157,8 +185,16 @@ impl Harbor {
         let agent = self.find(agent)?;
         let runners = self.api.get("/v1/runners").await.ok()?;
         let r = runners["runners"].as_array()?.iter().find(|r| r["id"].as_str() == agent.runner.as_deref())?;
-        let seen = r["last_seen_at"].as_str().map_or("which has never connected".to_owned(), |at| format!("last connected at {at}"));
-        (r["here"] == false).then(|| format!("Waiting for @{}'s runner `{}`, {seen}. Your message is kept, and answered when the runner returns.", agent.handle, r["name"].as_str().unwrap_or_default()))
+        let seen = r["last_seen_at"]
+            .as_str()
+            .map_or("which has never connected".to_owned(), |at| format!("last connected at {at}"));
+        (r["here"] == false).then(|| {
+            format!(
+                "Waiting for @{}'s runner `{}`, {seen}. Your message is kept, and answered when the runner returns.",
+                agent.handle,
+                r["name"].as_str().unwrap_or_default()
+            )
+        })
     }
 }
 
@@ -177,7 +213,12 @@ fn note(actors: &Mutex<Vec<Actor>>, a: Actor) {
 /// A refused token is looked for again in the file it came from. With a new one there, the stream carries on from
 /// where it was. With none, whoever is waiting on `tx` is told, and only the file is watched until it has one: the
 /// switchboard is not asked again with a token it has refused.
-async fn follow(api: Client, tx: mpsc::UnboundedSender<Result<Value, String>>, ready: watch::Sender<bool>, actors: Arc<Mutex<Vec<Actor>>>) {
+async fn follow(
+    api: Client,
+    tx: mpsc::UnboundedSender<Result<Value, String>>,
+    ready: watch::Sender<bool>,
+    actors: Arc<Mutex<Vec<Actor>>>,
+) {
     let mut last: Option<i64> = None;
     loop {
         let token = api.token();
@@ -251,7 +292,11 @@ fn prompt_text(blocks: &Value) -> String {
     for b in blocks.as_array().into_iter().flatten() {
         match b["type"].as_str() {
             Some("text") => parts.push(b["text"].as_str().unwrap_or_default().to_owned()),
-            Some("resource") => parts.push(format!("[{}]\n{}", b["resource"]["uri"].as_str().unwrap_or("attached"), b["resource"]["text"].as_str().unwrap_or("(not text)"))),
+            Some("resource") => parts.push(format!(
+                "[{}]\n{}",
+                b["resource"]["uri"].as_str().unwrap_or("attached"),
+                b["resource"]["text"].as_str().unwrap_or("(not text)")
+            )),
             Some("resource_link") => parts.push(format!("[{}]", b["uri"].as_str().unwrap_or_default())),
             _ => {}
         }
@@ -262,8 +307,12 @@ fn prompt_text(blocks: &Value) -> String {
 /// A stored step, as the runner posted it, back into the ACP update it came from.
 fn step_update(step: &Value) -> Option<Value> {
     let mut u = match step["type"].as_str()? {
-        "tool_call" => json!({"sessionUpdate": "tool_call", "toolCallId": step["id"], "title": step["title"], "kind": step["kind"], "status": step["status"]}),
-        "tool_call_update" => json!({"sessionUpdate": "tool_call_update", "toolCallId": step["id"], "status": step["status"]}),
+        "tool_call" => {
+            json!({"sessionUpdate": "tool_call", "toolCallId": step["id"], "title": step["title"], "kind": step["kind"], "status": step["status"]})
+        }
+        "tool_call_update" => {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": step["id"], "status": step["status"]})
+        }
         "plan" => json!({"sessionUpdate": "plan", "entries": step["entries"]}),
         _ => return None,
     };
@@ -273,9 +322,20 @@ fn step_update(step: &Value) -> Option<Value> {
 
 /// One turn: post the message, then pass the agent's turn to the editor until its reply arrives. Returns the stop
 /// reason. `lines` is the editor's side: a cancel asks the agent to stop, and anything else is kept for after the turn.
-async fn prompt(h: &mut Harbor, lines: &mut mpsc::UnboundedReceiver<Value>, waiting: &mut VecDeque<Value>, id: &str, s: &mut Session, blocks: &Value) -> Result<&'static str> {
+async fn prompt(
+    h: &mut Harbor,
+    lines: &mut mpsc::UnboundedReceiver<Value>,
+    waiting: &mut VecDeque<Value>,
+    id: &str,
+    s: &mut Session,
+    blocks: &Value,
+) -> Result<&'static str> {
     let text = prompt_text(blocks);
-    let agent = s.agent.clone().context(if h.agents().is_empty() { "this org has no agents yet" } else { "this chat has no agent yet: pick one with the Agent option, then send the prompt again" })?;
+    let agent = s.agent.clone().context(if h.agents().is_empty() {
+        "this org has no agents yet"
+    } else {
+        "this chat has no agent yet: pick one with the Agent option, then send the prompt again"
+    })?;
     // Frames from before this prompt belong to nobody now.
     while h.events.try_recv().is_ok() {}
     s.prompts += 1;
@@ -284,14 +344,21 @@ async fn prompt(h: &mut Harbor, lines: &mut mpsc::UnboundedReceiver<Value>, wait
         s.fixed = true;
         update(id, json!({"sessionUpdate": "config_option_update", "configOptions": h.options(s)}));
     }
-    let sent = h.api.post("/v1/messages", &json!({"to": [agent], "text": text, "idempotency_key": format!("{id}-{}", s.prompts)})).await?;
-    let task = sent["body"]["opens"][0]["task"].as_str().context("the switchboard opened no task for the prompt")?.to_owned();
+    let sent = h
+        .api
+        .post("/v1/messages", &json!({"to": [agent], "text": text, "idempotency_key": format!("{id}-{}", s.prompts)}))
+        .await?;
+    let task =
+        sent["body"]["opens"][0]["task"].as_str().context("the switchboard opened no task for the prompt")?.to_owned();
     // Asked after the post, so a runner that leaves in between is not missed. The step completes when the turn shows
     // any sign of life.
     let mut waiting_for_runner = false;
     if let Some(why) = h.away(&agent).await {
         waiting_for_runner = true;
-        update(id, json!({"sessionUpdate": "tool_call", "toolCallId": WAIT_STEP, "title": why, "kind": "other", "status": "in_progress"}));
+        update(
+            id,
+            json!({"sessionUpdate": "tool_call", "toolCallId": WAIT_STEP, "title": why, "kind": "other", "status": "in_progress"}),
+        );
     }
 
     let mut typed = String::new();
@@ -361,7 +428,10 @@ async fn main() -> Result<()> {
     let settings = settings(&args, |name| std::env::var(name).ok(), |path| std::fs::read_to_string(path).ok());
     // What to do about a refused token, said after the switchboard's reason for refusing it.
     let refused = match settings.as_ref().ok().and_then(|s| s.saved.as_ref()) {
-        Some(file) => format!("Save a new one as person_token in {}, as `harbor rotate` does while the old one still works, and send the prompt again.", file.display()),
+        Some(file) => format!(
+            "Save a new one as person_token in {}, as `harbor rotate` does while the old one still works, and send the prompt again.",
+            file.display()
+        ),
         None => "Give harbor-acp a new one and start it again.".to_owned(),
     };
     // Two runs of this program never share a session id, or the switchboard would take a prompt from the second for
@@ -391,10 +461,14 @@ async fn main() -> Result<()> {
             },
         };
         // Notifications and answers need no reply. A cancel with no turn running has nothing to stop.
-        let (Some(method), Some(id)) = (msg["method"].as_str(), msg.get("id").filter(|i| !i.is_null())) else { continue };
+        let (Some(method), Some(id)) = (msg["method"].as_str(), msg.get("id").filter(|i| !i.is_null())) else {
+            continue;
+        };
         let params = &msg["params"];
         if !["initialize", "session/new", "session/set_config_option", "session/prompt"].contains(&method) {
-            say(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("{method} is not offered by harbor-acp")}}));
+            say(
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("{method} is not offered by harbor-acp")}}),
+            );
             continue;
         }
         let result: Result<Value> = async {
@@ -447,8 +521,14 @@ async fn main() -> Result<()> {
         match result {
             Ok(r) => say(json!({"jsonrpc": "2.0", "id": id, "result": r})),
             Err(e) => {
-                let advice = if matches!(e.downcast_ref(), Some(Error::Refused(_))) { format!(". {refused}") } else { String::new() };
-                say(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": format!("{e:#}{advice}")}}));
+                let advice = if matches!(e.downcast_ref(), Some(Error::Refused(_))) {
+                    format!(". {refused}")
+                } else {
+                    String::new()
+                };
+                say(
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": format!("{e:#}{advice}")}}),
+                );
             }
         }
     }
@@ -461,7 +541,8 @@ mod tests {
 
     use super::*;
 
-    const SAVED: &str = r#"{"url": "http://saved", "person_token": "t-saved", "runner_token": "t-runner", "agent": "owl"}"#;
+    const SAVED: &str =
+        r#"{"url": "http://saved", "person_token": "t-saved", "runner_token": "t-runner", "agent": "owl"}"#;
 
     /// Settings from this command line and these variables, with `SAVED` at `.harbor.json` and `{}` everywhere else.
     fn from(line: &str, vars: &[(&str, &str)]) -> Result<Settings> {
@@ -472,7 +553,12 @@ mod tests {
 
     /// `saved` is whether the token is the file's.
     fn want(url: &str, token: &str, agent: Option<&str>, saved: bool) -> Settings {
-        Settings { url: url.into(), token: token.into(), agent: agent.map(str::to_owned), saved: saved.then(|| ".harbor.json".into()) }
+        Settings {
+            url: url.into(),
+            token: token.into(),
+            agent: agent.map(str::to_owned),
+            saved: saved.then(|| ".harbor.json".into()),
+        }
     }
 
     #[rstest]
@@ -483,7 +569,11 @@ mod tests {
     #[case::a_token_from_the_environment_is_not_the_files("", &[("HARBOR_TOKEN", "t-env")], want("http://saved", "t-env", Some("owl"), false))]
     #[case::an_empty_variable_is_unset("", &[("HARBOR_TOKEN", "")], want("http://saved", "t-saved", Some("owl"), true))]
     #[case::a_trailing_slash_is_dropped("--url http://flag//", &[], want("http://flag", "t-saved", Some("owl"), true))]
-    fn each_setting_comes_from_a_flag_then_the_environment_then_the_file(#[case] line: &str, #[case] vars: &[(&str, &str)], #[case] want: Settings) {
+    fn each_setting_comes_from_a_flag_then_the_environment_then_the_file(
+        #[case] line: &str,
+        #[case] vars: &[(&str, &str)],
+        #[case] want: Settings,
+    ) {
         assert_eq!(from(line, vars).unwrap(), want);
     }
 
@@ -498,7 +588,11 @@ mod tests {
     #[rstest]
     #[case::no_url("--config none", &[("HARBOR_TOKEN", "t")], "no switchboard address: set HARBOR_URL or pass --url")]
     #[case::no_token("--config none --url http://flag", &[], "no token: set HARBOR_TOKEN to a person's token")]
-    fn a_missing_url_or_token_says_how_to_give_it(#[case] line: &str, #[case] vars: &[(&str, &str)], #[case] want: &str) {
+    fn a_missing_url_or_token_says_how_to_give_it(
+        #[case] line: &str,
+        #[case] vars: &[(&str, &str)],
+        #[case] want: &str,
+    ) {
         assert_eq!(from(line, vars).unwrap_err().to_string(), want);
     }
 
@@ -511,7 +605,9 @@ mod tests {
     /// The runner's token sits in the same file, and is never taken for the person's.
     #[test]
     fn a_runners_token_in_the_file_is_not_used() {
-        let e = settings(&[], |_| None, |_| Some(r#"{"url": "http://saved", "runner_token": "t-runner"}"#.into())).unwrap_err().to_string();
+        let e = settings(&[], |_| None, |_| Some(r#"{"url": "http://saved", "runner_token": "t-runner"}"#.into()))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("no token"), "{e}");
     }
 
@@ -524,7 +620,10 @@ mod tests {
             {"type": "resource", "resource": {"uri": "file:///b.png", "blob": "..."}},
             {"type": "resource_link", "uri": "file:///c.md", "name": "c.md"},
         ]);
-        assert_eq!(prompt_text(&blocks), "look at these\n\n[file:///a.rs]\nfn main() {}\n\n[file:///b.png]\n(not text)\n\n[file:///c.md]");
+        assert_eq!(
+            prompt_text(&blocks),
+            "look at these\n\n[file:///a.rs]\nfn main() {}\n\n[file:///b.png]\n(not text)\n\n[file:///c.md]"
+        );
     }
 
     #[rstest]

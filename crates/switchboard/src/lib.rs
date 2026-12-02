@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-pub use db::Who;
 use db::Heard;
+pub use db::Who;
 use limit::{Buckets, Limits};
 pub use oidc::OidcConfig;
 
@@ -184,7 +184,9 @@ impl App {
         let t = db::token_by_hash(&self.pool, hash).await?.ok_or(ApiError::new(401, "unknown token"))?;
         let why = match t.revoked_at {
             Some(at) => Some(format!("this token was revoked at {}", at.format("%Y-%m-%d %H:%M UTC"))),
-            None if t.expires_at <= Utc::now() => Some(format!("this token expired at {}; ask for a new one", t.expires_at.format("%Y-%m-%d %H:%M UTC"))),
+            None if t.expires_at <= Utc::now() => {
+                Some(format!("this token expired at {}; ask for a new one", t.expires_at.format("%Y-%m-%d %H:%M UTC")))
+            }
             None => None,
         };
         if let Some(why) = why {
@@ -318,14 +320,18 @@ impl From<diesel::result::Error> for ApiError {
         if let Some(r) = db::Refusal::of(&e) {
             let (status, why) = r.answer();
             return match db::Refusal::detail(&e) {
-                Some(more) if r == db::Refusal::AsksPaused => Self::new(status, format!("asking agents is paused in this org: {more}")),
+                Some(more) if r == db::Refusal::AsksPaused => {
+                    Self::new(status, format!("asking agents is paused in this org: {more}"))
+                }
                 _ => Self::new(status, why),
             };
         }
         match &e {
             E::NotFound => Self::new(404, "not found"),
             E::DatabaseError(K::UniqueViolation, _) => Self::new(409, "that already exists"),
-            E::DatabaseError(K::ForeignKeyViolation, _) => Self::new(422, "that refers to something outside this org or that does not exist"),
+            E::DatabaseError(K::ForeignKeyViolation, _) => {
+                Self::new(422, "that refers to something outside this org or that does not exist")
+            }
             _ => {
                 tracing::error!("database error: {e}");
                 Self::new(500, "database error")
@@ -390,7 +396,12 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
                 // A runner arrived or left. Push it as the listing would show it, so no client needs to ask on a
                 // timer; like a delta, it is never stored or replayed.
                 Heard::Runner(id) => match db::runner_row(&app.pool, id, app.limits.silent()).await {
-                    Ok(Some(it)) => app.hub.passing(it.organization_id, None, None, serde_json::json!({"kind": "runner.changed", "body": it}).to_string()),
+                    Ok(Some(it)) => app.hub.passing(
+                        it.organization_id,
+                        None,
+                        None,
+                        serde_json::json!({"kind": "runner.changed", "body": it}).to_string(),
+                    ),
                     Ok(None) => {}
                     Err(e) => tracing::warn!("could not read runner {id} to announce it: {e}"),
                 },
@@ -413,7 +424,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
 
 #[cfg(test)]
 mod tests {
-    use diesel::result::{DatabaseErrorKind as K, DatabaseErrorInformation, Error as E};
+    use diesel::result::{DatabaseErrorInformation, DatabaseErrorKind as K, Error as E};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -451,13 +462,29 @@ mod tests {
     /// Only the reason `sb_append` names is read. Whatever a message says, the caller is never shown it.
     #[rstest]
     #[case::not_found(E::NotFound, 404, "not found")]
-    #[case::taken(db(K::UniqueViolation, "duplicate key value violates unique constraint", Some("event_idempotency_key")), 409, "that already exists")]
-    #[case::other_org(db(K::ForeignKeyViolation, "violates foreign key constraint", None), 422, "that refers to something outside this org or that does not exist")]
+    #[case::taken(
+        db(K::UniqueViolation, "duplicate key value violates unique constraint", Some("event_idempotency_key")),
+        409,
+        "that already exists"
+    )]
+    #[case::other_org(
+        db(K::ForeignKeyViolation, "violates foreign key constraint", None),
+        422,
+        "that refers to something outside this org or that does not exist"
+    )]
     #[case::refused(db(K::Unknown, "anything at all", Some("task_closed")), 409, "the task is already closed")]
-    #[case::refused_forbidden(db(K::Unknown, "", Some("sender_not_in_conversation")), 403, "the sender is not in that conversation")]
+    #[case::refused_forbidden(
+        db(K::Unknown, "", Some("sender_not_in_conversation")),
+        403,
+        "the sender is not in that conversation"
+    )]
     #[case::message_that_looks_like_a_status(db(K::Unknown, "200 fine", None), 500, "database error")]
     #[case::unknown_reason(db(K::Unknown, "409 closed", Some("not_a_reason")), 500, "database error")]
-    #[case::reason_on_a_real_constraint(db(K::CheckViolation, "violates check constraint", Some("task_closed")), 500, "database error")]
+    #[case::reason_on_a_real_constraint(
+        db(K::CheckViolation, "violates check constraint", Some("task_closed")),
+        500,
+        "database error"
+    )]
     #[case::rolled_back(E::RollbackTransaction, 500, "database error")]
     fn database_errors(#[case] e: E, #[case] status: u16, #[case] why: &str) {
         let got = ApiError::from(e);
@@ -468,7 +495,8 @@ mod tests {
     #[test]
     fn every_reason_the_schema_raises_is_known() {
         let sql: String = db::MIGRATIONS.iter().map(|(_, sql)| *sql).collect();
-        let reasons: Vec<&str> = sql.split("USING CONSTRAINT = '").skip(1).map(|rest| rest.split('\'').next().unwrap()).collect();
+        let reasons: Vec<&str> =
+            sql.split("USING CONSTRAINT = '").skip(1).map(|rest| rest.split('\'').next().unwrap()).collect();
         assert_eq!(reasons.len(), sql.matches("RAISE EXCEPTION").count(), "every RAISE names its reason");
         for r in reasons {
             let e = db(K::Unknown, "", Some(Box::leak(r.to_owned().into_boxed_str())));
@@ -482,7 +510,13 @@ mod tests {
     }
 
     fn someone(hash: [u8; 32]) -> Principal {
-        Principal { org: Uuid::nil(), who: Who::Person(Uuid::nil()), token: Uuid::nil(), hash, expires_at: Utc::now() + chrono::Duration::days(1) }
+        Principal {
+            org: Uuid::nil(),
+            who: Who::Person(Uuid::nil()),
+            token: Uuid::nil(),
+            hash,
+            expires_at: Utc::now() + chrono::Duration::days(1),
+        }
     }
 
     fn status<T>(r: Result<T, ApiError>) -> u16 {
@@ -509,7 +543,11 @@ mod tests {
     async fn a_token_of_the_wrong_shape_is_refused_without_a_read() {
         let app = app_without_a_database();
         assert_eq!(status(app.principal("not a token").await), 401);
-        assert_eq!(status(app.principal(&new_token(Who::Person(Uuid::nil()))).await), 500, "one of the right shape is looked up");
+        assert_eq!(
+            status(app.principal(&new_token(Who::Person(Uuid::nil()))).await),
+            500,
+            "one of the right shape is looked up"
+        );
     }
 
     #[tokio::test]

@@ -95,7 +95,11 @@ pub async fn quit(parent_pipe: bool) -> &'static str {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let (mut term, mut int, mut hup) = (signal(SignalKind::terminate()).unwrap(), signal(SignalKind::interrupt()).unwrap(), signal(SignalKind::hangup()).unwrap());
+        let (mut term, mut int, mut hup) = (
+            signal(SignalKind::terminate()).unwrap(),
+            signal(SignalKind::interrupt()).unwrap(),
+            signal(SignalKind::hangup()).unwrap(),
+        );
         tokio::select! {
             _ = term.recv() => "it was asked to stop",
             _ = int.recv() => "it was interrupted",
@@ -116,7 +120,12 @@ pub fn only_copy(id: &str) -> Result<std::fs::File> {
     let dir = harbor_sdk::settings::dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("could not make {}", dir.display()))?;
     let path = dir.join(format!("runner-{id}.lock"));
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(&path).with_context(|| format!("could not open {}", path.display()))?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("could not open {}", path.display()))?;
     if file.try_lock().is_err() {
         bail!("this runner is already running on this machine (it holds {}); stop that one first", path.display());
     }
@@ -134,7 +143,11 @@ pub fn awake() -> Awake {
     let mut awake = AWAKE.lock().unwrap();
     awake.0 += 1;
     if awake.0 == 1 && cfg!(target_os = "macos") {
-        awake.1 = std::process::Command::new("/usr/bin/caffeinate").args(["-i", "-w", &std::process::id().to_string()]).stdin(std::process::Stdio::null()).spawn().ok();
+        awake.1 = std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-i", "-w", &std::process::id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .ok();
     }
     Awake
 }

@@ -71,7 +71,10 @@ impl Error {
 /// How long to wait before a request refused with 429 is sent again: what `Retry-After` says in seconds, or a
 /// second, and never longer than `LONGEST_WAIT`.
 fn wait(retry_after: Option<&str>) -> Duration {
-    retry_after.and_then(|s| s.trim().parse().ok()).map_or(Duration::from_secs(1), Duration::from_secs).clamp(Duration::from_millis(100), LONGEST_WAIT)
+    retry_after
+        .and_then(|s| s.trim().parse().ok())
+        .map_or(Duration::from_secs(1), Duration::from_secs)
+        .clamp(Duration::from_millis(100), LONGEST_WAIT)
 }
 
 /// Send a request and read its answer. One refused with 429 is sent again after the wait asked for, up to `TRIES`
@@ -102,7 +105,13 @@ async fn send_up_to(r: reqwest::RequestBuilder, tries: u32) -> Result<Value, Err
             200..=299 => return Ok(body),
             401 => return Err(Error::Refused(why)),
             429 if sent < tries && next.is_some() => {
-                let spread = Duration::from_millis(u64::from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_millis())) % 250);
+                let spread = Duration::from_millis(
+                    u64::from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.subsec_millis()),
+                    ) % 250,
+                );
                 tokio::time::sleep(wait(retry_after.as_deref()) + spread).await;
             }
             _ => return Err(Error::Status(status, why)),
@@ -129,7 +138,12 @@ pub struct Client {
 impl Client {
     /// `saved` is the file the token was read from and its key there (`person_token` or `runner_token`), if it was.
     pub fn new(url: &str, token: &str, saved: Option<(PathBuf, &'static str)>) -> Self {
-        Self { http: reqwest::Client::new(), url: url.trim_end_matches('/').to_owned(), token: Arc::new(Mutex::new(token.to_owned())), saved }
+        Self {
+            http: reqwest::Client::new(),
+            url: url.trim_end_matches('/').to_owned(),
+            token: Arc::new(Mutex::new(token.to_owned())),
+            saved,
+        }
     }
 
     pub fn url(&self) -> &str {
@@ -205,13 +219,17 @@ impl Client {
         let after = after.map(|n| format!("?after={n}")).unwrap_or_default();
         let stream = |e| Error::Stream(Box::new(e));
         // The token goes in a header. In the address it would be written to the access logs on the way.
-        let mut req = format!("{}/v1/stream{after}", self.url.replacen("http", "ws", 1)).into_client_request().map_err(stream)?;
-        let bearer = format!("Bearer {}", self.token()).parse().map_err(|e: tungstenite::http::header::InvalidHeaderValue| stream(tungstenite::Error::HttpFormat(e.into())))?;
+        let mut req =
+            format!("{}/v1/stream{after}", self.url.replacen("http", "ws", 1)).into_client_request().map_err(stream)?;
+        let bearer = format!("Bearer {}", self.token()).parse().map_err(
+            |e: tungstenite::http::header::InvalidHeaderValue| stream(tungstenite::Error::HttpFormat(e.into())),
+        )?;
         req.headers_mut().insert("authorization", bearer);
         match tokio_tungstenite::connect_async(req).await {
             Ok((ws, _)) => Ok(ws),
             Err(tungstenite::Error::Http(r)) if r.status() == 401 => {
-                let body: Value = r.body().as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
+                let body: Value =
+                    r.body().as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
                 Err(Error::Refused(body["error"].as_str().unwrap_or_default().to_owned()))
             }
             Err(e) => Err(stream(e)),

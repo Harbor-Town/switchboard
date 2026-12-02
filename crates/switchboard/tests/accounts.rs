@@ -52,24 +52,37 @@ async fn sql(org: &Org, statement: &str) {
 #[tokio::test]
 async fn an_invited_email_signs_in_with_an_id_token_and_becomes_a_person() {
     let (issuer, org) = trusting().await;
-    assert_eq!(anyone(&org).get("/v1/sign-in").await.ok(), json!({"oidc": {"issuer": issuer.url, "client_id": AUDIENCE}}));
+    assert_eq!(
+        anyone(&org).get("/v1/sign-in").await.ok(),
+        json!({"oidc": {"issuer": issuer.url, "client_id": AUDIENCE}})
+    );
     let (id, _) = invite(&org.me, "Bob@Example.test", "member").await;
     let token = issuer.token("bob@example.test");
 
     let first = sign_in(&org, json!({"id_token": token})).await;
     assert_eq!((first.status, &first.body["needs"]), (422, &json!("handle")), "someone new says what to be called");
-    assert!(first.body["org_slug"].is_string() && first.body["org_name"].is_string(), "and for which org: {}", first.body);
+    assert!(
+        first.body["org_slug"].is_string() && first.body["org_name"].is_string(),
+        "and for which org: {}",
+        first.body
+    );
     let taken = sign_in(&org, json!({"id_token": token, "handle": "me"})).await;
     assert_eq!((taken.status, &taken.body["needs"]), (409, &json!("handle")));
     assert_eq!(taken.body["org_name"], first.body["org_name"]);
 
     let made = sign_in(&org, json!({"id_token": token, "handle": "bob", "name": "Bob"})).await.ok();
-    assert_eq!((&made["org_slug"], &made["person"]["handle"], &made["person"]["role"], &made["person"]["email"]), (&json!("acme"), &json!("bob"), &json!("member"), &json!("bob@example.test")));
+    assert_eq!(
+        (&made["org_slug"], &made["person"]["handle"], &made["person"]["role"], &made["person"]["email"]),
+        (&json!("acme"), &json!("bob"), &json!("member"), &json!("bob@example.test"))
+    );
     let bob = client(&org, &made);
     let me = bob.get("/v1/me").await.ok();
     assert_eq!((&me["email"], &me["person"]["id"]), (&json!("bob@example.test"), &made["person"]["id"]));
     let invites = org.me.get("/v1/invites").await.ok();
-    assert_eq!((&invites["invites"][0]["id"], &invites["invites"][0]["state"], &invites["invites"][0]["accepted_by"]), (&json!(id), &json!("accepted"), &made["person"]["id"]));
+    assert_eq!(
+        (&invites["invites"][0]["id"], &invites["invites"][0]["state"], &invites["invites"][0]["accepted_by"]),
+        (&json!(id), &json!("accepted"), &made["person"]["id"])
+    );
     assert!(invites.to_string().find("harbor_invite_").is_none(), "a list never shows a code");
 
     // From now on the email is enough: no invite, no handle.
@@ -93,7 +106,11 @@ async fn an_email_in_two_orgs_says_which_one_it_means() {
 
     let in_beta = sign_in(&acme, json!({"id_token": token, "handle": "bob", "org": beta.id})).await.ok();
     assert_eq!((&in_beta["org_slug"], &in_beta["person"]["role"]), (&json!("beta"), &json!("admin")));
-    assert_eq!(client(&acme, &in_beta).get("/v1/people").await.ok()["people"].as_array().unwrap().len(), 2, "the token is for beta and sees beta's people");
+    assert_eq!(
+        client(&acme, &in_beta).get("/v1/people").await.ok()["people"].as_array().unwrap().len(),
+        2,
+        "the token is for beta and sees beta's people"
+    );
 }
 
 #[rstest]
@@ -115,7 +132,11 @@ async fn an_id_token_that_is_wrong_in_any_way_is_refused(#[case] change: Value, 
     claims.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
     let refused = sign_in(&org, json!({"id_token": issuer.sign(&claims), "handle": "bob"})).await.fails(401);
     assert!(refused.contains(why), "{refused}");
-    assert_eq!(org.me.get("/v1/invites").await.ok()["invites"][0]["state"], "open", "and the invite is still there for the real bob");
+    assert_eq!(
+        org.me.get("/v1/invites").await.ok()["invites"][0]["state"],
+        "open",
+        "and the invite is still there for the real bob"
+    );
 }
 
 #[tokio::test]
@@ -126,23 +147,47 @@ async fn an_id_token_no_key_of_the_issuer_signed_is_refused() {
     // The claims of one token under the signature of another.
     let (bobs, eves) = (issuer.token("bob@example.test"), issuer.token("eve@example.test"));
     let forged = format!("{}.{}", bobs.rsplit_once('.').unwrap().0, eves.rsplit_once('.').unwrap().1);
-    assert!(sign_in(&org, json!({"id_token": forged, "handle": "bob"})).await.fails(401).contains("signature is wrong"));
+    assert!(
+        sign_in(&org, json!({"id_token": forged, "handle": "bob"})).await.fails(401).contains("signature is wrong")
+    );
 
     // Signed with a secret anyone could pick, such as the issuer's public key.
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
     header.kid = Some("test".into());
-    let shared = jsonwebtoken::encode(&header, &issuer.claims("bob@example.test"), &jsonwebtoken::EncodingKey::from_secret(b"anything")).unwrap();
-    assert!(sign_in(&org, json!({"id_token": shared, "handle": "bob"})).await.fails(401).contains("not signed with a key pair"));
+    let shared = jsonwebtoken::encode(
+        &header,
+        &issuer.claims("bob@example.test"),
+        &jsonwebtoken::EncodingKey::from_secret(b"anything"),
+    )
+    .unwrap();
+    assert!(
+        sign_in(&org, json!({"id_token": shared, "handle": "bob"}))
+            .await
+            .fails(401)
+            .contains("not signed with a key pair")
+    );
 
-    assert!(sign_in(&org, json!({"id_token": "not a token", "handle": "bob"})).await.fails(401).contains("not a signed token"));
+    assert!(
+        sign_in(&org, json!({"id_token": "not a token", "handle": "bob"}))
+            .await
+            .fails(401)
+            .contains("not a signed token")
+    );
 }
 
 #[tokio::test]
 async fn a_proved_email_no_one_invited_is_not_let_in() {
     let (issuer, org) = trusting().await;
     let stranger = issuer.token("eve@example.test");
-    assert!(sign_in(&org, json!({"id_token": stranger, "handle": "eve"})).await.fails(403).contains("no invite is open"));
-    assert!(sign_in(&org, json!({"id_token": stranger, "handle": "eve", "org": org.id})).await.fails(403).contains("no invite is open"));
+    assert!(
+        sign_in(&org, json!({"id_token": stranger, "handle": "eve"})).await.fails(403).contains("no invite is open")
+    );
+    assert!(
+        sign_in(&org, json!({"id_token": stranger, "handle": "eve", "org": org.id}))
+            .await
+            .fails(403)
+            .contains("no invite is open")
+    );
 
     // Where an issuer is trusted, holding a code proves nothing: the email must be proved.
     let (_, code) = invite(&org.me, "bob@example.test", "member").await;
@@ -157,12 +202,18 @@ async fn with_no_issuer_an_invites_code_signs_in_once() {
     assert_eq!(anyone(&org).get("/v1/sign-in").await.ok(), json!({"invite": true}));
     let (_, code) = invite(&org.me, "bob@example.test", "admin").await;
     let checked = anyone(&org).post("/v1/invites/check", json!({"code": code})).await.ok();
-    assert_eq!((&checked["open"], &checked["email"], &checked["role"], &checked["org_slug"]), (&json!(true), &json!("bob@example.test"), &json!("admin"), &json!("acme")));
+    assert_eq!(
+        (&checked["open"], &checked["email"], &checked["role"], &checked["org_slug"]),
+        (&json!(true), &json!("bob@example.test"), &json!("admin"), &json!("acme"))
+    );
 
     let first = sign_in(&org, json!({"invite": code})).await;
     assert_eq!((first.status, &first.body["needs"]), (422, &json!("handle")), "asking what to send uses nothing up");
     let made = sign_in(&org, json!({"invite": code, "handle": "bob"})).await.ok();
-    assert_eq!((&made["person"]["handle"], &made["person"]["name"], &made["person"]["role"]), (&json!("bob"), &json!("bob"), &json!("admin")));
+    assert_eq!(
+        (&made["person"]["handle"], &made["person"]["name"], &made["person"]["role"]),
+        (&json!("bob"), &json!("bob"), &json!("admin"))
+    );
     client(&org, &made).get("/v1/me").await.ok();
 
     assert!(sign_in(&org, json!({"invite": code, "handle": "bob2"})).await.fails(401).contains("not open"));
@@ -192,10 +243,23 @@ async fn an_invite_that_expired_or_was_revoked_or_replaced_lets_no_one_in() {
     assert_eq!(sign_in(&org, json!({"invite": newer, "handle": "cat"})).await.ok()["person"]["role"], "admin");
 
     let list = org.me.get("/v1/invites").await.ok();
-    let mut seen: Vec<(String, String)> = list["invites"].as_array().unwrap().iter().map(|i| (i["email"].as_str().unwrap().to_owned(), i["state"].as_str().unwrap().to_owned())).collect();
+    let mut seen: Vec<(String, String)> = list["invites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["email"].as_str().unwrap().to_owned(), i["state"].as_str().unwrap().to_owned()))
+        .collect();
     seen.sort();
     let seen: Vec<(&str, &str)> = seen.iter().map(|(e, s)| (e.as_str(), s.as_str())).collect();
-    assert_eq!(seen, [("ann@example.test", "expired"), ("bob@example.test", "revoked"), ("cat@example.test", "accepted"), ("cat@example.test", "revoked")]);
+    assert_eq!(
+        seen,
+        [
+            ("ann@example.test", "expired"),
+            ("bob@example.test", "revoked"),
+            ("cat@example.test", "accepted"),
+            ("cat@example.test", "revoked")
+        ]
+    );
 }
 
 #[rstest]
@@ -231,10 +295,34 @@ async fn only_an_admin_invites_and_removes_and_sees_emails() {
         who.get("/v1/tokens?all=1").await.fails(403);
     }
 
-    let emails = |people: &Value| -> Vec<(String, Value)> { people["people"].as_array().unwrap().iter().map(|p| (p["handle"].as_str().unwrap().to_owned(), p["email"].clone())).collect() };
-    assert_eq!(emails(&bob.get("/v1/people").await.ok()), [("bob".into(), json!("bob@example.test")), ("cat".into(), Value::Null), ("me".into(), Value::Null)], "a member sees their own and no one else's");
-    assert_eq!(emails(&org.me.get("/v1/people").await.ok()), [("bob".into(), json!("bob@example.test")), ("cat".into(), json!("cat@example.test")), ("me".into(), Value::Null)], "an admin sees them all");
-    for seen in [bob.get("/v1/directory").await.ok(), org.runner.get("/v1/directory").await.ok(), org.me.get("/v1/directory").await.ok(), json!(org.log().await)] {
+    let emails = |people: &Value| -> Vec<(String, Value)> {
+        people["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["handle"].as_str().unwrap().to_owned(), p["email"].clone()))
+            .collect()
+    };
+    assert_eq!(
+        emails(&bob.get("/v1/people").await.ok()),
+        [("bob".into(), json!("bob@example.test")), ("cat".into(), Value::Null), ("me".into(), Value::Null)],
+        "a member sees their own and no one else's"
+    );
+    assert_eq!(
+        emails(&org.me.get("/v1/people").await.ok()),
+        [
+            ("bob".into(), json!("bob@example.test")),
+            ("cat".into(), json!("cat@example.test")),
+            ("me".into(), Value::Null)
+        ],
+        "an admin sees them all"
+    );
+    for seen in [
+        bob.get("/v1/directory").await.ok(),
+        org.runner.get("/v1/directory").await.ok(),
+        org.me.get("/v1/directory").await.ok(),
+        json!(org.log().await),
+    ] {
         assert!(!seen.to_string().contains("example.test"), "no email is in the directory or the log: {seen}");
     }
 }
@@ -267,13 +355,19 @@ async fn a_role_change_and_a_removal_are_on_the_stream_and_end_what_the_person_h
     let dir = org.me.get("/v1/directory").await.ok().to_string();
     assert!(dir.contains(bob_id), "they stay in the directory, so what they said still has a name");
     let tokens = org.me.get("/v1/tokens?all=1").await.ok();
-    assert!(tokens["tokens"].as_array().unwrap().iter().filter(|t| t["person"] == bob_id).all(|t| t["state"] == "revoked"), "{tokens}");
+    assert!(
+        tokens["tokens"].as_array().unwrap().iter().filter(|t| t["person"] == bob_id).all(|t| t["state"] == "revoked"),
+        "{tokens}"
+    );
     org.server.admin().post(&format!("/v1/admin/orgs/{}/tokens", org.id), json!({"person": bob_id})).await.fails(403);
 
     // An invite brings them back as who they were.
     let (_, code) = invite(&org.me, "bob@example.test", "admin").await;
     let back = sign_in(&org, json!({"invite": code})).await.ok();
-    assert_eq!((&back["person"]["id"], &back["person"]["role"], &back["person"]["removed_at"]), (&json!(bob_id), &json!("admin"), &Value::Null));
+    assert_eq!(
+        (&back["person"]["id"], &back["person"]["role"], &back["person"]["removed_at"]),
+        (&json!(bob_id), &json!("admin"), &Value::Null)
+    );
     assert_eq!(mine.until(about_bob).await["body"]["removed_at"], Value::Null);
 }
 
@@ -284,14 +378,27 @@ async fn a_removed_person_cannot_sign_in_with_their_email() {
     let made = sign_in(&org, json!({"id_token": issuer.token("bob@example.test"), "handle": "bob"})).await.ok();
     org.me.post(&format!("/v1/people/{}/remove", made["person"]["id"].as_str().unwrap()), json!({})).await.ok();
     sign_in(&org, json!({"id_token": issuer.token("bob@example.test")})).await.fails(403);
-    assert!(sign_in(&org, json!({"id_token": issuer.token("bob@example.test"), "org": org.id})).await.fails(403).contains("removed"));
+    assert!(
+        sign_in(&org, json!({"id_token": issuer.token("bob@example.test"), "org": org.id}))
+            .await
+            .fails(403)
+            .contains("removed")
+    );
 }
 
 #[tokio::test]
 async fn an_org_always_has_an_admin() {
     let org = Org::new().await;
-    assert!(org.me.post(&format!("/v1/people/{}/remove", org.me_id), json!({})).await.fails(409).contains("only admin"));
-    assert!(org.me.put(&format!("/v1/people/{}/role", org.me_id), json!({"role": "member"})).await.fails(409).contains("only admin"));
+    assert!(
+        org.me.post(&format!("/v1/people/{}/remove", org.me_id), json!({})).await.fails(409).contains("only admin")
+    );
+    assert!(
+        org.me
+            .put(&format!("/v1/people/{}/role", org.me_id), json!({"role": "member"}))
+            .await
+            .fails(409)
+            .contains("only admin")
+    );
     org.me.put(&format!("/v1/people/{}/role", org.me_id), json!({"role": "owner"})).await.fails(422);
     org.me.post(&format!("/v1/people/{}/remove", org.runner_id), json!({})).await.fails(404);
 
@@ -306,9 +413,18 @@ async fn an_org_always_has_an_admin() {
 async fn an_admin_gives_an_email_to_someone_made_without_one() {
     let (issuer, org) = trusting().await;
     sign_in(&org, json!({"id_token": issuer.token("me@example.test")})).await.fails(403);
-    assert_eq!(org.me.put(&format!("/v1/people/{}/email", org.me_id), json!({"email": "Me@Example.test"})).await.ok()["email"], "me@example.test");
+    assert_eq!(
+        org.me.put(&format!("/v1/people/{}/email", org.me_id), json!({"email": "Me@Example.test"})).await.ok()["email"],
+        "me@example.test"
+    );
     let (_, bob_id) = org.person("bob").await;
-    assert!(org.me.put(&format!("/v1/people/{bob_id}/email"), json!({"email": "me@example.test"})).await.fails(409).contains("someone else"));
+    assert!(
+        org.me
+            .put(&format!("/v1/people/{bob_id}/email"), json!({"email": "me@example.test"}))
+            .await
+            .fails(409)
+            .contains("someone else")
+    );
     org.me.put(&format!("/v1/people/{bob_id}/email"), json!({"email": "nope"})).await.fails(422);
 
     let before = org.log().await.len();
@@ -317,8 +433,19 @@ async fn an_admin_gives_an_email_to_someone_made_without_one() {
     assert_eq!(org.log().await.len(), before, "signing in changes nothing anyone is told of");
 
     // The server's admin can give the email as it makes the person.
-    let p = org.server.admin().post(&format!("/v1/admin/orgs/{}/people", org.id), json!({"handle": "cat", "name": "Cat", "email": "cat@example.test"})).await.ok();
-    assert_eq!(sign_in(&org, json!({"id_token": issuer.token("cat@example.test")})).await.ok()["person"]["id"], p["id"]);
+    let p = org
+        .server
+        .admin()
+        .post(
+            &format!("/v1/admin/orgs/{}/people", org.id),
+            json!({"handle": "cat", "name": "Cat", "email": "cat@example.test"}),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        sign_in(&org, json!({"id_token": issuer.token("cat@example.test")})).await.ok()["person"]["id"],
+        p["id"]
+    );
 }
 
 #[tokio::test]
@@ -328,7 +455,11 @@ async fn an_invite_for_someone_already_here_signs_them_in() {
     let (_, code) = invite(&org.me, "me@example.test", "member").await;
     let before = org.log().await.len();
     let made = sign_in(&org, json!({"invite": code, "handle": "ignored"})).await.ok();
-    assert_eq!((&made["person"]["id"], &made["person"]["handle"], &made["person"]["role"]), (&json!(org.me_id), &json!("me"), &json!("admin")), "who they are does not change");
+    assert_eq!(
+        (&made["person"]["id"], &made["person"]["handle"], &made["person"]["role"]),
+        (&json!(org.me_id), &json!("me"), &json!("admin")),
+        "who they are does not change"
+    );
     assert_eq!(org.log().await.len(), before);
     let next = org.say(&org.me_id, "still in order").await;
     assert_eq!(next["seq"].as_i64().unwrap(), before as i64 + 1, "and no place in the log was used up");
@@ -357,14 +488,33 @@ async fn a_page_at_an_allowed_origin_may_call_and_no_other() {
     let http = reqwest::Client::new();
     let allowed = |origin: &'static str| {
         let (http, url) = (http.clone(), format!("{}/v1/sign-in", org.url()));
-        async move { http.get(url).header("origin", origin).send().await.unwrap().headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_owned()) }
+        async move {
+            http.get(url)
+                .header("origin", origin)
+                .send()
+                .await
+                .unwrap()
+                .headers()
+                .get("access-control-allow-origin")
+                .map(|v| v.to_str().unwrap().to_owned())
+        }
     };
     assert_eq!(allowed(ORIGIN).await.as_deref(), Some(ORIGIN));
     assert_eq!(allowed("https://elsewhere.test").await, None);
 
-    let asked = http.request(reqwest::Method::OPTIONS, format!("{}/v1/invites", org.url())).header("origin", ORIGIN).header("access-control-request-method", "POST").header("access-control-request-headers", "authorization,content-type").send().await.unwrap();
+    let asked = http
+        .request(reqwest::Method::OPTIONS, format!("{}/v1/invites", org.url()))
+        .header("origin", ORIGIN)
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "authorization,content-type")
+        .send()
+        .await
+        .unwrap();
     let allows = asked.headers().get("access-control-allow-headers").unwrap().to_str().unwrap().to_lowercase();
-    assert!(asked.status().is_success() && allows.contains("authorization") && allows.contains("content-type"), "{allows}");
+    assert!(
+        asked.status().is_success() && allows.contains("authorization") && allows.contains("content-type"),
+        "{allows}"
+    );
 
     let plain = Org::new().await;
     let none = http.get(format!("{}/v1/sign-in", plain.url())).header("origin", ORIGIN).send().await.unwrap();
@@ -412,12 +562,26 @@ async fn a_removed_persons_runners_go_with_them() {
     assert_eq!(its.closed().await.0, 4001, "the runner's stream closes, on whichever instance it is");
     laptop.get("/v1/me").await.fails(401);
     // Its coming, on the other instance, may be told first.
-    let told = watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(id) && !e["body"]["deleted_at"].is_null()).await;
+    let told = watching
+        .until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(id) && !e["body"]["deleted_at"].is_null())
+        .await;
     assert!(told["body"]["deleted_at"].is_string(), "{told}");
-    let left: Vec<String> = org.me.get("/v1/runners").await.ok()["runners"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_owned()).collect();
+    let left: Vec<String> = org.me.get("/v1/runners").await.ok()["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_owned())
+        .collect();
     assert_eq!(left, ["local", "mine"]);
     mine.get("/v1/me").await.ok();
-    assert!(org.server.admin().post(&format!("/v1/admin/orgs/{}/runners", org.id), json!({"name": "again", "owner": bob_id})).await.fails(404).contains("owner"));
+    assert!(
+        org.server
+            .admin()
+            .post(&format!("/v1/admin/orgs/{}/runners", org.id), json!({"name": "again", "owner": bob_id}))
+            .await
+            .fails(404)
+            .contains("owner")
+    );
 }
 
 #[tokio::test]
@@ -430,7 +594,8 @@ async fn a_member_puts_agents_on_their_own_runner_and_on_the_orgs_but_not_on_ano
     let fox = bob.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": bobs})).await.ok();
     // The org's own runner holds nobody's files: a member fills it, by making an agent there or moving one there.
     bob.post("/v1/agents", json!({"handle": "otter", "name": "Otter", "runner": org.runner_id})).await.ok();
-    let moved = bob.post(&format!("/v1/agents/{}", fox["id"].as_str().unwrap()), json!({"runner": org.runner_id})).await.ok();
+    let moved =
+        bob.post(&format!("/v1/agents/{}", fox["id"].as_str().unwrap()), json!({"runner": org.runner_id})).await.ok();
     assert_eq!(moved["runner"], json!(org.runner_id));
     // Filling it is not running it: only an admin removes it.
     bob.post(&format!("/v1/runners/{}/remove", org.runner_id), json!({})).await.fails(403);

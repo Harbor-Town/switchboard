@@ -30,7 +30,13 @@ async fn a_name_where_an_id_belongs_is_refused_with_where_to_find_ids(#[case] gi
 async fn only_a_tokens_hash_is_stored() {
     let org = Org::new().await;
     let pool = org.server.pool();
-    let stored = switchboard::db::token_by_hash(&pool, &switchboard::hash_token(&org.me.token)).await.unwrap().expect("the hash is stored");
+    let stored = switchboard::db::token_by_hash(&pool, &switchboard::hash_token(&org.me.token))
+        .await
+        .unwrap()
+        .expect("the hash is stored");
     assert_eq!(stored.holder(), Some(switchboard::Who::Person(org.me_id.parse().unwrap())));
-    assert!(switchboard::db::token_by_hash(&pool, org.me.token.as_bytes()).await.unwrap().is_none(), "the token itself is not");
+    assert!(
+        switchboard::db::token_by_hash(&pool, org.me.token.as_bytes()).await.unwrap().is_none(),
+        "the token itself is not"
+    );
 }

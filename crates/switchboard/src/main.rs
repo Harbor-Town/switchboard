@@ -36,7 +36,11 @@ async fn main() -> anyhow::Result<()> {
     };
     let cfg = switchboard::Config {
         oidc,
-        allowed_origins: env("SB_ALLOWED_ORIGINS", "").split(',').map(|o| o.trim().trim_end_matches('/').to_owned()).filter(|o| !o.is_empty()).collect(),
+        allowed_origins: env("SB_ALLOWED_ORIGINS", "")
+            .split(',')
+            .map(|o| o.trim().trim_end_matches('/').to_owned())
+            .filter(|o| !o.is_empty())
+            .collect(),
         database_url: env("DATABASE_URL", "postgres://harbor:harbor@127.0.0.1:54329/switchboard"),
         admin_token: env("SB_ADMIN_TOKEN", "dev-admin"),
         pool: env("SB_POOL", "16").parse()?,
@@ -49,6 +53,11 @@ async fn main() -> anyhow::Result<()> {
         },
     };
     let listener = tokio::net::TcpListener::bind(env("SB_LISTEN", "127.0.0.1:4600")).await?;
-    tracing::info!("switchboard {} (protocol {}) listening on http://{}", harbor_sdk::VERSION, harbor_sdk::PROTOCOL, listener.local_addr()?);
+    tracing::info!(
+        "switchboard {} (protocol {}) listening on http://{}",
+        harbor_sdk::VERSION,
+        harbor_sdk::PROTOCOL,
+        listener.local_addr()?
+    );
     switchboard::serve(listener, cfg).await
 }

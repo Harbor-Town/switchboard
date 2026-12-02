@@ -26,12 +26,17 @@ pub enum Kept {
 
 /// Whether this machine has a keychain this build can use, and nothing has asked for files instead.
 pub fn has_keychain() -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows")) && std::env::var("HARBOR_TOKEN_STORE").as_deref() != Ok("file")
+    cfg!(any(target_os = "macos", target_os = "windows"))
+        && std::env::var("HARBOR_TOKEN_STORE").as_deref() != Ok("file")
 }
 
 /// The place for a token called `name` on this machine: the keychain where there is one, else a file in `dir`.
 pub fn place(name: &str, dir: &Path) -> Kept {
-    if has_keychain() { Kept::Keychain { item: name.to_owned() } } else { Kept::File { path: dir.join(format!("{name}.token")) } }
+    if has_keychain() {
+        Kept::Keychain { item: name.to_owned() }
+    } else {
+        Kept::File { path: dir.join(format!("{name}.token")) }
+    }
 }
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -187,7 +192,11 @@ mod tests {
         let path = dir("mode").join("r1.token");
         Kept::File { path: path.clone() }.save("harbor_r_one").unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no half-written copy is left beside it");
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1,
+            "no half-written copy is left beside it"
+        );
     }
 
     #[test]

@@ -88,7 +88,11 @@ impl Editor {
     }
 
     async fn read(&mut self) -> Value {
-        let line = tokio::time::timeout(PATIENCE, self.lines.next_line()).await.expect("harbor-acp went quiet").unwrap().expect("harbor-acp exited");
+        let line = tokio::time::timeout(PATIENCE, self.lines.next_line())
+            .await
+            .expect("harbor-acp went quiet")
+            .unwrap()
+            .expect("harbor-acp exited");
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("stdout carries only JSON-RPC, got {line:?}"))
     }
 
@@ -117,7 +121,8 @@ impl Editor {
             assert_eq!(m["method"], "session/update", "harbor-acp asks the editor for nothing: {m}");
             if then(&m["params"]["update"]) {
                 let session = m["params"]["sessionId"].clone();
-                self.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})).await;
+                self.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}))
+                    .await;
             }
             updates.push(m["params"]["update"].clone());
         }
@@ -138,7 +143,11 @@ impl Editor {
 }
 
 fn typed(updates: &[Value]) -> String {
-    updates.iter().filter(|u| u["sessionUpdate"] == "agent_message_chunk").map(|u| u["content"]["text"].as_str().unwrap()).collect()
+    updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .map(|u| u["content"]["text"].as_str().unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -148,16 +157,23 @@ async fn a_prompt_comes_back_as_the_agents_turn() {
     let _runner = runner(&org, 20).await;
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, new) = editor.session().await;
-    assert_eq!((&new["configOptions"][0]["currentValue"], offered(&new["configOptions"])), (&json!(fox), vec![json!(fox)]), "with --agent, the chat is with that agent from the start");
+    assert_eq!(
+        (&new["configOptions"][0]["currentValue"], offered(&new["configOptions"])),
+        (&json!(fox), vec![json!(fox)]),
+        "with --agent, the chat is with that agent from the start"
+    );
 
     let (updates, done) = editor.prompt(&session, "hello").await;
     assert_eq!(done.unwrap(), json!({"stopReason": "end_turn"}));
     assert_eq!(typed(&updates), "Mock turn 1 (tool refused). You said: @me says: hello");
     let steps: Vec<&Value> = updates.iter().filter(|u| u["sessionUpdate"] != "agent_message_chunk").collect();
-    assert_eq!(steps, vec![
-        &json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Look around", "kind": "read", "status": "pending"}),
-        &json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "failed"}),
-    ]);
+    assert_eq!(
+        steps,
+        vec![
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Look around", "kind": "read", "status": "pending"}),
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "failed"}),
+        ]
+    );
     let (updates, _) = editor.prompt(&session, "again").await;
     assert!(typed(&updates).starts_with("Mock turn 2 "), "the session's prompts are one conversation with the agent");
 }
@@ -169,7 +185,9 @@ async fn a_chat_started_with_an_agent_cannot_be_moved_to_another() {
     let (_fox, owl) = (org.agent("fox").await, org.agent("owl").await);
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, _) = editor.session().await;
-    let (_, picked) = editor.request("session/set_config_option", json!({"sessionId": session, "configId": "agent", "value": owl})).await;
+    let (_, picked) = editor
+        .request("session/set_config_option", json!({"sessionId": session, "configId": "agent", "value": owl}))
+        .await;
     assert_eq!(picked.unwrap_err()["message"], "this chat is with @fox; open a new chat to talk to @owl");
 }
 
@@ -181,7 +199,10 @@ async fn a_chat_with_no_agent_picked_takes_no_prompt() {
     let mut editor = Editor::signed_in(&org, &[]);
     let (session, _) = editor.session().await;
     let (updates, done) = editor.prompt(&session, "hello").await;
-    assert_eq!(done.unwrap_err()["message"], "this chat has no agent yet: pick one with the Agent option, then send the prompt again");
+    assert_eq!(
+        done.unwrap_err()["message"],
+        "this chat has no agent yet: pick one with the Agent option, then send the prompt again"
+    );
     assert_eq!((updates, org.log().await.into_iter().filter(|e| e["kind"] == "message").count()), (vec![], 0));
 }
 
@@ -193,13 +214,24 @@ async fn a_prompt_to_an_agent_whose_runner_is_away_says_what_it_waits_for() {
     org.agent("fox").await;
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, _) = editor.session().await;
-    let id = editor.begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]})).await;
+    let id = editor
+        .begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]}))
+        .await;
     let waiting = editor.read().await["params"]["update"].clone();
-    assert_eq!(waiting, json!({"sessionUpdate": "tool_call", "toolCallId": "harbor-waiting-for-runner", "title": "Waiting for @fox's runner `local`, which has never connected. Your message is kept, and answered when the runner returns.", "kind": "other", "status": "in_progress"}));
+    assert_eq!(
+        waiting,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "harbor-waiting-for-runner", "title": "Waiting for @fox's runner `local`, which has never connected. Your message is kept, and answered when the runner returns.", "kind": "other", "status": "in_progress"})
+    );
     let _runner = runner(&org, 1).await;
     let (updates, done) = editor.answer(id, |_| false).await;
-    assert_eq!(updates[0], json!({"sessionUpdate": "tool_call_update", "toolCallId": "harbor-waiting-for-runner", "status": "completed"}));
-    assert_eq!((done.unwrap(), typed(&updates)), (json!({"stopReason": "end_turn"}), "Mock turn 1 (tool refused). You said: @me says: hello".to_owned()));
+    assert_eq!(
+        updates[0],
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "harbor-waiting-for-runner", "status": "completed"})
+    );
+    assert_eq!(
+        (done.unwrap(), typed(&updates)),
+        (json!({"stopReason": "end_turn"}), "Mock turn 1 (tool refused). You said: @me says: hello".to_owned())
+    );
 }
 
 /// A reply marked `failed` is not the agent's answer. The editor shows it as the prompt's error.
@@ -210,7 +242,9 @@ async fn a_failed_turn_is_the_prompts_error() {
     let _here = org.runner.stream(None).await;
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, _) = editor.session().await;
-    let id = editor.begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]})).await;
+    let id = editor
+        .begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]}))
+        .await;
     let task = loop {
         if let Some(t) = org.runner.get(&format!("/v1/tasks?assignee={fox}")).await.ok()["tasks"][0]["id"].as_str() {
             break t.to_owned();
@@ -219,7 +253,11 @@ async fn a_failed_turn_is_the_prompts_error() {
     };
     org.runner.post("/v1/messages", json!({"as": fox, "closes": task, "failed": true, "text": "My harness failed on this turn: it would not start"})).await.ok();
     let (updates, done) = editor.answer(id, |_| false).await;
-    assert_eq!((updates, done.unwrap_err()["message"].as_str()), (vec![], Some("My harness failed on this turn: it would not start")), "the runner is here, so nothing is waited for");
+    assert_eq!(
+        (updates, done.unwrap_err()["message"].as_str()),
+        (vec![], Some("My harness failed on this turn: it would not start")),
+        "the runner is here, so nothing is waited for"
+    );
 }
 
 /// The values the `agent` option offers.
@@ -234,21 +272,39 @@ async fn a_chat_is_with_the_agent_picked_before_its_first_prompt() {
     let _runner = runner(&org, 1).await;
     let mut editor = Editor::signed_in(&org, &[]);
     let (session, new) = editor.session().await;
-    assert_eq!((&new["configOptions"][0]["currentValue"], offered(&new["configOptions"])), (&json!("none"), vec![json!("none"), json!(fox), json!(owl)]), "no agent is picked for the chat");
+    assert_eq!(
+        (&new["configOptions"][0]["currentValue"], offered(&new["configOptions"])),
+        (&json!("none"), vec![json!("none"), json!(fox), json!(owl)]),
+        "no agent is picked for the chat"
+    );
     let pick = |agent: &str| json!({"sessionId": session, "configId": "agent", "value": agent});
 
     let (_, picked) = editor.request("session/set_config_option", pick(&owl)).await;
     assert_eq!(picked.unwrap()["configOptions"][0]["currentValue"], owl, "no prompt yet, so the agent can be picked");
     let (updates, _) = editor.prompt(&session, "@fox what do you see").await;
-    assert_eq!(typed(&updates), "Mock turn 1 (tool refused). You said: @me says: @fox what do you see", "a handle in a prompt is only text");
+    assert_eq!(
+        typed(&updates),
+        "Mock turn 1 (tool refused). You said: @me says: @fox what do you see",
+        "a handle in a prompt is only text"
+    );
     assert_eq!(offered(&updates[0]["configOptions"]), vec![json!(owl)], "the picker is left with the one agent");
 
     let (_, picked) = editor.request("session/set_config_option", pick(&fox)).await;
     assert_eq!(picked.unwrap_err()["message"], "this chat is with @owl; open a new chat to talk to @fox");
     let (_, picked) = editor.request("session/set_config_option", pick(&owl)).await;
-    assert_eq!(offered(&picked.unwrap()["configOptions"]), vec![json!(owl)], "picking the agent it already has changes nothing");
+    assert_eq!(
+        offered(&picked.unwrap()["configOptions"]),
+        vec![json!(owl)],
+        "picking the agent it already has changes nothing"
+    );
     editor.prompt(&session, "and now").await.1.unwrap();
-    let asked: Vec<Value> = org.log().await.into_iter().filter(|e| e["kind"] == "message" && e["actor"] == org.me_id).map(|e| e["body"]["opens"][0]["assignee"].clone()).collect();
+    let asked: Vec<Value> = org
+        .log()
+        .await
+        .into_iter()
+        .filter(|e| e["kind"] == "message" && e["actor"] == org.me_id)
+        .map(|e| e["body"]["opens"][0]["assignee"].clone())
+        .collect();
     assert_eq!(asked, vec![json!(owl), json!(owl)]);
 }
 
@@ -279,16 +335,23 @@ async fn a_token_rotated_during_a_turn_is_read_again_from_its_file() {
     let mut editor = Editor::start(&["--config", file.to_str().unwrap(), "--agent", "fox"], None);
     let (session, _) = editor.session().await;
 
-    let id = editor.begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]})).await;
+    let id = editor
+        .begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]}))
+        .await;
     while editor.read().await["params"]["update"]["sessionUpdate"] != "agent_message_chunk" {}
     let old = org.me.get("/v1/me").await.ok()["token"]["id"].as_str().unwrap().to_owned();
-    let new = org.me.post("/v1/tokens", json!({"label": "harbor rotate"})).await.ok()["token"].as_str().unwrap().to_owned();
+    let new =
+        org.me.post("/v1/tokens", json!({"label": "harbor rotate"})).await.ok()["token"].as_str().unwrap().to_owned();
     std::fs::write(&file, json!({"url": org.url(), "person_token": new}).to_string()).unwrap();
     switchboard::testing::Client::new(org.url(), &new).post(&format!("/v1/tokens/{old}/revoke"), json!({})).await.ok();
 
     let (updates, done) = editor.answer(id, |_| false).await;
     assert_eq!(done.unwrap(), json!({"stopReason": "end_turn"}));
-    assert!(typed(&updates).ends_with("You said: @me says: hello"), "the rest of the reply arrives: {:?}", typed(&updates));
+    assert!(
+        typed(&updates).ends_with("You said: @me says: hello"),
+        "the rest of the reply arrives: {:?}",
+        typed(&updates)
+    );
     let (updates, done) = editor.prompt(&session, "again").await;
     assert_eq!((done.unwrap(), typed(&updates).starts_with("Mock turn 2 ")), (json!({"stopReason": "end_turn"}), true));
     std::fs::remove_file(&file).unwrap();
@@ -307,7 +370,11 @@ async fn a_revoked_token_given_in_the_variable_is_an_error_that_says_what_to_do(
     org.me.post(&format!("/v1/tokens/{mine}/revoke"), json!({})).await.ok();
     let (_, done) = editor.prompt(&session, "again").await;
     let message = done.unwrap_err()["message"].as_str().unwrap().to_owned();
-    assert!(message.starts_with("the switchboard refused the token: ") && message.ends_with(". Give harbor-acp a new one and start it again."), "{message}");
+    assert!(
+        message.starts_with("the switchboard refused the token: ")
+            && message.ends_with(". Give harbor-acp a new one and start it again."),
+        "{message}"
+    );
 }
 
 #[tokio::test]
@@ -318,9 +385,15 @@ async fn a_cancelled_prompt_stops_the_agents_turn() {
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, _) = editor.session().await;
 
-    let id = editor.begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "write a long answer"}]})).await;
+    let id = editor
+        .begin(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "write a long answer"}]}),
+        )
+        .await;
     let mut once = true;
-    let (updates, done) = editor.answer(id, |u| u["sessionUpdate"] == "agent_message_chunk" && std::mem::take(&mut once)).await;
+    let (updates, done) =
+        editor.answer(id, |u| u["sessionUpdate"] == "agent_message_chunk" && std::mem::take(&mut once)).await;
     assert_eq!(done.unwrap(), json!({"stopReason": "cancelled"}));
     assert!(!typed(&updates).contains("You said"), "the turn ended partway: {:?}", typed(&updates));
     let reply = org.log().await.into_iter().rfind(|e| e["kind"] == "message").unwrap();
@@ -332,7 +405,11 @@ async fn a_cancelled_prompt_stops_the_agents_turn() {
 #[case::no_such_agent(true, &["--agent", "nobody"], "no agent here is called nobody")]
 #[case::a_person_named_as_the_agent(true, &["--agent", "me"], "no agent here is called me")]
 #[tokio::test]
-async fn a_session_that_cannot_open_is_an_error_the_editor_shows(#[case] signed_in: bool, #[case] flags: &[&str], #[case] want: &str) {
+async fn a_session_that_cannot_open_is_an_error_the_editor_shows(
+    #[case] signed_in: bool,
+    #[case] flags: &[&str],
+    #[case] want: &str,
+) {
     let org = Org::new().await;
     org.agent("fox").await;
     let mut editor = if signed_in { Editor::signed_in(&org, flags) } else { Editor::start(flags, None) };
@@ -356,10 +433,19 @@ async fn a_prompt_while_asks_are_paused_is_refused_with_why() {
     let org = Org::new().await;
     org.agent("fox").await;
     let _here = org.runner.stream(None).await;
-    org.server.admin().post(&format!("/v1/admin/orgs/{}/asks", org.id), json!({"paused": true, "reason": "back on Monday"})).await.ok();
+    org.server
+        .admin()
+        .post(&format!("/v1/admin/orgs/{}/asks", org.id), json!({"paused": true, "reason": "back on Monday"}))
+        .await
+        .ok();
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, _) = editor.session().await;
-    let id = editor.begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]})).await;
+    let id = editor
+        .begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]}))
+        .await;
     let (updates, done) = editor.answer(id, |_| false).await;
-    assert_eq!((updates, done.unwrap_err()["message"].as_str()), (vec![], Some("423 asking agents is paused in this org: back on Monday")));
+    assert_eq!(
+        (updates, done.unwrap_err()["message"].as_str()),
+        (vec![], Some("423 asking agents is paused in this org: back on Monday"))
+    );
 }

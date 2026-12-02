@@ -12,7 +12,11 @@ use switchboard_conformance::Target;
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().collect();
-    let given = args.iter().skip(1).position(|a| a.starts_with("http://") || a.starts_with("https://")).map(|i| args.remove(i + 1));
+    let given = args
+        .iter()
+        .skip(1)
+        .position(|a| a.starts_with("http://") || a.starts_with("https://"))
+        .map(|i| args.remove(i + 1));
     let url = given.or_else(|| std::env::var("SWITCHBOARD_URL").ok());
     let listing = args.iter().any(|a| a == "--list");
     let (url, admin) = match (url, std::env::var("SWITCHBOARD_ADMIN_TOKEN")) {
@@ -20,7 +24,9 @@ fn main() -> ExitCode {
         // Listing the cases needs no server.
         _ if listing => (String::new(), String::new()),
         (None, _) => return usage("say which switchboard to check: switchboard-conformance <url>, or SWITCHBOARD_URL"),
-        (_, Err(_)) => return usage("set SWITCHBOARD_ADMIN_TOKEN to the server's admin token: each case makes an org of its own"),
+        (_, Err(_)) => {
+            return usage("set SWITCHBOARD_ADMIN_TOKEN to the server's admin token: each case makes an org of its own");
+        }
     };
     let target = Target::new(&url, &admin);
     let trials = switchboard_conformance::trials(move || {

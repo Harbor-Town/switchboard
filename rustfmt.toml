@@ -1,0 +1,4 @@
+# Lines up to 120 columns, the width the comments are wrapped at, and a call or a list stays on one line while it
+# fits. The same file is in switchboard/ and client/. `just fmt` applies it; `just check` fails on anything it would change.
+max_width = 120
+use_small_heuristics = "Max"

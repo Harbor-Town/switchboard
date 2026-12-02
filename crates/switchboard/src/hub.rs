@@ -95,7 +95,13 @@ async fn tail(pool: Pool, org: Uuid, hub: Arc<OrgHub>, mut cursor: i64) {
                     for t in rows {
                         cursor = t.event.seq;
                         let json = serde_json::to_string(&t.event).expect("an event is always JSON").into();
-                        let _ = hub.tx.send(Frame { seq: cursor, json, conversation: t.event.conversation_id, task_owner: t.task_owner, about: t.about() });
+                        let _ = hub.tx.send(Frame {
+                            seq: cursor,
+                            json,
+                            conversation: t.event.conversation_id,
+                            task_owner: t.task_owner,
+                            about: t.about(),
+                        });
                     }
                     if !full {
                         break;

@@ -58,9 +58,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use serde_json::{Value, json};
 use harbor_sdk::settings::Settings;
 use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 use acp::{Harness, Update};
@@ -94,8 +94,13 @@ async fn main() -> Result<()> {
             let model = args.value("--model");
             let prompt = args.value("--prompt").unwrap_or("Reply with exactly: harbor probe ok".into());
             let timeout = Duration::from_secs(args.value("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120));
-            let (handshake_only, trace, sandboxed) = (args.flag("--handshake-only"), args.flag("--trace"), args.flag("--sandbox"));
-            let harness = args.0.get(1).context("say which harness: mock, claude, codex, gemini, opencode, or a command line")?.clone();
+            let (handshake_only, trace, sandboxed) =
+                (args.flag("--handshake-only"), args.flag("--trace"), args.flag("--sandbox"));
+            let harness = args
+                .0
+                .get(1)
+                .context("say which harness: mock, claude, codex, gemini, opencode, or a command line")?
+                .clone();
             let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, sandboxed, timeout).await;
             if let Err(e) = &ok {
                 println!("  FAILED     {e:#}");
@@ -104,14 +109,21 @@ async fn main() -> Result<()> {
         }
         Some("login") => {
             let (url, org, name) = (args.value("--url"), args.value("--org"), args.value("--name"));
-            login::login(&conf::file(config), url, org, name, args.flag("--token-stdin"), args.flag("--no-browser")).await
+            login::login(&conf::file(config), url, org, name, args.flag("--token-stdin"), args.flag("--no-browser"))
+                .await
         }
         Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
         Some("run") => {
             let parent_pipe = args.flag("--parent-pipe");
             let (conf, api, renews) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
-            let setup = Setup { renews, conf: Arc::new(conf), changed: Arc::default(), names: Arc::default(), running: Arc::default() };
+            let setup = Setup {
+                renews,
+                conf: Arc::new(conf),
+                changed: Arc::default(),
+                names: Arc::default(),
+                running: Arc::default(),
+            };
             let ended = tokio::select! {
                 ended = run(api.clone(), setup.clone()) => ended,
                 why = procs::quit(parent_pipe) => {
@@ -131,7 +143,9 @@ async fn main() -> Result<()> {
             }
             ended
         }
-        _ => bail!("usage: runner login --url <switchboard> | runner run | runner config | runner logout | runner probe <harness> | runner --version"),
+        _ => bail!(
+            "usage: runner login --url <switchboard> | runner run | runner config | runner logout | runner probe <harness> | runner --version"
+        ),
     }
 }
 
@@ -160,15 +174,28 @@ fn version(json: bool) -> String {
 fn overrides(args: &mut Args) -> Vec<(&'static str, String)> {
     // Tools are allowed unless a run says otherwise; the flag from when they were not is still taken.
     args.flag("--allow-tools");
-    conf::FLAGS.iter().filter_map(|(flag, key, value)| Some((*key, match value {
-        Some(value) => args.flag(flag).then(|| (*value).to_owned())?,
-        None => args.value(flag)?,
-    }))).collect()
+    conf::FLAGS
+        .iter()
+        .filter_map(|(flag, key, value)| {
+            Some((
+                *key,
+                match value {
+                    Some(value) => args.flag(flag).then(|| (*value).to_owned())?,
+                    None => args.value(flag)?,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// What `run` goes by and the switchboard it signs in to: from the settings file, or for a developer's runner from
 /// the flags, the variable and `.harbor.json`.
-fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: Option<String>) -> Result<(Conf, Client, bool)> {
+fn start(
+    args: &mut Args,
+    config: Option<String>,
+    cwd: Option<PathBuf>,
+    given: Option<String>,
+) -> Result<(Conf, Client, bool)> {
     let dev = std::env::current_dir()?.join(".harbor.json");
     let saved = read_saved(&dev);
     let given = given.filter(|t| !t.is_empty());
@@ -184,23 +211,36 @@ fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: O
         Ok(s) => s,
         // Handed its token and told where the switchboard is, as a container is, a runner needs no file to begin with.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && given.is_some() => Settings::default(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("there are no settings at {}: sign this runner in with `runner login --url <switchboard>`", file.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "there are no settings at {}: sign this runner in with `runner login --url <switchboard>`",
+            file.display()
+        ),
         Err(e) => return Err(e.into()),
     };
     let mut over = overrides(args);
-    if let Some(url) = std::env::var("HARBOR_URL").ok().filter(|u| !u.is_empty() && settings.url.is_empty() && !over.iter().any(|(key, _)| *key == "url")) {
+    if let Some(url) = std::env::var("HARBOR_URL")
+        .ok()
+        .filter(|u| !u.is_empty() && settings.url.is_empty() && !over.iter().any(|(key, _)| *key == "url"))
+    {
         over.push(("url", url));
     }
     let conf = Conf::new(Some(file.clone()), settings, over, cwd)?;
     let now = conf.now()?;
     if now.url.is_empty() {
-        bail!("{} names no switchboard: `runner config set url <address>`, or sign in with `runner login`", file.display());
+        bail!(
+            "{} names no switchboard: `runner config set url <address>`, or sign in with `runner login`",
+            file.display()
+        );
     }
     // A token the runner keeps for itself is one it can replace when it is close to running out.
     let renews = given.is_none() && now.token.keeps();
     let token = match given {
         Some(token) => token,
-        None => now.token.load().with_context(|| format!("could not read the runner's token from {}", now.token))?.with_context(|| format!("there is no token in {}: sign this runner in with `runner login`", now.token))?,
+        None => now
+            .token
+            .load()
+            .with_context(|| format!("could not read the runner's token from {}", now.token))?
+            .with_context(|| format!("there is no token in {}: sign this runner in with `runner login`", now.token))?,
     };
     Ok((conf, Client::new(&now.url, &token, None), renews))
 }
@@ -209,10 +249,13 @@ fn start(args: &mut Args, config: Option<String>, cwd: Option<PathBuf>, given: O
 /// unset): each or else from `.harbor.json`. Also whether the token
 /// came from the file, so that the file is read again for a new one when this one is refused.
 fn sign_in(args: &mut Args, saved: &Value, given: Option<String>) -> Result<(String, String, bool)> {
-    let url = args.value("--url").or(saved["url"].as_str().map(str::to_owned)).context("no --url and no .harbor.json")?;
+    let url =
+        args.value("--url").or(saved["url"].as_str().map(str::to_owned)).context("no --url and no .harbor.json")?;
     let given = given.filter(|t| !t.is_empty());
     let from_file = given.is_none();
-    let token = given.or(saved["runner_token"].as_str().map(str::to_owned)).context("no HARBOR_RUNNER_TOKEN and no .harbor.json")?;
+    let token = given
+        .or(saved["runner_token"].as_str().map(str::to_owned))
+        .context("no HARBOR_RUNNER_TOKEN and no .harbor.json")?;
     Ok((url, token, from_file))
 }
 
@@ -229,17 +272,37 @@ fn expiring(me: &Value) -> Option<String> {
 
 /// Start a harness and check it end to end without a switchboard: the handshake, a session, one prompt.
 #[allow(clippy::too_many_arguments)]
-async fn probe(harness: &str, model: Option<String>, cwd: &Path, prompt: &str, handshake_only: bool, trace: bool, sandboxed: bool, timeout: Duration) -> Result<()> {
+async fn probe(
+    harness: &str,
+    model: Option<String>,
+    cwd: &Path,
+    prompt: &str,
+    handshake_only: bool,
+    trace: bool,
+    sandboxed: bool,
+    timeout: Duration,
+) -> Result<()> {
     let cmd = acp::command(harness);
-    println!("{harness}: {}{}", cmd.join(" "), if sandboxed { format!("  (in the {} sandbox)", sandbox::kind().name()) } else { String::new() });
+    println!(
+        "{harness}: {}{}",
+        cmd.join(" "),
+        if sandboxed { format!("  (in the {} sandbox)", sandbox::kind().name()) } else { String::new() }
+    );
     let cmd = if sandboxed { sandbox::wrap(&cmd, cwd)? } else { cmd };
     let t0 = Instant::now();
     let mut h = Harness::spawn(&cmd, cwd)?;
     h.trace = trace;
     h.model = model.clone();
     let info = tokio::time::timeout(timeout, h.initialize()).await.context("initialize timed out")??;
-    let methods: Vec<&str> = info["authMethods"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str()).collect()).unwrap_or_default();
-    println!("  initialize {:>6} ms  protocol {}  agent {} {}  sign-in methods {methods:?}", t0.elapsed().as_millis(), info["protocolVersion"], info["agentInfo"]["name"].as_str().unwrap_or("?"), info["agentInfo"]["version"].as_str().unwrap_or(""));
+    let methods: Vec<&str> =
+        info["authMethods"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str()).collect()).unwrap_or_default();
+    println!(
+        "  initialize {:>6} ms  protocol {}  agent {} {}  sign-in methods {methods:?}",
+        t0.elapsed().as_millis(),
+        info["protocolVersion"],
+        info["agentInfo"]["name"].as_str().unwrap_or("?"),
+        info["agentInfo"]["version"].as_str().unwrap_or("")
+    );
     if handshake_only {
         return Ok(());
     }
@@ -250,7 +313,9 @@ async fn probe(harness: &str, model: Option<String>, cwd: &Path, prompt: &str, h
     println!("  session    {:>6} ms  {session}{auth}{model}", t1.elapsed().as_millis());
     let (tx, mut rx) = mpsc::unbounded_channel();
     let t2 = Instant::now();
-    let stop = tokio::time::timeout(timeout, h.prompt(&session, prompt, &tx, std::future::pending())).await.context("the prompt timed out")??;
+    let stop = tokio::time::timeout(timeout, h.prompt(&session, prompt, &tx, std::future::pending()))
+        .await
+        .context("the prompt timed out")??;
     drop(tx);
     let (mut text, mut chunks, mut steps) = (String::new(), 0, 0);
     while let Some(u) = rx.recv().await {
@@ -347,13 +412,16 @@ impl Setup {
 async fn run(api: Client, setup: Setup) -> Result<()> {
     // The tasks someone has asked to stop. Every worker watches it.
     let stops: Stops = watch::channel(HashSet::new()).0;
-    let mut hosted = Hosted { api: api.clone(), setup, stops, runner: String::new(), queues: HashMap::new(), warned: String::new() };
+    let mut hosted =
+        Hosted { api: api.clone(), setup, stops, runner: String::new(), queues: HashMap::new(), warned: String::new() };
     hosted.learn().await.context("could not sign in to the switchboard")?;
     let _only = procs::only_copy(&hosted.runner)?;
     if let Ok(v) = api.get("/v1/version").await
         && let Some(theirs) = v["protocol"].as_u64().filter(|p| *p > u64::from(PROTOCOL))
     {
-        eprintln!("runner: this switchboard speaks protocol {theirs}, newer than this runner's {PROTOCOL}; update the runner");
+        eprintln!(
+            "runner: this switchboard speaks protocol {theirs}, newer than this runner's {PROTOCOL}; update the runner"
+        );
     }
     // The settings file is read again when it changes. Each agent takes what changed at its next turn.
     let conf = hosted.setup.conf.clone();
@@ -380,7 +448,9 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         });
     }
     if hosted.queues.is_empty() {
-        eprintln!("runner: hosting no agents yet; one made for this runner (`harbor agent <handle>`) is picked up as it is made");
+        eprintln!(
+            "runner: hosting no agents yet; one made for this runner (`harbor agent <handle>`) is picked up as it is made"
+        );
     }
 
     let mut seen = HashSet::new();
@@ -403,7 +473,9 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         }
         if !api.renew(&token) {
             // A refused token stays refused, so the switchboard is not asked again: only the file is watched.
-            eprintln!("runner: {refused}. Waiting for a new runner_token in .harbor.json. A token that has expired or been revoked cannot make its own replacement, so `harbor rotate` will not work now: the switchboard's admin makes a new one (POST /v1/admin/orgs/<org id>/tokens)");
+            eprintln!(
+                "runner: {refused}. Waiting for a new runner_token in .harbor.json. A token that has expired or been revoked cannot make its own replacement, so `harbor rotate` will not work now: the switchboard's admin makes a new one (POST /v1/admin/orgs/<org id>/tokens)"
+            );
             while !api.renew(&token) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -508,7 +580,12 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             let events = api.get(&format!("/v1/events?after={}&limit=1", opened - 1)).await?;
             let e = &events["events"][0];
             let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
-            let _ = hosted.queues[id].send(Job { task, from, text: e["body"]["text"].as_str().unwrap_or_default().to_owned(), interrupted: t["state"] == "running" });
+            let _ = hosted.queues[id].send(Job {
+                task,
+                from,
+                text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
+                interrupted: t["state"] == "running",
+            });
         }
     }
 
@@ -540,7 +617,12 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             let Some(queue) = hosted.queues.get(assignee) else { continue };
             if seen.insert(task.to_owned()) {
                 let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
-                let _ = queue.send(Job { task: task.to_owned(), from, text: e["body"]["text"].as_str().unwrap_or_default().to_owned(), interrupted: false });
+                let _ = queue.send(Job {
+                    task: task.to_owned(),
+                    from,
+                    text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
+                    interrupted: false,
+                });
             }
         }
     }
@@ -551,7 +633,13 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
 type Stops = watch::Sender<HashSet<String>>;
 
 /// One agent's turns, one at a time. The switchboard is told the agent's id; its handle is only for this runner's log.
-async fn worker(api: Client, agent: String, mut jobs: mpsc::UnboundedReceiver<Job>, setup: Setup, stops: watch::Receiver<HashSet<String>>) {
+async fn worker(
+    api: Client,
+    agent: String,
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+    setup: Setup,
+    stops: watch::Receiver<HashSet<String>>,
+) {
     let mut session: Option<Session> = None;
     while let Some(job) = jobs.recv().await {
         let (t0, handle) = (Instant::now(), setup.name(&agent));
@@ -563,7 +651,10 @@ async fn worker(api: Client, agent: String, mut jobs: mpsc::UnboundedReceiver<Jo
                 // which also closes the task, so they are not left waiting on a turn that will never finish.
                 eprintln!("runner: @{handle} failed a turn: {e:#}");
                 session = None;
-                (json!({"as": agent, "closes": job.task, "failed": true, "text": format!("My harness failed on this turn: {e:#}")}), "failed a turn for")
+                (
+                    json!({"as": agent, "closes": job.task, "failed": true, "text": format!("My harness failed on this turn: {e:#}")}),
+                    "failed a turn for",
+                )
             }
         };
         // The runner is stopping and has closed this task itself.
@@ -572,7 +663,10 @@ async fn worker(api: Client, agent: String, mut jobs: mpsc::UnboundedReceiver<Jo
         }
         match close(&api, reply, CLOSE_FOR).await {
             Ok(()) => eprintln!("runner: @{handle} {how} @{} in {} ms", job.from, t0.elapsed().as_millis()),
-            Err(e) => eprintln!("runner: @{handle} could not post its reply to @{}, so task {} stays open until this runner is started again: {e}", job.from, job.task),
+            Err(e) => eprintln!(
+                "runner: @{handle} could not post its reply to @{}, so task {} stays open until this runner is started again: {e}",
+                job.from, job.task
+            ),
         }
     }
 }
@@ -586,15 +680,28 @@ struct Session {
 }
 
 /// Work one task. Returns the reply that closes it, and how it went, for the log.
-async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<Session>, setup: &Setup, stops: &watch::Receiver<HashSet<String>>) -> Result<(Value, &'static str)> {
+async fn turn(
+    api: &Client,
+    agent: &str,
+    job: &Job,
+    session: &mut Option<Session>,
+    setup: &Setup,
+    stops: &watch::Receiver<HashSet<String>>,
+) -> Result<(Value, &'static str)> {
     // Asked to stop before its turn came: the task is closed and nothing is run.
     if stops.borrow().contains(&job.task) {
-        return Ok((json!({"as": agent, "closes": job.task, "stopped": true, "text": "(Stopped before I started.)"}), "was stopped before answering"));
+        return Ok((
+            json!({"as": agent, "closes": job.task, "stopped": true, "text": "(Stopped before I started.)"}),
+            "was stopped before answering",
+        ));
     }
     // An earlier run of this runner was working this turn when it ended. How far it got is not known, and it may
     // have acted already, so it is not run a second time. The one who asked is told, and can ask again.
     if job.interrupted {
-        return Ok((json!({"as": agent, "closes": job.task, "failed": true, "text": "My runner restarted while I was working on this, so I did not finish. Ask me again if you still need it."}), "closed an interrupted turn for"));
+        return Ok((
+            json!({"as": agent, "closes": job.task, "failed": true, "text": "My runner restarted while I was working on this, so I did not finish. Ask me again if you still need it."}),
+            "closed an interrupted turn for",
+        ));
     }
     api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await?;
 
@@ -617,8 +724,12 @@ async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<Session
         let mut h = Harness::spawn(&if now.sandbox { sandbox::wrap(&cmd, cwd)? } else { cmd }, cwd)?;
         h.allow_tools = now.tools;
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
-        tokio::time::timeout(Duration::from_secs(60), h.initialize()).await.context("the harness did not answer initialize")??;
-        let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd)).await.context("the harness did not open a session")??;
+        tokio::time::timeout(Duration::from_secs(60), h.initialize())
+            .await
+            .context("the harness did not answer initialize")??;
+        let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd))
+            .await
+            .context("the harness did not open a session")??;
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
             prompt = format!("{text}\n\n");
         }
@@ -656,7 +767,9 @@ async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<Session
         }
     };
     let awake = now.keep_awake.then(procs::awake);
-    let ended = tokio::time::timeout(Duration::from_secs(1800), harness.prompt(id, &prompt, &tx, asked)).await.context("the turn ran past 30 minutes")?;
+    let ended = tokio::time::timeout(Duration::from_secs(1800), harness.prompt(id, &prompt, &tx, asked))
+        .await
+        .context("the turn ran past 30 minutes")?;
     drop(awake);
     drop(tx);
     let full = relay.await?;
@@ -677,7 +790,12 @@ async fn turn(api: &Client, agent: &str, job: &Job, session: &mut Option<Session
 /// runner's own. The name comes from the switchboard, so it is never run as a command.
 fn harness(startup: &Value, default: &[String]) -> Result<Vec<String>> {
     match startup["harness"].as_str() {
-        Some(name) => acp::known(name).with_context(|| format!("I am set to run on the harness `{name}`, which my runner does not know; it knows {}", acp::HARNESSES.map(|(n, _)| n).join(", "))),
+        Some(name) => acp::known(name).with_context(|| {
+            format!(
+                "I am set to run on the harness `{name}`, which my runner does not know; it knows {}",
+                acp::HARNESSES.map(|(n, _)| n).join(", ")
+            )
+        }),
         None => Ok(default.to_vec()),
     }
 }
@@ -727,7 +845,11 @@ mod tests {
     #[case::the_token_from_the_file("run --url http://flag", None, ("http://flag", "t-runner", true))]
     #[case::an_empty_variable_is_unset("run", Some(""), ("http://saved", "t-runner", true))]
     #[case::the_file_alone("run", None, ("http://saved", "t-runner", true))]
-    fn sign_in_takes_what_is_given_then_the_saved_file(#[case] line: &str, #[case] given: Option<&str>, #[case] want: (&str, &str, bool)) {
+    fn sign_in_takes_what_is_given_then_the_saved_file(
+        #[case] line: &str,
+        #[case] given: Option<&str>,
+        #[case] want: (&str, &str, bool),
+    ) {
         let saved = json!({"url": "http://saved", "person_token": "t-person", "runner_token": "t-runner"});
         let (url, token, from_file) = sign_in(&mut args(line), &saved, given.map(str::to_owned)).unwrap();
         assert_eq!((url.as_str(), token.as_str(), from_file), want);
@@ -736,7 +858,10 @@ mod tests {
     #[test]
     fn a_runs_flags_become_settings_for_that_run() {
         let mut a = args("run --unrestricted --harness codex --allow-tools --no-keep-awake --model");
-        assert_eq!(overrides(&mut a), vec![("harness", "codex".to_owned()), ("sandbox", "off".to_owned()), ("keep_awake", "off".to_owned())]);
+        assert_eq!(
+            overrides(&mut a),
+            vec![("harness", "codex".to_owned()), ("sandbox", "off".to_owned()), ("keep_awake", "off".to_owned())]
+        );
         assert_eq!(a.0, vec!["run"]);
     }
 
@@ -744,7 +869,10 @@ mod tests {
     fn the_version_says_the_protocol_too() {
         assert_eq!(version(false), format!("runner {VERSION} (protocol {PROTOCOL})"));
         let v: Value = serde_json::from_str(&version(true)).unwrap();
-        assert_eq!((&v["version"], &v["protocol"], &v["harnesses"][1]), (&json!(VERSION), &json!(PROTOCOL), &json!("claude")));
+        assert_eq!(
+            (&v["version"], &v["protocol"], &v["harnesses"][1]),
+            (&json!(VERSION), &json!(PROTOCOL), &json!("claude"))
+        );
     }
 
     #[rstest]
@@ -763,7 +891,11 @@ mod tests {
     #[rstest]
     #[case::no_url("run", Some("t"), "no --url")]
     #[case::no_token("run --url http://flag", None, "no HARBOR_RUNNER_TOKEN")]
-    fn sign_in_without_a_url_or_a_token_says_which(#[case] line: &str, #[case] given: Option<&str>, #[case] want: &str) {
+    fn sign_in_without_a_url_or_a_token_says_which(
+        #[case] line: &str,
+        #[case] given: Option<&str>,
+        #[case] want: &str,
+    ) {
         let e = sign_in(&mut args(line), &Value::Null, given.map(str::to_owned)).unwrap_err().to_string();
         assert!(e.contains(want), "{e}");
     }
@@ -792,7 +924,12 @@ mod tests {
     #[case::a_program_on_the_path("bash")]
     fn an_agent_that_names_an_unknown_harness_is_refused_not_run(#[case] name: &str) {
         let e = harness(&json!({"harness": name}), &["fallback".to_owned()]).unwrap_err().to_string();
-        assert!(e.contains(&format!("`{name}`, which my runner does not know; it knows mock, claude, codex, gemini, opencode")), "{e}");
+        assert!(
+            e.contains(&format!(
+                "`{name}`, which my runner does not know; it knows mock, claude, codex, gemini, opencode"
+            )),
+            "{e}"
+        );
     }
 
     #[rstest]
@@ -807,8 +944,21 @@ mod tests {
     fn hosted() -> Hosted {
         let api = Client::new("", "", None);
         let conf = Conf::new(None, Settings::default(), vec![], Some(PathBuf::new())).unwrap();
-        let setup = Setup { renews: false, conf: Arc::new(conf), changed: Arc::default(), names: Arc::default(), running: Arc::default() };
-        Hosted { api, setup, stops: watch::channel(HashSet::new()).0, runner: "r1".into(), queues: HashMap::new(), warned: String::new() }
+        let setup = Setup {
+            renews: false,
+            conf: Arc::new(conf),
+            changed: Arc::default(),
+            names: Arc::default(),
+            running: Arc::default(),
+        };
+        Hosted {
+            api,
+            setup,
+            stops: watch::channel(HashSet::new()).0,
+            runner: "r1".into(),
+            queues: HashMap::new(),
+            warned: String::new(),
+        }
     }
 
     fn changed(h: &Hosted) -> HashSet<String> {
@@ -829,17 +979,26 @@ mod tests {
     fn someone_this_runner_does_not_host_is_only_named(#[case] a: Value) {
         let mut h = hosted();
         assert!(h.note(&a, true).is_none());
-        assert_eq!((h.queues.len(), h.setup.name(a["id"].as_str().unwrap())), (0, a["handle"].as_str().unwrap().to_owned()));
+        assert_eq!(
+            (h.queues.len(), h.setup.name(a["id"].as_str().unwrap())),
+            (0, a["handle"].as_str().unwrap().to_owned())
+        );
     }
 
     #[test]
     fn a_hosted_agent_that_changes_begins_its_next_turn_in_a_new_session() {
         let mut h = hosted();
         let _jobs = h.note(&json!({"id": "a1", "handle": "fox", "runner": "r1"}), false);
-        assert!(h.note(&json!({"id": "a1", "handle": "fox", "runner": "r1"}), false).is_none(), "the directory read again on reconnect changes nothing");
+        assert!(
+            h.note(&json!({"id": "a1", "handle": "fox", "runner": "r1"}), false).is_none(),
+            "the directory read again on reconnect changes nothing"
+        );
         assert_eq!(changed(&h), HashSet::new());
         assert!(h.note(&json!({"id": "a1", "handle": "vixen", "runner": "r1"}), true).is_none());
-        assert_eq!((changed(&h), h.queues.len(), h.setup.name("a1")), (HashSet::from(["a1".to_owned()]), 1, "vixen".into()));
+        assert_eq!(
+            (changed(&h), h.queues.len(), h.setup.name("a1")),
+            (HashSet::from(["a1".to_owned()]), 1, "vixen".into())
+        );
     }
 
     #[test]

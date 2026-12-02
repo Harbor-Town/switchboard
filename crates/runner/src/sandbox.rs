@@ -35,7 +35,8 @@ impl Kind {
 }
 
 fn on_path(program: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join(program)).find(|p| p.is_file()))
+    std::env::var_os("PATH")
+        .and_then(|paths| std::env::split_paths(&paths).map(|dir| dir.join(program)).find(|p| p.is_file()))
 }
 
 /// The sandbox this machine offers.
@@ -62,7 +63,19 @@ fn home() -> PathBuf {
 
 /// Under the home folder: where the harnesses, and the package managers that start them, keep their own state. A
 /// harness that cannot write these cannot stay signed in.
-const STATE: &[&str] = &[".claude", ".codex", ".gemini", ".config/opencode", ".local/share/opencode", ".local/state", ".cache", ".npm", "Library/Caches", "Library/Logs", "Library/Keychains"];
+const STATE: &[&str] = &[
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".config/opencode",
+    ".local/share/opencode",
+    ".local/state",
+    ".cache",
+    ".npm",
+    "Library/Caches",
+    "Library/Logs",
+    "Library/Keychains",
+];
 
 /// Under the home folder: where keys are kept. An agent can neither read nor write these.
 const SECRETS: &[&str] = &[
@@ -100,7 +113,9 @@ pub fn wrap(cmd: &[String], folder: &Path) -> Result<Vec<String>> {
         Kind::Container => return Ok(cmd.to_vec()),
         Kind::Seatbelt => vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder)],
         Kind::Bubblewrap => bubblewrap(folder),
-        Kind::None => bail!("this machine has no sandbox the runner can use (on Linux, install bubblewrap or use the runner's Docker image). To let agents run without one, turn it off: `runner config set sandbox off`, or start the runner with --unrestricted"),
+        Kind::None => bail!(
+            "this machine has no sandbox the runner can use (on Linux, install bubblewrap or use the runner's Docker image). To let agents run without one, turn it off: `runner config set sandbox off`, or start the runner with --unrestricted"
+        ),
     };
     Ok(wrapped.into_iter().chain(cmd.iter().cloned()).collect())
 }
@@ -125,8 +140,15 @@ fn pattern(path: &Path) -> String {
 /// The Seatbelt profile. A later rule wins over an earlier one.
 fn seatbelt(folder: &Path) -> String {
     let home = home();
-    let subpaths = |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<Vec<_>>().join(" ");
-    let mut writable = vec![real(folder), PathBuf::from("/private/tmp"), PathBuf::from("/private/var/folders"), real(&std::env::temp_dir()), PathBuf::from("/dev")];
+    let subpaths =
+        |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<Vec<_>>().join(" ");
+    let mut writable = vec![
+        real(folder),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/private/var/folders"),
+        real(&std::env::temp_dir()),
+        PathBuf::from("/dev"),
+    ];
     writable.extend(STATE.iter().map(|s| home.join(s)));
     let ssh = pattern(&home.join(".ssh"));
     [
@@ -149,14 +171,19 @@ fn seatbelt(folder: &Path) -> String {
 fn bubblewrap(folder: &Path) -> Vec<String> {
     let home = home();
     let text = |p: &Path| p.to_string_lossy().into_owned();
-    let mut args: Vec<String> = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"].map(str::to_owned).to_vec();
+    let mut args: Vec<String> = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+        .map(str::to_owned)
+        .to_vec();
     let folder = real(folder);
     args.extend(["--bind".to_owned(), text(&folder), text(&folder)]);
     for state in STATE.iter().map(|s| home.join(s)).chain([home.join(".claude.json")]) {
         args.extend(["--bind-try".to_owned(), text(&state), text(&state)]);
     }
-    let mut keys: Vec<PathBuf> = std::fs::read_dir(home.join(".ssh")).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    keys.retain(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("id_") && !n.ends_with(".pub")));
+    let mut keys: Vec<PathBuf> =
+        std::fs::read_dir(home.join(".ssh")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    keys.retain(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("id_") && !n.ends_with(".pub"))
+    });
     for secret in secrets().into_iter().chain(keys) {
         // What is not there needs no hiding, and cannot be mounted over.
         if secret.is_dir() {
@@ -199,7 +226,10 @@ mod tests {
     fn bubblewrap_binds_the_folder_for_writing_and_the_rest_for_reading() {
         let args = bubblewrap(Path::new("/work/fox"));
         let line = args.join(" ");
-        assert!(line.starts_with("bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind /work/fox /work/fox "), "{line}");
+        assert!(
+            line.starts_with("bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind /work/fox /work/fox "),
+            "{line}"
+        );
         assert!(line.ends_with("--unshare-pid --die-with-parent --chdir /work/fox --"), "{line}");
     }
 
