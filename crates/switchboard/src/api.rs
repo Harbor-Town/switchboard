@@ -520,7 +520,11 @@ async fn post_conversation(State(app): Ctx, p: Principal, Json(b): Json<NewConve
             members.push(member);
         }
     }
-    Ok(Json(json!({"conversation": db::group_conversation(&app.pool, p.org, &b.title, &members).await?})))
+    // The group's id is new and its members are listed once each, so the only thing that can be taken is its title.
+    match db::group_conversation(&app.pool, p.org, &b.title, &members).await {
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => Err(ApiError::new(409, format!("a group in this org is already called {:?}; pick another title", b.title.trim()))),
+        made => Ok(Json(json!({"conversation": made?}))),
+    }
 }
 
 /// The conversations the caller is or was in, with who is in each now and what the caller has not read. A direct

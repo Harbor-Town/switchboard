@@ -95,6 +95,8 @@ async fn the_database_refuses(#[case] sql: &str) {
 #[case::a_member_changed_in_no_conversation("event_shape", "INSERT INTO event (organization_id, seq, kind, actor_id, body) SELECT organization_id, 1000, 'member.changed', actor_id, '{}' FROM event WHERE kind = 'message' LIMIT 1")]
 #[case::an_empty_idempotency_key("event_idempotency_key_check", "UPDATE event SET idempotency_key = '' WHERE kind = 'message'")]
 #[case::an_org_named_with_spaces("organization_name_check", "UPDATE organization SET name = '  '")]
+#[case::a_second_group_with_one_title("conversation_group_title", "INSERT INTO conversation (id, organization_id, kind, title) SELECT uuidv7(), o.id, 'group', t FROM organization o, (VALUES ('Plan'), (' plan ')) v(t)")]
+#[case::a_direct_conversation_with_a_title("conversation_check", "UPDATE conversation SET title = 'us' WHERE kind = 'dm'")]
 #[case::a_group_with_an_empty_title("conversation_title_check", "INSERT INTO conversation (id, organization_id, kind, title) SELECT uuidv7(), id, 'group', '' FROM organization")]
 #[case::an_actor_with_a_long_name("actor_name_check", "UPDATE actor SET name = repeat('x', 101)")]
 #[case::a_runner_with_a_long_name("runner_name_length", "UPDATE runner SET name = repeat('x', 101)")]

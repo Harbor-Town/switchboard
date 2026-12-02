@@ -12,6 +12,11 @@ pub async fn a_group_conversation_is_listed_with_its_title_and_members(t: Target
     let listed = org.me.get("/v1/conversations").await.ok()["conversations"].as_array().unwrap().clone();
     assert_eq!(listed.len(), 1);
     assert_eq!((&listed[0]["id"], &listed[0]["kind"], &listed[0]["title"]), (&made, &json!("group"), &json!("plan")));
+    // A title names one group in the org, whatever its case, and whoever asks.
+    for title in ["plan", "Plan", " PLAN "] {
+        org.me.post("/v1/conversations", json!({"title": title, "members": []})).await.fails(409);
+    }
+    org.me.post("/v1/conversations", json!({"title": "plan b", "members": []})).await.ok();
     assert_eq!(listed[0]["members"], json!([org.me_id, fox, owl]), "the maker is a member too, first");
 }
 

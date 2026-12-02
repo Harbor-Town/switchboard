@@ -189,6 +189,10 @@ CREATE TABLE conversation (
     CHECK (dm_low_id <= dm_high_id)
 );
 
+-- No two groups in an org have the same title, whatever its case or the spaces around it. A direct message has no
+-- title, so this is about groups only.
+CREATE UNIQUE INDEX conversation_group_title ON conversation (organization_id, lower(btrim(title))) WHERE kind = 'group';
+
 -- Who is in a conversation can change, and a conversation is read only by those who were in it at the time.
 --
 -- A row is one stay in a conversation: from `joined_seq` until `left_seq`, both seqs of the org's log. Whoever a
