@@ -33,6 +33,8 @@ async fn runner(org: &Org, delay_ms: u64) -> Child {
         // Every tool the mock harness asks for is refused, so a turn shows a tool that failed. The settings it keeps
         // go in a folder of the test's own, never the one on this machine.
         .args(["run", "--url", org.url(), "--no-tools"])
+        // A Mac always has a sandbox. Elsewhere there may be none, and a runner with none runs no turn until told it may.
+        .args(if cfg!(target_os = "macos") { &[][..] } else { &["--unrestricted"][..] })
         .env("HARBOR_HOME", std::env::temp_dir().join(format!("harbor-acp-home-{}", std::process::id())))
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .current_dir(std::env::temp_dir())
