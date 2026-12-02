@@ -335,7 +335,6 @@ async fn probe(
     Ok(())
 }
 
-/// How long the runner keeps trying to post the reply that closes a task.
 /// How often the settings file is looked at for a change: every two seconds, or the milliseconds in
 /// HARBOR_SETTINGS_POLL_MS, which the tests shorten so as not to wait it out.
 fn settings_poll() -> Duration {
@@ -345,6 +344,7 @@ fn settings_poll() -> Duration {
         .map_or(Duration::from_secs(2), Duration::from_millis)
 }
 
+/// How long the runner keeps trying to post the reply that closes a task.
 const CLOSE_FOR: Duration = Duration::from_secs(600);
 
 /// How the runner ends when the switchboard turns its token down and it has no way to a new one: it was revoked or
@@ -383,7 +383,11 @@ async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(),
             return Err(e);
         }
         tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(Duration::from_secs(15));
+        // A refused token waits on the file, not on the switchboard, so the file is looked at every second (as `run`
+        // does): the reply goes as soon as the new token is saved. A switchboard in trouble is given longer each time.
+        if !matches!(e, Refused(_)) {
+            pause = (pause * 2).min(Duration::from_secs(15));
+        }
     }
 }
 
