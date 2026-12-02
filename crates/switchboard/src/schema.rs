@@ -128,6 +128,7 @@ diesel::table! {
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
+        last_six -> Nullable<Text>,
     }
 }
 

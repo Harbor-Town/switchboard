@@ -353,11 +353,12 @@ prefix is a label and nothing more: a client sends the whole token, and the serv
 stored. (Tokens made before the prefixes start with `harbor_` alone, and hold until they expire.)
 
 ```json
-{"id": "<uuid>", "person": "<uuid>", "label": "zed on my laptop", "created_at": "...", "expires_at": "...", "revoked_at": null, "state": "active"}
+{"id": "<uuid>", "person": "<uuid>", "label": "zed on my laptop", "last_six": "a1b2c3", "created_at": "...", "expires_at": "...", "revoked_at": null, "state": "active"}
 ```
 
 A runner's token has `runner` in place of `person`. `state` is `active`, `expired` or `revoked`. `label` is the
-holder's own name for it, at most 100 bytes.
+holder's own name for it, at most 100 bytes. `last_six` is how the secret ends, so a holder can tell which token a
+row is; a token made before the server kept it has none.
 
 | Route | Body | Does |
 | --- | --- | --- |

@@ -210,7 +210,8 @@ async fn main() -> Result<()> {
                 let state = t["state"].as_str().unwrap_or_default();
                 let when = if state == "revoked" { format!("revoked {}", day(&t["revoked_at"])) } else { format!("{} {}", if state == "expired" { "expired" } else { "expires" }, day(&t["expires_at"])) };
                 let label = t["label"].as_str().filter(|l| !l.is_empty()).map(|l| format!("  {l}")).unwrap_or_default();
-                println!("{}  {state:<7}  {when}{label}{}", t["id"].as_str().unwrap_or_default(), if t["current"] == true { "  (in .harbor.json)" } else { "" });
+                let ends = t["last_six"].as_str().map(|l| format!("  …{l}")).unwrap_or_default();
+                println!("{}  {state:<7}  {when}{ends}{label}{}", t["id"].as_str().unwrap_or_default(), if t["current"] == true { "  (in .harbor.json)" } else { "" });
             }
         }
         "token" => match args.first().map(String::as_str) {

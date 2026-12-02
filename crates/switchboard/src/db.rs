@@ -42,7 +42,8 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 /// The schema, in the order it is applied. A migration is never changed once committed: a change to the schema is a
 /// new one at the end. `migrations/sha256sums` holds each one's hash, and a test fails when a file no longer matches.
 pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_audit", include_str!("../../../migrations/0002_audit.sql"))];
+    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_audit", include_str!("../../../migrations/0002_audit.sql")),
+    ("0003_token_last_six", include_str!("../../../migrations/0003_token_last_six.sql"))];
 
 fn sha256(sql: &str) -> Vec<u8> {
     use sha2::Digest;
@@ -1116,6 +1117,9 @@ pub struct Token {
     #[serde(rename = "runner", skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<Uuid>,
     pub label: String,
+    /// How the secret ends, to tell tokens apart. None for one made before this was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_six: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -1131,11 +1135,11 @@ impl Token {
     }
 }
 
-/// Store a new token's hash. `NotFound` or a foreign-key error if the holder is not in the org.
+/// Store a new token's hash, and the last six characters of the secret. `NotFound` or a foreign-key error if the holder is not in the org.
 ///
 /// None if whoever it is for was removed. Their row is held while the token is written: a removal revokes every
 /// token there is and waits for this one, so no token is made beside a removal and left working after it.
-pub async fn store_token(pool: &Pool, hash: &[u8], org: Uuid, who: Who, label: &str, expires_at: DateTime<Utc>) -> Result<Option<Token>, diesel::result::Error> {
+pub async fn store_token(pool: &Pool, hash: &[u8], last_six: &str, org: Uuid, who: Who, label: &str, expires_at: DateTime<Utc>) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let (person, runner) = who.columns();
     c.transaction(async |c| {
@@ -1155,6 +1159,7 @@ pub async fn store_token(pool: &Pool, hash: &[u8], org: Uuid, who: Who, label: &
                 token::person_id.eq(person),
                 token::runner_id.eq(runner),
                 token::label.eq(label),
+                token::last_six.eq(last_six),
                 token::expires_at.eq(expires_at),
             ))
             .returning(Token::as_returning())

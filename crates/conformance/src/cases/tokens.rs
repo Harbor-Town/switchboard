@@ -33,6 +33,8 @@ pub async fn a_holder_moves_to_a_new_token_and_revokes_the_old_one(t: Target) {
     let rows: Vec<(&str, &str, bool)> = list["tokens"].as_array().unwrap().iter().map(|t| (t["label"].as_str().unwrap(), t["state"].as_str().unwrap(), t["current"] == true)).collect();
     assert_eq!(rows, [("laptop", "active", true), ("", "active", false)], "newest first, and the one in use is marked");
     assert!(!list.to_string().contains("harbor_"), "a list never shows a secret");
+    let secret = made["token"].as_str().unwrap();
+    assert_eq!((&made["last_six"], &list["tokens"][0]["last_six"]), (&json!(secret[secret.len() - 6..]), &made["last_six"]), "only how it ends");
 
     new.post(&format!("/v1/tokens/{old}/revoke"), json!({})).await.ok();
     org.me.get("/v1/me").await.fails(401);

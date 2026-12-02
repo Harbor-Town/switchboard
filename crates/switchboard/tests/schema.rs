@@ -103,6 +103,7 @@ async fn the_database_refuses(#[case] sql: &str) {
 #[case::a_model_that_is_a_command_line("actor_model_check", "UPDATE actor SET model = 'opus; rm -rf /' WHERE kind = 'agent'")]
 #[case::a_harness_with_no_name("actor_harness_check", "UPDATE actor SET harness = '' WHERE kind = 'agent'")]
 #[case::a_token_with_a_long_label("token_label_check", "UPDATE token SET label = repeat('x', 101)")]
+#[case::a_token_that_keeps_more_than_six("token_last_six_check", "UPDATE token SET last_six = 'abcdef0'")]
 #[tokio::test]
 async fn the_database_refuses_by_rule(#[case] rule: &str, #[case] sql: &str) {
     let org = Org::new().await;
