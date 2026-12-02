@@ -4,29 +4,37 @@
 //! It prints one line of JSON, `{"url": ..., "admin_token": ...}`, once it is listening, and runs until its standard
 //! input closes, when it stops and drops its database. A test holds the input open for as long as it needs the server.
 //!
-//! `--oidc` also starts the test issuer (`issuer::Issuer`) and has the switchboard trust it, for the app ID
-//! `issuer::AUDIENCE`. The line then names it too, as `"issuer"`. Its codes are made as `issuer::code` makes them.
+//! `--runner-rate <per second>/<burst>` holds each runner to that rate; there are no limits otherwise.
 //!
-//! Postgres comes from SB_TEST_POSTGRES, as for every test (default: the `just db` container).
+//! `--oidc` also starts the test issuer (`issuer::Issuer`) and has the switchboard trust it, for the app ID
+//! `issuer::AUDIENCE`. The line then names it too, as `"issuer"`. Its codes are made as `issuer::code` makes them, and
+//! its `/test/token` and `/test/approve` do for a test in another process what `Issuer::token` and `approve` do.
+//!
+//! Postgres comes from SB_TEST_POSTGRES, as for every test (default: the `just test-db` container).
 
 use std::io::Read;
 use switchboard::issuer::{AUDIENCE, Issuer};
+use switchboard::limit::{Limits, Rate};
 use switchboard::testing::TestServer;
 
 #[tokio::main]
 async fn main() {
-    let oidc = match std::env::args().nth(1).as_deref() {
-        None => false,
-        Some("--oidc") => true,
-        Some(other) => {
-            eprintln!("test-switchboard: unknown argument {other} (the one there is: --oidc)");
-            std::process::exit(2);
+    let (mut oidc, mut limits) = (false, Limits::off());
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--oidc" => oidc = true,
+            "--runner-rate" => match args.next().as_deref().map(Rate::parse) {
+                Some(Ok(rate @ Some(_))) => limits.runner = rate,
+                _ => fail("--runner-rate takes <per second>/<burst>, such as 2/8"),
+            },
+            other => fail(&format!("unknown argument {other} (there are --oidc and --runner-rate)")),
         }
-    };
+    }
     let issuer = oidc.then(Issuer::start);
     let server = match &issuer {
         Some(issuer) => TestServer::with_oidc(&issuer.url, AUDIENCE, None, &[]).await,
-        None => TestServer::start().await,
+        None => TestServer::with_limits(limits).await,
     };
     let mut said = serde_json::json!({"url": server.url(), "admin_token": switchboard::testing::ADMIN_TOKEN});
     if let Some(issuer) = &issuer {
@@ -41,4 +49,9 @@ async fn main() {
     .unwrap();
     drop(server);
     drop(issuer);
+}
+
+fn fail(why: &str) -> ! {
+    eprintln!("test-switchboard: {why}");
+    std::process::exit(2);
 }

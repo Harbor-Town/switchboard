@@ -21,8 +21,14 @@ pub enum Update {
     Step(Value),
 }
 
-/// How long a harness has to end its turn after it is told to cancel. Past this, the runner gives up on it.
-const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long a harness has to end its turn after it is told to cancel. Past this, the runner gives up on it. Five
+/// seconds, or the milliseconds in HARBOR_STOP_GRACE_MS, which the tests shorten so as not to wait it out.
+fn stop_grace() -> Duration {
+    std::env::var("HARBOR_STOP_GRACE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(5), Duration::from_millis)
+}
 
 pub struct Harness {
     /// Dropped with the harness, which stops it and everything it started.
@@ -96,7 +102,7 @@ impl Harness {
     }
 
     /// The same, for a request that can be stopped. When `stop` finishes, the harness is sent session/cancel and has
-    /// `STOP_GRACE` to answer the request. It is an error if it does not.
+    /// `stop_grace()` to answer the request. It is an error if it does not.
     async fn exchange(
         &mut self,
         method: &str,
@@ -115,12 +121,12 @@ impl Harness {
             let line = tokio::select! {
                 line = self.lines.next_line() => Some(line?),
                 _ = &mut stop, if give_up.is_none() => None,
-                _ = tokio::time::sleep_until(give_up.unwrap_or_else(tokio::time::Instant::now)), if give_up.is_some() => bail!("the harness did not stop within {} seconds of being asked", STOP_GRACE.as_secs()),
+                _ = tokio::time::sleep_until(give_up.unwrap_or_else(tokio::time::Instant::now)), if give_up.is_some() => bail!("the harness did not stop within {:?} of being asked", stop_grace()),
             };
             let Some(line) = line else {
                 self.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}))
                     .await?;
-                give_up = Some(tokio::time::Instant::now() + STOP_GRACE);
+                give_up = Some(tokio::time::Instant::now() + stop_grace());
                 continue;
             };
             let Some(line) = line else { bail!("the harness exited during {method}") };

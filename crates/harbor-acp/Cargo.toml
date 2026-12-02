@@ -14,6 +14,7 @@ futures-util.workspace = true
 harbor-sdk = { path = "../sdk" }
 
 [dev-dependencies]
-switchboard = { path = "../switchboard", features = ["testing"] }
+# A real switchboard, as a program the switchboard's `just test` builds: see harbor_sdk::testing.
+harbor-sdk = { path = "../sdk", features = ["testing"] }
 rstest.workspace = true
 pretty_assertions.workspace = true

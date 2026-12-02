@@ -180,8 +180,8 @@ that starts it in another folder needs no token in its own settings. For Zed, in
 ## Tests
 
 ```
-just db       # the tests make a database of their own for each test in this Postgres
-just test     # cargo nextest run --workspace
+just test     # cargo nextest run --workspace, after starting `just test-db`: Postgres in memory on 127.0.0.1:54330,
+              # in which each test makes a database of its own
 ```
 
 The protocol's own tests are in `crates/conformance`, and talk to a server only over HTTP and the stream. `just test`

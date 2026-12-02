@@ -4,10 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use harbor_sdk::testing::{Caller as Client, Org, TestServer};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
-use switchboard::issuer::{AUDIENCE, Issuer};
-use switchboard::testing::{Client, Org, TestServer};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -49,13 +48,13 @@ async fn ran(mut cmd: Command, stdin: Option<&str>) -> (bool, String) {
 
 #[tokio::test]
 async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
-    let issuer = Issuer::start();
-    let org = TestServer::with_oidc(&issuer.url, AUDIENCE, None, &[]).await.org("acme").await;
+    let server = TestServer::with_oidc().await;
+    let (issuer, org) = (server.issuer(), server.org("acme").await);
     let dir = folder("device", &org);
     // Bob was invited and has joined, as the app has him do.
     org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
     let bob = Client::new(org.url(), "")
-        .post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test"), "handle": "bob"}))
+        .post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test").await, "handle": "bob"}))
         .await
         .ok();
     let bob_is = Client::new(org.url(), bob["token"].as_str().unwrap());
@@ -74,7 +73,7 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
     };
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(login.try_wait().unwrap().is_none(), "it waits while nobody has signed in");
-    issuer.approve(&code, "bob@example.test");
+    issuer.approve(&code, "bob@example.test").await;
     assert!(login.wait().await.unwrap().success());
 
     let saved = settings(&dir);
@@ -114,14 +113,17 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
 
 #[tokio::test]
 async fn someone_in_two_orgs_says_which_the_runner_is_for() {
-    let issuer = Issuer::start();
-    let server = TestServer::with_oidc(&issuer.url, AUDIENCE, None, &[]).await;
+    let server = TestServer::with_oidc().await;
+    let issuer = server.issuer();
     let (acme, other) = (server.org("acme").await, server.org("other").await);
     let dir = folder("orgs", &acme);
     for org in [&acme, &other] {
         org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
         Client::new(org.url(), "")
-            .post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test"), "handle": "bob", "org": org.id}))
+            .post(
+                "/v1/sign-in",
+                json!({"id_token": issuer.token("bob@example.test").await, "handle": "bob", "org": org.id}),
+            )
             .await
             .ok();
     }
@@ -134,7 +136,7 @@ async fn someone_in_two_orgs_says_which_the_runner_is_for() {
         let mut lines = BufReader::new(login.stdout.take().unwrap()).lines();
         while let Some(line) = lines.next_line().await.unwrap() {
             if line.trim().starts_with("TEST-") {
-                issuer.approve(line.trim(), "bob@example.test");
+                issuer.approve(line.trim(), "bob@example.test").await;
             }
         }
         let out = login.wait_with_output().await.unwrap();

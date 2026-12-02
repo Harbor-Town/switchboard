@@ -9,7 +9,7 @@
 //! connections to Postgres half opened, and Postgres holds every `DROP DATABASE` in the cluster until such a
 //! connection finishes or its 60 seconds to sign in run out.
 //!
-//! Postgres comes from SB_TEST_POSTGRES, without a database name (default: the `just db` container).
+//! Postgres comes from SB_TEST_POSTGRES, without a database name (default: the `just test-db` container).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,14 +23,14 @@ use uuid::Uuid;
 pub const ADMIN_TOKEN: &str = "test-admin";
 
 fn postgres() -> String {
-    std::env::var("SB_TEST_POSTGRES").unwrap_or("postgres://harbor:harbor@127.0.0.1:54329".into())
+    std::env::var("SB_TEST_POSTGRES").unwrap_or("postgres://harbor:harbor@127.0.0.1:54330".into())
 }
 
 async fn admin_connection() -> AsyncPgConnection {
     let url = format!("{}/postgres", postgres());
     AsyncPgConnection::establish(&url)
         .await
-        .unwrap_or_else(|e| panic!("tests need Postgres at {url} (start it with `just db`): {e}"))
+        .unwrap_or_else(|e| panic!("tests need Postgres at {url} (start it with `just test-db`): {e}"))
 }
 
 #[derive(diesel::QueryableByName)]

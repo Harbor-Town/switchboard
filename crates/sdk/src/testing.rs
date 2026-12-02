@@ -1,0 +1,336 @@
+//! For tests of programs that talk to a switchboard (the runner, the client): a real switchboard, started as a
+//! program and spoken to over HTTP and the stream, as those programs speak to one. Only with the `testing` feature.
+//!
+//! The program is the switchboard's `test-switchboard`, which `just test` in the switchboard's folder builds into its
+//! target/debug, or the one HARBOR_TEST_SWITCHBOARD names. Nothing of the switchboard is compiled into a test that
+//! uses this. Each server is on an empty database of its own and goes with its last handle; its admin API makes the
+//! orgs, people and runners a test starts from.
+
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+
+/// How long a test waits for something that should happen.
+pub const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The app ID the test issuer's tokens are for.
+pub const AUDIENCE: &str = "harbor-test-app";
+
+/// The `test-switchboard` program: HARBOR_TEST_SWITCHBOARD, or the one in the switchboard's own debug build.
+fn program() -> PathBuf {
+    let program = std::env::var_os("HARBOR_TEST_SWITCHBOARD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/test-switchboard"));
+    assert!(
+        program.is_file(),
+        "there is no test switchboard at {}: `just test` in the switchboard's folder builds it, or name one in \
+         HARBOR_TEST_SWITCHBOARD",
+        program.display()
+    );
+    program
+}
+
+/// A switchboard on a database of its own. Clones are handles to the same one.
+#[derive(Clone)]
+pub struct TestServer(Arc<Server>);
+
+struct Server {
+    url: String,
+    admin_token: String,
+    issuer: Option<Issuer>,
+    /// Held open while the server is wanted: closing it stops the program, which then drops its database.
+    input: Mutex<Option<ChildStdin>>,
+    child: Mutex<Child>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        drop(self.input.lock().unwrap().take());
+        let _ = self.child.lock().unwrap().wait();
+    }
+}
+
+impl TestServer {
+    /// A server with no rate limits, so that a test that posts quickly is not refused for it.
+    pub async fn start() -> Self {
+        Self::with(&[])
+    }
+
+    /// A server that trusts a test issuer of its own, for `AUDIENCE`: see `issuer`.
+    pub async fn with_oidc() -> Self {
+        Self::with(&["--oidc"])
+    }
+
+    /// A server that holds each runner to this rate, written as `<per second>/<burst>`, such as `2/8`.
+    pub async fn with_runner_rate(rate: &str) -> Self {
+        Self::with(&["--runner-rate", rate])
+    }
+
+    fn with(args: &[&str]) -> Self {
+        let mut child = Command::new(program())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the test switchboard starts");
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let said: Value = serde_json::from_str(&line).unwrap_or_else(|e| {
+            panic!("the test switchboard says where it is, not {line:?} ({e}); is `just test-db` up?")
+        });
+        // Whatever else it prints is read and let go, so that it never waits on a full pipe.
+        std::thread::spawn(move || {
+            let _ = out.read_to_end(&mut Vec::new());
+        });
+        let text = |key: &str| said[key].as_str().map(str::to_owned);
+        Self(Arc::new(Server {
+            url: text("url").unwrap(),
+            admin_token: text("admin_token").unwrap(),
+            issuer: text("issuer").map(|url| Issuer { url, http: reqwest::Client::new() }),
+            input: Mutex::new(child.stdin.take()),
+            child: Mutex::new(child),
+        }))
+    }
+
+    pub fn url(&self) -> &str {
+        &self.0.url
+    }
+
+    /// The test issuer this server trusts.
+    pub fn issuer(&self) -> &Issuer {
+        self.0.issuer.as_ref().expect("this server was started with_oidc")
+    }
+
+    pub fn admin(&self) -> Caller {
+        Caller::new(self.url(), &self.0.admin_token)
+    }
+
+    /// An org with one person, `me`, and one runner, `local`.
+    pub async fn org(&self, slug: &str) -> Org {
+        let id = self.admin().post("/v1/admin/orgs", json!({"slug": slug, "name": slug})).await.ok()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let none = Caller::new(self.url(), "");
+        let mut org = Org {
+            server: self.clone(),
+            id,
+            me: none.clone(),
+            me_id: String::new(),
+            runner: none,
+            runner_id: String::new(),
+        };
+        (org.me, org.me_id) = org.person("me").await;
+        (org.runner, org.runner_id) = org.new_runner("local").await;
+        org
+    }
+}
+
+/// The test issuer: it signs whatever it is asked to, so a test can sign in as any email. Nothing outside a test may
+/// trust it.
+pub struct Issuer {
+    pub url: String,
+    http: reqwest::Client,
+}
+
+impl Issuer {
+    /// A good ID token for this email.
+    pub async fn token(&self, email: &str) -> String {
+        let said: Value = self.call("token", json!({"email": email})).await;
+        said["id_token"].as_str().unwrap().to_owned()
+    }
+
+    /// Play the browser of a sign-in begun from a terminal: `email` signs in and agrees to the code it was shown.
+    pub async fn approve(&self, user_code: &str, email: &str) {
+        self.call("approve", json!({"user_code": user_code, "email": email})).await;
+    }
+
+    async fn call(&self, what: &str, body: Value) -> Value {
+        let answer = self.http.post(format!("{}/test/{what}", self.url)).json(&body).send().await.unwrap();
+        assert!(answer.status().is_success(), "the test issuer refused to {what}: {}", answer.status());
+        answer.json().await.unwrap_or(Value::Null)
+    }
+}
+
+/// The code the test issuer swaps for an ID token for `email`, when shown the verifier of this `code_challenge`. There
+/// is no sign-in page: a test that plays the browser makes the code itself.
+pub fn code(challenge: &str, email: &str) -> String {
+    format!("{challenge}:{email}")
+}
+
+/// An org on a test server: one person, `me`, and one runner, `local`, both signed in.
+pub struct Org {
+    pub server: TestServer,
+    pub id: String,
+    pub me: Caller,
+    pub me_id: String,
+    pub runner: Caller,
+    pub runner_id: String,
+}
+
+impl Org {
+    /// A server of its own with one org on it. The usual start of a test.
+    pub async fn new() -> Self {
+        TestServer::start().await.org("acme").await
+    }
+
+    pub fn url(&self) -> &str {
+        self.server.url()
+    }
+
+    /// Another person in the org, signed in, and their id.
+    pub async fn person(&self, handle: &str) -> (Caller, String) {
+        let path = format!("/v1/admin/orgs/{}/people", self.id);
+        let p = self.server.admin().post(&path, json!({"handle": handle, "name": handle})).await.ok();
+        (Caller::new(self.url(), p["token"].as_str().unwrap()), p["id"].as_str().unwrap().to_owned())
+    }
+
+    /// Another runner in the org, signed in, and its id.
+    pub async fn new_runner(&self, name: &str) -> (Caller, String) {
+        let r =
+            self.server.admin().post(&format!("/v1/admin/orgs/{}/runners", self.id), json!({"name": name})).await.ok();
+        (Caller::new(self.url(), r["token"].as_str().unwrap()), r["id"].as_str().unwrap().to_owned())
+    }
+
+    /// An agent that `me` owns and `local` hosts, named after its handle. Gives its id.
+    pub async fn agent(&self, handle: &str) -> String {
+        self.agent_with(json!({"handle": handle})).await.ok()["id"].as_str().unwrap().to_owned()
+    }
+
+    /// `me` makes an agent from these fields, over the defaults: named after its handle and hosted on `local`.
+    pub async fn agent_with(&self, fields: Value) -> Reply {
+        let mut body = json!({"name": fields["handle"], "runner": self.runner_id});
+        body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        self.me.post("/v1/agents", body).await
+    }
+
+    /// `me` says `text` to `to` in their direct conversation. Gives the stored event.
+    pub async fn say(&self, to: &str, text: &str) -> Value {
+        self.me.post("/v1/messages", json!({"to": [to], "text": text})).await.ok()
+    }
+
+    /// `me` asks agent `to` something. Gives the task that opened.
+    pub async fn ask(&self, to: &str, text: &str) -> String {
+        let said = self.say(to, text).await;
+        said["body"]["opens"][0]["task"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the message opened no task: {said}"))
+            .to_owned()
+    }
+
+    /// The whole log, as `me` reads it.
+    pub async fn log(&self) -> Vec<Value> {
+        self.me.get("/v1/events?after=0&limit=1000").await.ok()["events"].as_array().unwrap().clone()
+    }
+
+    /// A task as the switchboard has it now.
+    pub async fn task(&self, id: &str) -> Value {
+        self.me.get(&format!("/v1/tasks/{id}")).await.ok()
+    }
+}
+
+/// Someone calling the switchboard with a token: every answer as it came, with no retries, for tests that look at
+/// the status. Programs call through `crate::Client`.
+#[derive(Clone)]
+pub struct Caller {
+    url: String,
+    pub token: String,
+    http: reqwest::Client,
+}
+
+/// An answer: its status, and its body as JSON (null if it had none).
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl Reply {
+    /// The body of an answer that must have succeeded.
+    #[track_caller]
+    pub fn ok(self) -> Value {
+        assert!((200..300).contains(&self.status), "expected success, got {} {}", self.status, self.body);
+        self.body
+    }
+}
+
+impl Caller {
+    pub fn new(url: &str, token: &str) -> Self {
+        Self { url: url.to_owned(), token: token.to_owned(), http: reqwest::Client::new() }
+    }
+
+    pub async fn get(&self, path: &str) -> Reply {
+        self.send(self.http.get(format!("{}{path}", self.url))).await
+    }
+
+    pub async fn post(&self, path: &str, body: Value) -> Reply {
+        self.send(self.http.post(format!("{}{path}", self.url)).json(&body)).await
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Reply {
+        let answer = request.bearer_auth(&self.token).send().await.expect("the switchboard answers");
+        let status = answer.status().as_u16();
+        let text = answer.text().await.unwrap_or_default();
+        Reply { status, body: serde_json::from_str(&text).unwrap_or(Value::Null) }
+    }
+
+    /// The org's stream from after `after`, or from now, open as this caller for as long as it is held, with its
+    /// hello read.
+    pub async fn stream(&self, after: Option<i64>) -> Stream {
+        let ws = crate::Client::new(&self.url, &self.token, None).stream(after).await.expect("the stream opens");
+        let mut stream = Stream { ws, hello: 0, protocol: 0 };
+        let hello = stream.next().await;
+        assert_eq!(hello["kind"], "hello", "a stream starts with hello, got {hello}");
+        stream.hello = hello["seq"].as_i64().expect("hello carries the org's seq");
+        stream.protocol = hello["protocol"].as_i64().expect("hello carries the protocol's version");
+        stream
+    }
+}
+
+/// The org's stream, read a frame at a time.
+pub struct Stream {
+    ws: crate::Stream,
+    /// The org's seq when the stream opened.
+    pub hello: i64,
+    /// The version of the protocol the server said it speaks.
+    pub protocol: i64,
+}
+
+impl Stream {
+    /// The next frame. The test fails if none comes within `PATIENCE`.
+    pub async fn next(&mut self) -> Value {
+        self.within(PATIENCE).await.expect("the stream went quiet")
+    }
+
+    /// The next frame, if one comes within `wait`.
+    pub async fn within(&mut self, wait: Duration) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let frame = tokio::time::timeout_at(deadline, self.ws.next()).await.ok()?;
+            // Anything else is skipped. A ping is answered by the socket itself, on the next read.
+            if let Message::Text(t) = frame.expect("the stream stays open").expect("the stream is readable") {
+                return Some(serde_json::from_str(&t).expect("every frame is JSON"));
+            }
+        }
+    }
+
+    /// The first frame that `want` accepts. Those before it are skipped.
+    pub async fn until(&mut self, want: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let e = self.next().await;
+            if want(&e) {
+                return e;
+            }
+        }
+    }
+
+    /// The message that closes this task: the reply to it.
+    pub async fn reply_to(&mut self, task: &str) -> Value {
+        self.until(|e| e["kind"] == "message" && e["body"]["closes"] == task).await
+    }
+}

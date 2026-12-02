@@ -1,4 +1,4 @@
-# `just check` on a pull request: formatting, clippy and every test, against Postgres as `just db` starts it.
+# `just check` on a pull request: formatting, clippy and every test, against Postgres as `just test-db` starts it.
 # Run `just check` before pushing and this only says the same.
 #
 # Minutes are kept for the Mac builds, so a pull request never compiles the dependencies: it starts from the build
@@ -39,5 +39,4 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: just db
       - run: just check

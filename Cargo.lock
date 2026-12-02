@@ -1038,7 +1038,6 @@ dependencies = [
  "pretty_assertions",
  "rstest",
  "serde_json",
- "switchboard",
  "tokio",
 ]
 
@@ -1047,6 +1046,7 @@ name = "harbor-sdk"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "futures-util",
  "keyring",
  "pretty_assertions",
  "reqwest",
@@ -2120,7 +2120,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "switchboard",
  "tokio",
 ]
 

@@ -4,10 +4,17 @@ set dotenv-load := true
 
 db_url := "postgres://harbor:harbor@127.0.0.1:54329/switchboard"
 pg := "harbor-switchboard-pg"
+test_pg := "harbor-switchboard-test-pg"
 
 # Start Postgres 18 in Docker (plain `docker run`, so no compose plugin is needed).
 db:
     docker start {{pg}} 2>/dev/null || docker run -d --name {{pg}} -e POSTGRES_USER=harbor -e POSTGRES_PASSWORD=harbor -e POSTGRES_DB=switchboard -p 127.0.0.1:54329:5432 -v {{pg}}:/var/lib/postgresql postgres:18 -c max_connections=300 -c shared_buffers=1GB
+
+# Postgres for the tests alone, on 127.0.0.1:54330: in memory and never flushed to disk, which nothing of a test needs
+# and which costs it time. `just test` starts it; a restart empties it. Waits until it takes connections.
+test-db:
+    docker start {{test_pg}} >/dev/null 2>&1 || docker run -d --name {{test_pg}} -e POSTGRES_USER=harbor -e POSTGRES_PASSWORD=harbor -p 127.0.0.1:54330:5432 --tmpfs /var/lib/postgresql:rw,size=4g postgres:18 -c max_connections=300 -c shared_buffers=512MB -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
+    for i in $(seq 1 60); do docker exec {{test_pg}} pg_isready -q -U harbor -h 127.0.0.1 && exit 0; sleep 0.5; done; echo "the test Postgres did not start" >&2; exit 1
 
 # Throw the database away and make an empty one. The server applies the schema when it starts.
 db-reset:
@@ -67,8 +74,11 @@ load *args:
 conformance url *args:
     cargo run -q --release -p switchboard-conformance -- {{url}} {{args}}
 
-# Every test in the workspace. Needs `just db`: each test gets a database of its own in it.
-test *args:
+# Every test in the workspace, each on a database of its own in `just test-db`'s Postgres. The runner's and
+# harbor-acp's tests start test-switchboard as a program (see harbor_sdk::testing), so it is built first: nextest
+# builds only the tests. How many run at once is in .config/nextest.toml.
+test *args: test-db
+    cargo build -q --locked -p switchboard --features testing --bin test-switchboard
     cargo nextest run --workspace --locked {{args}}
 
 # Format the workspace (rustfmt.toml).
@@ -80,5 +90,5 @@ lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
-# What CI runs on a pull request (.github/workflows/check.yml). Needs `just db`.
+# What CI runs on a pull request (.github/workflows/check.yml). Needs Docker, for `just test-db`.
 check: lint test

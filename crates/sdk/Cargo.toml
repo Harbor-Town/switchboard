@@ -14,6 +14,11 @@ reqwest.workspace = true
 tokio-tungstenite.workspace = true
 # Each system's own place for an app's settings.
 directories = "6"
+futures-util = { workspace = true, optional = true }
+
+[features]
+# `testing`: a real switchboard as a program, for the tests of programs that talk to one (the runner, the client).
+testing = ["dep:futures-util"]
 
 # The Mac Keychain and the Windows Credential Manager. Elsewhere a token is kept in a file only its owner can read.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]

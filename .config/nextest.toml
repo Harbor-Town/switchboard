@@ -1,0 +1,4 @@
+# Most of a test is waiting: on Postgres, on a server, on a runner's turn. Twelve at once (the default, one per core)
+# left the cores half idle; past about 32 the machine is busy and more do not finish sooner.
+[profile.default]
+test-threads = 32

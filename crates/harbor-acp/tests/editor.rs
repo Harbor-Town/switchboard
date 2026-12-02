@@ -4,10 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use harbor_sdk::testing::{Caller, Org, PATIENCE};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use serde_json::{Value, json};
-use switchboard::testing::{Org, PATIENCE};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -343,7 +343,7 @@ async fn a_token_rotated_during_a_turn_is_read_again_from_its_file() {
     let new =
         org.me.post("/v1/tokens", json!({"label": "harbor rotate"})).await.ok()["token"].as_str().unwrap().to_owned();
     std::fs::write(&file, json!({"url": org.url(), "person_token": new}).to_string()).unwrap();
-    switchboard::testing::Client::new(org.url(), &new).post(&format!("/v1/tokens/{old}/revoke"), json!({})).await.ok();
+    Caller::new(org.url(), &new).post(&format!("/v1/tokens/{old}/revoke"), json!({})).await.ok();
 
     let (updates, done) = editor.answer(id, |_| false).await;
     assert_eq!(done.unwrap(), json!({"stopReason": "end_turn"}));

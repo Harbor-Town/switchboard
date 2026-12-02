@@ -1,9 +1,9 @@
 //! The runner end to end: the built binary, signed in to a test switchboard, giving its agents' turns to the mock harness.
 
+use harbor_sdk::testing::{Caller, Org, PATIENCE, Stream, TestServer};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use serde_json::{Value, json};
-use switchboard::testing::{Org, Stream};
 use tokio::process::{Child, Command};
 
 /// The runner for `org`'s runner `local`, with these flags, the mock harness typing out a word every `delay_ms`, and
@@ -17,6 +17,10 @@ fn runner(org: &Org, flags: &[&str], delay_ms: u64, env: &[(&str, &str)]) -> Chi
         .env("HARBOR_HOME", home())
         .current_dir(std::env::temp_dir())
         .env("MOCK_DELAY_MS", delay_ms.to_string())
+        // A harness that will not stop is given half a second, not the five a real one is.
+        .env("HARBOR_STOP_GRACE_MS", "500")
+        // And it looks at its settings file five times a second, not every two seconds.
+        .env("HARBOR_SETTINGS_POLL_MS", "200")
         .envs(env.iter().copied())
         .kill_on_drop(true)
         .spawn()
@@ -252,8 +256,8 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
 
     let elsewhere = dir.join("elsewhere");
     assert!(config(&dir, &["agent", "fox", elsewhere.to_str().unwrap()]).status.success());
-    // The runner looks at its file every two seconds.
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // The runner looks at its file every 200 ms here (see `runner`).
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", elsewhere.display()));
     assert_eq!(
         ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
@@ -495,7 +499,7 @@ async fn rotate(org: &Org, file: &std::path::Path, save: bool) -> String {
     if save {
         std::fs::write(file, json!({"url": org.url(), "runner_token": new}).to_string()).unwrap();
     }
-    switchboard::testing::Client::new(org.url(), &new).post(&format!("/v1/tokens/{old}/revoke"), json!({})).await.ok();
+    Caller::new(org.url(), &new).post(&format!("/v1/tokens/{old}/revoke"), json!({})).await.ok();
     new
 }
 
@@ -539,8 +543,7 @@ async fn a_runner_given_its_token_by_variable_stops_when_it_is_revoked() {
     let mut runner = runner(&org, &[], 1, &[]);
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     rotate(&org, std::path::Path::new("unused"), false).await;
-    let status =
-        tokio::time::timeout(switchboard::testing::PATIENCE, runner.wait()).await.expect("the runner stopped").unwrap();
+    let status = tokio::time::timeout(PATIENCE, runner.wait()).await.expect("the runner stopped").unwrap();
     assert!(!status.success());
 }
 
@@ -588,15 +591,8 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
 /// the turn is whole: started, both steps, and one reply.
 #[tokio::test]
 async fn a_runner_told_to_slow_down_still_answers() {
-    use switchboard::limit::{Limits, Rate};
     // The runner needs a dozen requests to sign in and work one turn, so eight at once is sure to run out partway.
-    let org = switchboard::testing::TestServer::with_limits(Limits {
-        runner: Some(Rate { per_sec: 2.0, burst: 8.0 }),
-        ..Limits::off()
-    })
-    .await
-    .org("acme")
-    .await;
+    let org = TestServer::with_runner_rate("2/8").await.org("acme").await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
     let _runner = runner(&org, &[], 1, &[]);

@@ -336,6 +336,15 @@ async fn probe(
 }
 
 /// How long the runner keeps trying to post the reply that closes a task.
+/// How often the settings file is looked at for a change: every two seconds, or the milliseconds in
+/// HARBOR_SETTINGS_POLL_MS, which the tests shorten so as not to wait it out.
+fn settings_poll() -> Duration {
+    std::env::var("HARBOR_SETTINGS_POLL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(2), Duration::from_millis)
+}
+
 const CLOSE_FOR: Duration = Duration::from_secs(600);
 
 /// How the runner ends when the switchboard turns its token down and it has no way to a new one: it was revoked or
@@ -427,7 +436,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     let conf = hosted.setup.conf.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(settings_poll()).await;
             if conf.reload() {
                 eprintln!("runner: the settings changed; each agent takes them up at its next turn");
             }

@@ -85,6 +85,29 @@ impl Issuer {
                 (StatusCode::OK, Json(json!({"id_token": me.token(email), "token_type": "Bearer"})))
             }),
         );
+        // The same for a test in another process, which has only this issuer's address (see bin/test-switchboard).
+        let (signer, approver) = (url.clone(), devices.clone());
+        let app = app
+            .route(
+                "/test/token",
+                post(move |Json(body): Json<Value>| async move {
+                    let me = Self { url: signer, devices: Devices::default(), stop: None, thread: None };
+                    Json(json!({"id_token": me.token(body["email"].as_str().unwrap_or_default())}))
+                }),
+            )
+            .route(
+                "/test/approve",
+                post(move |Json(body): Json<Value>| async move {
+                    let field = |name: &str| body[name].as_str().unwrap_or_default().to_owned();
+                    match approver.lock().unwrap().get_mut(&field("user_code")) {
+                        Some(state) => {
+                            *state = Some(field("email"));
+                            StatusCode::NO_CONTENT
+                        }
+                        None => StatusCode::NOT_FOUND,
+                    }
+                }),
+            );
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
