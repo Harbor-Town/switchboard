@@ -133,7 +133,10 @@ async fn a_quiet_stream_that_answers_its_pings_stays_open() {
         None,
         "nothing happens for longer than a stream may be silent"
     );
-    assert_eq!(here(&org).await, [("local".to_owned(), true)]);
-    let task = org.ask(&fox, "still there?").await;
-    assert_eq!(opened(&stream.next().await), task);
+    // The stream answers pings only while it is read, so it is read while each request is made: on a busy machine a
+    // request can take longer than a stream may be silent.
+    let (runners, nothing) = tokio::join!(here(&org), stream.within(Duration::from_millis(300)));
+    assert_eq!((runners, nothing), (vec![("local".to_owned(), true)], None));
+    let (task, frame) = tokio::join!(org.ask(&fox, "still there?"), stream.next());
+    assert_eq!(opened(&frame), task);
 }
