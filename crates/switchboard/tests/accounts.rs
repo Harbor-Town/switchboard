@@ -412,8 +412,8 @@ async fn a_removed_persons_runners_go_with_them() {
     assert_eq!(its.closed().await.0, 4001, "the runner's stream closes, on whichever instance it is");
     laptop.get("/v1/me").await.fails(401);
     // Its coming, on the other instance, may be told first.
-    let told = watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(id) && !e["body"]["removed_at"].is_null()).await;
-    assert!(told["body"]["removed_at"].is_string(), "{told}");
+    let told = watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(id) && !e["body"]["deleted_at"].is_null()).await;
+    assert!(told["body"]["deleted_at"].is_string(), "{told}");
     let left: Vec<String> = org.me.get("/v1/runners").await.ok()["runners"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_owned()).collect();
     assert_eq!(left, ["local", "mine"]);
     mine.get("/v1/me").await.ok();

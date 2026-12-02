@@ -1,11 +1,11 @@
 //! The public API. Everything a client, a runner or a closed-source service does goes through these routes.
 //!
 //!   POST /v1/messages              say something; opens a task for each agent addressed, or closes one as its reply
-//!   POST /v1/tasks/{id}/start      the owner's harness began the turn
+//!   POST /v1/tasks/{id}/start      the assignee's harness began the turn
 //!   POST /v1/tasks/{id}/steps      one step of the turn (stored)
 //!   POST /v1/tasks/{id}/deltas     a piece of the reply as it is typed (pushed, never stored)
-//!   POST /v1/tasks/{id}/stop       ask the owner to stop the turn; anyone in the org can
-//!   GET  /v1/tasks?owner=id        an actor's open tasks: its inbox; without `owner`, those in my conversations
+//!   POST /v1/tasks/{id}/stop       ask the assignee to stop the turn; anyone in the org can
+//!   GET  /v1/tasks?assignee=id     an actor's open tasks: its inbox; without `assignee`, those in my conversations
 //!   GET  /v1/events?after=N        what I may read of the log after N, over plain HTTP; `conversation=id` for one
 //!                                  conversation's, and with it `before=N` for the newest before N
 //!   GET  /v1/stream?after=N        the same, then live, over a WebSocket
@@ -280,7 +280,7 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
     let body = body::json(body::Message {
         text: m.text,
         to: to.iter().map(|a| a.id).collect(),
-        opens: open.iter().map(|&(task, owner)| body::Opens { task, owner }).collect(),
+        opens: open.iter().map(|&(task, assignee)| body::Opens { task, assignee }).collect(),
         closes: m.closes,
         stopped: m.closes.is_some() && m.stopped,
         failed: m.closes.is_some() && m.failed,
@@ -320,7 +320,7 @@ async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b)
     Ok(Json(json!(append(&app, p.org, a).await?)))
 }
 
-/// Ask a task's owner to stop. The request is stored on the task, so a runner that is away finds it when it returns.
+/// Ask a task's assignee to stop. The request is stored on the task, so a runner that is away finds it when it returns.
 /// The task is not closed here: its owner closes it, with whatever it had so far.
 async fn stop_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
     let from = sender(&app, p, b.as_.as_deref()).await?;
@@ -357,7 +357,7 @@ async fn post_delta(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b)
     let from = sender(&app, p, b.as_.as_deref()).await?;
     let t = db::task_by_id(&app.pool, p.org, id).await?.ok_or(ApiError::new(404, "no such task"))?;
     if t.assignee_id != from.id {
-        return Err(ApiError::new(403, "only the task's owner can act on it"));
+        return Err(ApiError::new(403, "only the task's assignee can act on it"));
     }
     app.hub.passing(p.org, Some(t.conversation_id), Some(t.assignee_id), json!({"kind": "delta", "conversation": t.conversation_id, "actor": from.id, "task": id, "body": {"text": b.text}}).to_string());
     Ok(Json(json!({})))
@@ -365,23 +365,23 @@ async fn post_delta(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b)
 
 #[derive(Deserialize)]
 struct TasksQuery {
-    owner: Option<String>,
+    assignee: Option<String>,
 }
 
 /// Tasks that are not closed: those in the caller's conversations, which is what everyone they can see is working on
-/// or owes, and those the caller's own agents owe wherever they are. With `owner`, only that actor's.
+/// or owes, and those the caller's own agents owe wherever they are. With `assignee`, only that actor's.
 async fn tasks(State(app): Ctx, p: Principal, Query(q): Query<TasksQuery>) -> Reply {
-    let owner = match &q.owner {
-        Some(owner) => {
-            let owner = id(owner)?;
-            if app.actor(p.org, owner).await?.is_none() {
-                return Err(no_one(owner));
+    let assignee = match &q.assignee {
+        Some(assignee) => {
+            let assignee = id(assignee)?;
+            if app.actor(p.org, assignee).await?.is_none() {
+                return Err(no_one(assignee));
             }
-            Some(owner)
+            Some(assignee)
         }
         None => None,
     };
-    Ok(Json(json!({"tasks": db::inbox(&app.pool, p.org, &readers(&app, p).await?, owner).await?})))
+    Ok(Json(json!({"tasks": db::inbox(&app.pool, p.org, &readers(&app, p).await?, assignee).await?})))
 }
 
 async fn task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>) -> Reply {

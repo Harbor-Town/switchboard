@@ -495,7 +495,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
 
     // The inbox: tasks opened while this runner was away, and ones an earlier run of it was working when it ended.
     for id in hosted.queues.keys() {
-        for t in api.get(&format!("/v1/tasks?owner={id}")).await?["tasks"].as_array().into_iter().flatten() {
+        for t in api.get(&format!("/v1/tasks?assignee={id}")).await?["tasks"].as_array().into_iter().flatten() {
             let task = t["id"].as_str().unwrap_or_default().to_owned();
             // Asked to stop while this runner was away.
             if !t["stop_seq"].is_null() {
@@ -536,8 +536,8 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             continue;
         }
         for open in e["body"]["opens"].as_array().into_iter().flatten() {
-            let (Some(owner), Some(task)) = (open["owner"].as_str(), open["task"].as_str()) else { continue };
-            let Some(queue) = hosted.queues.get(owner) else { continue };
+            let (Some(assignee), Some(task)) = (open["assignee"].as_str(), open["task"].as_str()) else { continue };
+            let Some(queue) = hosted.queues.get(assignee) else { continue };
             if seen.insert(task.to_owned()) {
                 let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
                 let _ = queue.send(Job { task: task.to_owned(), from, text: e["body"]["text"].as_str().unwrap_or_default().to_owned(), interrupted: false });

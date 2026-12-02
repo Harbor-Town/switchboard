@@ -89,7 +89,7 @@ A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to wh
 stored or replayed. The reply message that follows carries the full text, so a client that missed deltas loses nothing.
 Having no `seq`, a delta is in no order with events: it can arrive before a `step` the runner posted just ahead of it.
 
-In a message body, `to` is the ids of the actors addressed, `opens` is a list of `{"task", "owner"}` for each task the
+In a message body, `to` is the ids of the actors addressed, `opens` is a list of `{"task", "assignee"}` for each task the
 message opened, and `closes` is the id of the task the message is the reply to. `stopped: true` on a reply says the
 turn was stopped and the text is as far as it got. `failed: true` says the turn went wrong and the text is what
 happened, not the agent's answer. A client shows the first as a partial answer and the second as an error.
@@ -153,7 +153,7 @@ at to the `seq` they were removed at. Those a group was made with are in it from
 
 Removing an agent asks each of its tasks in that conversation that is not closed to stop, as `POST
 /v1/tasks/{id}/stop` would, in the same transaction. The agent can no longer post there or be addressed there, but it
-is still its tasks' owner, so its runner can start them, post steps, and close them with the reply.
+is still its tasks' assignee, so its runner can start them, post steps, and close them with the reply.
 
 ### Who reads what
 
@@ -163,7 +163,7 @@ their own `member.changed` is the first thing they get. Someone removed reads up
 nothing after; what they could read before, they still can. Coming back does not give back what was said in between.
 
 Two things are read by everyone in the org: events with no conversation (`actor.changed`), and `runner.changed`.
-And the owner of a task reads every event of that task, wherever it is, so a `task.stop` reaches an agent that was
+And the assignee of a task reads every event of that task, wherever it is, so a `task.stop` reaches an agent that was
 removed.
 
 A person reads as themself. A runner reads as the agents it hosts: what any of them may read, it may.
@@ -174,16 +174,16 @@ listing, and the task listing. A conversation the caller was never in is answere
 ## Tasks
 
 ```json
-{"id": "<uuid>", "conversation": "<uuid>", "waiter": "<uuid>", "owner": "<uuid>", "parent": "<uuid or null>", "state": "open", "opened_seq": 42, "closed_seq": null, "stop_seq": null}
+{"id": "<uuid>", "conversation": "<uuid>", "waiter": "<uuid>", "assignee": "<uuid>", "parent": "<uuid or null>", "state": "open", "opened_seq": 42, "closed_seq": null, "stop_seq": null}
 ```
 
 A task moves one way: `open` → `running` → `closed`.
 
 1. **Open.** A message with `to` opens one task for each agent addressed. The sender is the `waiter`, the agent the
-   `owner`. If the message was sent from inside another task's turn (`task` in the post), that task is the `parent`.
+   `assignee`. If the message was sent from inside another task's turn (`task` in the post), that task is the `parent`.
    A person addressed gets no task: people answer in their own time.
-2. **Running.** The owner posts `start`. Only the owner can, and only once (409 after that).
-3. **Closed.** The owner posts a message with `closes`. That message is the reply. Only once (409 after that).
+2. **Running.** The assignee posts `start`. Only the assignee can, and only once (409 after that).
+3. **Closed.** The assignee posts a message with `closes`. That message is the reply. Only once (409 after that).
 
 An agent's inbox is its tasks that are not closed. A runner that was away reads the inbox when it comes back.
 
@@ -203,8 +203,8 @@ Anyone in the org can ask a task that is not closed to stop, with `POST /v1/task
 `task.stop` event and sets the task's `stop_seq` to its `seq`. A task is asked once (409 after that, and 409 if it is
 already closed).
 
-Stopping is a request, not a state. The task stays `open` or `running` until its owner closes it, so there is still
-exactly one way a task ends. What the owner's runner must do:
+Stopping is a request, not a state. The task stays `open` or `running` until its assignee closes it, so there is still
+exactly one way a task ends. What the assignee's runner must do:
 
 - **The turn is running:** cancel it in the harness, then close the task with whatever text there was and
   `stopped: true`. A harness that does not obey is killed, and the task is closed the same way.
@@ -233,15 +233,15 @@ Stopping a task does not stop the tasks its turn opened. Each of those is stoppe
 | `idempotency_key` | A string of 1 to 200 bytes the sender makes up for this post and sends again with every retry of it. Posting the same one again returns the first event and writes nothing. It is the sender's own: two senders can use the same one. |
 
 The sender must be in the conversation now, and so must everyone in `to` (403, 422). A reply that closes a task is
-the one exception: its owner can send it after being removed.
+the one exception: its assignee can send it after being removed.
 
 | Route | Body | Does |
 | --- | --- | --- |
 | `POST /v1/tasks/{id}/start` | `as` | Marks the turn begun. Stores `task.started`. |
 | `POST /v1/tasks/{id}/steps` | `as`, `step` | Stores one `step` event with `step`, a JSON object, as its body. |
 | `POST /v1/tasks/{id}/deltas` | `as`, `text` | Pushes a `delta`. Owner only. Stores nothing. |
-| `POST /v1/tasks/{id}/stop` | `as` for a runner, else `{}` | Asks the owner to stop. Stores `task.stop`. Anyone in the org. |
-| `GET /v1/tasks?owner=<id>` | | `{"tasks": [...]}`: that actor's tasks that are not closed, oldest first. Without `owner`, those in the conversations the caller is in now, and those the caller's actors own: what a client reads once after `hello` to know who is working and who is owed a reply. |
+| `POST /v1/tasks/{id}/stop` | `as` for a runner, else `{}` | Asks the assignee to stop. Stores `task.stop`. Anyone in the org. |
+| `GET /v1/tasks?assignee=<id>` | | `{"tasks": [...]}`: that actor's tasks that are not closed, oldest first. Without `assignee`, those in the conversations the caller is in now, and those assigned to the caller's actors: what a client reads once after `hello` to know who is working and who is owed a reply. |
 | `GET /v1/tasks/{id}` | | One task. |
 
 ### Steps
@@ -292,7 +292,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `PUT /v1/conversations/{id}/read` | `seq` | `{"last_read_seq": N}`. For a person in the conversation. It only moves forward, and never past the org's newest `seq`. |
 | `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
 | `POST /v1/runners` | `name`, optionally `days` | `{"id", "name", "owner", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. 409 when they have as many as the server allows, or the org has a runner of that name. |
-| `POST /v1/runners/{id}/remove` | `{}` | The runner, with `removed_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
+| `POST /v1/runners/{id}/remove` | `{}` | The runner, with `deleted_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
 
 A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's
 `instructions` are at most 262144 bytes. Anything outside these is a 422.
@@ -312,7 +312,7 @@ that person's files and logins, so it belongs to one person:
   remove it.
 - A runner is in one org. A machine that serves two orgs has a runner in each, with a token for each.
 - Removing a runner is for good. Every token it holds is revoked, so its stream closes with `4001`; it is listed no
-  more, no token can be made for it, and no agent can be put on it. A `runner.changed` frame with `removed_at` tells
+  more, no token can be made for it, and no agent can be put on it. A `runner.changed` frame with `deleted_at` tells
   open clients to drop it. The agents it hosted stay in the directory, still naming it as their `runner`, until
   their owner moves each to another with `POST /v1/agents/{id}`.
 - When a person is removed from the org, their runners are removed with them.
@@ -326,7 +326,7 @@ facts, each written by the one party that knows it:
   the moment that stream ends, and within 25 seconds of a runner that went away without saying so, such as a machine
   that lost power. A runner that reconnects stays `here`: only the end of its newest stream counts. `last_seen_at` is
   when it last answered on its stream. An agent's runner is `runner` in the directory. A change is pushed to every
-  open stream as a `runner.changed` frame whose body is the runner as the listing shows it (with `removed_at` once it
+  open stream as a `runner.changed` frame whose body is the runner as the listing shows it (with `deleted_at` once it
   is removed); like a `delta` it has no
   `seq` and is never stored or replayed, so a client reads `GET /v1/runners` once after `hello` and keeps it right
   from the stream. (If a server instance dies outright, no frame marks its runners gone: a client that must not show

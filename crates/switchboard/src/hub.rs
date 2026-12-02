@@ -77,7 +77,7 @@ impl Hub {
     }
 
     /// Push something that is not stored, such as a piece of an agent's reply as it is typed. With a conversation it
-    /// goes to whoever is in that conversation now, and to the runner of the task's owner; without one, to the org.
+    /// goes to whoever is in that conversation now, and to the runner of the task's assignee; without one, to the org.
     pub fn passing(&self, org: Uuid, conversation: Option<Uuid>, task_owner: Option<Uuid>, json: String) {
         if let Some(h) = self.orgs.lock().unwrap().get(&org) {
             let _ = h.tx.send(Frame { seq: 0, json: json.into(), conversation, task_owner, about: None });

@@ -58,8 +58,8 @@ pub async fn a_task_moves_once(t: Target) {
     }
 }
 
-/// Only the owner moves a task, except that anyone in the org may ask it to stop.
-pub async fn only_the_owner_starts_steps_or_closes_a_task(t: Target) {
+/// Only the assignee moves a task, except that anyone in the org may ask it to stop.
+pub async fn only_the_assignee_starts_steps_or_closes_a_task(t: Target) {
     let org = Org::new(&t).await;
     let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
     let task = org.ask(&fox, "hi").await;
@@ -69,7 +69,7 @@ pub async fn only_the_owner_starts_steps_or_closes_a_task(t: Target) {
     org.runner.post(&format!("/v1/tasks/{task}/deltas"), json!({"as": owl, "text": "x"})).await.fails(403);
 }
 
-pub async fn anyone_in_the_org_may_ask_a_task_to_stop_and_the_owner_then_closes_it(t: Target) {
+pub async fn anyone_in_the_org_may_ask_a_task_to_stop_and_the_assignee_then_closes_it(t: Target) {
     let org = Org::new(&t).await;
     let fox = org.agent("fox").await;
     let (bob, _) = org.person("bob").await;
@@ -78,7 +78,7 @@ pub async fn anyone_in_the_org_may_ask_a_task_to_stop_and_the_owner_then_closes_
     let asked = bob.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.ok();
     let t = org.task(&task).await;
     assert_eq!((t["state"].as_str(), &t["stop_seq"]), (Some("running"), &asked["seq"]), "asking is not closing");
-    let inbox = org.runner.get(&format!("/v1/tasks?owner={fox}")).await.ok();
+    let inbox = org.runner.get(&format!("/v1/tasks?assignee={fox}")).await.ok();
     assert_eq!(inbox["tasks"][0]["stop_seq"], asked["seq"], "a runner that was away finds the request in the inbox");
     org.runner.post("/v1/messages", json!({"as": fox, "closes": task, "stopped": true, "text": "as far as I got"})).await.ok();
     let closing = org.log().await.into_iter().last().unwrap();
@@ -143,13 +143,13 @@ pub async fn the_end_of_an_older_stream_does_not_send_a_reconnected_runner_away(
     until_here(&org, false).await;
 }
 
-pub async fn an_inbox_holds_the_owners_tasks_that_are_not_closed_oldest_first(t: Target) {
+pub async fn an_inbox_holds_the_assignees_tasks_that_are_not_closed_oldest_first(t: Target) {
     let org = Org::new(&t).await;
     let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
     let (first, done, second) = (org.ask(&fox, "1").await, org.ask(&fox, "2").await, org.ask(&fox, "3").await);
     org.ask(&owl, "not fox's").await;
     reply(&org, &fox, &done, "ok").await.ok();
-    let inbox = org.runner.get(&format!("/v1/tasks?owner={fox}")).await.ok();
+    let inbox = org.runner.get(&format!("/v1/tasks?assignee={fox}")).await.ok();
     let ids: Vec<&Value> = inbox["tasks"].as_array().unwrap().iter().map(|t| &t["id"]).collect();
     assert_eq!(ids, [&json!(first), &json!(second)]);
 }

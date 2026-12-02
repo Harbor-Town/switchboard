@@ -52,7 +52,7 @@ pub async fn the_orgs_open_tasks_are_listed_without_an_owner(t: Target) {
     let (first, second) = (org.ask(&fox, "one").await, org.ask(&owl, "two").await);
     let tasks = org.me.get("/v1/tasks").await.ok()["tasks"].as_array().unwrap().clone();
     assert_eq!(tasks.iter().map(|t| t["id"].as_str().unwrap()).collect::<Vec<_>>(), [first, second]);
-    let foxes = org.me.get(&format!("/v1/tasks?owner={fox}")).await.ok()["tasks"].as_array().unwrap().clone();
+    let foxes = org.me.get(&format!("/v1/tasks?assignee={fox}")).await.ok()["tasks"].as_array().unwrap().clone();
     assert_eq!(foxes.len(), 1);
 }
 

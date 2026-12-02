@@ -171,15 +171,15 @@ pub struct Task {
     pub conversation_id: Uuid,
     #[serde(rename = "waiter")]
     pub waiter_id: Uuid,
-    /// Who was addressed and owes the reply. The protocol calls them the task's owner.
-    #[serde(rename = "owner")]
+    /// Who was addressed and owes the reply.
+    #[serde(rename = "assignee")]
     pub assignee_id: Uuid,
     #[serde(rename = "parent")]
     pub parent_id: Option<Uuid>,
     pub state: String,
     pub opened_seq: i64,
     pub closed_seq: Option<i64>,
-    /// The seq of the `task.stop` event, once someone has asked the owner to stop.
+    /// The seq of the `task.stop` event, once someone has asked the assignee to stop.
     pub stop_seq: Option<i64>,
 }
 
@@ -230,7 +230,7 @@ impl Refusal {
         match self {
             Refusal::NoSuchOrg => (404, "no such org"),
             Refusal::NoSuchTask => (404, "no such task"),
-            Refusal::NotTheOwner => (403, "only the task's owner can act on it"),
+            Refusal::NotTheOwner => (403, "only the task's assignee can act on it"),
             Refusal::TaskClosed => (409, "the task is already closed"),
             Refusal::TaskStarted => (409, "the task was already started"),
             Refusal::StopAsked => (409, "the task was already asked to stop"),
@@ -240,7 +240,7 @@ impl Refusal {
             Refusal::AddresseeNotInConversation => (422, "everyone a message is addressed to must be in the conversation"),
             Refusal::UnknownMove => (422, "a task can be started, closed or asked to stop, and nothing else"),
             Refusal::KindDoesNotFit => (422, "that kind of event does not make that move"),
-            Refusal::OpenListsDiffer => (422, "each task a message opens needs its owner"),
+            Refusal::OpenListsDiffer => (422, "each task a message opens needs its assignee"),
             Refusal::NotTheTasksConversation => (422, "a task moves in its own conversation"),
             Refusal::NoSuchConversation => (404, "no such conversation"),
             Refusal::NotAGroup => (422, "a direct conversation is its two members; make a group to have more"),
@@ -309,7 +309,7 @@ pub async fn events_after(pool: &Pool, org: Uuid, after: i64, limit: i64) -> Res
 
 /// The one rule for reading, as a filter on `event`: these actors may read an event that is in no conversation, or
 /// in one that a stay of theirs covers, or that is on a task one of them owns. A person reads as themself and a runner
-/// as the agents it hosts. A removed agent still owns the task it was working on, which is how its runner hears the
+/// as the agents it hosts. A removed agent is still the assignee of the task it was working on, which is how its runner hears the
 /// turn was asked to stop.
 fn readable(actors: &[Uuid]) -> Box<dyn BoxableExpression<event::table, diesel::pg::Pg, SqlType = st::Bool>> {
     let rule = diesel::dsl::sql::<st::Bool>("(event.conversation_id IS NULL OR EXISTS (SELECT 1 FROM conversation_member m WHERE m.conversation_id = event.conversation_id AND m.actor_id = ANY(")
@@ -412,8 +412,8 @@ pub async fn actors(pool: &Pool, org: Uuid) -> Result<Vec<Actor>, diesel::result
 }
 
 /// Tasks that are not closed, oldest first, that `actors` may know of: those one of them owns, and those in a
-/// conversation one of them is in now. With `owner`, only that actor's: its inbox.
-pub async fn inbox(pool: &Pool, org: Uuid, actors: &[Uuid], owner: Option<Uuid>) -> Result<Vec<Task>, diesel::result::Error> {
+/// conversation one of them is in now. With `assignee`, only that actor's: its inbox.
+pub async fn inbox(pool: &Pool, org: Uuid, actors: &[Uuid], assignee: Option<Uuid>) -> Result<Vec<Task>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let known = diesel::dsl::sql::<st::Bool>("(task.assignee_id = ANY(")
         .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
@@ -421,8 +421,8 @@ pub async fn inbox(pool: &Pool, org: Uuid, actors: &[Uuid], owner: Option<Uuid>)
         .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
         .sql(")))");
     let mut q = task::table.filter(task::organization_id.eq(org)).filter(task::state.ne("closed")).filter(known).order(task::opened_seq).select(Task::as_select()).into_boxed();
-    if let Some(owner) = owner {
-        q = q.filter(task::assignee_id.eq(owner));
+    if let Some(assignee) = assignee {
+        q = q.filter(task::assignee_id.eq(assignee));
     }
     q.load(&mut c).await
 }
@@ -950,8 +950,8 @@ pub struct Runner {
     #[serde(rename = "owner")]
     pub owner_id: Option<Uuid>,
     pub last_seen_at: Option<DateTime<Utc>>,
-    /// When it was removed. The protocol calls this `removed_at`.
-    #[serde(rename = "removed_at", skip_serializing_if = "Option::is_none")]
+    /// When it was removed for good.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<DateTime<Utc>>,
     pub here: bool,
 }

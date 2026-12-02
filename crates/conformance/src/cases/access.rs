@@ -55,7 +55,7 @@ pub async fn another_orgs_ids_are_not_found(t: Target) {
     org.me.post("/v1/messages", json!({"to": [theirs], "text": "hi"})).await.fails(404);
     org.me.get(&format!("/v1/tasks/{task}")).await.fails(404);
     org.me.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.fails(404);
-    org.me.get(&format!("/v1/tasks?owner={theirs}")).await.fails(404);
+    org.me.get(&format!("/v1/tasks?assignee={theirs}")).await.fails(404);
     org.runner.get(&format!("/v1/agents/{theirs}/startup")).await.fails(404);
     org.me.post("/v1/agents", json!({"handle": "spy", "name": "Spy", "runner": other.runner_id})).await.fails(404);
     assert_eq!(org.me.get("/v1/directory").await.ok()["actors"].as_array().unwrap().len(), 1, "only me");

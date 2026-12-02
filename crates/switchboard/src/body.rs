@@ -41,7 +41,7 @@ pub struct Message {
 pub struct Opens {
     pub task: Uuid,
     /// The agent that owes the reply.
-    pub owner: Uuid,
+    pub assignee: Uuid,
 }
 
 #[derive(Serialize, Debug)]
@@ -69,8 +69,8 @@ mod tests {
         let (a, t) = (Uuid::nil(), Uuid::max());
         let plain = Message { text: "hi".into(), to: vec![], opens: vec![], closes: None, stopped: false, failed: false };
         assert_eq!(json(plain), j!({"text": "hi"}));
-        let full = Message { text: "hi".into(), to: vec![a], opens: vec![Opens { task: t, owner: a }], closes: Some(t), stopped: true, failed: true };
-        assert_eq!(json(full), j!({"text": "hi", "to": [a], "opens": [{"task": t, "owner": a}], "closes": t, "stopped": true, "failed": true}));
+        let full = Message { text: "hi".into(), to: vec![a], opens: vec![Opens { task: t, assignee: a }], closes: Some(t), stopped: true, failed: true };
+        assert_eq!(json(full), j!({"text": "hi", "to": [a], "opens": [{"task": t, "assignee": a}], "closes": t, "stopped": true, "failed": true}));
         assert_eq!(json(MemberChanged::Added(a)), j!({"added": a}));
         assert_eq!(json(MemberChanged::Removed(a)), j!({"removed": a}));
         assert_eq!(json(Empty {}), j!({}));

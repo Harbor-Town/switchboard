@@ -212,7 +212,7 @@ async fn a_failed_turn_is_the_prompts_error() {
     let (session, _) = editor.session().await;
     let id = editor.begin("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": "hello"}]})).await;
     let task = loop {
-        if let Some(t) = org.runner.get(&format!("/v1/tasks?owner={fox}")).await.ok()["tasks"][0]["id"].as_str() {
+        if let Some(t) = org.runner.get(&format!("/v1/tasks?assignee={fox}")).await.ok()["tasks"][0]["id"].as_str() {
             break t.to_owned();
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -248,7 +248,7 @@ async fn a_chat_is_with_the_agent_picked_before_its_first_prompt() {
     let (_, picked) = editor.request("session/set_config_option", pick(&owl)).await;
     assert_eq!(offered(&picked.unwrap()["configOptions"]), vec![json!(owl)], "picking the agent it already has changes nothing");
     editor.prompt(&session, "and now").await.1.unwrap();
-    let asked: Vec<Value> = org.log().await.into_iter().filter(|e| e["kind"] == "message" && e["actor"] == org.me_id).map(|e| e["body"]["opens"][0]["owner"].clone()).collect();
+    let asked: Vec<Value> = org.log().await.into_iter().filter(|e| e["kind"] == "message" && e["actor"] == org.me_id).map(|e| e["body"]["opens"][0]["assignee"].clone()).collect();
     assert_eq!(asked, vec![json!(owl), json!(owl)]);
 }
 

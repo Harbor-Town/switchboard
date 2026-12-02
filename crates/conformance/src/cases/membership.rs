@@ -169,7 +169,7 @@ pub async fn a_removed_agent_is_asked_to_stop_and_can_still_answer(t: Target) {
     let stop = runner.until(|e| e["kind"] == "task.stop").await;
     assert_eq!((&stop["task"], &stop["actor"]), (&json!(task), &json!(org.me_id)), "its runner hears the turn was asked to stop");
     assert_eq!(org.task(&task).await["stop_seq"], stop["seq"]);
-    assert_eq!(org.runner.get(&format!("/v1/tasks?owner={fox}")).await.ok()["tasks"].as_array().unwrap().len(), 1, "and finds it in the agent's inbox");
+    assert_eq!(org.runner.get(&format!("/v1/tasks?assignee={fox}")).await.ok()["tasks"].as_array().unwrap().len(), 1, "and finds it in the agent's inbox");
 
     org.me.post("/v1/messages", json!({"conversation": plan, "to": [fox], "text": "still there?"})).await.fails(422);
     org.runner.post("/v1/messages", json!({"as": fox, "conversation": plan, "task": task, "text": "one more thing"})).await.fails(403);

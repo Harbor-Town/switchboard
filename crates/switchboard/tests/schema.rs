@@ -73,7 +73,7 @@ async fn an_org_slug_is_one_dns_label(#[case] slug: &str) {
 #[case::a_seq_twice("INSERT INTO event (organization_id, seq, kind, actor_id, conversation_id, body) SELECT organization_id, seq, kind, actor_id, conversation_id, body FROM event WHERE kind = 'message' LIMIT 1")]
 #[case::an_event_of_a_task_that_is_not_there("INSERT INTO event (organization_id, seq, kind, actor_id, conversation_id, task_id, body) SELECT organization_id, 1000, 'step', actor_id, conversation_id, uuidv7(), '{}' FROM event WHERE kind = 'message' LIMIT 1")]
 #[case::a_closed_task_with_no_closing_event("UPDATE task SET state = 'closed'")]
-#[case::a_second_task_for_one_owner_from_one_message("INSERT INTO task (id, organization_id, conversation_id, waiter_id, assignee_id, opened_seq) SELECT uuidv7(), organization_id, conversation_id, waiter_id, assignee_id, opened_seq FROM task")]
+#[case::a_second_task_for_one_assignee_from_one_message("INSERT INTO task (id, organization_id, conversation_id, waiter_id, assignee_id, opened_seq) SELECT uuidv7(), organization_id, conversation_id, waiter_id, assignee_id, opened_seq FROM task")]
 #[case::a_task_under_a_parent_that_is_not_there("UPDATE task SET parent_id = uuidv7()")]
 #[tokio::test]
 async fn the_database_refuses(#[case] sql: &str) {

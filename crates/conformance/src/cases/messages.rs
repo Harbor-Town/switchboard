@@ -12,7 +12,7 @@ pub async fn a_message_to_an_agent_opens_a_task_on_it_in_the_direct_conversation
     let fox = org.agent("fox").await;
     let sent = org.say(&fox, "hi").await;
     let task = org.task(&opened(&sent)).await;
-    assert_eq!((&task["owner"], &task["waiter"], task["state"].as_str()), (&json!(fox), &json!(org.me_id), Some("open")));
+    assert_eq!((&task["assignee"], &task["waiter"], task["state"].as_str()), (&json!(fox), &json!(org.me_id), Some("open")));
     assert_eq!(task["conversation"], sent["conversation"]);
     assert_eq!(org.say(&fox, "again").await["conversation"], sent["conversation"], "the same pair always finds the same conversation");
 }
@@ -50,8 +50,8 @@ pub async fn a_group_conversation_opens_a_task_for_each_agent_addressed(t: Targe
     let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
     let conversation = org.me.post("/v1/conversations", json!({"title": "plan", "members": [fox, owl]})).await.ok()["conversation"].clone();
     let sent = org.me.post("/v1/messages", json!({"conversation": conversation, "to": [fox, owl], "text": "hi both"})).await.ok();
-    let owners: BTreeSet<&str> = sent["body"]["opens"].as_array().unwrap().iter().map(|o| o["owner"].as_str().unwrap()).collect();
-    assert_eq!(owners, BTreeSet::from([fox.as_str(), owl.as_str()]));
+    let assignees: BTreeSet<&str> = sent["body"]["opens"].as_array().unwrap().iter().map(|o| o["assignee"].as_str().unwrap()).collect();
+    assert_eq!(assignees, BTreeSet::from([fox.as_str(), owl.as_str()]));
 }
 
 pub async fn only_a_conversations_members_post_in_it(t: Target) {

@@ -67,13 +67,13 @@ pub async fn a_removed_runner_is_gone_for_good(t: Target) {
     let path = format!("/v1/runners/{id}/remove");
     let removed = org.me.post(&path, json!({})).await.ok();
     assert_eq!((&removed["id"], &removed["here"]), (&json!(id), &json!(false)));
-    assert!(removed["removed_at"].is_string(), "{removed}");
+    assert!(removed["deleted_at"].is_string(), "{removed}");
     assert_eq!(its.closed().await.0, 4001, "its stream closes, as for any revoked token");
     laptop.get("/v1/me").await.fails(401);
-    let told = watching.until(|e| e["kind"] == "runner.changed" && !e["body"]["removed_at"].is_null()).await;
+    let told = watching.until(|e| e["kind"] == "runner.changed" && !e["body"]["deleted_at"].is_null()).await;
     assert_eq!((&told["body"]["id"], &told["body"]["here"]), (&json!(id), &json!(false)));
     assert!(listed(&org.me).await.iter().all(|r| r["id"] != json!(id)), "it is listed no more");
-    assert_eq!(org.me.post(&path, json!({})).await.ok()["removed_at"], removed["removed_at"], "removing it twice keeps the first time");
+    assert_eq!(org.me.post(&path, json!({})).await.ok()["deleted_at"], removed["deleted_at"], "removing it twice keeps the first time");
     org.agent_with(json!({"handle": "otter", "runner": id})).await.fails(404);
     org.me.post("/v1/tokens", json!({"runner": id})).await.fails(403);
     org.admin().post(&format!("/v1/admin/orgs/{}/tokens", org.id), json!({"runner": id})).await.fails(403);

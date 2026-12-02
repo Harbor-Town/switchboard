@@ -49,7 +49,7 @@ pub async fn an_agent_is_renamed_and_keeps_its_id(t: Target) {
     let task = org.ask(&fox, "hi").await;
     let a = org.me.post(&format!("/v1/agents/{fox}"), json!({"handle": "otter", "name": "Otter"})).await.ok();
     assert_eq!((&a["id"], &a["handle"]), (&json!(fox), &json!("otter")));
-    assert_eq!(org.task(&task).await["owner"], fox, "what pointed at it still does");
+    assert_eq!(org.task(&task).await["assignee"], fox, "what pointed at it still does");
     let dir = org.me.get("/v1/directory").await.ok();
     assert!(dir["actors"].as_array().unwrap().iter().any(|a| a["handle"] == "otter"), "the directory is not stale: {dir}");
     let changed = org.log().await.into_iter().last().unwrap();
