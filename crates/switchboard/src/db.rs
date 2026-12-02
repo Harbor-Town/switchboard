@@ -17,13 +17,13 @@ pub type Pool = DeadPool<AsyncPgConnection>;
 pub use crate::schema::*;
 
 diesel::define_sql_function! {
-    /// The single write path for the log; see migrations/0001_init.sql. Calling it through the query builder (rather
+    /// The single write path for the log; see migrations/0001_init.sql, and 0002_audit.sql for it as it is now. Calling it through the query builder (rather
     /// than as SQL text) lets Diesel keep one prepared statement for it per connection.
     #[allow(clippy::too_many_arguments)]
     fn sb_append(org: st::Uuid, actor: st::Uuid, kind: st::Text, conversation: st::Nullable<st::Uuid>, task: st::Nullable<st::Uuid>,
-        mv: st::Nullable<st::Text>, open_ids: st::Array<st::Uuid>, open_owners: st::Array<st::Uuid>,
-        responsibility_key: st::Nullable<st::Text>, idempotency_key: st::Nullable<st::Text>, body: st::Jsonb)
-        -> st::Record<(st::BigInt, st::Timestamptz, st::Uuid, st::Nullable<st::Text>)>;
+        mv: st::Nullable<st::Text>, open_ids: st::Array<st::Uuid>, open_assignees: st::Array<st::Uuid>,
+        idempotency_key: st::Nullable<st::Text>, body: st::Jsonb)
+        -> st::Record<(st::BigInt, st::Timestamptz, st::Uuid)>;
 }
 
 diesel::define_sql_function! {
@@ -42,7 +42,7 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 /// The schema, in the order it is applied. A migration is never changed once committed: a change to the schema is a
 /// new one at the end. `migrations/sha256sums` holds each one's hash, and a test fails when a file no longer matches.
 pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../../migrations/0001_init.sql"))];
+    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_audit", include_str!("../../../migrations/0002_audit.sql"))];
 
 fn sha256(sql: &str) -> Vec<u8> {
     use sha2::Digest;
@@ -119,8 +119,6 @@ pub struct Event {
     pub actor_id: Uuid,
     #[serde(rename = "task")]
     pub task_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub responsibility_key: Option<String>,
     pub body: Value,
     #[serde(rename = "at")]
     pub created_at: DateTime<Utc>,
@@ -173,11 +171,11 @@ pub struct Task {
     pub conversation_id: Uuid,
     #[serde(rename = "waiter")]
     pub waiter_id: Uuid,
+    /// Who was addressed and owes the reply. The protocol calls them the task's owner.
     #[serde(rename = "owner")]
-    pub owner_id: Uuid,
+    pub assignee_id: Uuid,
     #[serde(rename = "parent")]
     pub parent_id: Option<Uuid>,
-    pub responsibility_key: Option<String>,
     pub state: String,
     pub opened_seq: i64,
     pub closed_seq: Option<i64>,
@@ -261,7 +259,6 @@ pub struct Append {
     pub task: Option<Uuid>,
     pub mv: Option<&'static str>,
     pub open: Vec<(Uuid, Uuid)>,
-    pub responsibility_key: Option<String>,
     pub idempotency_key: Option<String>,
     pub body: Value,
 }
@@ -269,9 +266,9 @@ pub struct Append {
 pub async fn append(pool: &Pool, a: Append) -> Result<Event, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let (ids, owners): (Vec<Uuid>, Vec<Uuid>) = a.open.iter().copied().unzip();
-    let call = sb_append(a.org, a.actor, a.kind, a.conversation, a.task, a.mv, ids, owners, a.responsibility_key.as_deref(), a.idempotency_key.as_deref(), &a.body);
-    let (seq, created_at, conversation, responsibility_key): (i64, DateTime<Utc>, Uuid, Option<String>) = diesel::select(call).get_result(&mut c).await?;
-    Ok(Event { seq, kind: a.kind.into(), conversation_id: Some(conversation), actor_id: a.actor, task_id: a.task, responsibility_key, body: a.body, created_at })
+    let call = sb_append(a.org, a.actor, a.kind, a.conversation, a.task, a.mv, ids, owners, a.idempotency_key.as_deref(), &a.body);
+    let (seq, created_at, conversation): (i64, DateTime<Utc>, Uuid) = diesel::select(call).get_result(&mut c).await?;
+    Ok(Event { seq, kind: a.kind.into(), conversation_id: Some(conversation), actor_id: a.actor, task_id: a.task, body: a.body, created_at })
 }
 
 /// An event as the org's tail reads it, with what a connection needs to decide whether it may send it on.
@@ -304,7 +301,7 @@ pub async fn events_after(pool: &Pool, org: Uuid, after: i64, limit: i64) -> Res
         .filter(event::seq.gt(after))
         .order(event::seq)
         .limit(limit)
-        .select((Event::as_select(), task::owner_id.nullable()))
+        .select((Event::as_select(), task::assignee_id.nullable()))
         .load(&mut c)
         .await?;
     Ok(rows.into_iter().map(|(event, task_owner)| Tailed { event, task_owner }).collect())
@@ -317,7 +314,7 @@ pub async fn events_after(pool: &Pool, org: Uuid, after: i64, limit: i64) -> Res
 fn readable(actors: &[Uuid]) -> Box<dyn BoxableExpression<event::table, diesel::pg::Pg, SqlType = st::Bool>> {
     let rule = diesel::dsl::sql::<st::Bool>("(event.conversation_id IS NULL OR EXISTS (SELECT 1 FROM conversation_member m WHERE m.conversation_id = event.conversation_id AND m.actor_id = ANY(")
         .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
-        .sql(") AND m.joined_seq <= event.seq AND (m.left_seq IS NULL OR event.seq <= m.left_seq)) OR EXISTS (SELECT 1 FROM task t WHERE t.id = event.task_id AND t.owner_id = ANY(")
+        .sql(") AND m.joined_seq <= event.seq AND (m.left_seq IS NULL OR event.seq <= m.left_seq)) OR EXISTS (SELECT 1 FROM task t WHERE t.id = event.task_id AND t.assignee_id = ANY(")
         .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
         .sql(")))");
     Box::new(rule)
@@ -418,14 +415,14 @@ pub async fn actors(pool: &Pool, org: Uuid) -> Result<Vec<Actor>, diesel::result
 /// conversation one of them is in now. With `owner`, only that actor's: its inbox.
 pub async fn inbox(pool: &Pool, org: Uuid, actors: &[Uuid], owner: Option<Uuid>) -> Result<Vec<Task>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let known = diesel::dsl::sql::<st::Bool>("(task.owner_id = ANY(")
+    let known = diesel::dsl::sql::<st::Bool>("(task.assignee_id = ANY(")
         .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
         .sql(") OR EXISTS (SELECT 1 FROM conversation_member m WHERE m.conversation_id = task.conversation_id AND m.left_seq IS NULL AND m.actor_id = ANY(")
         .bind::<st::Array<st::Uuid>, _>(actors.to_vec())
         .sql(")))");
     let mut q = task::table.filter(task::organization_id.eq(org)).filter(task::state.ne("closed")).filter(known).order(task::opened_seq).select(Task::as_select()).into_boxed();
     if let Some(owner) = owner {
-        q = q.filter(task::owner_id.eq(owner));
+        q = q.filter(task::assignee_id.eq(owner));
     }
     q.load(&mut c).await
 }
@@ -492,8 +489,8 @@ pub async fn conversations(pool: &Pool, org: Uuid, actors: &[Uuid]) -> Result<Ve
 pub async fn change_member(pool: &Pool, org: Uuid, by: Uuid, conversation: Uuid, actor: Uuid, add: bool) -> Result<Event, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let (seq, created_at): (i64, DateTime<Utc>) = diesel::select(sb_member(org, by, conversation, actor, add)).get_result(&mut c).await?;
-    let body = if add { serde_json::json!({"added": actor}) } else { serde_json::json!({"removed": actor}) };
-    Ok(Event { seq, kind: "member.changed".into(), conversation_id: Some(conversation), actor_id: by, task_id: None, responsibility_key: None, body, created_at })
+    let body = crate::body::json(if add { crate::body::MemberChanged::Added(actor) } else { crate::body::MemberChanged::Removed(actor) });
+    Ok(Event { seq, kind: "member.changed".into(), conversation_id: Some(conversation), actor_id: by, task_id: None, body, created_at })
 }
 
 /// `actor` has read their conversation up to `seq`. It only moves forward, and never past the org's newest event.
@@ -865,8 +862,8 @@ pub async fn change_person(pool: &Pool, org: Uuid, by: Uuid, id: Uuid, change: P
                         diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(t.to_string()).execute(c).await?;
                     }
                     // Their runners go with them: a machine of someone who left runs nothing for the org.
-                    let theirs = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(id)).filter(runner::removed_at.is_null());
-                    let runners: Vec<Uuid> = diesel::update(theirs).set((runner::removed_at.eq(diesel::dsl::now), runner::stream.eq(None::<Uuid>))).returning(runner::id).get_results(c).await?;
+                    let theirs = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(id)).filter(runner::deleted_at.is_null());
+                    let runners: Vec<Uuid> = diesel::update(theirs).set((runner::deleted_at.eq(diesel::dsl::now), runner::stream.eq(None::<Uuid>))).returning(runner::id).get_results(c).await?;
                     for r in runners {
                         revoked.extend(revoke_runner_tokens(c, org, r).await?);
                         announce_runner(c, r).await?;
@@ -953,18 +950,19 @@ pub struct Runner {
     #[serde(rename = "owner")]
     pub owner_id: Option<Uuid>,
     pub last_seen_at: Option<DateTime<Utc>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub removed_at: Option<DateTime<Utc>>,
+    /// When it was removed. The protocol calls this `removed_at`.
+    #[serde(rename = "removed_at", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<DateTime<Utc>>,
     pub here: bool,
 }
 
-type RunnerColumns = (runner::organization_id, runner::id, runner::name, runner::owner_id, runner::last_seen_at, runner::removed_at, diesel::expression::SqlLiteral<st::Bool>);
+type RunnerColumns = (runner::organization_id, runner::id, runner::name, runner::owner_id, runner::last_seen_at, runner::deleted_at, diesel::expression::SqlLiteral<st::Bool>);
 
 /// The database's clock decides whether a runner is here, so the server's cannot skew it.
 fn runner_columns(silent: std::time::Duration) -> RunnerColumns {
     // The number is this server's own setting, never a caller's.
     let here = diesel::dsl::sql::<st::Bool>(&format!("stream IS NOT NULL AND last_seen_at > now() - make_interval(secs => {})", silent.as_secs_f64()));
-    (runner::organization_id, runner::id, runner::name, runner::owner_id, runner::last_seen_at, runner::removed_at, here)
+    (runner::organization_id, runner::id, runner::name, runner::owner_id, runner::last_seen_at, runner::deleted_at, here)
 }
 
 /// How making a runner went.
@@ -987,7 +985,7 @@ pub async fn create_runner(pool: &Pool, org: Uuid, name: &str, owner: Option<Uui
                 if person.select(actor::id).for_no_key_update().first::<Uuid>(c).await.optional()?.is_none() {
                     return Err(Stop::With(RunnerMade::NoSuchOwner));
                 }
-                let theirs: i64 = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(owner)).filter(runner::removed_at.is_null()).count().get_result(c).await?;
+                let theirs: i64 = runner::table.filter(runner::organization_id.eq(org)).filter(runner::owner_id.eq(owner)).filter(runner::deleted_at.is_null()).count().get_result(c).await?;
                 if cap.is_some_and(|cap| theirs >= cap) {
                     return Err(Stop::With(RunnerMade::TooMany));
                 }
@@ -1008,7 +1006,7 @@ pub async fn create_runner(pool: &Pool, org: Uuid, name: &str, owner: Option<Uui
 /// The org's runners that have not been removed, by name.
 pub async fn runners(pool: &Pool, org: Uuid, silent: std::time::Duration) -> Result<Vec<Runner>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    runner::table.filter(runner::organization_id.eq(org)).filter(runner::removed_at.is_null()).order((runner::name.asc(), runner::id.asc())).select(runner_columns(silent)).load(&mut c).await
+    runner::table.filter(runner::organization_id.eq(org)).filter(runner::deleted_at.is_null()).order((runner::name.asc(), runner::id.asc())).select(runner_columns(silent)).load(&mut c).await
 }
 
 /// One runner of this org, removed or not.
@@ -1029,7 +1027,7 @@ pub async fn remove_runner(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Ve
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
         let it = runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id));
-        let removed = diesel::update(it).set((runner::removed_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(removed_at, now())")), runner::stream.eq(None::<Uuid>))).execute(c).await?;
+        let removed = diesel::update(it).set((runner::deleted_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(deleted_at, now())")), runner::stream.eq(None::<Uuid>))).execute(c).await?;
         if removed == 0 {
             return Ok(None);
         }
@@ -1059,7 +1057,7 @@ async fn announce_runner(c: &mut AsyncPgConnection, id: Uuid) -> Result<(), dies
 /// The runner opened `stream`, which is now the one that says it is here.
 pub async fn runner_opened(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::update(runner::table.find(id).filter(runner::removed_at.is_null())).set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now))).execute(&mut c).await?;
+    diesel::update(runner::table.find(id).filter(runner::deleted_at.is_null())).set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now))).execute(&mut c).await?;
     announce_runner(&mut c, id).await
 }
 
@@ -1144,7 +1142,7 @@ pub async fn store_token(pool: &Pool, hash: &[u8], org: Uuid, who: Who, label: &
         // No row at all is left to the insert, which says so by its foreign key.
         let removed: Option<Option<DateTime<Utc>>> = match who {
             Who::Person(id) => actor::table.filter(actor::organization_id.eq(org)).filter(actor::id.eq(id)).select(actor::removed_at).for_share().first(c).await.optional()?,
-            Who::Runner(id) => runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id)).select(runner::removed_at).for_share().first(c).await.optional()?,
+            Who::Runner(id) => runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id)).select(runner::deleted_at).for_share().first(c).await.optional()?,
         };
         if removed.flatten().is_some() {
             return Ok(None);

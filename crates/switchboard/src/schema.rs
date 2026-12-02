@@ -40,6 +40,7 @@ diesel::table! {
         joined_seq -> Int8,
         left_seq -> Nullable<Int8>,
         last_read_seq -> Int8,
+        created_at -> Timestamptz,
     }
 }
 
@@ -52,7 +53,6 @@ diesel::table! {
         conversation_id -> Nullable<Uuid>,
         actor_id -> Uuid,
         task_id -> Nullable<Uuid>,
-        responsibility_key -> Nullable<Text>,
         idempotency_key -> Nullable<Text>,
         body -> Jsonb,
         created_at -> Timestamptz,
@@ -95,7 +95,7 @@ diesel::table! {
         owner_id -> Nullable<Uuid>,
         stream -> Nullable<Uuid>,
         last_seen_at -> Nullable<Timestamptz>,
-        removed_at -> Nullable<Timestamptz>,
+        deleted_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
     }
 }
@@ -106,14 +106,13 @@ diesel::table! {
         organization_id -> Uuid,
         conversation_id -> Uuid,
         waiter_id -> Uuid,
-        owner_id -> Uuid,
+        assignee_id -> Uuid,
         parent_id -> Nullable<Uuid>,
-        responsibility_key -> Nullable<Text>,
         state -> Text,
         opened_seq -> Int8,
         closed_seq -> Nullable<Int8>,
         stop_seq -> Nullable<Int8>,
-        opened_at -> Timestamptz,
+        created_at -> Timestamptz,
         closed_at -> Nullable<Timestamptz>,
     }
 }

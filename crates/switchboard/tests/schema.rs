@@ -73,7 +73,7 @@ async fn an_org_slug_is_one_dns_label(#[case] slug: &str) {
 #[case::a_seq_twice("INSERT INTO event (organization_id, seq, kind, actor_id, conversation_id, body) SELECT organization_id, seq, kind, actor_id, conversation_id, body FROM event WHERE kind = 'message' LIMIT 1")]
 #[case::an_event_of_a_task_that_is_not_there("INSERT INTO event (organization_id, seq, kind, actor_id, conversation_id, task_id, body) SELECT organization_id, 1000, 'step', actor_id, conversation_id, uuidv7(), '{}' FROM event WHERE kind = 'message' LIMIT 1")]
 #[case::a_closed_task_with_no_closing_event("UPDATE task SET state = 'closed'")]
-#[case::a_second_task_for_one_owner_from_one_message("INSERT INTO task (id, organization_id, conversation_id, waiter_id, owner_id, opened_seq) SELECT uuidv7(), organization_id, conversation_id, waiter_id, owner_id, opened_seq FROM task")]
+#[case::a_second_task_for_one_owner_from_one_message("INSERT INTO task (id, organization_id, conversation_id, waiter_id, assignee_id, opened_seq) SELECT uuidv7(), organization_id, conversation_id, waiter_id, assignee_id, opened_seq FROM task")]
 #[case::a_task_under_a_parent_that_is_not_there("UPDATE task SET parent_id = uuidv7()")]
 #[tokio::test]
 async fn the_database_refuses(#[case] sql: &str) {
@@ -94,7 +94,6 @@ async fn the_database_refuses(#[case] sql: &str) {
 #[case::an_actor_changed_in_a_conversation("event_shape", "INSERT INTO event (organization_id, seq, kind, actor_id, conversation_id, body) SELECT organization_id, 1000, 'actor.changed', actor_id, conversation_id, '{}' FROM event WHERE kind = 'message' LIMIT 1")]
 #[case::a_member_changed_in_no_conversation("event_shape", "INSERT INTO event (organization_id, seq, kind, actor_id, body) SELECT organization_id, 1000, 'member.changed', actor_id, '{}' FROM event WHERE kind = 'message' LIMIT 1")]
 #[case::an_empty_idempotency_key("event_idempotency_key_check", "UPDATE event SET idempotency_key = '' WHERE kind = 'message'")]
-#[case::a_long_responsibility_key("task_responsibility_key_check", "UPDATE task SET responsibility_key = repeat('k', 201)")]
 #[case::an_org_named_with_spaces("organization_name_check", "UPDATE organization SET name = '  '")]
 #[case::a_group_with_an_empty_title("conversation_title_check", "INSERT INTO conversation (id, organization_id, kind, title) SELECT uuidv7(), id, 'group', '' FROM organization")]
 #[case::an_actor_with_a_long_name("actor_name_check", "UPDATE actor SET name = repeat('x', 101)")]

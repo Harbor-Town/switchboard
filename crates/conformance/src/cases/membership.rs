@@ -258,7 +258,6 @@ pub async fn what_fits_nowhere_is_refused(t: Target) {
     org.agent_with(json!({"handle": "owl", "instructions": "x".repeat(262_145)})).await.fails(422);
     // A step is a JSON object.
     org.runner.post(&format!("/v1/tasks/{task}/steps"), json!({"as": fox, "step": "thinking"})).await.fails(422);
-    // An idempotency or responsibility key is 1 to 200 bytes.
+    // An idempotency key is 1 to 200 bytes.
     org.me.post("/v1/messages", json!({"to": [fox], "text": "x", "idempotency_key": "k".repeat(201)})).await.fails(422);
-    org.me.post("/v1/messages", json!({"to": [fox], "text": "x", "responsibility_key": ""})).await.fails(422);
 }

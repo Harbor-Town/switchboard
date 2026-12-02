@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
-use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, db, hash_token, new_token};
+use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, body, db, hash_token, new_token};
 
 mod accounts;
 
@@ -255,8 +255,6 @@ struct PostMessage {
     /// With `closes`: the turn failed, and the text says how. The agent did not answer.
     #[serde(default)]
     failed: bool,
-    /// Stored and handed back, never read: the closed responsibilities service keys its rows with it.
-    responsibility_key: Option<String>,
     /// A key the sender makes up for this post and sends again with every retry of it, so it is stored once.
     idempotency_key: Option<String>,
 }
@@ -279,23 +277,14 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
         (None, None) => return Err(ApiError::new(422, "say which conversation, or address exactly one actor for a direct message")),
     };
     let open: Vec<(Uuid, Uuid)> = to.iter().filter(|a| a.kind == "agent" && a.id != from.id).map(|a| (Uuid::now_v7(), a.id)).collect();
-    let mut body = json!({"text": m.text});
-    if !to.is_empty() {
-        body["to"] = json!(to.iter().map(|a| a.id).collect::<Vec<_>>());
-    }
-    if !open.is_empty() {
-        body["opens"] = json!(open.iter().map(|(task, owner)| json!({"task": task, "owner": owner})).collect::<Vec<_>>());
-    }
-    if let Some(closes) = m.closes {
-        body["closes"] = json!(closes);
-        if m.stopped {
-            body["stopped"] = json!(true);
-        }
-        if m.failed {
-            body["failed"] = json!(true);
-        }
-    }
-    let responsibility_key = key("a responsibility key", m.responsibility_key)?;
+    let body = body::json(body::Message {
+        text: m.text,
+        to: to.iter().map(|a| a.id).collect(),
+        opens: open.iter().map(|&(task, owner)| body::Opens { task, owner }).collect(),
+        closes: m.closes,
+        stopped: m.closes.is_some() && m.stopped,
+        failed: m.closes.is_some() && m.failed,
+    });
     let idempotency_key = key("an idempotency key", m.idempotency_key)?;
     let a = db::Append {
         org: p.org,
@@ -305,7 +294,6 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
         task,
         mv,
         open,
-        responsibility_key,
         idempotency_key: idempotency_key.clone(),
         body,
     };
@@ -328,7 +316,7 @@ struct As {
 
 async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
     let from = sender(&app, p, b.as_.as_deref()).await?;
-    let a = db::Append { org: p.org, actor: from.id, kind: "task.started", conversation: None, task: Some(id), mv: Some("running"), open: vec![], responsibility_key: None, idempotency_key: None, body: json!({}) };
+    let a = db::Append { org: p.org, actor: from.id, kind: "task.started", conversation: None, task: Some(id), mv: Some("running"), open: vec![], idempotency_key: None, body: body::json(body::Empty {}) };
     Ok(Json(json!(append(&app, p.org, a).await?)))
 }
 
@@ -336,7 +324,7 @@ async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b)
 /// The task is not closed here: its owner closes it, with whatever it had so far.
 async fn stop_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
     let from = sender(&app, p, b.as_.as_deref()).await?;
-    let a = db::Append { org: p.org, actor: from.id, kind: "task.stop", conversation: None, task: Some(id), mv: Some("stop"), open: vec![], responsibility_key: None, idempotency_key: None, body: json!({}) };
+    let a = db::Append { org: p.org, actor: from.id, kind: "task.stop", conversation: None, task: Some(id), mv: Some("stop"), open: vec![], idempotency_key: None, body: body::json(body::Empty {}) };
     Ok(Json(json!(append(&app, p.org, a).await?)))
 }
 
@@ -354,7 +342,7 @@ async fn post_step(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b):
     if !b.step.is_object() {
         return Err(ApiError::new(422, "a step is a JSON object"));
     }
-    let a = db::Append { org: p.org, actor: from.id, kind: "step", conversation: None, task: Some(id), mv: None, open: vec![], responsibility_key: None, idempotency_key: None, body: b.step };
+    let a = db::Append { org: p.org, actor: from.id, kind: "step", conversation: None, task: Some(id), mv: None, open: vec![], idempotency_key: None, body: b.step };
     Ok(Json(json!(append(&app, p.org, a).await?)))
 }
 
@@ -368,10 +356,10 @@ struct Delta {
 async fn post_delta(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<Delta>) -> Reply {
     let from = sender(&app, p, b.as_.as_deref()).await?;
     let t = db::task_by_id(&app.pool, p.org, id).await?.ok_or(ApiError::new(404, "no such task"))?;
-    if t.owner_id != from.id {
+    if t.assignee_id != from.id {
         return Err(ApiError::new(403, "only the task's owner can act on it"));
     }
-    app.hub.passing(p.org, Some(t.conversation_id), Some(t.owner_id), json!({"kind": "delta", "conversation": t.conversation_id, "actor": from.id, "task": id, "body": {"text": b.text}}).to_string());
+    app.hub.passing(p.org, Some(t.conversation_id), Some(t.assignee_id), json!({"kind": "delta", "conversation": t.conversation_id, "actor": from.id, "task": id, "body": {"text": b.text}}).to_string());
     Ok(Json(json!({})))
 }
 
@@ -616,7 +604,7 @@ fn label<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
 async fn placeable(app: &App, p: Principal, runner: Uuid) -> Result<(), ApiError> {
     let Who::Person(me) = p.who else { return Err(ApiError::new(403, "an agent is put on a runner by a person")) };
     match db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await? {
-        Some(it) if it.removed_at.is_none() => match it.owner_id {
+        Some(it) if it.deleted_at.is_none() => match it.owner_id {
             None => Ok(()),
             Some(owner) if owner == me => Ok(()),
             Some(_) => Err(ApiError::new(403, "only the runner's owner can put an agent on it")),
@@ -794,7 +782,7 @@ async fn issue(app: &App, org: Uuid, who: Who, label: &str, expires_at: chrono::
         return Err(ApiError::new(403, "that person was removed from the org"));
     }
     if let Who::Runner(runner) = who
-        && db::runner_by_id(&app.pool, org, runner, app.limits.silent()).await?.is_some_and(|r| r.removed_at.is_some())
+        && db::runner_by_id(&app.pool, org, runner, app.limits.silent()).await?.is_some_and(|r| r.deleted_at.is_some())
     {
         return Err(ApiError::new(403, "that runner was removed"));
     }

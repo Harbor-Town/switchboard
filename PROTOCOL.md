@@ -71,8 +71,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 {"seq": 42, "kind": "message", "conversation": "<uuid>", "actor": "<uuid>", "task": "<uuid or null>", "body": {}, "at": "2026-11-28T11:47:50Z"}
 ```
 
-`actor` is always there: every event is someone's doing. `body` is always an object. An event that was posted with a
-`responsibility_key` carries it too.
+`actor` is always there: every event is someone's doing. `body` is always an object.
 
 | `kind` | Stored | `task` | `body` |
 | --- | --- | --- | --- |
@@ -175,7 +174,7 @@ listing, and the task listing. A conversation the caller was never in is answere
 ## Tasks
 
 ```json
-{"id": "<uuid>", "conversation": "<uuid>", "waiter": "<uuid>", "owner": "<uuid>", "parent": "<uuid or null>", "responsibility_key": null, "state": "open", "opened_seq": 42, "closed_seq": null, "stop_seq": null}
+{"id": "<uuid>", "conversation": "<uuid>", "waiter": "<uuid>", "owner": "<uuid>", "parent": "<uuid or null>", "state": "open", "opened_seq": 42, "closed_seq": null, "stop_seq": null}
 ```
 
 A task moves one way: `open` → `running` → `closed`.
@@ -232,7 +231,6 @@ Stopping a task does not stop the tasks its turn opened. Each of those is stoppe
 | `task` | The task whose turn is sending this, so tasks it opens record their parent. |
 | `as` | For a runner: the id of the agent this is from. |
 | `idempotency_key` | A string of 1 to 200 bytes the sender makes up for this post and sends again with every retry of it. Posting the same one again returns the first event and writes nothing. It is the sender's own: two senders can use the same one. |
-| `responsibility_key` | An opaque label of the sender's, 1 to 200 bytes, stored with the event and the tasks it opens. |
 
 The sender must be in the conversation now, and so must everyone in `to` (403, 422). A reply that closes a task is
 the one exception: its owner can send it after being removed.

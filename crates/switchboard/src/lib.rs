@@ -1,6 +1,7 @@
 //! The switchboard: HTTP POST up, WebSocket down, every event numbered per org, one Postgres.
 
 pub mod api;
+pub mod body;
 pub mod db;
 pub mod hub;
 #[cfg(feature = "testing")]

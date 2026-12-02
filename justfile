@@ -17,7 +17,7 @@ db-reset:
 # migration; a test fails until you do. Needs diesel_cli: cargo install diesel_cli --no-default-features --features postgres-bundled
 schema:
     docker exec -i {{pg}} psql -U harbor -q -d postgres -c 'DROP DATABASE IF EXISTS sb_schema WITH (FORCE)' -c 'CREATE DATABASE sb_schema'
-    cat migrations/*.sql | docker exec -i {{pg}} psql -U harbor -q -v ON_ERROR_STOP=1 -d sb_schema
+    for f in migrations/*.sql; do docker exec -i {{pg}} psql -U harbor -q -v ON_ERROR_STOP=1 -d sb_schema < $f || exit 1; done
     diesel print-schema --database-url postgres://harbor:harbor@127.0.0.1:54329/sb_schema > crates/switchboard/src/schema.rs
     docker exec -i {{pg}} psql -U harbor -q -d postgres -c 'DROP DATABASE sb_schema WITH (FORCE)'
 
