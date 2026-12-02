@@ -30,7 +30,10 @@ fn runner_exe() -> PathBuf {
 /// dropped.
 async fn runner(org: &Org, delay_ms: u64) -> Child {
     let child = Command::new(runner_exe())
-        .args(["run", "--url", org.url()])
+        // Every tool the mock harness asks for is refused, so a turn shows a tool that failed. The settings it keeps
+        // go in a folder of the test's own, never the one on this machine.
+        .args(["run", "--url", org.url(), "--no-tools"])
+        .env("HARBOR_HOME", std::env::temp_dir().join(format!("harbor-acp-home-{}", std::process::id())))
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .current_dir(std::env::temp_dir())
         .env("MOCK_DELAY_MS", delay_ms.to_string())
