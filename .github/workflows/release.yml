@@ -1,5 +1,5 @@
-# What a server needs to run Harbor: the runner for Linux, and the two Docker images (the switchboard, and a runner
-# that is its own sandbox), for x86 and arm machines alike, with their checksums.
+# What a server needs to run Harbor: the runner and harbor-acp for Linux, and the two Docker images (the switchboard,
+# and a runner that is its own sandbox), for x86 and arm machines alike, with their checksums.
 #
 # A tag like v0.1.0 publishes: the files go on the tag's GitHub release, a draft until a person publishes it, and the
 # images to ghcr.io as harbor-town/<image>:0.1.0 and :latest. Started by hand, it builds everything, keeps the files
@@ -12,8 +12,8 @@
 #   gh attestation verify runner-x86_64-linux.tar.gz --repo Harbor-Town/switchboard
 #   gh attestation verify oci://ghcr.io/harbor-town/runner:0.1.0 --repo Harbor-Town/switchboard
 #
-# The Mac runner is not built here: it is built inside the Mac app and signed with it, by the client's
-# mac-release.yml, and is on the client's release. If this release already has files (the Mac runner put there by
+# The Mac runner and harbor-acp are not built here: they are built with the Mac app and signed with it, by the
+# client's mac-release.yml (or `just release` at the root), and are on the client's release. If this release already has files (the Mac runner put there by
 # hand, say), they stay, and so do their lines in SHA256SUMS.
 name: release
 
@@ -51,8 +51,10 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  runner:
-    name: runner (${{ matrix.arch }}-linux)
+  # The runner, and harbor-acp for an editor on the same machine: built together, as they share most of what they
+  # compile.
+  programs:
+    name: runner and harbor-acp (${{ matrix.arch }}-linux)
     needs: version
     strategy:
       fail-fast: false
@@ -68,7 +70,7 @@ jobs:
       attestations: write
     env:
       TRIPLE: ${{ matrix.arch }}-unknown-linux-gnu
-      NAME: runner-${{ matrix.arch }}-linux
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,24 +94,27 @@ jobs:
       - name: Build
         run: |
           rustup target add "$TRIPLE"
-          cargo build --release --locked --target "$TRIPLE" -p runner
+          cargo build --release --locked --target "$TRIPLE" -p runner -p harbor-acp
       - name: Pack
         run: |
-          mkdir "$NAME"
-          cp "target/$TRIPLE/release/runner" LICENSE "$NAME/"
-          # The arm build is run under emulation, once, to see that it starts.
-          if [ "${{ matrix.arch }}" = x86_64 ]; then "$NAME/runner" --version; else qemu-aarch64 -L /usr/aarch64-linux-gnu "$NAME/runner" --version; fi
-          tar -czf "$NAME.tar.gz" "$NAME"
-          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
-          cat "$NAME.tar.gz.sha256"
+          mkdir out
+          for program in runner harbor-acp; do
+            name="$program-$ARCH-linux"
+            mkdir "$name"
+            cp "target/$TRIPLE/release/$program" LICENSE "$name/"
+            # The arm build is run under emulation, once, to see that it starts.
+            if [ "$ARCH" = x86_64 ]; then "$name/$program" --version; else qemu-aarch64 -L /usr/aarch64-linux-gnu "$name/$program" --version; fi
+            tar -czf "out/$name.tar.gz" "$name"
+            (cd out && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256" && cat "$name.tar.gz.sha256")
+          done
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: github.event_name == 'push' && env.ATTEST == 'true'
         with:
-          subject-path: ${{ env.NAME }}.tar.gz
+          subject-path: out/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.NAME }}
-          path: ${{ env.NAME }}.tar.gz*
+          name: linux-${{ matrix.arch }}
+          path: out/*
           if-no-files-found: error
 
   # Both kinds of each image in one build: the programs are cross-compiled (see the Dockerfile), and only the few
@@ -170,7 +175,7 @@ jobs:
   publish:
     name: files on the release
     if: github.event_name == 'push'
-    needs: [version, runner, image]
+    needs: [version, programs, image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -180,7 +185,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: files
-          pattern: runner-*-linux
+          pattern: linux-*
           merge-multiple: true
       - name: The release, made as a draft if there is none
         run: |

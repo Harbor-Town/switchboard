@@ -26,6 +26,7 @@
 //!   --agent  HARBOR_AGENT   the handle every chat is with. Without it each chat picks its agent before its first prompt.
 //!   --config HARBOR_CONFIG  where that file is, for an editor that starts this somewhere else. It keeps the token
 //!                           out of the editor's settings.
+//!   --version               print the version and stop.
 //!
 //! A token read from the file is read from it again when the switchboard refuses it, so `harbor rotate` needs no
 //! restart here. A token given in the variable has nowhere to be read again from.
@@ -425,6 +426,10 @@ async fn prompt(
 async fn main() -> Result<()> {
     // Missing settings are an error at session/new, where the editor shows it, not a program that will not start.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--version") {
+        println!("harbor-acp {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let settings = settings(&args, |name| std::env::var(name).ok(), |path| std::fs::read_to_string(path).ok());
     // What to do about a refused token, said after the switchboard's reason for refusing it.
     let refused = match settings.as_ref().ok().and_then(|s| s.saved.as_ref()) {
