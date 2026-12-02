@@ -3,6 +3,10 @@
 #   docker build -t switchboard .                  the switchboard server
 #   docker build -t runner --target runner .       a runner, for hosting agents on a server
 #
+# It needs BuildKit, which Docker Desktop and Docker Engine use by default; a Docker without the buildx plugin (as
+# Homebrew's) needs it installed: `brew install docker-buildx`, and `"cliPluginsExtraDirs":
+# ["/opt/homebrew/lib/docker/cli-plugins"]` in ~/.docker/config.json.
+#
 # The server needs DATABASE_URL and SB_ADMIN_TOKEN, and SB_LISTEN is already 0.0.0.0:4600; see
 # crates/switchboard/src/main.rs.
 #
