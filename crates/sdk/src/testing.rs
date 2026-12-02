@@ -21,18 +21,28 @@ pub const PATIENCE: Duration = Duration::from_secs(20);
 /// The app ID the test issuer's tokens are for.
 pub const AUDIENCE: &str = "harbor-test-app";
 
-/// The `test-switchboard` program: HARBOR_TEST_SWITCHBOARD, or the one in the switchboard's own debug build.
-fn program() -> PathBuf {
-    let program = std::env::var_os("HARBOR_TEST_SWITCHBOARD")
+/// A program the switchboard's workspace built: the one `variable` names, or `name` in its debug build.
+fn built(name: &str, variable: &str) -> PathBuf {
+    let program = std::env::var_os(variable)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/test-switchboard"));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug").join(name));
     assert!(
         program.is_file(),
-        "there is no test switchboard at {}: `just test` in the switchboard's folder builds it, or name one in \
-         HARBOR_TEST_SWITCHBOARD",
+        "there is no {name} at {}: `just test` in the switchboard's folder builds it, or name one in {variable}",
         program.display()
     );
     program
+}
+
+/// The `test-switchboard` program: HARBOR_TEST_SWITCHBOARD, or the one in the switchboard's own debug build.
+fn program() -> PathBuf {
+    built("test-switchboard", "HARBOR_TEST_SWITCHBOARD")
+}
+
+/// The real runner: HARBOR_RUNNER, or the one in the switchboard's own debug build. Its `mock-harness` is beside it,
+/// where it looks for it. Building the workspace's tests builds both, since the runner's own tests run them.
+pub fn runner_program() -> PathBuf {
+    built("runner", "HARBOR_RUNNER")
 }
 
 /// A switchboard on a database of its own. Clones are handles to the same one.

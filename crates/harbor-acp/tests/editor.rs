@@ -1,35 +1,19 @@
 //! harbor-acp as an editor uses it: ACP on its stdin and stdout, against a test switchboard where a runner on the mock
 //! harness hosts the agents.
 
-use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use harbor_sdk::testing::{Caller, Org, PATIENCE};
+use harbor_sdk::testing::{Caller, Org, PATIENCE, runner_program};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-/// The runner and its mock harness. They are another package's binaries, which Cargo does not build for these tests,
-/// so they are built here, into a target directory of their own: built into the shared one, with this package's
-/// dev-dependencies' features they would differ, and each build would replace the other's binaries under running tests.
-fn runner_exe() -> PathBuf {
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("runner");
-    let built = std::process::Command::new(env!("CARGO"))
-        .args(["build", "-q", "-p", "runner", "--bins", "--target-dir"])
-        .arg(&target)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .status()
-        .expect("cargo runs");
-    assert!(built.success(), "the runner builds");
-    target.join("debug/runner")
-}
-
 /// A runner for `org`'s runner `local`, connected, its mock harness typing a word every `delay_ms`. It is killed when
 /// dropped.
 async fn runner(org: &Org, delay_ms: u64) -> Child {
-    let child = Command::new(runner_exe())
+    let child = Command::new(runner_program())
         // Every tool the mock harness asks for is refused, so a turn shows a tool that failed. The settings it keeps
         // go in a folder of the test's own, never the one on this machine.
         .args(["run", "--url", org.url(), "--no-tools"])
