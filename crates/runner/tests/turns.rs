@@ -560,8 +560,10 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     let mut stream = org.me.stream(None).await;
     let _runner = Command::new(env!("CARGO_BIN_EXE_runner"))
         .arg("run")
+        .args(NO_SANDBOX)
         .current_dir(&dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
+        .env("HARBOR_HOME", home())
         .env("MOCK_DELAY_MS", "60")
         .kill_on_drop(true)
         .spawn()
