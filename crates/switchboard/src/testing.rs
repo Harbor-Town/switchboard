@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const ADMIN_TOKEN: &str = "test-admin";
+/// What every test server takes as its admin token.
+pub const ADMIN_TOKEN: &str = "test-admin";
 
 fn postgres() -> String {
     std::env::var("SB_TEST_POSTGRES").unwrap_or("postgres://harbor:harbor@127.0.0.1:54329".into())

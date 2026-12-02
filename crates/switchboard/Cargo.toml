@@ -30,8 +30,14 @@ switchboard-conformance = { path = "../conformance", optional = true }
 base64 = { workspace = true, optional = true }
 
 [features]
-# The `testing` module: a switchboard on a database of its own, for this crate's tests and the other crates'.
+# The `testing` module: a switchboard on a database of its own, for this crate's tests and the other crates', and
+# test-switchboard, the same as a program for the client's tests.
 testing = ["dep:switchboard-conformance", "dep:base64"]
+
+# A test switchboard as a program, for the client's tests (see the file).
+[[bin]]
+name = "test-switchboard"
+required-features = ["testing"]
 
 [dev-dependencies]
 switchboard = { path = ".", features = ["testing"] }
