@@ -45,7 +45,7 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
-    /// Add someone to a group or remove them; see migrations/0002_membership.sql.
+    /// Add someone to a group or remove them; see migrations/0001_init.sql.
     fn sb_member(org: st::Uuid, by: st::Uuid, conversation: st::Uuid, actor: st::Uuid, add: st::Bool) -> st::Record<(st::BigInt, st::Timestamptz)>;
 }
 
@@ -58,13 +58,25 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 }
 
 pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../../migrations/0001_init.sql")), ("0002_membership", include_str!("../../../migrations/0002_membership.sql")), ("0003_identity", include_str!("../../../migrations/0003_identity.sql")), ("0004_runner_owner", include_str!("../../../migrations/0004_runner_owner.sql")), ("0005_runner_name", include_str!("../../../migrations/0005_runner_name.sql"))];
+    &[("0001_init", include_str!("../../../migrations/0001_init.sql"))];
 
 /// Apply any migration not yet recorded. An advisory lock keeps two instances that start together from racing.
 pub async fn migrate(url: &str) -> Result<()> {
     let mut c = AsyncPgConnection::establish(url).await.context("connecting to Postgres")?;
     c.batch_execute("SELECT pg_advisory_lock(7306001); CREATE TABLE IF NOT EXISTS _migration (id uuid PRIMARY KEY DEFAULT uuidv7(), name text NOT NULL UNIQUE, applied_at timestamptz NOT NULL DEFAULT now())")
         .await?;
+    // The migrations were once five, and were made one 0001_init on 2026-12-01. A database made by the five records
+    // names this list no longer has, and its 0001 is not this one: start on it and it would be taken as up to date.
+    let unknown: Vec<String> = diesel::sql_query("SELECT name FROM _migration ORDER BY name")
+        .load::<Named>(&mut c)
+        .await?
+        .into_iter()
+        .map(|r| r.name)
+        .filter(|n| !MIGRATIONS.iter().any(|(m, _)| m == n))
+        .collect();
+    if !unknown.is_empty() {
+        anyhow::bail!("this database has migrations this switchboard does not know ({}): it was made by an older schema; make it again", unknown.join(", "));
+    }
     for (name, sql) in MIGRATIONS {
         let done: i64 = diesel::sql_query("SELECT count(*) AS n FROM _migration WHERE name = $1")
             .bind::<st::Text, _>(name)
@@ -78,6 +90,12 @@ pub async fn migrate(url: &str) -> Result<()> {
     }
     c.batch_execute("SELECT pg_advisory_unlock(7306001)").await?;
     Ok(())
+}
+
+#[derive(QueryableByName)]
+struct Named {
+    #[diesel(sql_type = st::Text)]
+    name: String,
 }
 
 #[derive(QueryableByName)]
