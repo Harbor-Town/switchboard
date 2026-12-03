@@ -221,7 +221,8 @@ async fn a_task_stopped_before_its_turn_comes_is_closed_without_running() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let _runner = runner(&org, &[], 50, &[]);
+    // The first turn is long enough that the stop lands while the second is still waiting, even on a slow machine.
+    let _runner = runner(&org, &[], 1000, &[]);
     let first = org.ask(&fox, "first").await;
     stream.until(|e| e["kind"] == "task.started" && e["task"] == first).await;
     let second = org.ask(&fox, "second").await;
