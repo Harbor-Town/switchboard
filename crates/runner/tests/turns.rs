@@ -49,7 +49,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
     let mut all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock", "folder": dir.join("agents")});
     all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
     std::fs::write(dir.join("runner.json"), all.to_string()).unwrap();
-    std::fs::write(dir.join("runner.token"), &org.runner.token).unwrap();
+    std::fs::write(dir.join("runner.token"), format!("{} {}", org.runner.token, org.url())).unwrap();
     Command::new(env!("CARGO_BIN_EXE_runner"))
         .args(["run", "--config"])
         .arg(dir.join("runner.json"))
@@ -221,7 +221,8 @@ async fn a_task_stopped_before_its_turn_comes_is_closed_without_running() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let _runner = runner(&org, &[], 50, &[]);
+    // The first turn is long enough that the stop lands while the second is still waiting, even on a slow machine.
+    let _runner = runner(&org, &[], 1000, &[]);
     let first = org.ask(&fox, "first").await;
     stream.until(|e| e["kind"] == "task.started" && e["task"] == first).await;
     let second = org.ask(&fox, "second").await;

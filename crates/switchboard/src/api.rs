@@ -24,6 +24,7 @@
 //!
 //!   GET  /v1/tokens                my tokens; POST makes another, for moving to a new one
 //!   POST /v1/tokens/{id}/revoke    stop one of my tokens working
+//!   POST /v1/tokens/revoke-all     stop all of them at once, or all of a runner I own (an org admin: anyone's)
 //!
 //!   GET  /v1/tokens?all=1          every token of my org (an org admin), who can also revoke any of them
 //!
@@ -88,8 +89,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
         .route("/v1/tokens", get(my_tokens).post(new_my_token))
         .route("/v1/tokens/{id}/revoke", post(revoke_my_token))
+        .route("/v1/tokens/revoke-all", post(revoke_all_my_tokens))
         .route("/v1/admin/orgs/{id}/tokens", get(admin_tokens).post(admin_new_token))
         .route("/v1/admin/orgs/{id}/tokens/{token}/revoke", post(admin_revoke_token))
+        .route("/v1/admin/orgs/{id}/tokens/revoke-all", post(admin_revoke_all_tokens))
         .route("/v1/sign-in", get(accounts::accepts).post(accounts::sign_in))
         .route("/v1/invites", get(accounts::invites).post(accounts::new_invite))
         .route("/v1/invites/check", post(accounts::check_invite))
@@ -120,18 +123,33 @@ async fn version() -> Json<Value> {
     Json(json!({"version": harbor_sdk::VERSION, "protocol": harbor_sdk::PROTOCOL}))
 }
 
+/// The token in the Authorization header.
+fn header_token(parts: &Parts) -> Option<String> {
+    parts.headers.get("authorization").and_then(|v| v.to_str().ok())?.strip_prefix("Bearer ").map(str::to_owned)
+}
+
+/// The caller's token: in the header, or, for the stream alone, in the address.
+///
+/// A browser cannot set headers on a WebSocket, so the stream also takes `?token=`. Nothing else does: an address
+/// ends up in access logs, in a browser's history and in what a page sends on as its referrer, and a link with a
+/// token in it, followed, would act as whoever's token it is. The stream is only read, and only by a WebSocket,
+/// which a link cannot open.
 fn bearer(parts: &Parts) -> Option<String> {
-    if let Some(v) = parts.headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        return v.strip_prefix("Bearer ").map(str::to_owned);
+    if parts.headers.contains_key("authorization") {
+        return header_token(parts);
     }
-    // A browser cannot set headers on a WebSocket, so the stream also takes the token in the address. Only a browser
-    // should: an address ends up in the access logs of whatever sits in front of this server.
+    if parts.uri.path() != "/v1/stream" {
+        return None;
+    }
     parts.uri.query()?.split('&').find_map(|kv| kv.strip_prefix("token=")).map(str::to_owned)
 }
 
-/// The address the request came from. Behind a proxy this is the proxy's, for every caller.
-fn peer(parts: &Parts) -> IpAddr {
-    parts.extensions.get::<ConnectInfo<SocketAddr>>().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip())
+/// The address the request came from: the connection's, or behind a trusted proxy the one it says it heard from.
+fn peer(parts: &Parts, app: &App) -> IpAddr {
+    let peer =
+        parts.extensions.get::<ConnectInfo<SocketAddr>>().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+    let forwarded = parts.headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok());
+    crate::limit::caller(peer, &app.limits.proxies, forwarded)
 }
 
 impl FromRequestParts<Arc<App>> for Principal {
@@ -147,7 +165,7 @@ struct Admin;
 impl FromRequestParts<Arc<App>> for Admin {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiError> {
-        app.check_admin(bearer(parts).as_deref(), peer(parts)).map(|_| Admin)
+        app.check_admin(header_token(parts).as_deref(), peer(parts, app)).map(|_| Admin)
     }
 }
 
@@ -577,7 +595,7 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
             }
             db::RunnerMade::NoSuchOwner => return Err(ApiError::new(403, "you were removed from the org")),
         };
-        let (token, t) = issue(&app, p.org, Who::Runner(id), "", expires_at).await?;
+        let (token, t) = issue(&app, p.org, Who::Runner(id), "", expires_at, None, Some(&p)).await?;
         Ok(Json(json!({"id": id, "name": runner_name, "owner": owner, "token": token, "expires_at": t.expires_at})))
     })
     .await
@@ -893,7 +911,7 @@ async fn admin_person(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
     let expires_at = expiry(b.days)?;
     let made = db::create_actor(&app.pool, n).await.map_err(|e| in_org(org, e))?;
     app.directory_changed(org);
-    let (token, t) = issue(&app, org, Who::Person(made.id), "", expires_at).await?;
+    let (token, t) = issue(&app, org, Who::Person(made.id), "", expires_at, None, None).await?;
     Ok(Json(json!({"id": made.id, "handle": b.handle, "token": token, "expires_at": t.expires_at})))
 }
 
@@ -918,7 +936,7 @@ async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
         db::RunnerMade::Made(id) => id,
         _ => return Err(ApiError::new(404, "no person in that org has the owner's id")),
     };
-    let (token, t) = issue(&app, org, Who::Runner(id), "", expires_at).await?;
+    let (token, t) = issue(&app, org, Who::Runner(id), "", expires_at, None, None).await?;
     Ok(Json(json!({"id": id, "name": b.name, "owner": owner, "token": token, "expires_at": t.expires_at})))
 }
 
@@ -936,13 +954,16 @@ fn days_left(left: chrono::Duration) -> i64 {
     (left.num_seconds() + 86_399).div_euclid(86_400)
 }
 
-/// Make a token. The secret is in the answer and nowhere else: only its hash is stored.
+/// Make a token. The secret is in the answer and nowhere else: only its hash is stored. With `by`, the caller who
+/// asked: it is made only while the token they came with still works (see `db::revoke_all_tokens`).
 async fn issue(
     app: &App,
     org: Uuid,
     who: Who,
     label: &str,
     expires_at: chrono::DateTime<Utc>,
+    at_most: Option<i64>,
+    by: Option<&Principal>,
 ) -> Result<(String, db::Token), ApiError> {
     if label.len() > 100 {
         return Err(ApiError::new(422, "a token's label is at most 100 bytes"));
@@ -958,26 +979,40 @@ async fn issue(
         return Err(ApiError::new(403, "that runner was removed"));
     }
     let token = new_token(who);
-    let t = db::store_token(&app.pool, &hash_token(&token), &token[token.len() - 6..], org, who, label, expires_at)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => {
-                ApiError::new(404, "no one in that org has that id")
-            }
-            e => e.into(),
-        })?;
-    // Removed between the look above and the writing: the removal has revoked every token, and this is not one more.
-    let t = t.ok_or_else(|| {
-        ApiError::new(
-            403,
-            if matches!(who, Who::Runner(_)) {
-                "that runner was removed"
-            } else {
-                "that person was removed from the org"
-            },
-        )
+    let last_six = &token[token.len() - 6..];
+    let t = db::store_token(
+        &app.pool,
+        &hash_token(&token),
+        last_six,
+        org,
+        who,
+        label,
+        expires_at,
+        at_most,
+        by.map(|p| (p.who, p.token)),
+    )
+    .await
+    .map_err(|e| match e {
+        diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => {
+            ApiError::new(404, "no one in that org has that id")
+        }
+        e => e.into(),
     })?;
-    Ok((token, t))
+    let whose = if matches!(who, Who::Runner(_)) { "that runner" } else { "that person" };
+    match t {
+        db::Stored::Made(t) => Ok((token, t)),
+        // Removed between the look above and the writing: the removal has revoked every token, and this is not one more.
+        db::Stored::Removed if matches!(who, Who::Runner(_)) => Err(ApiError::new(403, "that runner was removed")),
+        db::Stored::Removed => Err(ApiError::new(403, "that person was removed from the org")),
+        db::Stored::CallerRevoked => Err(ApiError::new(401, "the token this came with was revoked")),
+        db::Stored::Full => Err(ApiError::new(
+            409,
+            format!(
+                "{whose} already has {} tokens that work, the most a holder can make for themself; revoke one first",
+                at_most.unwrap_or_default()
+            ),
+        )),
+    }
 }
 
 /// A token as its maker sees it once: with the secret.
@@ -1039,6 +1074,18 @@ async fn my_tokens(State(app): Ctx, p: Principal, Query(q): Query<Which>) -> Rep
     Ok(listed(db::tokens(&app.pool, p.org, (!all).then_some(p.who)).await?, Some(p.token)))
 }
 
+/// How many working tokens a holder can have and still make another for themself. Moving to a new token needs two
+/// at a time, and a person has one for each place they are signed in. A token in the wrong hands can make more of
+/// its holder's, so this is how many it can leave behind; `revoke_all` stops every one of them.
+///
+/// Signing in, and the server's admin, are not held to it: a person who signs in often is never turned away.
+fn most_tokens(who: Who) -> i64 {
+    match who {
+        Who::Person(_) => 50,
+        Who::Runner(_) => 5,
+    }
+}
+
 /// Another token for the caller, so they can move to it and revoke the old one; or one for a runner they own.
 async fn new_my_token(State(app): Ctx, p: Principal, b: Option<Json<NewToken>>) -> Reply {
     let b = b.map(|b| b.0).unwrap_or_default();
@@ -1057,7 +1104,7 @@ async fn new_my_token(State(app): Ctx, p: Principal, b: Option<Json<NewToken>>) 
         }
         _ => return Err(refused()),
     };
-    let (token, t) = issue(&app, p.org, who, &b.label, expiry(b.days)?).await?;
+    let (token, t) = issue(&app, p.org, who, &b.label, expiry(b.days)?, Some(most_tokens(who)), Some(&p)).await?;
     Ok(issued(token, &t))
 }
 
@@ -1070,6 +1117,65 @@ async fn revoke_my_token(State(app): Ctx, p: Principal, Path(token): Path<String
         .ok_or(ApiError::new(404, format!("you have no token with the id {token}")))?;
     app.forget_token(t.id);
     Ok(Json(json!(t)))
+}
+
+#[derive(Deserialize, Default)]
+struct Whose {
+    /// Someone else's: a person's id (for an org admin), or a runner's (for its owner, or an org admin).
+    person: Option<String>,
+    runner: Option<String>,
+}
+
+/// Whose tokens `b` names, in this org: nobody (None), or one person or one runner.
+fn named(b: &Whose) -> Result<Option<Who>, ApiError> {
+    match (b.person.as_deref(), b.runner.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(person), None) => Ok(Some(Who::Person(id(person)?))),
+        (None, Some(runner)) => Ok(Some(Who::Runner(id(runner)?))),
+        _ => Err(ApiError::new(422, "say whose tokens: a person's id or a runner's, not both")),
+    }
+}
+
+/// The tokens of `who` that worked until now, all revoked, as the caller is told.
+async fn revoke_all_of(app: &App, org: Uuid, who: Who) -> Reply {
+    let revoked = db::revoke_all_tokens(&app.pool, org, who).await?;
+    for t in &revoked {
+        app.forget_token(*t);
+    }
+    Ok(Json(json!({"revoked": revoked})))
+}
+
+/// Stop every token of one holder at once: the caller's own, the one this request came with among them, or those of
+/// a runner they own; an org admin, anyone's in the org. For when a token may be in the wrong hands: whoever has it
+/// may have made more with it, and revoking them one by one leaves time to make another.
+async fn revoke_all_my_tokens(State(app): Ctx, p: Principal, b: Option<Json<Whose>>) -> Reply {
+    let who = match named(&b.map(|b| b.0).unwrap_or_default())? {
+        None => p.who,
+        Some(who) if who == p.who => who,
+        Some(who) => {
+            let owned = match (who, p.who) {
+                (Who::Runner(runner), Who::Person(me)) => {
+                    db::runner_by_id(&app.pool, p.org, runner, app.limits.silent())
+                        .await?
+                        .is_some_and(|it| it.owner_id == Some(me))
+                }
+                _ => false,
+            };
+            if !owned && !is_org_admin(&app, p).await? {
+                return Err(ApiError::new(
+                    403,
+                    "you can revoke your own tokens and those of a runner you own; an admin of the org, anyone's",
+                ));
+            }
+            who
+        }
+    };
+    revoke_all_of(&app, p.org, who).await
+}
+
+async fn admin_revoke_all_tokens(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Whose>) -> Reply {
+    let who = named(&b)?.ok_or(ApiError::new(422, "say whose tokens: a person's id or a runner's"))?;
+    revoke_all_of(&app, id(&org)?, who).await
 }
 
 async fn admin_tokens(State(app): Ctx, _: Admin, Path(org): Path<String>) -> Reply {
@@ -1088,7 +1194,7 @@ async fn admin_new_token(State(app): Ctx, _: Admin, Path(org): Path<String>, Jso
     {
         return Err(ApiError::new(422, "an agent has no token of its own: its runner signs in for it"));
     }
-    let (token, t) = issue(&app, org, who, &b.label, expiry(b.days)?).await?;
+    let (token, t) = issue(&app, org, who, &b.label, expiry(b.days)?, None, None).await?;
     Ok(issued(token, &t))
 }
 
@@ -1358,6 +1464,9 @@ mod tests {
     #[case::address("/v1/stream?after=3&token=url", None, Some("url"))]
     #[case::none("/v1/me", None, None)]
     #[case::no_query("/v1/stream", None, None)]
+    #[case::not_on_another_route("/v1/me?token=url", None, None)]
+    #[case::not_on_a_route_that_writes("/v1/messages?token=url", None, None)]
+    #[case::not_on_a_longer_path("/v1/stream/x?token=url", None, None)]
     fn bearer_tokens(#[case] uri: &str, #[case] auth: Option<&str>, #[case] want: Option<&str>) {
         assert_eq!(bearer(&parts(uri, auth)).as_deref(), want);
     }

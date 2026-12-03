@@ -9,7 +9,7 @@
 //! runner's token to this command's standard input, where no other program can see it.
 
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -246,8 +246,8 @@ pub async fn login(
         (id.to_owned(), token.to_owned())
     };
 
-    let kept = secret::place(&format!("runner-{id}"), &dir);
-    kept.save(&token).with_context(|| format!("could not keep the runner's token in {kept}"))?;
+    let kept = secret::place(&format!("runner-{id}"), &tokens(&dir)?);
+    kept.save_for(&token, &url).with_context(|| format!("could not keep the runner's token in {kept}"))?;
     // Only what signing in says is written, over the file as it is now: a setting changed while this waited for the
     // browser is kept.
     let signed_in = |s: &mut Settings| {
@@ -270,7 +270,8 @@ pub async fn logout(file: &Path) -> Result<()> {
     let mut settings = Settings::load(file).with_context(|| format!("there are no settings at {}", file.display()))?;
     let Some(id) = settings.runner.take() else { bail!("{} is not signed in", file.display()) };
     let mut revoked = false;
-    if let Ok(Some(token)) = settings.token.load() {
+    // Only the switchboard the token is for is told: a settings file that names another gets no token to send it.
+    if let Ok(Some(token)) = settings.token.load_for(&settings.url) {
         let api = Client::new(&settings.url, &token, None);
         if let Ok(me) = api.get("/v1/me").await
             && let Some(token_id) = me["token"]["id"].as_str()
@@ -296,8 +297,47 @@ pub async fn logout(file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// If the token this runner signed in with is close to running out, make another, keep it where the old one was,
-/// use it from now on, and revoke the old one. `me` is what `/v1/me` just said. True if the token was replaced.
+/// The folder beside a runner's settings file (in `dir`) that its token is kept in, when it is kept in a file, made
+/// if it is not there and open to its owner alone. A folder of their own, so that the sandbox can hide it whole
+/// wherever the settings are, as it cannot always hide the settings' own folder (see `sandbox::bubblewrap`).
+fn tokens(dir: &Path) -> Result<PathBuf> {
+    let tokens = dir.join(TOKENS);
+    std::fs::create_dir_all(&tokens).with_context(|| format!("could not make {}", tokens.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("could not close {} to others", tokens.display()))?;
+    }
+    Ok(tokens)
+}
+
+/// What the folder `tokens` makes is called.
+pub const TOKENS: &str = "runner-tokens";
+
+/// Where a token kept in a file loose beside the settings, as runners signed in before `TOKENS` keep it, goes when
+/// it is next renewed. None for one in its place already, or not in a file.
+pub fn moved(kept: &secret::Kept) -> Option<PathBuf> {
+    let secret::Kept::File { path } = kept else { return None };
+    let dir = path.parent()?;
+    if dir.file_name().is_some_and(|n| n == TOKENS) {
+        return None;
+    }
+    Some(dir.join(TOKENS).join(path.file_name()?))
+}
+
+/// Make the folder a loose token goes to before any agent starts, so that the sandbox hides it from the first, and
+/// none started before the token moves there can read it.
+pub fn ready(kept: &secret::Kept) -> Result<()> {
+    if let Some(dir) = moved(kept).as_deref().and_then(Path::parent).and_then(Path::parent) {
+        tokens(dir)?;
+    }
+    Ok(())
+}
+
+/// If the token this runner signed in with is close to running out, make another, keep it where the old one was
+/// (or in `TOKENS`, for one kept loose beside the settings), use it from now on, and revoke the old one. `me` is what
+/// `/v1/me` just said. True if the token was replaced.
 pub async fn renew(api: &Client, conf: &Conf, me: &Value) -> Result<bool> {
     if me["token"]["expires_in_days"].as_i64().is_none_or(|days| days > RENEW_WITHIN_DAYS) {
         return Ok(false);
@@ -306,20 +346,40 @@ pub async fn renew(api: &Client, conf: &Conf, me: &Value) -> Result<bool> {
     if !kept.keeps() {
         return Ok(false);
     }
+    // Moved only where the settings can be changed to say so, and its folder can be made.
+    let into = match (moved(&kept), &conf.file) {
+        (Some(path), Some(_)) if ready(&kept).is_ok() => secret::Kept::File { path },
+        _ => kept.clone(),
+    };
     let new = api.post("/v1/tokens", &json!({"label": "runner, renewed by itself"})).await?;
     let token = new["token"].as_str().context("the switchboard's answer had no token in it")?;
     // Kept before it is used: a new token that is lost cannot be asked for again once the old one is gone.
-    if let Err(e) = kept.save(token) {
+    if let Err(e) = into.save_for(token, api.url()) {
         // One that could not be kept is not left good, or each try would leave another behind.
         if let Some(id) = new["id"].as_str() {
             let _ = api.post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
         }
-        return Err(e).with_context(|| format!("could not keep the new token in {kept}"));
+        return Err(e).with_context(|| format!("could not keep the new token in {into}"));
+    }
+    if into != kept
+        && let Some(file) = &conf.file
+    {
+        let said = Settings::change(file, false, |s| {
+            s.token = into.clone();
+            Ok(())
+        });
+        // Settings that still name the old place are given the new token there instead, so that it is not lost.
+        let (from, to) = if said.is_ok() { (&kept, &into) } else { (&into, &kept) };
+        if said.is_err() {
+            to.save_for(token, api.url()).with_context(|| format!("could not keep the new token in {to}"))?;
+        }
+        let _ = from.forget();
+        conf.reload();
     }
     api.set_token(token);
     if let Some(old) = me["token"]["id"].as_str() {
         let _ = api.post(&format!("/v1/tokens/{old}/revoke"), &json!({})).await;
     }
-    eprintln!("runner: its token was close to running out, so it has a new one, kept in {kept}");
+    eprintln!("runner: its token was close to running out, so it has a new one, kept in {}", conf.now()?.token);
     Ok(true)
 }

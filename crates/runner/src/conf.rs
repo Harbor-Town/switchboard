@@ -125,7 +125,8 @@ impl Conf {
                 }
             }
         };
-        std::fs::create_dir_all(&folder).with_context(|| format!("could not make the folder {}", folder.display()))?;
+        crate::sandbox::make_folder(&folder)
+            .with_context(|| format!("could not make the folder {}", folder.display()))?;
         Ok(folder)
     }
 }

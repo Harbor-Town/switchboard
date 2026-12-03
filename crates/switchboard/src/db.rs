@@ -41,7 +41,10 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 
 /// The schema, in the order it is applied. A migration is never changed once committed: a change to the schema is a
 /// new one at the end. `migrations/sha256sums` holds each one's hash, and a test fails when a file no longer matches.
-pub(crate) const MIGRATIONS: &[(&str, &str)] = &[("0001_init", include_str!("../../../migrations/0001_init.sql"))];
+pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_init", include_str!("../../../migrations/0001_init.sql")),
+    ("0002_spent_sign_in", include_str!("../../../migrations/0002_spent_sign_in.sql")),
+];
 
 fn sha256(sql: &str) -> Vec<u8> {
     use sha2::Digest;
@@ -1144,7 +1147,7 @@ pub async fn change_person(
                         .get_results(c)
                         .await?;
                     for r in runners {
-                        revoked.extend(revoke_runner_tokens(c, org, r).await?);
+                        revoked.extend(revoke_tokens_of(c, org, Who::Runner(r)).await?);
                         announce_runner(c, r).await?;
                     }
                     (gone, revoked)
@@ -1410,29 +1413,84 @@ pub async fn remove_runner(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Ve
         if removed == 0 {
             return Ok(None);
         }
-        let revoked = revoke_runner_tokens(c, org, id).await?;
+        let revoked = revoke_tokens_of(c, org, Who::Runner(id)).await?;
         announce_runner(c, id).await?;
         Ok(Some(revoked))
     })
     .await
 }
 
-/// Revoke every token a runner holds that still works, and tell every instance of each.
-async fn revoke_runner_tokens(
-    c: &mut AsyncPgConnection,
-    org: Uuid,
-    id: Uuid,
-) -> Result<Vec<Uuid>, diesel::result::Error> {
-    let its = token::table
+/// Revoke every token a holder has that still works, and tell every instance of each.
+async fn revoke_tokens_of(c: &mut AsyncPgConnection, org: Uuid, who: Who) -> Result<Vec<Uuid>, diesel::result::Error> {
+    let mut its = diesel::update(token::table)
         .filter(token::organization_id.eq(org))
-        .filter(token::runner_id.eq(id))
-        .filter(token::revoked_at.is_null());
+        .filter(token::revoked_at.is_null())
+        .into_boxed();
+    match who {
+        Who::Person(a) => its = its.filter(token::person_id.eq(a)),
+        Who::Runner(r) => its = its.filter(token::runner_id.eq(r)),
+    }
     let revoked: Vec<Uuid> =
-        diesel::update(its).set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
+        its.set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
     for t in &revoked {
         diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(t.to_string()).execute(c).await?;
     }
     Ok(revoked)
+}
+
+/// Revoke every token of one holder that still works: for when one of them may be in the wrong hands, and whoever
+/// has it may have made more. Every instance is told of each. Gives the ids of the ones revoked.
+///
+/// A person's are theirs and those of every runner they own: a person's token makes runners, each with a token, and
+/// makes tokens for the runners they have, so whoever had it may hold any of those.
+///
+/// The holder's row is held first, and for a person each of their runners' rows: `store_token` holds the same rows
+/// while it makes a token and checks that the caller's still works, so no token is made beside this and left
+/// working after it. `create_runner` holds the owner's row too, so no runner is made unseen.
+pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<Uuid>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        hold(c, org, who).await?;
+        let mut revoked = revoke_tokens_of(c, org, who).await?;
+        if let Who::Person(owner) = who {
+            let theirs: Vec<Uuid> = runner::table
+                .filter(runner::organization_id.eq(org))
+                .filter(runner::owner_id.eq(owner))
+                .select(runner::id)
+                .order(runner::id)
+                .for_no_key_update()
+                .load(c)
+                .await?;
+            for r in theirs {
+                revoked.extend(revoke_tokens_of(c, org, Who::Runner(r)).await?);
+            }
+        }
+        Ok(revoked)
+    })
+    .await
+}
+
+/// Record that the ID token with this hash signed someone in to `org`, unless it already has: false if so. It is
+/// kept until `good_until`, when the token is too old to be believed anyway. Older records are removed here.
+pub async fn spend_sign_in(
+    pool: &Pool,
+    org: Uuid,
+    proof_hash: &[u8],
+    good_until: DateTime<Utc>,
+) -> Result<bool, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    diesel::delete(spent_sign_in::table.filter(spent_sign_in::good_until.lt(diesel::dsl::now))).execute(&mut c).await?;
+    let spent = diesel::insert_into(spent_sign_in::table)
+        .values((
+            spent_sign_in::id.eq(Uuid::now_v7()),
+            spent_sign_in::organization_id.eq(org),
+            spent_sign_in::proof_hash.eq(proof_hash),
+            spent_sign_in::good_until.eq(good_until),
+        ))
+        .on_conflict_do_nothing()
+        .execute(&mut c)
+        .await?;
+    Ok(spent == 1)
 }
 
 /// Tell every instance a runner's comings and goings changed, so each pushes `runner.changed` to its org's streams.
@@ -1541,10 +1599,51 @@ impl Token {
     }
 }
 
+/// What became of a token that was to be stored.
+pub enum Stored {
+    Made(Token),
+    /// Whoever it is for was removed.
+    Removed,
+    /// The holder already has as many working tokens as `at_most` allows.
+    Full,
+    /// The token the caller came with was revoked, or expired, before this one could be made.
+    CallerRevoked,
+}
+
+/// Hold a holder's row for the rest of the transaction, against tokens being made or revoked beside it. Gives when
+/// the holder was removed, if they were; None if the org has no such holder.
+async fn hold(
+    c: &mut AsyncPgConnection,
+    org: Uuid,
+    who: Who,
+) -> Result<Option<Option<DateTime<Utc>>>, diesel::result::Error> {
+    match who {
+        Who::Person(id) => actor::table
+            .filter(actor::organization_id.eq(org))
+            .filter(actor::id.eq(id))
+            .select(actor::removed_at)
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional(),
+        Who::Runner(id) => runner::table
+            .filter(runner::organization_id.eq(org))
+            .filter(runner::id.eq(id))
+            .select(runner::deleted_at)
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional(),
+    }
+}
+
 /// Store a new token's hash, and the last six characters of the secret. `NotFound` or a foreign-key error if the holder is not in the org.
 ///
-/// None if whoever it is for was removed. Their row is held while the token is written: a removal revokes every
-/// token there is and waits for this one, so no token is made beside a removal and left working after it.
+/// The holder's row is held while the token is written: a removal revokes every token there is and waits for this
+/// one, so no token is made beside a removal and left working after it. With `at_most`, the token is made only if
+/// the holder has fewer working ones than that; the row is held against other tokens being made too, so the count
+/// holds however many are asked for at once.
+#[allow(clippy::too_many_arguments)]
 pub async fn store_token(
     pool: &Pool,
     hash: &[u8],
@@ -1553,31 +1652,46 @@ pub async fn store_token(
     who: Who,
     label: &str,
     expires_at: DateTime<Utc>,
-) -> Result<Option<Token>, diesel::result::Error> {
+    at_most: Option<i64>,
+    by: Option<(Who, Uuid)>,
+) -> Result<Stored, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let (person, runner) = who.columns();
     c.transaction(async |c| {
+        // The caller's row first, then whether the token they came with still works. `revoke_all_tokens` holds the
+        // same row while it revokes, so a token asked for beside it is either made before, and revoked with the
+        // rest, or asked for after, when the caller's own token no longer works and nothing is made.
+        if let Some((caller, theirs)) = by {
+            hold(c, org, caller).await?;
+            let works = token::table
+                .filter(token::id.eq(theirs))
+                .filter(token::revoked_at.is_null())
+                .filter(token::expires_at.gt(diesel::dsl::now))
+                .count()
+                .get_result::<i64>(c)
+                .await?;
+            if works == 0 {
+                return Ok(Stored::CallerRevoked);
+            }
+        }
         // No row at all is left to the insert, which says so by its foreign key.
-        let removed: Option<Option<DateTime<Utc>>> = match who {
-            Who::Person(id) => actor::table
-                .filter(actor::organization_id.eq(org))
-                .filter(actor::id.eq(id))
-                .select(actor::removed_at)
-                .for_share()
-                .first(c)
-                .await
-                .optional()?,
-            Who::Runner(id) => runner::table
-                .filter(runner::organization_id.eq(org))
-                .filter(runner::id.eq(id))
-                .select(runner::deleted_at)
-                .for_share()
-                .first(c)
-                .await
-                .optional()?,
-        };
+        let removed = hold(c, org, who).await?;
         if removed.flatten().is_some() {
-            return Ok(None);
+            return Ok(Stored::Removed);
+        }
+        if let Some(at_most) = at_most {
+            let mut working = token::table
+                .filter(token::organization_id.eq(org))
+                .filter(token::revoked_at.is_null())
+                .filter(token::expires_at.gt(diesel::dsl::now))
+                .into_boxed();
+            match who {
+                Who::Person(a) => working = working.filter(token::person_id.eq(a)),
+                Who::Runner(r) => working = working.filter(token::runner_id.eq(r)),
+            }
+            if working.count().get_result::<i64>(c).await? >= at_most {
+                return Ok(Stored::Full);
+            }
         }
         diesel::insert_into(token::table)
             .values((
@@ -1593,7 +1707,7 @@ pub async fn store_token(
             .returning(Token::as_returning())
             .get_result(c)
             .await
-            .map(Some)
+            .map(Stored::Made)
     })
     .await
 }

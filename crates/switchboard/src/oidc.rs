@@ -10,6 +10,7 @@ use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::Digest;
 
 use crate::ApiError;
 
@@ -45,6 +46,10 @@ pub struct Proved {
     /// Lower case.
     pub email: String,
     pub name: Option<String>,
+    /// What tells this token from every other: the SHA-256 of the part its signature covers.
+    pub hash: Vec<u8>,
+    /// When it becomes too old to be believed.
+    pub good_until: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Deserialize)]
@@ -140,9 +145,16 @@ impl Oidc {
                 })
             })?
             .claims;
-        if claims.iat.is_none_or(|iat| chrono::Utc::now().timestamp() - iat > FRESH + LEEWAY as i64) {
+        let old = FRESH + LEEWAY as i64;
+        let Some(iat) = claims.iat.filter(|iat| chrono::Utc::now().timestamp() - iat <= old) else {
             return Err(refused("it is too old; sign in again"));
-        }
+        };
+        // A minute more than it is believed for, so that it is never forgotten while it could still be shown.
+        let good_until = chrono::DateTime::from_timestamp(iat.saturating_add(old + 60), 0)
+            .ok_or_else(|| refused("it could not be read"))?;
+        // The signature itself can be written in more than one way; what it covers cannot.
+        let signed = id_token.rsplit_once('.').map_or(id_token, |(signed, _)| signed);
+        let hash = sha2::Sha256::digest(signed).to_vec();
         if let Some(amr) = &self.cfg.amr
             && !claims.amr.contains(amr)
         {
@@ -154,7 +166,9 @@ impl Oidc {
             _ => false,
         };
         match claims.email {
-            Some(email) if verified => Ok(Proved { email: email.trim().to_lowercase(), name: claims.name }),
+            Some(email) if verified => {
+                Ok(Proved { email: email.trim().to_lowercase(), name: claims.name, hash, good_until })
+            }
             Some(_) => Err(refused("its email is not verified")),
             None => Err(refused("it carries no email")),
         }

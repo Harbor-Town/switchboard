@@ -10,10 +10,16 @@
 //!   container  the runner's Docker image says `HARBOR_SANDBOX=container`: the container is the sandbox
 //!
 //! Anywhere else there is none, and a sandboxed runner refuses to start a harness rather than run it unconfined.
+//!
+//! A container keeps an agent from the machine, but not from the runner beside it. So in its image the runner is
+//! root and every harness is started as another user, one that owns nothing but the agents' folders and its own
+//! home (`Apart`): the runner's settings and its token are then not an agent's to read or to change. And on Linux
+//! the runner's own memory and environment, where a token handed to it is, are closed to other processes of the
+//! same user (`close_to_others`).
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -50,6 +56,163 @@ pub fn kind() -> Kind {
     } else {
         Kind::None
     }
+}
+
+/// The user harnesses run as in the runner's image, where the runner itself is root.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Apart {
+    uid: u32,
+    home: PathBuf,
+}
+
+/// Who harnesses run as, given the sandbox, the user the runner is (`euid`) and the user its image names for agents
+/// (`HARBOR_AGENT_UID`). None is the runner's own user, as everywhere but in a container whose runner is root. There
+/// an agent is never root, so with no other user named nothing is started.
+fn apart_as(kind: Kind, euid: u32, named: Option<&str>, home: Option<&str>) -> Result<Option<Apart>> {
+    if kind != Kind::Container || euid != 0 {
+        return Ok(None);
+    }
+    match named.map(str::parse::<u32>) {
+        Some(Ok(uid)) if uid != 0 => Ok(Some(Apart { uid, home: PathBuf::from(home.unwrap_or("/")) })),
+        _ => bail!(
+            "the runner is root in this container, and no agent is run as root: HARBOR_AGENT_UID names the user agents run as (10001 in the runner's image)"
+        ),
+    }
+}
+
+#[cfg(unix)]
+pub fn apart() -> Result<Option<Apart>> {
+    let var = |name| std::env::var(name).ok();
+    let euid = unsafe { libc::geteuid() };
+    apart_as(kind(), euid, var("HARBOR_AGENT_UID").as_deref(), var("HARBOR_AGENT_HOME").as_deref())
+}
+
+#[cfg(not(unix))]
+pub fn apart() -> Result<Option<Apart>> {
+    Ok(None)
+}
+
+impl Apart {
+    /// Have `cmd` run as the agents' user, in that user's own group and no other, with its home.
+    #[cfg(unix)]
+    fn over(&self, cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        cmd.uid(self.uid).gid(self.uid).env("HOME", &self.home).env_remove("USER").env_remove("LOGNAME");
+    }
+}
+
+/// Have a harness run as the agents' user, where there is one.
+pub fn run_apart(cmd: &mut tokio::process::Command) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(agents) = apart()? {
+        agents.over(cmd.as_std_mut());
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+    Ok(())
+}
+
+/// Make an agent's folder. Where harnesses run as another user it is made as that user, so that it is theirs to
+/// write, and so that root never follows a path an agent could have made a link.
+pub fn make_folder(folder: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(agents) = apart()? {
+        let mut mkdir = std::process::Command::new("mkdir");
+        mkdir.arg("-p").arg("--").arg(folder);
+        agents.over(&mut mkdir);
+        let made = mkdir.status().context("could not run mkdir")?;
+        if !made.success() {
+            bail!("the agents' user (HARBOR_AGENT_UID) cannot make a folder there");
+        }
+        return Ok(());
+    }
+    Ok(std::fs::create_dir_all(folder)?)
+}
+
+/// Close the runner to the agents it runs, as far as this machine lets it. Called once, before any harness starts.
+///
+/// On Linux the runner's memory and environment are closed to other processes of its user: `/proc/<pid>/environ`
+/// would otherwise give an agent the token the runner was handed. A harness started later is not closed this way,
+/// the setting does not pass to a new program.
+///
+/// In a container whose runner is root, Harbor's folder and what is in it are made root's alone. A volume from when
+/// the runner and its agents were one user is taken over here. The agents' folder is made theirs (`give_to`).
+pub fn close_to_others() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(
+            libc::PR_SET_DUMPABLE,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+    }
+    #[cfg(unix)]
+    if kind() == Kind::Container {
+        let dir = harbor_sdk::settings::dir();
+        match apart()? {
+            Some(agents) => {
+                own_alone(&dir).with_context(|| format!("could not make {} root's alone", dir.display()))?;
+                if let Some(work) = std::env::var_os("HARBOR_AGENTS").filter(|d| !d.is_empty()) {
+                    let work = PathBuf::from(work);
+                    // Only a warning: some volumes refuse root a change of owner (NFS that squashes root, some cloud
+                    // file shares) and are writable by the agents' user anyway. Where it is not, each turn says so.
+                    if let Err(e) = give_to(&work, agents.uid) {
+                        eprintln!(
+                            "runner: could not give {} to the agents' user (HARBOR_AGENT_UID): {e}. If that user cannot write there, no agent can start",
+                            work.display()
+                        );
+                    }
+                }
+            }
+            None => eprintln!(
+                "runner: in this container the runner and its agents are one user, so an agent can read and change what is in {}. Start the container as root, as the image does unless told otherwise, and agents are run as a user of their own",
+                dir.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Make `dir` and each thing in it the runner's, and `dir` closed to everyone else. Links are not followed.
+#[cfg(unix)]
+fn own_alone(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{PermissionsExt, lchown};
+    std::fs::create_dir_all(dir)?;
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        return Err(std::io::Error::other("it is a link"));
+    }
+    lchown(dir, Some(uid), Some(gid))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(dir)? {
+        lchown(entry?.path(), Some(uid), Some(gid))?;
+    }
+    Ok(())
+}
+
+/// Make the folder agents' folders are made in (`HARBOR_AGENTS`, /work in the image) the agents' user's.
+///
+/// Why: under Docker a new named volume starts as a copy of the image's folder, which the image gives the agents'
+/// user. A Kubernetes volume (a PVC) does not: it starts empty and root's, so the agents' user could make no folder
+/// in it and every turn would fail. Rather than ask everyone to know about `fsGroup`, the runner, root here, hands
+/// the folder over at start.
+///
+/// Only the folder itself, and never through a link: what is inside it is the agents', made by them, and root
+/// follows no path an agent could have made a link.
+#[cfg(unix)]
+fn give_to(dir: &Path, uid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, lchown};
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::other("it is a link"));
+    }
+    if meta.uid() != uid || meta.gid() != uid {
+        lchown(dir, Some(uid), Some(uid))?;
+    }
+    Ok(())
 }
 
 /// A path as the system knows it, with links followed: a sandbox's rules are matched against that.
@@ -107,12 +270,39 @@ fn secrets() -> Vec<PathBuf> {
     SECRETS.iter().map(|s| home.join(s)).chain([real(&harbor_sdk::settings::dir())]).collect()
 }
 
-/// The command that runs `cmd` in this machine's sandbox, writing only under `folder`.
-pub fn wrap(cmd: &[String], folder: &Path) -> Result<Vec<String>> {
+/// The files of this runner's own an agent may not read wherever they are: its settings file and the file its token
+/// is kept in. `runner --config` can put them anywhere, outside Harbor's folder, which `secrets` hides whole.
+pub fn own_files(settings: Option<&Path>, token: &harbor_sdk::secret::Kept) -> Vec<PathBuf> {
+    // And where a token kept loose beside the settings goes when it is renewed, which may be while an agent runs.
+    let goes = crate::login::moved(token);
+    let token = match token {
+        harbor_sdk::secret::Kept::File { path } => Some(path.to_owned()),
+        _ => None,
+    };
+    settings.map(Path::to_owned).into_iter().chain(token).chain(goes).map(|p| real_file(&p)).collect()
+}
+
+/// A file's real path, made from its folder's when the file is not there (yet).
+fn real_file(file: &Path) -> PathBuf {
+    match (file.parent().filter(|d| !d.as_os_str().is_empty()), file.file_name()) {
+        (Some(dir), Some(name)) => real(dir).join(name),
+        _ => real(file),
+    }
+}
+
+/// What is kept beside `file` while it is used: the lock held while it is changed, and the copy written first and
+/// renamed over it (`harbor_sdk::secret::write_private`), which holds the same secret for a moment.
+fn beside(file: &Path) -> (PathBuf, String) {
+    (file.with_extension("lock"), format!("{}\\.tmp[0-9]+$", pattern(&file.with_extension(""))))
+}
+
+/// The command that runs `cmd` in this machine's sandbox, writing only under `folder` and reading none of `hidden`
+/// (from `own_files`).
+pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf]) -> Result<Vec<String>> {
     let wrapped = match kind() {
         Kind::Container => return Ok(cmd.to_vec()),
-        Kind::Seatbelt => vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder)],
-        Kind::Bubblewrap => bubblewrap(folder),
+        Kind::Seatbelt => vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder, hidden)],
+        Kind::Bubblewrap => bubblewrap(folder, hidden),
         Kind::None => bail!(
             "this machine has no sandbox the runner can use (on Linux, install bubblewrap or use the runner's Docker image). To let agents run without one, turn it off: `runner config set sandbox off`, or start the runner with --unrestricted"
         ),
@@ -138,7 +328,7 @@ fn pattern(path: &Path) -> String {
 }
 
 /// The Seatbelt profile. A later rule wins over an earlier one.
-fn seatbelt(folder: &Path) -> String {
+fn seatbelt(folder: &Path, hidden: &[PathBuf]) -> String {
     let home = home();
     let subpaths =
         |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<Vec<_>>().join(" ");
@@ -151,6 +341,14 @@ fn seatbelt(folder: &Path) -> String {
     ];
     writable.extend(STATE.iter().map(|s| home.join(s)));
     let ssh = pattern(&home.join(".ssh"));
+    let own = hidden.iter().map(|file| {
+        let (lock, copies) = beside(file);
+        format!(
+            "(deny file-read* file-write* (literal {}) (literal {}) (regex #\"{copies}\"))",
+            quoted(file),
+            quoted(&lock)
+        )
+    });
     [
         "(version 1)".to_owned(),
         "(allow default)".to_owned(),
@@ -164,11 +362,15 @@ fn seatbelt(folder: &Path) -> String {
         format!("(deny file-read* file-write* (regex #\"{ssh}/id_[^/]*$\"))"),
         format!("(allow file-read* (regex #\"{ssh}/id_[^/]*\\.pub$\"))"),
     ]
+    .into_iter()
+    // Last, so that they are hidden even in a folder the agent may write.
+    .chain(own)
+    .collect::<Vec<_>>()
     .join("\n")
 }
 
 /// The bubblewrap command line, up to the command it runs.
-fn bubblewrap(folder: &Path) -> Vec<String> {
+fn bubblewrap(folder: &Path, hidden: &[PathBuf]) -> Vec<String> {
     let home = home();
     let text = |p: &Path| p.to_string_lossy().into_owned();
     let mut args: Vec<String> = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
@@ -184,7 +386,27 @@ fn bubblewrap(folder: &Path) -> Vec<String> {
     keys.retain(|p| {
         p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("id_") && !n.ends_with(".pub"))
     });
-    for secret in secrets().into_iter().chain(keys) {
+    let secrets = secrets();
+    // The runner's own files, where they are not in a folder hidden already. A file mounted over is shown again once
+    // it is replaced, as the runner saves them (by a copy renamed over it), so a token's folder of its own
+    // (`login::TOKENS`) is hidden whole. Any other folder is only mounted over file by file: `--config` may be in
+    // /etc, /usr/local or ~/.config, and hiding those whole would take what a harness needs to run (certificates,
+    // node, its own settings). The settings file holds no secret and is read-only here like everything outside the
+    // agent's folder; a token loose beside it is moved into a folder of its own when it is next renewed.
+    let mut own = Vec::new();
+    for file in hidden.iter().filter(|f| !secrets.iter().any(|s| f.starts_with(s))) {
+        match file.parent() {
+            Some(dir)
+                if dir.file_name() == Some(std::ffi::OsStr::new(crate::login::TOKENS))
+                    && !home.starts_with(dir)
+                    && !folder.starts_with(dir) =>
+            {
+                own.push(dir.to_owned())
+            }
+            _ => own.extend([file.clone(), beside(file).0]),
+        }
+    }
+    for secret in secrets.iter().cloned().chain(keys).chain(own) {
         // What is not there needs no hiding, and cannot be mounted over.
         if secret.is_dir() {
             args.extend(["--tmpfs".to_owned(), text(&secret)]);
@@ -205,7 +427,7 @@ mod tests {
 
     #[test]
     fn the_seatbelt_profile_lets_an_agent_write_its_folder_and_hides_the_keys() {
-        let profile = seatbelt(Path::new("/work/fox \"quoted\""));
+        let profile = seatbelt(Path::new("/work/fox \"quoted\""), &[]);
         let home = home();
         assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/work/fox \\\"quoted\\\"\")"), "{profile}");
         let deny = profile.lines().find(|l| l.starts_with("(deny file-read* file-write* (subpath")).unwrap();
@@ -218,19 +440,105 @@ mod tests {
     }
 
     #[test]
+    fn the_seatbelt_profile_hides_the_runners_own_files_last() {
+        let token = PathBuf::from("/conf/runner-r1.token");
+        let profile = seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.json"), token]);
+        let lines: Vec<&str> = profile.lines().collect();
+        let n = lines.len();
+        assert_eq!(
+            lines[n - 2],
+            "(deny file-read* file-write* (literal \"/conf/runner.json\") (literal \"/conf/runner.lock\") (regex #\"^/conf/runner\\.tmp[0-9]+$\"))"
+        );
+        assert!(lines[n - 1].contains("(literal \"/conf/runner-r1.token\")"), "{profile}");
+        assert!(lines[n - 1].contains("^/conf/runner-r1\\.tmp[0-9]+$"), "{profile}");
+        assert!(seatbelt(Path::new("/work"), &[]).lines().last().unwrap().contains(".pub$"));
+    }
+
+    #[test]
+    fn only_a_token_in_a_file_is_one_of_the_runners_own_files() {
+        use harbor_sdk::secret::Kept;
+        let file = Kept::File { path: PathBuf::from("/nowhere/runner-r1.token") };
+        assert_eq!(
+            own_files(Some(Path::new("/nowhere/runner.json")), &file),
+            [
+                PathBuf::from("/nowhere/runner.json"),
+                PathBuf::from("/nowhere/runner-r1.token"),
+                PathBuf::from("/nowhere/runner-tokens/runner-r1.token")
+            ],
+            "a token loose beside the settings, and where it goes when it is renewed"
+        );
+        let placed = Kept::File { path: PathBuf::from("/nowhere/runner-tokens/runner-r1.token") };
+        assert_eq!(own_files(None, &placed), [PathBuf::from("/nowhere/runner-tokens/runner-r1.token")]);
+        assert!(own_files(None, &Kept::Env).is_empty());
+        assert!(own_files(None, &Kept::Keychain { item: "runner-r1".into() }).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_hides_a_tokens_folder_whole_and_any_other_file_by_file() {
+        let dir = std::env::temp_dir().join(format!("harbor-own-{}", std::process::id()));
+        let (work, tokens) = (dir.join("work"), dir.join(crate::login::TOKENS));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&tokens).unwrap();
+        let (dir, tokens) = (real(&dir), real(&tokens));
+        let conf = dir.join("runner.json");
+        let token = tokens.join("runner-r1");
+        std::fs::write(&conf, "{}").unwrap();
+        std::fs::write(&token, "secret").unwrap();
+        let args = bubblewrap(Path::new("/elsewhere"), &[conf.clone(), token.clone()]).join(" ");
+        assert!(args.contains(&format!("--tmpfs {} ", tokens.display())), "{args}");
+        // Not the folder the settings are in, which may be /etc or ~/.config: only the file.
+        assert!(args.contains(&format!("--ro-bind /dev/null {} ", conf.display())), "{args}");
+        assert!(!args.contains(&format!("--tmpfs {} ", dir.display())), "{args}");
+        let within = bubblewrap(&tokens.join("x"), std::slice::from_ref(&token)).join(" ");
+        assert!(!within.contains(&format!("--tmpfs {} ", tokens.display())), "{within}");
+        assert!(within.contains(&format!("--ro-bind /dev/null {} ", token.display())), "{within}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_path_in_a_pattern_matches_only_itself() {
         assert_eq!(pattern(Path::new("/Users/a.b/x+y")), "^/Users/a\\.b/x\\+y");
     }
 
     #[test]
     fn bubblewrap_binds_the_folder_for_writing_and_the_rest_for_reading() {
-        let args = bubblewrap(Path::new("/work/fox"));
+        let args = bubblewrap(Path::new("/work/fox"), &[]);
         let line = args.join(" ");
         assert!(
             line.starts_with("bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind /work/fox /work/fox "),
             "{line}"
         );
         assert!(line.ends_with("--unshare-pid --die-with-parent --chdir /work/fox --"), "{line}");
+    }
+
+    #[test]
+    fn harnesses_are_another_user_only_where_the_runner_is_root_in_a_container() {
+        let agents = |uid| Some(Apart { uid, home: PathBuf::from("/home/harbor") });
+        assert_eq!(apart_as(Kind::Container, 0, Some("10001"), Some("/home/harbor")).unwrap(), agents(10001));
+        assert_eq!(apart_as(Kind::Container, 10001, Some("10001"), None).unwrap(), None, "it cannot become another");
+        for kind in [Kind::Seatbelt, Kind::Bubblewrap, Kind::None] {
+            assert_eq!(apart_as(kind, 0, Some("10001"), None).unwrap(), None, "{kind:?}");
+        }
+        for named in [None, Some("0"), Some(""), Some("harbor")] {
+            let e = apart_as(Kind::Container, 0, named, None).unwrap_err().to_string();
+            assert!(e.contains("no agent is run as root"), "{named:?}: {e}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harbors_folder_is_closed_to_everyone_but_the_runner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("harbor-alone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("runner.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("/nowhere", dir.join("link")).unwrap();
+        own_alone(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

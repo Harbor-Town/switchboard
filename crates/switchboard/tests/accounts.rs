@@ -91,6 +91,53 @@ async fn an_invited_email_signs_in_with_an_id_token_and_becomes_a_person() {
     assert!(again["token"] != made["token"]);
 }
 
+/// The proof is good for some minutes, and may be left where another can read it: a page's storage, a log. A copy
+/// gets no token where the first was given one. What it was never used for, it is still good for: another org, and
+/// an org that asked for a handle or which org was meant.
+#[tokio::test]
+async fn an_id_token_signs_in_to_an_org_once() {
+    let (issuer, acme) = trusting().await;
+    let beta = acme.server.org("beta").await;
+    invite(&acme.me, "bob@example.test", "member").await;
+    invite(&beta.me, "bob@example.test", "member").await;
+    let token = issuer.token("bob@example.test");
+    let to = |org: &Org, more: Value| {
+        let mut body = json!({"id_token": token, "org": org.id});
+        body.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap());
+        body
+    };
+
+    sign_in(&acme, to(&acme, json!({}))).await.fails(422);
+    let first = sign_in(&acme, to(&acme, json!({"handle": "bob"}))).await.ok();
+    for _ in 0..2 {
+        let why = sign_in(&acme, to(&acme, json!({}))).await.fails(401);
+        assert_eq!(why, "the ID token is refused: it has already signed in to this org once; sign in again");
+    }
+    client(&acme, &first).get("/v1/me").await.ok();
+    assert_eq!(client(&acme, &first).get("/v1/tokens").await.ok()["tokens"].as_array().unwrap().len(), 1);
+
+    // The signature written another way is the same token.
+    let (signed, signature) = token.rsplit_once('.').unwrap();
+    sign_in(&acme, json!({"id_token": format!("{signed}.{signature}="), "org": acme.id})).await.fails(401);
+
+    sign_in(&acme, to(&beta, json!({"handle": "bob"}))).await.ok();
+    sign_in(&acme, to(&beta, json!({}))).await.fails(401);
+    sign_in(&acme, json!({"id_token": issuer.token("bob@example.test"), "org": acme.id})).await.ok();
+}
+
+/// Shown many times at once, it still gives one token.
+#[tokio::test]
+async fn an_id_token_shown_many_times_at_once_gives_one_token() {
+    let (issuer, org) = trusting().await;
+    invite(&org.me, "bob@example.test", "member").await;
+    let made = sign_in(&org, json!({"id_token": issuer.token("bob@example.test"), "handle": "bob"})).await.ok();
+    let token = issuer.token("bob@example.test");
+    let all = futures_util::future::join_all((0..10).map(|_| sign_in(&org, json!({"id_token": token})))).await;
+    assert_eq!(all.iter().filter(|r| r.status == 200).count(), 1);
+    assert_eq!(all.iter().filter(|r| r.status == 401).count(), 9);
+    assert_eq!(client(&org, &made).get("/v1/tokens").await.ok()["tokens"].as_array().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn an_email_in_two_orgs_says_which_one_it_means() {
     let (issuer, acme) = trusting().await;
@@ -409,23 +456,24 @@ async fn an_org_always_has_an_admin() {
     assert!(bob.post(&format!("/v1/people/{bob_id}/remove"), json!({})).await.fails(409).contains("only admin"));
 }
 
+/// Someone made without an email, such as an org's first person, proves one so they can sign in with it.
 #[tokio::test]
-async fn an_admin_gives_an_email_to_someone_made_without_one() {
+async fn a_person_made_without_an_email_proves_one() {
     let (issuer, org) = trusting().await;
     sign_in(&org, json!({"id_token": issuer.token("me@example.test")})).await.fails(403);
-    assert_eq!(
-        org.me.put(&format!("/v1/people/{}/email", org.me_id), json!({"email": "Me@Example.test"})).await.ok()["email"],
-        "me@example.test"
-    );
-    let (_, bob_id) = org.person("bob").await;
+    let mine = format!("/v1/people/{}/email", org.me_id);
+    let proof = issuer.token("Me@Example.test");
+    assert_eq!(org.me.put(&mine, json!({"id_token": proof})).await.ok()["email"], "me@example.test");
+    // Spent, as a sign-in is: a copy of it proves nothing again, here or at the door.
+    assert!(org.me.put(&mine, json!({"id_token": proof})).await.fails(401).contains("already been used"));
+    sign_in(&org, json!({"id_token": proof})).await.fails(401);
+    let (bob, bob_id) = org.person("bob").await;
+    let bobs = format!("/v1/people/{bob_id}/email");
     assert!(
-        org.me
-            .put(&format!("/v1/people/{bob_id}/email"), json!({"email": "me@example.test"}))
-            .await
-            .fails(409)
-            .contains("someone else")
+        bob.put(&bobs, json!({"id_token": issuer.token("me@example.test")})).await.fails(409).contains("someone else")
     );
-    org.me.put(&format!("/v1/people/{bob_id}/email"), json!({"email": "nope"})).await.fails(422);
+    bob.put(&bobs, json!({"id_token": "nope"})).await.fails(401);
+    bob.put(&bobs, json!({"id_token": issuer.token("bob@example.test"), "email": "bob@example.test"})).await.fails(422);
 
     let before = org.log().await.len();
     let made = sign_in(&org, json!({"id_token": issuer.token("me@example.test")})).await.ok();
@@ -446,6 +494,55 @@ async fn an_admin_gives_an_email_to_someone_made_without_one() {
         sign_in(&org, json!({"id_token": issuer.token("cat@example.test")})).await.ok()["person"]["id"],
         p["id"]
     );
+}
+
+/// An email decides who signs in. Where an issuer is trusted, an admin who could give someone's account an
+/// address of their own could sign in as that person: their conversations, their runners. So an admin can give
+/// none, not even with a proof of their own, and can only take one away.
+#[tokio::test]
+async fn an_admin_cannot_give_someone_elses_account_an_address() {
+    let (issuer, org) = trusting().await;
+    invite(&org.me, "bob@example.test", "member").await;
+    let made = sign_in(&org, json!({"id_token": issuer.token("bob@example.test"), "handle": "bob"})).await.ok();
+    let bobs = format!("/v1/people/{}/email", made["person"]["id"].as_str().unwrap());
+    let (_, cat_id) = org.person("cat").await;
+    let cats = format!("/v1/people/{cat_id}/email");
+
+    for path in [&bobs, &cats] {
+        assert!(
+            org.me
+                .put(path, json!({"email": "mallory@example.test"}))
+                .await
+                .fails(403)
+                .contains("is proved, not given")
+        );
+        assert!(
+            org.me
+                .put(path, json!({"id_token": issuer.token("mallory@example.test")}))
+                .await
+                .fails(403)
+                .contains("only the person themself")
+        );
+    }
+    sign_in(&org, json!({"id_token": issuer.token("mallory@example.test")})).await.fails(403);
+    assert_eq!(org.me.get("/v1/people").await.ok().to_string().matches("mallory").count(), 0);
+
+    assert_eq!(org.me.put(&bobs, json!({"email": null})).await.ok()["email"], Value::Null);
+    sign_in(&org, json!({"id_token": issuer.token("bob@example.test")})).await.fails(403);
+}
+
+/// Where no issuer is trusted, the admin hands out the invites that sign people in, and gives emails as well.
+#[tokio::test]
+async fn with_no_issuer_an_admin_gives_an_email() {
+    let org = Org::new().await;
+    let (bob, bob_id) = org.person("bob").await;
+    let bobs = format!("/v1/people/{bob_id}/email");
+    assert_eq!(org.me.put(&bobs, json!({"email": "Bob@Example.test"})).await.ok()["email"], "bob@example.test");
+    assert!(org.me.put(&bobs, json!({"email": "me@example.test"})).await.ok()["email"] == "me@example.test");
+    org.me.put(&bobs, json!({"email": "nope"})).await.fails(422);
+    org.me.put(&format!("/v1/people/{bob_id}/role"), json!({"role": "member"})).await.ok();
+    bob.put(&bobs, json!({"email": "bob@example.test"})).await.fails(403);
+    assert!(org.me.put(&bobs, json!({"id_token": "a.b.c"})).await.fails(403).contains("trusts no issuer"));
 }
 
 #[tokio::test]

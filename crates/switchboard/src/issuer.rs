@@ -130,7 +130,7 @@ impl Issuer {
     /// The claims of a good token for this email: from this issuer, for `AUDIENCE`, made now, verified, by a code.
     pub fn claims(&self, email: &str) -> Value {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-        json!({"iss": self.url, "aud": [AUDIENCE, "another-app"], "sub": email, "iat": now, "exp": now + 300, "email": email, "email_verified": true, "amr": ["otp"]})
+        json!({"iss": self.url, "aud": [AUDIENCE, "another-app"], "sub": email, "jti": uuid::Uuid::now_v7(), "iat": now, "exp": now + 300, "email": email, "email_verified": true, "amr": ["otp"]})
     }
 
     /// Sign these claims, whatever they say.

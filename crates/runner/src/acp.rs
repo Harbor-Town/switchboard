@@ -61,6 +61,8 @@ impl Harness {
         for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
             command.env_remove(secret);
         }
+        // In the runner's image, a harness is another user than the runner.
+        crate::sandbox::run_apart(&mut command)?;
         crate::procs::own_group(&mut command);
         let mut child = command.spawn().with_context(|| format!("could not start `{}`", cmd.join(" ")))?;
         let group = crate::procs::Group::of(&child);

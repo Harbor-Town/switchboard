@@ -8,7 +8,7 @@
 //!   GET  /v1/people                  the org's people, with what the caller may know of each
 //!   POST /v1/people/{id}/remove      remove a person
 //!   PUT  /v1/people/{id}/role        make a person an admin or a member
-//!   PUT  /v1/people/{id}/email       say what a person's email is
+//!   PUT  /v1/people/{id}/email       say what a person's email is: your own, with proof where there is an issuer
 //!
 //! This server sends no mail and shows no pages. Whoever makes an invite passes its code on.
 
@@ -87,6 +87,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
     let expires_at = expiry(b.days)?;
     let new_handle = b.handle.as_deref().map(handle).transpose()?;
     let mut new_name = b.name.as_deref().map(|n| name("name", n)).transpose()?.map(str::to_owned);
+    let mut proof = None;
     let (org, address, by_invite) = match (&b.id_token, &b.invite, &app.oidc) {
         (Some(_), Some(_), _) | (None, None, _) => {
             return Err(ApiError::new(422, "send an `id_token` or an `invite`, one of them"));
@@ -122,6 +123,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                     }
                 }
             };
+            proof = Some((proved.hash, proved.good_until));
             (org, proved.email, None)
         }
         (None, Some(code), None) => {
@@ -167,7 +169,17 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         }
         Err(e) => return Err(e.into()),
     };
-    let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at).await?;
+    // An ID token gives one token in an org. It is spent only here, where one is about to be given: asked which org
+    // or for a handle, the caller shows the same one again.
+    if let Some((hash, good_until)) = proof
+        && !db::spend_sign_in(&app.pool, org, &hash, good_until).await?
+    {
+        return Err(ApiError::new(
+            401,
+            "the ID token is refused: it has already signed in to this org once; sign in again",
+        ));
+    }
+    let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at, None, None).await?;
     let (org_slug, org_name) = db::org_info(&app.pool, org).await?;
     Ok(Json(json!({"token": token, "id": t.id, "expires_at": t.expires_at, "org": org, "org_slug": org_slug, "org_name": org_name, "person": person(&who, true)})).into_response())
 }
@@ -316,18 +328,57 @@ pub(super) async fn set_role(State(app): Ctx, p: Principal, Path(them): Path<Str
 pub(super) struct NewEmail {
     /// Nothing takes the email away.
     email: Option<String>,
+    /// Where an issuer is trusted: an ID token that proves the email.
+    id_token: Option<String>,
 }
 
 /// Say what a person's email is, so that they can sign in with it. For people made before emails, or by handle alone.
+///
+/// An email decides who signs in, so whoever gives one gives the account to whoever proves it. Where an issuer is
+/// trusted, it is only the person's own to give, with an ID token that proves it: otherwise an admin could give
+/// someone's account an address of their own, and sign in as them. An admin may take an email away, which locks the
+/// person out and lets no one in. Where no issuer is trusted, an admin gives it: they hand out the invites that sign
+/// anyone in, so this gives them nothing more.
 pub(super) async fn set_email(
     State(app): Ctx,
     p: Principal,
     Path(them): Path<String>,
     Json(b): Json<NewEmail>,
 ) -> Reply {
-    org_admin(&app, p).await?;
     let them = id(&them)?;
-    let address = b.email.as_deref().map(email).transpose()?;
+    let address = match (&app.oidc, &b.email, &b.id_token) {
+        (_, Some(_), Some(_)) => return Err(ApiError::new(422, "send an `email` or an `id_token`, not both")),
+        (_, None, None) => {
+            org_admin(&app, p).await?;
+            None
+        }
+        (None, Some(given), None) => {
+            org_admin(&app, p).await?;
+            Some(email(given)?)
+        }
+        (None, None, Some(_)) => return Err(ApiError::new(403, "this server trusts no issuer; send the `email`")),
+        (Some(_), Some(_), None) => {
+            return Err(ApiError::new(
+                403,
+                "this server signs people in through its issuer, so an email is proved, not given: the person sends an `id_token` for it themself",
+            ));
+        }
+        (Some(oidc), None, Some(id_token)) => {
+            if p.who != Who::Person(them) {
+                return Err(ApiError::new(403, "only the person themself proves their email"));
+            }
+            let proved = oidc.prove(id_token).await?;
+            // Spent as a sign-in is, and with the same record: otherwise a copy of someone's ID token, used or not,
+            // would let anyone in the org put that person's email on their own account, and be who signs in with it.
+            if !db::spend_sign_in(&app.pool, p.org, &proved.hash, proved.good_until).await? {
+                return Err(ApiError::new(
+                    401,
+                    "the ID token is refused: it has already been used in this org; sign in again",
+                ));
+            }
+            Some(proved.email)
+        }
+    };
     let a = db::set_email(&app.pool, p.org, them, address.as_deref()).await.map_err(|e| match e {
         diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _) => {
             ApiError::new(409, "someone else in this org has that email")

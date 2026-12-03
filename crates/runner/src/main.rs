@@ -86,6 +86,8 @@ async fn main() -> Result<()> {
         println!("{}", version(json));
         return Ok(());
     }
+    // Before anything is read or started: what the runner holds is not for the agents it runs.
+    sandbox::close_to_others()?;
     let cwd = args.value("--cwd").map(PathBuf::from);
     let config = args.value("--config");
     match args.0.first().map(String::as_str) {
@@ -234,11 +236,15 @@ fn start(
     }
     // A token the runner keeps for itself is one it can replace when it is close to running out.
     let renews = given.is_none() && now.token.keeps();
+    if renews && let Err(e) = login::ready(&now.token) {
+        eprintln!("runner: {e:#}. Its token stays where it is, beside its settings, when it is renewed.");
+    }
     let token = match given {
         Some(token) => token,
+        // Kept for one switchboard, and given back only for that one: see `harbor_sdk::secret`.
         None => now
             .token
-            .load()
+            .load_for(&now.url)
             .with_context(|| format!("could not read the runner's token from {}", now.token))?
             .with_context(|| format!("there is no token in {}: sign this runner in with `runner login`", now.token))?,
     };
@@ -288,7 +294,7 @@ async fn probe(
         cmd.join(" "),
         if sandboxed { format!("  (in the {} sandbox)", sandbox::kind().name()) } else { String::new() }
     );
-    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd)? } else { cmd };
+    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, &[])? } else { cmd };
     let t0 = Instant::now();
     let mut h = Harness::spawn(&cmd, cwd)?;
     h.trace = trace;
@@ -734,7 +740,14 @@ async fn turn(
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
         let cmd = harness(&startup, &acp::command(&now.harness))?;
-        let mut h = Harness::spawn(&if now.sandbox { sandbox::wrap(&cmd, cwd)? } else { cmd }, cwd)?;
+        let mut h = Harness::spawn(
+            &if now.sandbox {
+                sandbox::wrap(&cmd, cwd, &sandbox::own_files(setup.conf.file.as_deref(), &now.token))?
+            } else {
+                cmd
+            },
+            cwd,
+        )?;
         h.allow_tools = now.tools;
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
         tokio::time::timeout(Duration::from_secs(60), h.initialize())

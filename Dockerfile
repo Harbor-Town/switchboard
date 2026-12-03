@@ -13,6 +13,11 @@
 # The runner needs HARBOR_URL and HARBOR_RUNNER_TOKEN, and whatever key its harness signs in with (ANTHROPIC_API_KEY,
 # OPENAI_API_KEY, GEMINI_API_KEY). Its settings are kept in /data and its agents work in /work: mount a volume on each
 # to keep them. The container is the sandbox, so nothing of the machine it runs on is in reach unless it is mounted.
+# Inside it the runner is root and agents are another user, so /data is not theirs to read. It needs capabilities Docker
+# gives by default: SETUID and SETGID to start agents as their user, CHOWN to take /data and give /work at start, KILL
+# to stop them. Do not start it with `--cap-drop ALL`, nor with `--privileged`, the Docker socket mounted, or the
+# host's network or process ids: those make root in here root on the machine. Where root is refused (Kubernetes'
+# "restricted" pods, OpenShift), start it as 10001 (`--user`): it runs, and says agents can then read its token.
 #
 #   docker run -d -e HARBOR_URL=https://switchboard.example -e HARBOR_RUNNER_TOKEN -e ANTHROPIC_API_KEY \
 #     -v harbor-runner:/data -v harbor-work:/work runner
@@ -53,10 +58,12 @@ RUN cargo build --release --locked --target "$(cat /triple)" -p runner \
 # Node, because the harnesses are started with npx.
 FROM node:22-bookworm-slim AS runner
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client curl ripgrep && rm -rf /var/lib/apt/lists/* \
-    && useradd --uid 10001 --create-home harbor && mkdir -p /data /work && chown harbor:harbor /data /work
+    && useradd --uid 10001 --create-home harbor && mkdir -p /data /work && chown harbor:harbor /work && chmod 700 /data
 COPY --from=build-runner /out/runner /out/mock-harness /usr/local/bin/
-USER 10001
-ENV HARBOR_SANDBOX=container HARBOR_HOME=/data HARBOR_AGENTS=/work
+# The runner is root and starts each harness as `harbor`, so an agent can neither read nor change what is in /data:
+# the runner's settings, and its token if it keeps one. /work and its own home are all `harbor` can write. Started
+# as another user (`--user`), the runner and its agents are one user as they were, and it says so.
+ENV HARBOR_SANDBOX=container HARBOR_HOME=/data HARBOR_AGENTS=/work HARBOR_AGENT_UID=10001 HARBOR_AGENT_HOME=/home/harbor
 VOLUME ["/data", "/work"]
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/runner"]
