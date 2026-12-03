@@ -226,8 +226,10 @@ async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(
     }
     let _run = run.spawn().unwrap();
     let kept = || token_file.exists().then(|| kept_for(&token_file, org.url()));
+    // The new token is written before the settings name its place, so a moved one is waited for in both.
+    let moved = || !loose || settings(&dir)["token"]["path"] == json!(token_file);
     for _ in 0..100 {
-        if kept().is_some_and(|k| k != old) {
+        if kept().is_some_and(|k| k != old) && moved() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(if replaced { 100 } else { 20 })).await;
