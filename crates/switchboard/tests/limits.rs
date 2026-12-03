@@ -66,6 +66,42 @@ async fn wrong_admin_tokens_block_the_address_even_for_the_right_one() {
     org.me.get("/v1/me").await.ok();
 }
 
+/// Behind a proxy every caller comes from the proxy's address, so one guessing at the admin token would lock out the
+/// real admin too. With the proxy trusted, each is counted as the address the proxy heard from, and what a caller
+/// writes in the header themself is not believed.
+#[tokio::test]
+async fn behind_a_trusted_proxy_wrong_admin_tokens_block_only_who_sent_them() {
+    let proxies = switchboard::limit::Net::parse_list("127.0.0.0/8, ::1").unwrap();
+    let org = server(Limits { wrong_admin: FIVE, proxies, ..Limits::off() }).await;
+    let path = format!("{}/v1/admin/orgs/{}/tokens", org.url(), org.id);
+    let http = reqwest::Client::new();
+    let ask = async |token: &str, forwarded: &str| {
+        http.get(&path).bearer_auth(token).header("x-forwarded-for", forwarded).send().await.unwrap().status().as_u16()
+    };
+    let admin = org.server.admin().token.clone();
+    for _ in 0..5 {
+        // The guesser says it is the admin's address; the proxy adds where it really heard from.
+        assert_eq!(ask("guess", "198.51.100.7, 203.0.113.66").await, 401);
+    }
+    assert_eq!(ask("guess", "203.0.113.66").await, 429);
+    assert_eq!(ask(&admin, "198.51.100.7").await, 200, "the admin's own address is untouched");
+    assert_eq!(ask(&admin, "203.0.113.66").await, 429);
+}
+
+/// From anyone not trusted, the header is not read: a guesser cannot spread its guesses over made-up addresses.
+#[tokio::test]
+async fn an_untrusted_caller_cannot_say_where_it_is_from() {
+    let org = server(Limits { wrong_admin: FIVE, ..Limits::off() }).await;
+    let path = format!("{}/v1/admin/orgs/{}/tokens", org.url(), org.id);
+    let http = reqwest::Client::new();
+    let mut statuses = Vec::new();
+    for i in 0..6 {
+        let r = http.get(&path).bearer_auth("guess").header("x-forwarded-for", format!("203.0.113.{i}")).send();
+        statuses.push(r.await.unwrap().status().as_u16());
+    }
+    assert_eq!(statuses, [401, 401, 401, 401, 401, 429]);
+}
+
 #[tokio::test]
 async fn the_right_admin_token_takes_nothing_from_the_address() {
     let org = server(Limits { wrong_admin: FIVE, ..Limits::off() }).await;

@@ -3,6 +3,12 @@
 //! `HARBOR_TOKEN_STORE=file` says so, it is a file only its owner can read.
 //!
 //! A program can also be handed its token in a variable (`Kept::Env`), which is kept nowhere.
+//!
+//! A runner's token is kept together with the switchboard it is for (`save_for`, `load_for`), and is given back only
+//! for that switchboard. The settings file that says where the token is kept also says which switchboard to call,
+//! and anything on the machine that can start the runner can hand it a settings file of its own: an agent in the
+//! sandbox can, and the runner is let into the keychain where the agent is not. Without this, such a file naming
+//! the runner's keychain item and another address would have the runner carry its token there.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -110,6 +116,15 @@ pub fn write_private(path: &Path, text: &str) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Whether two addresses are the same switchboard: the same scheme, host and port. One that is no address is the
+/// same only as itself.
+fn same_place(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+        _ => a == b,
+    }
+}
+
 impl Kept {
     /// Keep `token` here, in place of any kept before.
     pub fn save(&self, token: &str) -> io::Result<()> {
@@ -142,6 +157,42 @@ impl Kept {
                 _ => Ok(()),
             },
             Kept::Env => Ok(()),
+        }
+    }
+
+    /// Keep `token` here as the one for the switchboard at `url`, in place of any kept before.
+    pub fn save_for(&self, token: &str, url: &str) -> io::Result<()> {
+        self.save(&format!("{token} {url}"))
+    }
+
+    /// The token kept here, if there is one, to call the switchboard at `url` with. Refused if it was kept for
+    /// another switchboard.
+    ///
+    /// One kept before tokens were kept with their switchboard is taken for `url` and kept so from now on, if it is
+    /// a runner's own (`runner-...`). By then the runner has been started by whoever set it up, or no agent would be
+    /// running to try anything. Anything else kept bare, such as the app's token for its person, is never given out
+    /// here.
+    pub fn load_for(&self, url: &str) -> io::Result<Option<String>> {
+        let Some(kept) = self.load()? else { return Ok(None) };
+        match kept.split_once(' ') {
+            Some((token, its)) if same_place(its, url) => Ok(Some(token.to_owned())),
+            Some((_, its)) => Err(other(format!(
+                "the token in {self} is for the switchboard at {its}, and is not sent to {url}. To move this runner to another switchboard, sign it out and in again"
+            ))),
+            None if self.is_a_runners() => {
+                self.save_for(&kept, url)?;
+                Ok(Some(kept))
+            }
+            None => Err(other(format!("what is kept in {self} is not a runner's token"))),
+        }
+    }
+
+    /// Whether this is a place `place` gives a runner's token: `runner-<id>`, in the keychain or as a file.
+    fn is_a_runners(&self) -> bool {
+        match self {
+            Kept::Keychain { item } => item.starts_with("runner-"),
+            Kept::File { path } => path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("runner-")),
+            Kept::Env => false,
         }
     }
 
@@ -197,6 +248,46 @@ mod tests {
             1,
             "no half-written copy is left beside it"
         );
+    }
+
+    #[test]
+    fn a_token_kept_for_a_switchboard_is_given_back_only_for_it() {
+        let kept = Kept::File { path: dir("for").join("runner-r1.token") };
+        kept.save_for("harbor_r_one", "https://sb.example").unwrap();
+        for same in ["https://sb.example", "https://sb.example/", "https://SB.example:443/v1"] {
+            assert_eq!(kept.load_for(same).unwrap().as_deref(), Some("harbor_r_one"), "{same}");
+        }
+        for other in
+            ["https://evil.example", "http://sb.example", "https://sb.example:8443", "https://sb.example.evil.test"]
+        {
+            let e = kept.load_for(other).unwrap_err().to_string();
+            assert!(e.contains("is for the switchboard at https://sb.example, and is not sent to"), "{e}");
+        }
+        assert_eq!(
+            Kept::File { path: dir("for-none").join("runner-r1.token") }.load_for("https://sb.example").unwrap(),
+            None
+        );
+    }
+
+    /// A runner signed in before tokens were kept with their switchboard: its token is taken for the switchboard it
+    /// is first started with, and for no other after that.
+    #[test]
+    fn a_runners_token_kept_bare_is_kept_for_the_first_switchboard_it_is_asked_for() {
+        let kept = Kept::File { path: dir("bare").join("runner-r1.token") };
+        kept.save("harbor_r_one").unwrap();
+        assert_eq!(kept.load_for("https://sb.example").unwrap().as_deref(), Some("harbor_r_one"));
+        assert!(kept.load_for("https://evil.example").is_err());
+        assert_eq!(kept.load_for("https://sb.example").unwrap().as_deref(), Some("harbor_r_one"));
+    }
+
+    /// The app keeps its person's token bare, in the same keychain. A settings file that names it gets nothing.
+    #[test]
+    fn a_token_kept_bare_that_is_not_a_runners_is_never_given_out() {
+        let kept = Kept::File { path: dir("person").join("person.token") };
+        kept.save("harbor_p_one").unwrap();
+        let e = kept.load_for("https://evil.example").unwrap_err().to_string();
+        assert!(e.ends_with("is not a runner's token"), "{e}");
+        assert_eq!(kept.load().unwrap().as_deref(), Some("harbor_p_one"), "and it is left as it was");
     }
 
     #[test]

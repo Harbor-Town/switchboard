@@ -38,6 +38,7 @@ async fn every_table_has_a_uuid_id_as_its_primary_key() {
             "invite",
             "organization",
             "runner",
+            "spent_sign_in",
             "task",
             "token"
         ]
@@ -58,7 +59,7 @@ async fn every_row_carries_its_org() {
     let with_org = names(&org, "SELECT table_name::text AS name FROM information_schema.columns WHERE table_schema = 'public' AND column_name = 'organization_id' ORDER BY 1").await;
     assert_eq!(
         with_org,
-        ["actor", "conversation", "conversation_member", "event", "invite", "runner", "task", "token"]
+        ["actor", "conversation", "conversation_member", "event", "invite", "runner", "spent_sign_in", "task", "token"]
     );
 }
 

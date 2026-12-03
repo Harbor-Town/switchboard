@@ -45,7 +45,8 @@ came to. The token alone says which org a request is for.
 - **Down:** one WebSocket per client, `GET /v1/stream`, carrying the org's events as JSON text frames.
 - **Sign-in:** a bearer token, `Authorization: Bearer <token>`, on every request and on the stream. A token belongs to
   one person or one runner. A browser cannot set headers on a WebSocket, so the stream also takes `?token=<token>`.
-  Only a browser should use that form: an address is written to the access logs of every proxy on the way.
+  Only a browser should use that form: an address is written to the access logs of every proxy on the way. No other
+  route takes it, and the admin token is never read from an address.
 - **TLS:** the server speaks plain HTTP and expects TLS to end in front of it. Anything but a local switchboard is
   reached over `https://`, and its stream over `wss://`.
 - **Errors:** a non-2xx status and `{"error": "<what went wrong>"}`. 401 no or bad token, 403 not yours to do, 404
@@ -366,6 +367,16 @@ row is; a token made before the server kept it has none.
 | `GET /v1/tokens` | | `{"tokens": [...]}`: the caller's own, newest first. The one the request came with has `"current": true`. |
 | `POST /v1/tokens` | optionally `label`, `days`, `runner` | Another token for the caller, with `token`, the secret, in the answer. With `runner`, the id of a runner the caller owns, the token is that runner's: a runner whose token ran out cannot renew it, so its owner gives it another. 403 for anyone else's. |
 | `POST /v1/tokens/{id}/revoke` | `{}` | Stops one of the caller's tokens working. Revoking it again keeps the first time. 404 if it is not the caller's. |
+| `POST /v1/tokens/revoke-all` | optionally `runner` or `person` | Stops every token of one holder that still works, and answers `{"revoked": [<id>, ...]}`. With no body they are the caller's own, the one the request came with among them; for a person, with those of every runner they own. A person's revoke-all, theirs or an admin's, always reaches their runners' tokens. With `runner` they are that runner's, for its owner; an org admin may name any `runner` or `person` of the org. 403 for anyone else's. |
+
+A holder makes itself another token only while it has fewer than 50 that work, or 5 for a runner: 409 past that,
+until one is revoked or expires. Signing in and the server's admin are not held to the count.
+
+**When a token may be in the wrong hands**, revoke all of its holder's with `revoke-all`, not only that one: whoever
+had it could make more of the holder's tokens with it, and those work until they are revoked too. A person's token
+makes runners and their tokens as well, so revoking all of a person's revokes their runners' too, and a token asked
+for while that happens is either revoked with the rest or not made. A person then signs
+in again; a runner's owner gives it a new one with `POST /v1/tokens`.
 
 To move to a new token, make one, start using it, then revoke the old one. A revoked or expired token gets a 401 that
 says which and when, on every instance at once. A stream signed in with it is closed with code `4001` and the same
@@ -384,6 +395,7 @@ These take the server's admin token.
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
 | `POST /v1/admin/orgs/{id}/tokens/{token}/revoke` | `{}` | Revokes anyone's token in the org. |
+| `POST /v1/admin/orgs/{id}/tokens/revoke-all` | `person` or `runner` (an id) | Revokes every working token of that holder. |
 | `POST /v1/admin/orgs/{id}/asks` | `paused` (true or false), optionally `reason` (1 to 500 characters, only when pausing) | `{"id", "asks_paused_since", "asks_paused_reason"}`, both null once resumed. Pausing again keeps when it began and takes the new reason. |
 
 ## Accounts
@@ -445,6 +457,10 @@ An ID token is believed when all of these hold. Any failure is a 401 that says w
 - It has not passed `exp`, and `iat` is no more than ten minutes ago: it is shown once, straight after signing in.
 - `email` is there and `email_verified` is true.
 - If the server is set to require a way of signing in, `amr` contains it.
+- It has not already signed in to this org. An ID token gives one token in each org its email is in, so a copy of
+  one that was used gets nothing there. It is spent only when a token is given: an answer that asks for `org` or
+  `handle` leaves it good, to be shown again with what was asked for. To sign in to the same org a second time, get
+  a new ID token from the issuer.
 
 Nothing else in the token matters. Two issuers that vouch for the same email are the same person.
 
@@ -481,10 +497,16 @@ code out of it. The code is after the `#` so that opening the link by mistake se
 | `GET /v1/people` | anyone in the org | | `{"people": [...]}`: the org's people as the directory has them, removed ones too. An admin sees everyone's `email`; anyone else sees their own, and null for the rest. |
 | `PUT /v1/people/{id}/role` | an admin | `role` | Makes them an `admin` or a `member`. |
 | `POST /v1/people/{id}/remove` | an admin | `{}` | Removes them. Every token of theirs is revoked, so their streams close with `4001`, and no new token can be made for them. Their runners are removed with them. What they said stays. |
-| `PUT /v1/people/{id}/email` | an admin | `email` (or null) | Says what their email is, for someone made without one. 409 if someone else in the org has it. |
+| `PUT /v1/people/{id}/email` | see below | `email` or `id_token`, or neither | Says what their email is, for someone made without one; with neither, takes it away. 409 if someone else in the org has it. |
 
 A change of role and a removal each write `actor.changed`. An org always has an admin: removing or demoting the only
 one is a 409. Coming back by an invite writes `actor.changed` too.
+
+An email decides who signs in, so who may give one depends on the server. Where an issuer is trusted, only the person
+gives their own, sending an `id_token` that proves it; an `email` is a 403, and so is an `id_token` from anyone else,
+an admin too. Otherwise an admin could give someone's account an address of their own and sign in as them. Where no
+issuer is trusted, an admin sends the `email`: they hand out the invites that sign people in anyway. Either way an
+admin may take an email away, which lets no one in.
 
 `GET /v1/me` has `email` for a person. An admin may also read every token of the org with `GET /v1/tokens?all=1` (403
 for anyone else) and revoke any of them with `POST /v1/tokens/{id}/revoke`.

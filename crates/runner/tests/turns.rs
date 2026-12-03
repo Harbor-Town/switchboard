@@ -49,7 +49,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
     let mut all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock", "folder": dir.join("agents")});
     all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
     std::fs::write(dir.join("runner.json"), all.to_string()).unwrap();
-    std::fs::write(dir.join("runner.token"), &org.runner.token).unwrap();
+    std::fs::write(dir.join("runner.token"), format!("{} {}", org.runner.token, org.url())).unwrap();
     Command::new(env!("CARGO_BIN_EXE_runner"))
         .args(["run", "--config"])
         .arg(dir.join("runner.json"))

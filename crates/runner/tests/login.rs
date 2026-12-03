@@ -32,6 +32,14 @@ fn runner(dir: &Path, words: &[&str]) -> Command {
     cmd
 }
 
+/// The token kept in `file`, which is kept with the switchboard it is for.
+fn kept_for(file: &Path, url: &str) -> String {
+    let kept = std::fs::read_to_string(file).unwrap();
+    let (token, its) = kept.split_once(' ').expect("a token and its switchboard");
+    assert_eq!(its, url);
+    token.to_owned()
+}
+
 fn settings(dir: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(dir.join("runner.json")).unwrap()).unwrap()
 }
@@ -78,12 +86,12 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
 
     let saved = settings(&dir);
     let id = saved["runner"].as_str().unwrap();
-    let token_file = dir.join(format!("runner-{id}.token"));
+    let token_file = dir.join("runner-tokens").join(format!("runner-{id}.token"));
     assert_eq!(
         (&saved["name"], &saved["org"], &saved["url"], &saved["token"]),
         (&json!("laptop"), &json!("acme"), &json!(org.url()), &json!({"in": "file", "path": token_file}))
     );
-    let token = std::fs::read_to_string(&token_file).unwrap();
+    let token = kept_for(&token_file, org.url());
     let me = Client::new(org.url(), &token).get("/v1/me").await.ok();
     assert_eq!(
         (&me["runner"], &me["name"], &me["owner"]),
@@ -163,7 +171,10 @@ async fn a_program_hands_a_runner_its_token_on_standard_input() {
         (&saved["runner"], &saved["name"], &saved["org"]),
         (&json!(org.runner_id), &json!("local"), &json!("acme"))
     );
-    assert_eq!(std::fs::read_to_string(dir.join(format!("runner-{}.token", org.runner_id))).unwrap(), org.runner.token);
+    assert_eq!(
+        kept_for(&dir.join("runner-tokens").join(format!("runner-{}.token", org.runner_id)), org.url()),
+        org.runner.token
+    );
 
     let (ok, said) = ran(
         runner(&folder("stdin-person", &org), &["login", "--url", org.url(), "--token-stdin"]),
@@ -175,35 +186,62 @@ async fn a_program_hands_a_runner_its_token_on_standard_input() {
 
 /// A runner that keeps its own token makes a new one when the old is close to running out, keeps it where the old
 /// one was, and revokes the old. One handed its token each time it starts is left alone: it has nowhere to keep one.
+/// One kept loose beside the settings, as runners signed in before `runner-tokens` keep it, is moved there.
 #[rstest::rstest]
-#[case::kept_by_the_runner(false, true)]
-#[case::handed_to_it(true, false)]
+#[case::kept_by_the_runner(false, true, false)]
+#[case::handed_to_it(true, false, false)]
+#[case::kept_loose(false, true, true)]
 #[tokio::test]
 async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(
     #[case] by_variable: bool,
     #[case] replaced: bool,
+    #[case] loose: bool,
 ) {
     let org = Org::new().await;
-    let dir = folder(if by_variable { "renew-env" } else { "renew" }, &org);
+    let dir = folder(
+        match (by_variable, loose) {
+            (true, _) => "renew-env",
+            (_, true) => "renew-loose",
+            _ => "renew",
+        },
+        &org,
+    );
     let made = org.me.post("/v1/runners", json!({"name": "short", "days": 5})).await.ok();
     let (id, old) = (made["id"].as_str().unwrap(), made["token"].as_str().unwrap());
     let (ok, said) = ran(runner(&dir, &["login", "--url", org.url(), "--token-stdin"]), Some(old)).await;
     assert!(ok, "{said}");
-    let token_file = dir.join(format!("runner-{id}.token"));
+    let (tokens, loose_file) = (dir.join("runner-tokens"), dir.join(format!("runner-{id}.token")));
+    let token_file = tokens.join(format!("runner-{id}.token"));
+    if loose {
+        std::fs::rename(&token_file, &loose_file).unwrap();
+        std::fs::remove_dir(&tokens).unwrap();
+        let mut saved = settings(&dir);
+        saved["token"] = json!({"in": "file", "path": loose_file});
+        std::fs::write(dir.join("runner.json"), saved.to_string()).unwrap();
+    }
 
     let mut run = runner(&dir, &["run", "--harness", "mock"]);
     if by_variable {
         run.env("HARBOR_RUNNER_TOKEN", old);
     }
     let _run = run.spawn().unwrap();
-    let kept = || std::fs::read_to_string(&token_file).unwrap();
+    let kept = || token_file.exists().then(|| kept_for(&token_file, org.url()));
     for _ in 0..100 {
-        if kept() != old {
+        if kept().is_some_and(|k| k != old) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(if replaced { 100 } else { 20 })).await;
     }
-    assert_eq!(kept() != old, replaced);
+    assert_eq!(kept().is_some_and(|k| k != old), replaced);
+    if loose {
+        assert_eq!(settings(&dir)["token"], json!({"in": "file", "path": token_file}), "the settings say where");
+        assert!(!loose_file.exists(), "the loose one is gone");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&tokens).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
     // The runner keeps the new token before it revokes the old, so the revoke can come a moment later.
     let mut status = 0;
     for _ in 0..50 {
@@ -215,8 +253,44 @@ async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(
     }
     assert_eq!(status, if replaced { 401 } else { 200 }, "the old token is revoked once the new one is kept");
     if replaced {
-        let me = Client::new(org.url(), &kept()).get("/v1/me").await.ok();
+        let me = Client::new(org.url(), &kept().unwrap()).get("/v1/me").await.ok();
         assert_eq!(me["runner"], id);
         assert!(me["token"]["expires_in_days"].as_i64().unwrap() > 30, "{me}");
     }
+}
+
+/// The settings say where the token is kept and which switchboard to call, and anything on the machine that can
+/// start the runner can give it settings of its own, an agent it runs among them. The token still goes only to the
+/// switchboard it was kept for: not to another named on the command line, nor to one in a settings file made up to
+/// name the runner's token.
+#[tokio::test]
+async fn a_kept_token_is_sent_to_no_switchboard_but_its_own() {
+    let org = Org::new().await;
+    let dir = folder("bound", &org);
+    let (ok, said) = ran(runner(&dir, &["login", "--url", org.url(), "--token-stdin"]), Some(&org.runner.token)).await;
+    assert!(ok, "{said}");
+    let token_file = dir.join("runner-tokens").join(format!("runner-{}.token", org.runner_id));
+
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let elsewhere = format!("http://{}", other.local_addr().unwrap());
+    let (ok, said) = ran(runner(&dir, &["run", "--harness", "mock", "--url", &elsewhere]), None).await;
+    assert!(
+        !ok && said.contains(&format!("is for the switchboard at {}, and is not sent to {elsewhere}", org.url())),
+        "{said}"
+    );
+
+    let made_up = folder("bound-made-up", &org);
+    std::fs::write(
+        made_up.join("runner.json"),
+        json!({"url": elsewhere, "runner": org.runner_id, "token": {"in": "file", "path": token_file}}).to_string(),
+    )
+    .unwrap();
+    let (ok, said) = ran(runner(&made_up, &["run", "--harness", "mock"]), None).await;
+    assert!(!ok && said.contains("is not sent to"), "{said}");
+    let (_, said) = ran(runner(&made_up, &["logout"]), None).await;
+    assert!(!said.contains(&org.runner.token), "{said}");
+
+    let called = tokio::time::timeout(Duration::from_millis(300), other.accept()).await;
+    assert!(called.is_err(), "nothing called the other switchboard");
+    org.runner.get("/v1/me").await.ok();
 }

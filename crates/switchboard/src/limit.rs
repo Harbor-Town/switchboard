@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,73 @@ pub struct Limits {
     pub streams: usize,
     /// How often a stream is pinged. One that answers nothing for `silent()` is closed.
     pub ping: Duration,
+    /// The proxies in front of this server whose `X-Forwarded-For` is believed, so that wrong admin tokens are
+    /// counted against whoever sent them and not against the proxy. None by default: from anyone else the header
+    /// is whatever the caller wants it to be.
+    pub proxies: Vec<Net>,
+}
+
+/// A block of addresses, such as `172.16.0.0/12`, or one address.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Net {
+    addr: IpAddr,
+    bits: u8,
+}
+
+impl Net {
+    /// `10.0.0.0/8`, `fd00::/8`, or an address alone.
+    pub fn parse(s: &str) -> Result<Net, String> {
+        let bad = || format!("`{s}` is not an address or a block of them, such as 172.16.0.0/12");
+        let (addr, bits) = s.trim().split_once('/').map_or((s.trim(), None), |(a, b)| (a, Some(b)));
+        let addr: IpAddr = addr.parse().map_err(|_| bad())?;
+        let most = if addr.is_ipv4() { 32 } else { 128 };
+        let bits = bits.map_or(Ok(most), |b| b.parse::<u8>().map_err(|_| bad()))?;
+        if bits > most {
+            return Err(bad());
+        }
+        Ok(Net { addr, bits })
+    }
+
+    /// A list of them, separated by commas. Empty is none.
+    pub fn parse_list(s: &str) -> Result<Vec<Net>, String> {
+        s.split(',').filter(|n| !n.trim().is_empty()).map(Net::parse).collect()
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        // An IPv4 address that came in over IPv6 is the IPv4 address.
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+            v4 => v4,
+        };
+        let (a, b, len) = match (self.addr, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => (u128::from(a.to_bits()), u128::from(b.to_bits()), 32),
+            (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits(), b.to_bits(), 128),
+            _ => return false,
+        };
+        let shift = len - u32::from(self.bits);
+        shift >= len || a >> shift == b >> shift
+    }
+}
+
+/// Who sent a request that reached this server from `peer`: the peer itself, unless it is one of `proxies`. Then it
+/// is the last address in `X-Forwarded-For` that is not a proxy, as each proxy adds the one it heard from to the
+/// end, and only what the proxies added can be believed. Anything before is the caller's to write.
+pub fn caller<'a>(peer: IpAddr, proxies: &[Net], forwarded: impl Iterator<Item = &'a str>) -> IpAddr {
+    let trusted = |ip: IpAddr| proxies.iter().any(|n| n.contains(ip));
+    if !trusted(peer) {
+        return peer;
+    }
+    let mut chain: Vec<&str> = forwarded.flat_map(|h| h.split(',')).map(str::trim).collect();
+    let mut last = peer;
+    while let Some(hop) = chain.pop() {
+        match hop.parse::<IpAddr>() {
+            Ok(ip) if trusted(ip) => last = ip,
+            Ok(ip) => return ip,
+            // What cannot be read was not written by a proxy that can be believed.
+            Err(_) => return last,
+        }
+    }
+    last
 }
 
 impl Default for Limits {
@@ -52,6 +120,7 @@ impl Default for Limits {
             wrong_admin: Some(Rate { per_sec: 1.0, burst: 20.0 }),
             streams: 20,
             ping: Duration::from_secs(10),
+            proxies: Vec::new(),
         }
     }
 }
@@ -59,7 +128,14 @@ impl Default for Limits {
 impl Limits {
     /// No limits at all, for measuring the server.
     pub fn off() -> Self {
-        Self { person: None, runner: None, wrong_admin: None, streams: usize::MAX, ping: Duration::from_secs(10) }
+        Self {
+            person: None,
+            runner: None,
+            wrong_admin: None,
+            streams: usize::MAX,
+            ping: Duration::from_secs(10),
+            proxies: Vec::new(),
+        }
     }
 
     /// A stream that has answered nothing for this long, not even a ping, is closed: its other end is gone without
@@ -117,6 +193,66 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use rstest::rstest;
+
+    fn ip(s: &str) -> std::net::IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[rstest]
+    #[case("10.0.0.0/8", "10.200.3.4", true)]
+    #[case("10.0.0.0/8", "11.0.0.1", false)]
+    #[case("172.16.0.0/12", "172.31.255.255", true)]
+    #[case("172.16.0.0/12", "172.32.0.0", false)]
+    #[case("127.0.0.1", "127.0.0.1", true)]
+    #[case("127.0.0.1", "127.0.0.2", false)]
+    #[case("0.0.0.0/0", "8.8.8.8", true)]
+    #[case("fd00::/8", "fd12::1", true)]
+    #[case("fd00::/8", "fe80::1", false)]
+    #[case("::/0", "2001:db8::1", true)]
+    #[case("10.0.0.0/8", "::ffff:10.1.2.3", true)]
+    #[case("10.0.0.0/8", "fd00::1", false)]
+    fn a_block_holds_the_addresses_it_should(#[case] net: &str, #[case] addr: &str, #[case] holds: bool) {
+        assert_eq!(Net::parse(net).unwrap().contains(ip(addr)), holds);
+    }
+
+    #[rstest]
+    #[case("10.0.0.0/33")]
+    #[case("fd00::/129")]
+    #[case("10.0.0")]
+    #[case("proxy")]
+    #[case("10.0.0.0/x")]
+    fn what_is_not_a_block_is_refused(#[case] net: &str) {
+        assert!(Net::parse(net).is_err());
+    }
+
+    #[test]
+    fn a_list_of_blocks_may_be_empty() {
+        assert_eq!(Net::parse_list(" ").unwrap(), vec![]);
+        assert_eq!(Net::parse_list("10.0.0.0/8, 127.0.0.1").unwrap().len(), 2);
+    }
+
+    #[rstest]
+    // Not from a proxy: the header is the caller's to write, and is not read.
+    #[case("203.0.113.9", &["198.51.100.1"], "203.0.113.9")]
+    #[case("10.0.0.2", &[], "10.0.0.2")]
+    // From a proxy: the last address it added that is not a proxy itself.
+    #[case("10.0.0.2", &["198.51.100.1"], "198.51.100.1")]
+    #[case("10.0.0.2", &["1.1.1.1, 198.51.100.1"], "198.51.100.1")]
+    #[case("10.0.0.2", &["1.1.1.1", "198.51.100.1"], "198.51.100.1")]
+    #[case("10.0.0.2", &["198.51.100.1, 10.0.0.7"], "198.51.100.1")]
+    #[case("10.0.0.2", &["garbage, 198.51.100.1"], "198.51.100.1")]
+    // Nothing to read, or only what cannot be: the nearest that is known.
+    #[case("10.0.0.2", &[], "10.0.0.2")]
+    #[case("10.0.0.2", &["10.0.0.7"], "10.0.0.7")]
+    #[case("10.0.0.2", &["198.51.100.1, garbage"], "10.0.0.2")]
+    fn the_caller_is_the_last_address_no_trusted_proxy_could_have_written(
+        #[case] peer: &str,
+        #[case] headers: &[&str],
+        #[case] want: &str,
+    ) {
+        let proxies = Net::parse_list("10.0.0.0/8").unwrap();
+        assert_eq!(caller(ip(peer), &proxies, headers.iter().copied()), ip(want));
+    }
 
     use super::*;
 

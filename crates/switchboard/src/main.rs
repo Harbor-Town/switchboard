@@ -5,7 +5,11 @@
 //!   SB_POOL           database connections to keep (default 16)
 //!   SB_RATE_PERSON    requests one person can make, as <per second>/<burst> or off (default 10/50)
 //!   SB_RATE_RUNNER    requests one runner can make, for all its agents (default 200/1000)
-//!   SB_RATE_ADMIN     wrong admin tokens from one address (default 1/20). Behind a proxy every caller has the proxy's.
+//!   SB_RATE_ADMIN     wrong admin tokens from one address (default 1/20). Behind a proxy every caller has the proxy's,
+//!                     unless the proxy is in SB_TRUSTED_PROXIES.
+//!   SB_TRUSTED_PROXIES  proxies in front of this server, as addresses or blocks such as 172.16.0.0/12, separated by
+//!                     commas (default: none). Their X-Forwarded-For says who the caller is; from anyone else it is not
+//!                     read. Name only proxies that add to that header, or anyone can say they are anyone.
 //!   SB_STREAMS        streams one caller can hold open (default 20)
 //!   SB_OIDC_ISSUER    the OpenID Connect issuer whose ID tokens sign people in (default: none, and people join and
 //!                     sign in by an invite's code)
@@ -13,7 +17,7 @@
 //!   SB_OIDC_AMR       if set, an ID token's `amr` must contain it, such as `otp`
 //!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
 
-use switchboard::limit::{Limits, Rate};
+use switchboard::limit::{Limits, Net, Rate};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -50,6 +54,8 @@ async fn main() -> anyhow::Result<()> {
             wrong_admin: rate("SB_RATE_ADMIN", d.wrong_admin)?,
             streams: env("SB_STREAMS", &d.streams.to_string()).parse()?,
             ping: d.ping,
+            proxies: Net::parse_list(&env("SB_TRUSTED_PROXIES", ""))
+                .map_err(|e| anyhow::anyhow!("SB_TRUSTED_PROXIES: {e}"))?,
         },
     };
     let listener = tokio::net::TcpListener::bind(env("SB_LISTEN", "127.0.0.1:4600")).await?;

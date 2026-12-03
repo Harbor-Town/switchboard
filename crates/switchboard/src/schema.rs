@@ -101,6 +101,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    spent_sign_in (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        proof_hash -> Bytea,
+        spent_at -> Timestamptz,
+        good_until -> Timestamptz,
+    }
+}
+
+diesel::table! {
     task (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -137,6 +147,7 @@ diesel::joinable!(conversation -> organization (organization_id));
 diesel::joinable!(event -> organization (organization_id));
 diesel::joinable!(invite -> organization (organization_id));
 diesel::joinable!(runner -> organization (organization_id));
+diesel::joinable!(spent_sign_in -> organization (organization_id));
 diesel::joinable!(task -> organization (organization_id));
 diesel::joinable!(token -> organization (organization_id));
 
@@ -148,6 +159,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     invite,
     organization,
     runner,
+    spent_sign_in,
     task,
     token,
 );
