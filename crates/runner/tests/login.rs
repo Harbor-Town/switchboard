@@ -226,8 +226,9 @@ async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(
     }
     let _run = run.spawn().unwrap();
     let kept = || token_file.exists().then(|| kept_for(&token_file, org.url()));
-    // The new token is written before the settings name its place, so a moved one is waited for in both.
-    let moved = || !loose || settings(&dir)["token"]["path"] == json!(token_file);
+    // The new token is written, then the settings name its place, then the loose one is removed: a moved one is waited
+    // for in all three.
+    let moved = || !loose || (settings(&dir)["token"]["path"] == json!(token_file) && !loose_file.exists());
     for _ in 0..100 {
         if kept().is_some_and(|k| k != old) && moved() {
             break;

@@ -9,7 +9,7 @@
 # provenance, are free only while the repository is public. Once it is, each file and image also gets provenance:
 # a statement signed by GitHub that it came from this commit of this repository, which anyone can check with
 #
-#   gh attestation verify runner-x86_64-linux.tar.gz --repo Harbor-Town/switchboard
+#   gh attestation verify harbor-runner-0.1.0-linux-x86_64.tar.gz --repo Harbor-Town/switchboard
 #   gh attestation verify oci://ghcr.io/harbor-town/runner:0.1.0 --repo Harbor-Town/switchboard
 #
 # The Mac runner and harbor-acp are not built here: they are built with the Mac app and signed with it, by the
@@ -71,6 +71,7 @@ jobs:
     env:
       TRIPLE: ${{ matrix.arch }}-unknown-linux-gnu
       ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,8 +99,9 @@ jobs:
       - name: Pack
         run: |
           mkdir out
+          # Each file, and the folder in it, is named harbor-<program>-<version>-<os>-<arch>, like every file of a release.
           for program in runner harbor-acp; do
-            name="$program-$ARCH-linux"
+            name="harbor-${program#harbor-}-$VERSION-linux-$ARCH"
             mkdir "$name"
             cp "target/$TRIPLE/release/$program" LICENSE "$name/"
             # The arm build is run under emulation, once, to see that it starts.

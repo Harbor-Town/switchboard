@@ -202,7 +202,8 @@ async fn a_turn_asked_to_stop_closes_with_what_it_had_and_stopped(#[case] env: &
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let _runner = runner(&org, &[], 200, env);
+    // A second between chunks, so that the stop lands before the next one even on a slow machine.
+    let _runner = runner(&org, &[], 1000, env);
     let task = org.ask(&fox, "write a long answer").await;
     stream.until(|e| e["kind"] == "delta" && e["task"] == task).await;
     org.me.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.ok();
