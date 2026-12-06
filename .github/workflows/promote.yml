@@ -54,16 +54,16 @@ jobs:
           mkdir files
           gh release download "$RC" --repo "$GITHUB_REPOSITORY" --dir files
           (cd files && sha256sum --check SHA256SUMS)
-          # A published release's files are never replaced: people have downloaded them.
+          # A published release's files are never replaced: people have downloaded them. A draft from an earlier
+          # promote is made again, so it holds this candidate's files and no others; its tag stays.
           if shown=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> why); then
             [ "$shown" = true ] || { echo "::error::$TAG is published: its files stay as they are"; exit 1; }
-            gh release upload "$TAG" files/* --repo "$GITHUB_REPOSITORY" --clobber
-          elif grep -q "release not found" why; then
-            gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-              --title "Harbor switchboard ${TAG#v}" --generate-notes
-          else
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+          elif ! grep -q "release not found" why; then
             cat why; exit 1
           fi
+          gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Harbor switchboard ${TAG#v}" --generate-notes
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
