@@ -411,7 +411,7 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let _runner = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let mut runner = Command::new(env!("CARGO_BIN_EXE_runner"))
         .args(["run", "--url", org.url(), "--unrestricted", "--parent-pipe"])
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
