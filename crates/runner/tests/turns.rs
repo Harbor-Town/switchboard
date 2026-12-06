@@ -1,14 +1,14 @@
 //! The runner end to end: the built binary, signed in to a test switchboard, giving its agents' turns to the mock harness.
 
-use harbor_sdk::testing::{Caller, Org, PATIENCE, Stream, TestServer};
+use harbor_sdk::testing::{Caller, Hold, Org, PATIENCE, Stream, TestServer};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 
-/// The runner for `org`'s runner `local`, with these flags, the mock harness typing out a word every `delay_ms`, and
-/// these settings for it. It is killed when dropped.
-fn runner(org: &Org, flags: &[&str], delay_ms: u64, env: &[(&str, &str)]) -> Child {
+/// The runner for `org`'s runner `local`, with these flags and these settings for the mock harness. It is killed
+/// when dropped.
+fn runner(org: &Org, flags: &[&str], env: &[(&str, &str)]) -> Child {
     Command::new(exe())
         .args(["run", "--url", org.url()])
         .args(flags)
@@ -16,7 +16,6 @@ fn runner(org: &Org, flags: &[&str], delay_ms: u64, env: &[(&str, &str)]) -> Chi
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
         .current_dir(std::env::temp_dir())
-        .env("MOCK_DELAY_MS", delay_ms.to_string())
         // A harness that will not stop is given half a second, not the five a real one is.
         .env("HARBOR_STOP_GRACE_MS", "500")
         // And it looks at its settings file five times a second, not every two seconds.
@@ -56,7 +55,6 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
         .args(flags)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
-        .env("MOCK_DELAY_MS", "1")
         .current_dir(std::env::temp_dir())
         .kill_on_drop(true)
         .spawn()
@@ -72,19 +70,29 @@ fn config(dir: &std::path::Path, words: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-/// Everything on the stream about `task`, up to and including the reply that closes it.
-async fn turn(stream: &mut Stream, task: &str) -> Vec<Value> {
+/// The runner's setting that has its mock harnesses hold their turns until `hold` is released.
+fn held(hold: &Hold) -> [(&str, &str); 1] {
+    [("MOCK_HOLD", hold.path().to_str().unwrap())]
+}
+
+/// Everything on the stream about `task`, up to and including the first that `last` accepts.
+async fn turn_until(stream: &mut Stream, task: &str, last: impl Fn(&Value) -> bool) -> Vec<Value> {
     let mut seen = Vec::new();
     loop {
         let e = stream.next().await;
-        let closes = e["kind"] == "message" && e["body"]["closes"] == task;
-        if e["task"] == task || closes {
+        if e["task"] == task || e["body"]["closes"] == task {
+            let done = last(&e);
             seen.push(e);
-        }
-        if closes {
-            return seen;
+            if done {
+                return seen;
+            }
         }
     }
+}
+
+/// Everything on the stream about `task`, up to and including the reply that closes it.
+async fn turn(stream: &mut Stream, task: &str) -> Vec<Value> {
+    turn_until(stream, task, |e| e["kind"] == "message").await
 }
 
 fn kinds(events: &[Value]) -> Vec<&str> {
@@ -112,9 +120,14 @@ async fn a_question_is_answered_with_the_harness_turn_on_the_stream(
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let _runner = runner(&org, flags, 30, &[]);
+    // The turn is held after its first word until that word has come as a delta: a reply typed all at once may be
+    // over before any is sent.
+    let hold = Hold::new();
+    let _runner = runner(&org, flags, &held(&hold));
     let task = org.ask(&fox, "hello").await;
-    let events = turn(&mut stream, &task).await;
+    let mut events = turn_until(&mut stream, &task, |e| e["kind"] == "delta").await;
+    hold.release();
+    events.extend(turn(&mut stream, &task).await);
 
     assert_eq!(kinds(&events), vec!["task.started", "step", "step", "message"]);
     // A delta has no place among the events (PROTOCOL.md), so it may come between the two steps: they are found
@@ -140,7 +153,7 @@ async fn a_question_asked_while_the_runner_was_away_is_answered_when_it_starts()
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
     let task = org.ask(&fox, "are you there").await;
-    let _runner = runner(&org, &[], 1, &[]);
+    let _runner = runner(&org, &[], &[]);
     assert_eq!(
         stream.reply_to(&task).await["body"]["text"],
         "Mock turn 1 (tool allowed). You said: @me says: are you there"
@@ -152,7 +165,7 @@ async fn an_agent_made_while_the_runner_runs_is_hosted_and_one_changed_begins_a_
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let _runner = runner(&org, &[], 1, &[]);
+    let _runner = runner(&org, &[], &[]);
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     // The runner has answered, so it is following the stream: what follows reaches it live.
     let owl = org.agent("owl").await;
@@ -180,7 +193,7 @@ async fn an_agent_set_to_a_harness_the_runner_does_not_know_is_refused_and_nothi
         org.agent_with(json!({"handle": "fox", "harness": program})).await.ok()["id"].as_str().unwrap().to_owned();
     let owl = org.agent_with(json!({"handle": "owl", "harness": "mock"})).await.ok()["id"].as_str().unwrap().to_owned();
     let mut stream = org.me.stream(None).await;
-    let _runner = runner(&org, &[], 1, &[]);
+    let _runner = runner(&org, &[], &[]);
 
     let task = org.ask(&fox, "hello").await;
     let events = turn(&mut stream, &task).await;
@@ -202,8 +215,9 @@ async fn a_turn_asked_to_stop_closes_with_what_it_had_and_stopped(#[case] env: &
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    // A second between chunks, so that the stop lands before the next one even on a slow machine.
-    let _runner = runner(&org, &[], 1000, env);
+    // The turn is held after its first word, so the stop lands partway however slow the machine.
+    let hold = Hold::new();
+    let _runner = runner(&org, &[], &[env, &held(&hold)].concat());
     let task = org.ask(&fox, "write a long answer").await;
     stream.until(|e| e["kind"] == "delta" && e["task"] == task).await;
     org.me.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.ok();
@@ -212,6 +226,7 @@ async fn a_turn_asked_to_stop_closes_with_what_it_had_and_stopped(#[case] env: &
     let text = body["text"].as_str().unwrap();
     assert_eq!(body["stopped"], true);
     assert!(text.starts_with("Mock") && !text.contains("You said"), "the reply is as far as it got: {text:?}");
+    hold.release();
     // A harness that would not stop was killed, so the next turn is the first of a new one.
     let next = if env.is_empty() { "Mock turn 2 " } else { "Mock turn 1 " };
     assert!(ask_and_wait(&org, &mut stream, &fox, "again").await["text"].as_str().unwrap().starts_with(next));
@@ -222,12 +237,15 @@ async fn a_task_stopped_before_its_turn_comes_is_closed_without_running() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    // The first turn is long enough that the stop lands while the second is still waiting, even on a slow machine.
-    let _runner = runner(&org, &[], 1000, &[]);
+    // The first turn is held until the stop is on the stream, so the second is still waiting when it lands.
+    let hold = Hold::new();
+    let _runner = runner(&org, &[], &held(&hold));
     let first = org.ask(&fox, "first").await;
     stream.until(|e| e["kind"] == "task.started" && e["task"] == first).await;
     let second = org.ask(&fox, "second").await;
     org.me.post(&format!("/v1/tasks/{second}/stop"), json!({})).await.ok();
+    stream.until(|e| e["kind"] == "task.stop" && e["task"] == second).await;
+    hold.release();
 
     assert_eq!(stream.reply_to(&first).await["body"].get("stopped"), None);
     let body = stream.reply_to(&second).await["body"].clone();
@@ -258,8 +276,7 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
 
     let elsewhere = dir.join("elsewhere");
     assert!(config(&dir, &["agent", "fox", elsewhere.to_str().unwrap()]).status.success());
-    // The runner looks at its file every 200 ms here (see `runner`).
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // The runner reads its file again at each turn, so the next one is there.
     assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", elsewhere.display()));
     assert_eq!(
         ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
@@ -390,7 +407,7 @@ async fn a_stopped_runner_takes_its_harnesses_and_what_they_started_with_it(#[ca
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let mut runner = runner(&org, &["--unrestricted"], 1, &[]);
+    let mut runner = runner(&org, &["--unrestricted"], &[]);
     let said = ask_and_wait(&org, &mut stream, &fox, "!spawn").await["text"].as_str().unwrap().to_owned();
     let left_running = said.strip_prefix("spawned ").unwrap_or_else(|| panic!("{said}"));
     assert!(alive(left_running));
@@ -407,11 +424,13 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
+    let hold = Hold::new();
     let mut runner = Command::new(exe())
         .args(["run", "--url", org.url(), "--unrestricted", "--parent-pipe"])
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
-        .env("MOCK_DELAY_MS", "300")
+        // Held for good: the turn is still under way when the runner goes.
+        .envs(held(&hold))
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -441,9 +460,9 @@ async fn a_second_copy_of_a_runner_on_the_same_machine_does_not_start() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let _first = runner(&org, &[], 1, &[]);
+    let _first = runner(&org, &[], &[]);
     ask_and_wait(&org, &mut stream, &fox, "hello").await;
-    let second = runner(&org, &[], 1, &[]).wait_with_output().await.unwrap();
+    let second = runner(&org, &[], &[]).wait_with_output().await.unwrap();
     assert!(!second.status.success());
     ask_and_wait(&org, &mut stream, &fox, "still there").await;
 }
@@ -455,7 +474,8 @@ async fn the_machine_is_kept_awake_while_a_task_runs_and_no_longer() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let runner = runner(&org, &[], 150, &[]);
+    let hold = Hold::new();
+    let runner = runner(&org, &[], &held(&hold));
     let keeping = || {
         std::process::Command::new("pgrep")
             .args(["-f", &format!("caffeinate -i -w {}", runner.id().unwrap())])
@@ -472,9 +492,14 @@ async fn the_machine_is_kept_awake_while_a_task_runs_and_no_longer() {
         }
     }
     assert!(keeping(), "awake while the turn runs");
+    hold.release();
     stream.reply_to(&task).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(!keeping(), "and free to sleep after it");
+    let freed = tokio::time::timeout(PATIENCE, async {
+        while keeping() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    freed.await.expect("and free to sleep after it");
 }
 
 /// The runner signed in from `.harbor.json` in `dir`, as `runner run` with no flags does.
@@ -485,7 +510,6 @@ fn runner_from_file(dir: &std::path::Path) -> Child {
         .current_dir(dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
-        .env("MOCK_DELAY_MS", "1")
         .kill_on_drop(true)
         .spawn()
         .expect("the runner starts")
@@ -542,7 +566,7 @@ async fn a_runner_given_its_token_by_variable_stops_when_it_is_revoked() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let mut runner = runner(&org, &[], 1, &[]);
+    let mut runner = runner(&org, &[], &[]);
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     rotate(&org, std::path::Path::new("unused"), false).await;
     let status = tokio::time::timeout(PATIENCE, runner.wait()).await.expect("the runner stopped").unwrap();
@@ -560,13 +584,15 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     let file = dir.join(".harbor.json");
     std::fs::write(&file, json!({"url": org.url(), "runner_token": org.runner.token}).to_string()).unwrap();
     let mut stream = org.me.stream(None).await;
+    // The turn is held until the token is revoked, so its reply is sure to come after.
+    let hold = Hold::new();
     let _runner = Command::new(exe())
         .arg("run")
         .args(NO_SANDBOX)
         .current_dir(&dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
-        .env("MOCK_DELAY_MS", "60")
+        .envs(held(&hold))
         .kill_on_drop(true)
         .spawn()
         .expect("the runner starts");
@@ -574,6 +600,7 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     let task = org.ask(&fox, "hello").await;
     stream.until(|e| e["kind"] == "delta" && e["task"] == task).await;
     let new = rotate(&org, &file, false).await;
+    hold.release();
     assert_eq!(
         stream.within(std::time::Duration::from_millis(1500)).await.filter(|e| e["body"]["closes"] == task),
         None,
@@ -599,7 +626,7 @@ async fn a_runner_told_to_slow_down_still_answers() {
     let org = TestServer::with_runner_rate("2/8").await.org("acme").await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let _runner = runner(&org, &[], 1, &[]);
+    let _runner = runner(&org, &[], &[]);
     let task = org.ask(&fox, "hello").await;
     let events = turn(&mut stream, &task).await;
     assert_eq!(kinds(&events), vec!["task.started", "step", "step", "message"]);

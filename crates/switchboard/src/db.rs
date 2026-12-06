@@ -44,6 +44,7 @@ pub fn pool(url: &str, size: usize) -> Result<Pool> {
 pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../../../migrations/0001_init.sql")),
     ("0002_spent_sign_in", include_str!("../../../migrations/0002_spent_sign_in.sql")),
+    ("0003_no_start_after_stop", include_str!("../../../migrations/0003_no_start_after_stop.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -203,6 +204,7 @@ pub enum Refusal {
     NotTheAssignee,
     TaskClosed,
     TaskStarted,
+    StoppedBeforeStart,
     StopAsked,
     StopWhichTask,
     AsksPaused,
@@ -245,6 +247,7 @@ impl Refusal {
             Refusal::NotTheAssignee => (403, "only the task's assignee can act on it"),
             Refusal::TaskClosed => (409, "the task is already closed"),
             Refusal::TaskStarted => (409, "the task was already started"),
+            Refusal::StoppedBeforeStart => (409, "the task was asked to stop before it started: close it with stopped"),
             Refusal::StopAsked => (409, "the task was already asked to stop"),
             Refusal::StopWhichTask => (422, "say which task to stop"),
             Refusal::AsksPaused => {

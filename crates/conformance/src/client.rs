@@ -115,12 +115,38 @@ impl Client {
         // http becomes ws, and https becomes wss.
         let mut req = format!("{}/v1/stream{after}", self.url.replacen("http", "ws", 1)).into_client_request().unwrap();
         req.headers_mut().insert("authorization", format!("Bearer {}", self.token).parse().unwrap());
-        let ws = match tokio_tungstenite::connect_async(req).await {
+        let mut ws = match tokio_tungstenite::connect_async(req).await {
             Ok((ws, _)) => ws,
             Err(tokio_tungstenite::tungstenite::Error::Http(r)) => return Err(r.status().as_u16()),
             Err(e) => panic!("the stream could not connect: {e}"),
         };
-        let mut s = Stream { ws, hello: 0, protocol: 0 };
+        let (tx, frames) = tokio::sync::mpsc::unbounded_channel();
+        let unread = std::sync::Arc::new(tokio::sync::Notify::new());
+        let stop = unread.clone();
+        // Read all the while, not only when the case asks for a frame: the socket answers a ping when it is read, as
+        // for every client, and a case busy elsewhere for longer than the server waits would have its stream closed
+        // under it.
+        let reader = tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    // Told to read no more: the socket is kept, open and unanswering, until the stream is dropped.
+                    () = stop.notified() => return std::future::pending().await,
+                    frame = ws.next() => frame,
+                };
+                let (frame, last) = match frame {
+                    Some(Ok(Message::Text(t))) => (Frame::Text(t.to_string()), false),
+                    Some(Ok(Message::Close(Some(f)))) => (Frame::Closed(f.code.into(), f.reason.to_string()), true),
+                    Some(Ok(Message::Close(None))) | None => (Frame::Closed(0, String::new()), true),
+                    Some(Ok(_)) => continue,
+                    Some(Err(e)) => (Frame::Broke(e.to_string()), true),
+                };
+                if tx.send(frame).is_err() || last {
+                    return;
+                }
+            }
+        });
+        let mut s = Stream { frames, reader, unread, hello: 0, protocol: 0 };
         let hello = s.next().await;
         assert_eq!(hello["kind"], "hello", "a stream starts with hello, got {hello}");
         s.hello = hello["seq"].as_i64().expect("hello carries the org's seq");
@@ -129,8 +155,20 @@ impl Client {
     }
 }
 
+/// What the task that reads the socket passes on.
+enum Frame {
+    Text(String),
+    /// The server closed the stream, with this code and reason.
+    Closed(u16, String),
+    Broke(String),
+}
+
+/// The org's stream, read a frame at a time. It is closed when dropped.
 pub struct Stream {
-    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    /// The frames, in order, as a task that reads the socket all the while passes them on.
+    frames: tokio::sync::mpsc::UnboundedReceiver<Frame>,
+    reader: tokio::task::JoinHandle<()>,
+    unread: std::sync::Arc<tokio::sync::Notify>,
     /// The org's seq when the stream opened.
     pub hello: i64,
     /// The version of the protocol the server said it speaks.
@@ -145,25 +183,28 @@ impl Stream {
 
     /// The next frame, if one comes within `wait`.
     pub async fn within(&mut self, wait: Duration) -> Option<Value> {
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            let frame = tokio::time::timeout_at(deadline, self.ws.next()).await.ok()?;
-            // Anything else is skipped. A ping is answered by the socket itself, on the next read, as for every client.
-            if let Message::Text(t) = frame.expect("the stream stays open").expect("the stream is readable") {
-                return Some(serde_json::from_str(&t).expect("every frame is JSON"));
-            }
+        match tokio::time::timeout(wait, self.frames.recv()).await.ok()? {
+            Some(Frame::Text(t)) => Some(serde_json::from_str(&t).expect("every frame is JSON")),
+            Some(Frame::Broke(e)) => panic!("the stream is readable: {e}"),
+            Some(Frame::Closed(..)) | None => panic!("the stream stays open"),
         }
+    }
+
+    /// Keep the stream open but read nothing more from it, so that nothing on it is answered: a machine that lost
+    /// power, as the server sees it.
+    pub fn stop_reading(&self) {
+        self.unread.notify_one();
     }
 
     /// Wait for the server to close the stream, skipping frames until it does. Gives the close code and reason.
     pub async fn closed(&mut self) -> (u16, String) {
         let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
-            match tokio::time::timeout_at(deadline, self.ws.next()).await.expect("the stream stayed open") {
-                Some(Ok(Message::Close(Some(f)))) => return (f.code.into(), f.reason.to_string()),
-                Some(Ok(Message::Close(None))) | None => return (0, String::new()),
-                Some(Ok(_)) => {}
-                Some(Err(e)) => panic!("the stream broke instead of closing: {e}"),
+            match tokio::time::timeout_at(deadline, self.frames.recv()).await.expect("the stream stayed open") {
+                Some(Frame::Closed(code, reason)) => return (code, reason),
+                None => return (0, String::new()),
+                Some(Frame::Text(_)) => {}
+                Some(Frame::Broke(e)) => panic!("the stream broke instead of closing: {e}"),
             }
         }
     }
@@ -181,6 +222,13 @@ impl Stream {
     /// The message that closes this task: the reply to it.
     pub async fn reply_to(&mut self, task: &str) -> Value {
         self.until(|e| e["kind"] == "message" && e["body"]["closes"] == task).await
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // The socket goes with the task that reads it.
+        self.reader.abort();
     }
 }
 

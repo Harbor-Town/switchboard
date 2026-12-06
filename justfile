@@ -86,8 +86,13 @@ fmt:
     cargo fmt --all
 
 # Formatting and clippy, with any warning an error. Needs no database.
-lint:
+lint: fmt-check clippy
+
+# Whether every file is formatted as `just fmt` leaves it.
+fmt-check:
     cargo fmt --all --check
+
+clippy:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # What CI runs on a pull request (.github/workflows/check.yml). Needs Docker, for `just test-db`.

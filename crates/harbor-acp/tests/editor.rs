@@ -3,16 +3,16 @@
 
 use std::process::Stdio;
 
-use harbor_sdk::testing::{Caller, Org, PATIENCE, runner_program};
+use harbor_sdk::testing::{Caller, Hold, Org, PATIENCE, runner_program};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-/// A runner for `org`'s runner `local`, connected, its mock harness typing a word every `delay_ms`. It is killed when
-/// dropped.
-async fn runner(org: &Org, delay_ms: u64) -> Child {
+/// A runner for `org`'s runner `local`, connected, its mock harness holding each turn after its first word until
+/// `hold`, if there is one, is released. It is killed when dropped.
+async fn runner(org: &Org, hold: Option<&Hold>) -> Child {
     let child = Command::new(runner_program())
         // Every tool the mock harness asks for is refused, so a turn shows a tool that failed. The settings it keeps
         // go in a folder of the test's own, never the one on this machine.
@@ -22,7 +22,7 @@ async fn runner(org: &Org, delay_ms: u64) -> Child {
         .env("HARBOR_HOME", std::env::temp_dir().join(format!("harbor-acp-home-{}", std::process::id())))
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .current_dir(std::env::temp_dir())
-        .env("MOCK_DELAY_MS", delay_ms.to_string())
+        .envs(hold.map(|h| ("MOCK_HOLD", h.path())))
         .kill_on_drop(true)
         .spawn()
         .expect("the runner starts");
@@ -140,7 +140,7 @@ fn typed(updates: &[Value]) -> String {
 async fn a_prompt_comes_back_as_the_agents_turn() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
-    let _runner = runner(&org, 20).await;
+    let _runner = runner(&org, None).await;
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, new) = editor.session().await;
     assert_eq!(
@@ -208,7 +208,7 @@ async fn a_prompt_to_an_agent_whose_runner_is_away_says_what_it_waits_for() {
         waiting,
         json!({"sessionUpdate": "tool_call", "toolCallId": "harbor-waiting-for-runner", "title": "Waiting for @fox's runner `local`, which has never connected. Your message is kept, and answered when the runner returns.", "kind": "other", "status": "in_progress"})
     );
-    let _runner = runner(&org, 1).await;
+    let _runner = runner(&org, None).await;
     let (updates, done) = editor.answer(id, |_| false).await;
     assert_eq!(
         updates[0],
@@ -255,7 +255,7 @@ fn offered(options: &Value) -> Vec<Value> {
 async fn a_chat_is_with_the_agent_picked_before_its_first_prompt() {
     let org = Org::new().await;
     let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
-    let _runner = runner(&org, 1).await;
+    let _runner = runner(&org, None).await;
     let mut editor = Editor::signed_in(&org, &[]);
     let (session, new) = editor.session().await;
     assert_eq!(
@@ -298,7 +298,7 @@ async fn a_chat_is_with_the_agent_picked_before_its_first_prompt() {
 async fn a_new_chat_with_an_agent_carries_on_its_one_conversation() {
     let org = Org::new().await;
     org.agent("fox").await;
-    let _runner = runner(&org, 1).await;
+    let _runner = runner(&org, None).await;
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (first, _) = editor.session().await;
     editor.prompt(&first, "hello").await.1.unwrap();
@@ -315,7 +315,9 @@ async fn a_new_chat_with_an_agent_carries_on_its_one_conversation() {
 async fn a_token_rotated_during_a_turn_is_read_again_from_its_file() {
     let org = Org::new().await;
     org.agent("fox").await;
-    let _runner = runner(&org, 100).await;
+    // The turn is held until the token has been rotated, so the rest of it is sure to come after.
+    let hold = Hold::new();
+    let _runner = runner(&org, Some(&hold)).await;
     let file = std::env::temp_dir().join(format!("harbor-acp-rotated-{}.json", std::process::id()));
     std::fs::write(&file, json!({"url": org.url(), "person_token": org.me.token}).to_string()).unwrap();
     let mut editor = Editor::start(&["--config", file.to_str().unwrap(), "--agent", "fox"], None);
@@ -330,6 +332,7 @@ async fn a_token_rotated_during_a_turn_is_read_again_from_its_file() {
         org.me.post("/v1/tokens", json!({"label": "harbor rotate"})).await.ok()["token"].as_str().unwrap().to_owned();
     std::fs::write(&file, json!({"url": org.url(), "person_token": new}).to_string()).unwrap();
     Caller::new(org.url(), &new).post(&format!("/v1/tokens/{old}/revoke"), json!({})).await.ok();
+    hold.release();
 
     let (updates, done) = editor.answer(id, |_| false).await;
     assert_eq!(done.unwrap(), json!({"stopReason": "end_turn"}));
@@ -348,7 +351,7 @@ async fn a_token_rotated_during_a_turn_is_read_again_from_its_file() {
 async fn a_revoked_token_given_in_the_variable_is_an_error_that_says_what_to_do() {
     let org = Org::new().await;
     org.agent("fox").await;
-    let _runner = runner(&org, 1).await;
+    let _runner = runner(&org, None).await;
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, _) = editor.session().await;
     editor.prompt(&session, "hello").await.1.unwrap();
@@ -367,7 +370,9 @@ async fn a_revoked_token_given_in_the_variable_is_an_error_that_says_what_to_do(
 async fn a_cancelled_prompt_stops_the_agents_turn() {
     let org = Org::new().await;
     org.agent("fox").await;
-    let _runner = runner(&org, 200).await;
+    // Held for good: the turn is still under way when the cancel lands.
+    let hold = Hold::new();
+    let _runner = runner(&org, Some(&hold)).await;
     let mut editor = Editor::signed_in(&org, &["--agent", "fox"]);
     let (session, _) = editor.session().await;
 

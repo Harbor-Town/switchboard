@@ -2,7 +2,9 @@
 //! model. Each prompt gets one tool call (with a permission request), then a reply typed out a word at a time. A
 //! session/cancel between words ends the turn there, with stopReason `cancelled`.
 //!
-//!   MOCK_DELAY_MS          pause between words (default 15)
+//!   MOCK_HOLD=FILE         type the first word of a reply, then wait until FILE exists before typing the rest. A
+//!                          test that must do something while a turn is under way holds it open so, and lets it
+//!                          go by making the file; nothing depends on how fast either side runs
 //!   MOCK_TOOL=0            skip the tool call and the permission request
 //!   MOCK_IGNORE_CANCEL=1   go quiet and never answer when cancelled, like a harness that has hung
 //!
@@ -43,7 +45,7 @@ fn send(v: Value) {
 }
 
 fn main() {
-    let delay = Duration::from_millis(std::env::var("MOCK_DELAY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(15));
+    let hold = std::env::var_os("MOCK_HOLD").map(std::path::PathBuf::from);
     let tool = std::env::var("MOCK_TOOL").map(|v| v != "0").unwrap_or(true);
     let ignore_cancel = std::env::var("MOCK_IGNORE_CANCEL").is_ok_and(|v| v == "1");
     // Stdin is read on its own thread, so a cancel can be heard in the middle of a turn.
@@ -101,15 +103,21 @@ fn main() {
                     .split_once(" says: ")
                     .and_then(|(_, what)| act(what))
                     .unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
-                for word in said.split_inclusive(' ') {
-                    // The pause between words is where a cancel is heard.
-                    match lines.recv_timeout(delay) {
-                        Ok(m) if m["method"] == "session/cancel" => {
-                            cancelled = true;
-                            break;
+                'words: for (n, word) in said.split_inclusive(' ').enumerate() {
+                    // A cancel is heard before each word. Before the second, a held turn waits to be let go, and
+                    // listens while it does.
+                    loop {
+                        let held = n == 1 && hold.as_ref().is_some_and(|file| !file.exists());
+                        match lines.recv_timeout(Duration::from_millis(if held { 5 } else { 0 })) {
+                            Ok(m) if m["method"] == "session/cancel" => {
+                                cancelled = true;
+                                break 'words;
+                            }
+                            Ok(_) => {}
+                            Err(RecvTimeoutError::Timeout) if held => {}
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return,
                     }
                     update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": word}}));
                 }
