@@ -21,12 +21,11 @@ fn folder(name: &str, org: &Org) -> PathBuf {
 
 /// The runner, keeping its tokens in files beside its settings so that no test touches a real keychain.
 fn runner(dir: &Path, words: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runner"));
+    let mut cmd = Command::new(exe());
     cmd.args(words).arg("--config").arg(dir.join("runner.json"));
     cmd.env("HARBOR_TOKEN_STORE", "file")
         .env("HARBOR_HOME", dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
-        .env("MOCK_DELAY_MS", "1")
         .current_dir(std::env::temp_dir())
         .kill_on_drop(true);
     cmd
@@ -296,4 +295,9 @@ async fn a_kept_token_is_sent_to_no_switchboard_but_its_own() {
     let called = tokio::time::timeout(Duration::from_millis(300), other.accept()).await;
     assert!(called.is_err(), "nothing called the other switchboard");
     org.runner.get("/v1/me").await.ok();
+}
+
+/// The runner under test: the one cargo built, or a released one that HARBOR_RUNNER names.
+fn exe() -> std::path::PathBuf {
+    harbor_sdk::testing::under_test("HARBOR_RUNNER", env!("CARGO_BIN_EXE_runner"))
 }

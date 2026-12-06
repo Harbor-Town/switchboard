@@ -210,7 +210,9 @@ exactly one way a task ends. What the assignee's runner must do:
 
 - **The turn is running:** cancel it in the harness, then close the task with whatever text there was and
   `stopped: true`. A harness that does not obey is killed, and the task is closed the same way.
-- **The turn has not begun:** close the task with `stopped: true` and do not run it.
+- **The turn has not begun:** close the task with `stopped: true` and do not run it. A runner may hear of the stop
+  only after it tries to begin: `start` on a task asked to stop is refused with 409, and the runner closes it the same
+  way.
 - **The runner was away:** the request waits on the task. The runner finds `stop_seq` set in its inbox when it
   returns, and closes the task without running it.
 
@@ -239,7 +241,7 @@ the one exception: its assignee can send it after being removed.
 
 | Route | Body | Does |
 | --- | --- | --- |
-| `POST /v1/tasks/{id}/start` | `as` | Marks the turn begun. Stores `task.started`. |
+| `POST /v1/tasks/{id}/start` | `as` | Marks the turn begun. Stores `task.started`. 409 if the task was asked to stop. |
 | `POST /v1/tasks/{id}/steps` | `as`, `step` | Stores one `step` event with `step`, a JSON object, as its body. |
 | `POST /v1/tasks/{id}/deltas` | `as`, `text` | Pushes a `delta`. Owner only. Stores nothing. |
 | `POST /v1/tasks/{id}/stop` | `as` for a runner, else `{}` | Asks the assignee to stop. Stores `task.stop`. Anyone in the org. |

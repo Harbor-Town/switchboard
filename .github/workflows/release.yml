@@ -5,8 +5,20 @@
 # images to ghcr.io as harbor-town/<image>:0.1.0 and :latest. Started by hand, it builds everything, keeps the files
 # with the run, and publishes nothing, whatever branch or tag it is started on. The tag must name the version in Cargo.toml.
 #
-# Everything is built on GitHub's ordinary x86 machines, the arm builds cross-compiled: arm machines, like build
-# provenance, are free only while the repository is public. Once it is, each file and image also gets provenance:
+# A release candidate is tagged v0.1.0-rc.1 on a commit whose Cargo.toml says 0.1.0. It is built just as the release
+# would be, its files named for the candidate (harbor-runner-0.1.0-rc.1-linux-x86_64.tar.gz) and its images tagged
+# :0.1.0-rc.1 alone, never :latest. Its release is a prerelease, published as soon as everything has passed: nothing
+# links to it, and no app is told of it. The ship workflow at the root ships 0.1.0 only from a commit whose candidate
+# passed, here and on the client.
+#
+# Before anything is put on a release, the end-to-end tests run against the files people will download, not against
+# a build of the tests' own: the runner's and harbor-acp's integration tests, with HARBOR_RUNNER and HARBOR_ACP naming
+# the released programs, on an x86 and an arm machine. On Linux they run unsandboxed, as the tests do everywhere but
+# on a Mac: the Linux sandbox is not tested here.
+#
+# Everything is built on GitHub's ordinary x86 machines, the arm builds cross-compiled; only the arm end-to-end tests
+# run on an arm machine (a standard runner, which a private repository has too). Build provenance is free only while
+# the repository is public. Once it is, each file and image also gets provenance:
 # a statement signed by GitHub that it came from this commit of this repository, which anyone can check with
 #
 #   gh attestation verify harbor-runner-0.1.0-linux-x86_64.tar.gz --repo Harbor-Town/switchboard
@@ -39,6 +51,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
+      # A release candidate: v<Cargo.toml's version>-rc.<n>.
+      rc: ${{ steps.v.outputs.rc }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,10 +60,16 @@ jobs:
       - id: v
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1
+          rc=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if grep -Eqx "v${version//./\\.}-rc\.[1-9][0-9]*" <<< "$GITHUB_REF_NAME"; then
+              version=${GITHUB_REF_NAME#v} rc=true
+            elif [ "v$version" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1
+            fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
 
   # The runner, and harbor-acp for an editor on the same machine: built together, as they share most of what they
   # compile.
@@ -120,10 +140,11 @@ jobs:
           if-no-files-found: error
 
   # Both kinds of each image in one build: the programs are cross-compiled (see the Dockerfile), and only the few
-  # commands that set up the final image run under emulation.
+  # commands that set up the final image run under emulation. Pushed only once the end-to-end tests have passed, since
+  # a server that pulls :latest takes what is pushed at once.
   image:
     name: ${{ matrix.image }} image
-    needs: version
+    needs: [version, e2e]
     strategy:
       fail-fast: false
       matrix:
@@ -157,7 +178,7 @@ jobs:
           push: ${{ github.event_name == 'push' }}
           tags: |
             ${{ env.REGISTRY }}/${{ matrix.image }}:${{ needs.version.outputs.version }}
-            ${{ env.REGISTRY }}/${{ matrix.image }}:latest
+            ${{ needs.version.outputs.rc != 'true' && format('{0}/{1}:latest', env.REGISTRY, matrix.image) || '' }}
           provenance: mode=max
           sbom: true
           labels: |
@@ -174,10 +195,69 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
+  e2e:
+    name: end to end (${{ matrix.arch }}-linux)
+    needs: [version, programs]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      # The build main keeps for check.yml, where there is one for this machine: a tag saves none.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check
+          save-if: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: files
+      - name: The released programs
+        run: |
+          mkdir released
+          for program in runner acp; do
+            name="harbor-$program-$VERSION-linux-$ARCH"
+            (cd files && sha256sum --check "$name.tar.gz.sha256")
+            tar -xzf "files/$name.tar.gz" -C released
+          done
+          echo "RUNNER=$PWD/released/harbor-runner-$VERSION-linux-$ARCH/runner" >> "$GITHUB_ENV"
+          echo "ACP=$PWD/released/harbor-acp-$VERSION-linux-$ARCH/harbor-acp" >> "$GITHUB_ENV"
+      # What the tests bring of their own: a switchboard to sign in to, and the mock harness, which the runner looks for
+      # beside itself.
+      - name: The test switchboard and the mock harness
+        run: |
+          cargo build --locked -p switchboard --features testing --bin test-switchboard
+          cargo build --locked -p runner --bin mock-harness
+          cp target/debug/mock-harness "$(dirname "$RUNNER")/"
+      - name: Postgres
+        run: |
+          docker run -d --name pg -e POSTGRES_USER=harbor -e POSTGRES_PASSWORD=harbor -p 127.0.0.1:54330:5432 \
+            --tmpfs /var/lib/postgresql:rw,size=4g postgres:18 -c max_connections=300 -c fsync=off -c synchronous_commit=off
+          for _ in $(seq 60); do docker exec pg pg_isready -q -U harbor -h 127.0.0.1 && exit 0; sleep 1; done
+          echo "::error::Postgres did not start"; exit 1
+      - name: Tests
+        run: HARBOR_RUNNER="$RUNNER" HARBOR_ACP="$ACP" cargo nextest run --locked --no-fail-fast -p runner -p harbor-acp -E 'kind(test)'
+
   publish:
     name: files on the release
     if: github.event_name == 'push'
-    needs: [version, programs, image]
+    needs: [version, programs, image, e2e]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -203,7 +283,8 @@ jobs:
           # Only a release with no SHA256SUMS starts from none: failing to fetch one that is there stops here, rather
           # than replace it with a file that has lost the other lines.
           touch theirs
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx SHA256SUMS; then
+          names=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if grep -qx SHA256SUMS <<< "$names"; then
             gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output theirs --clobber
           fi
           # A file built again here replaces its old line; every other line stays.
@@ -212,3 +293,7 @@ jobs:
           cat SHA256SUMS
       - name: Put them on the release
         run: gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
+      # A candidate is published as soon as it has passed, as a prerelease: the ship workflow looks for it.
+      - name: A candidate, published
+        if: needs.version.outputs.rc == 'true'
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
