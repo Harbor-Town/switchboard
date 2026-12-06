@@ -40,7 +40,9 @@ fn home() -> std::path::PathBuf {
 fn folder(name: &str, org: &Org) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("harbor-{name}-{}", org.runner_id));
     std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    let dir = dir.canonicalize().unwrap();
+    // Windows writes a canonical path as `\\?\C:\...`, a form no program is given as its folder.
+    std::path::PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"))
 }
 
 /// The runner for `org`'s runner `local`, as a person's own: going by a settings file in `dir`, its token kept in a
@@ -175,7 +177,8 @@ async fn an_agent_made_while_the_runner_runs_is_hosted_and_one_changed_begins_a_
 #[tokio::test]
 async fn an_agent_set_to_a_harness_the_runner_does_not_know_is_refused_and_nothing_runs() {
     let org = Org::new().await;
-    let program = env!("CARGO_BIN_EXE_mock-harness");
+    // With / for \\ on Windows, which takes either: a label never holds a \\.
+    let program = env!("CARGO_BIN_EXE_mock-harness").replace('\\', "/");
     let fox =
         org.agent_with(json!({"handle": "fox", "harness": program})).await.ok()["id"].as_str().unwrap().to_owned();
     let owl = org.agent_with(json!({"handle": "owl", "harness": "mock"})).await.ok()["id"].as_str().unwrap().to_owned();
@@ -247,14 +250,14 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
 
     assert_eq!(
         ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents/fox").display())
+        format!("cwd {}", dir.join("agents").join("fox").display())
     );
     assert_eq!(
         ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents/owl").display())
+        format!("cwd {}", dir.join("agents").join("owl").display())
     );
     let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
-    assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents/fox")}));
+    assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents").join("fox")}));
 
     let elsewhere = dir.join("elsewhere");
     assert!(config(&dir, &["agent", "fox", elsewhere.to_str().unwrap()]).status.success());
@@ -263,7 +266,7 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
     assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", elsewhere.display()));
     assert_eq!(
         ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents/owl").display())
+        format!("cwd {}", dir.join("agents").join("owl").display())
     );
 }
 
@@ -521,7 +524,7 @@ async fn a_runner_whose_token_is_revoked_signs_in_with_the_new_one_in_its_file(#
     let file = dir.join(".harbor.json");
     std::fs::write(&file, json!({"url": org.url(), "runner_token": org.runner.token}).to_string()).unwrap();
     let mut stream = org.me.stream(None).await;
-    let _runner = runner_from_file(&dir);
+    let mut runner = runner_from_file(&dir);
     ask_and_wait(&org, &mut stream, &fox, "one").await;
 
     let new = rotate(&org, &file, saved_first).await;
@@ -535,6 +538,8 @@ async fn a_runner_whose_token_is_revoked_signs_in_with_the_new_one_in_its_file(#
         std::fs::write(&file, json!({"url": org.url(), "runner_token": new}).to_string()).unwrap();
     }
     assert!(stream.reply_to(&task).await["body"]["text"].as_str().unwrap().contains("You said: @me says: two"));
+    // Stopped first: Windows keeps a folder that a running program works in.
+    runner.kill().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -562,7 +567,7 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     let file = dir.join(".harbor.json");
     std::fs::write(&file, json!({"url": org.url(), "runner_token": org.runner.token}).to_string()).unwrap();
     let mut stream = org.me.stream(None).await;
-    let _runner = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let mut runner = Command::new(env!("CARGO_BIN_EXE_runner"))
         .arg("run")
         .args(NO_SANDBOX)
         .current_dir(&dir)
@@ -590,6 +595,8 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
         "and the runner carries on in the same session"
     );
     assert_eq!(org.log().await.iter().filter(|e| e["body"]["closes"] == task).count(), 1, "the reply is stored once");
+    // Stopped first: Windows keeps a folder that a running program works in.
+    runner.kill().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
