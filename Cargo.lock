@@ -1057,6 +1057,7 @@ dependencies = [
  "pretty_assertions",
  "reqwest",
  "rstest",
+ "security-framework",
  "serde",
  "serde_json",
  "tokio",

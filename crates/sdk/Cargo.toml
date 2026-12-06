@@ -24,6 +24,10 @@ testing = ["dep:futures-util"]
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 keyring = "4"
 
+# The app's own keychain on an iPhone or iPad, which `keyring` does not reach.
+[target.'cfg(target_os = "ios")'.dependencies]
+security-framework = "3"
+
 [dev-dependencies]
 rstest.workspace = true
 pretty_assertions.workspace = true

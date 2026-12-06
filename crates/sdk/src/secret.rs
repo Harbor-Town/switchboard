@@ -1,6 +1,7 @@
-//! Where a token is kept on this machine. On a Mac it is an item in the login Keychain, and on Windows one in the
-//! Credential Manager: neither is a file another program can read off the disk. Anywhere else, and wherever
-//! `HARBOR_TOKEN_STORE=file` says so, it is a file only its owner can read.
+//! Where a token is kept on this machine. On a Mac it is an item in the login Keychain, on an iPhone or iPad one in the
+//! app's own keychain, and on Windows one in the Credential Manager: none is a file another program can read off the
+//! disk, or that a backup carries unencrypted. Anywhere else, and wherever `HARBOR_TOKEN_STORE=file` says so, it is a
+//! file only its owner can read.
 //!
 //! A program can also be handed its token in a variable (`Kept::Env`), which is kept nowhere.
 //!
@@ -32,7 +33,7 @@ pub enum Kept {
 
 /// Whether this machine has a keychain this build can use, and nothing has asked for files instead.
 pub fn has_keychain() -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows"))
+    cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows"))
         && std::env::var("HARBOR_TOKEN_STORE").as_deref() != Ok("file")
 }
 
@@ -77,7 +78,38 @@ mod keychain {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// The `keyring` crate keeps nothing on iOS, so there the app's keychain is asked directly: a generic password per
+/// item, under `SERVICE`, readable while the device is unlocked.
+#[cfg(target_os = "ios")]
+mod keychain {
+    use super::*;
+    use security_framework::passwords;
+
+    /// `errSecItemNotFound`: there is no such item.
+    const NOT_FOUND: i32 = -25300;
+
+    pub fn save(item: &str, token: &str) -> io::Result<()> {
+        passwords::set_generic_password(SERVICE, item, token.as_bytes()).map_err(other)
+    }
+
+    pub fn load(item: &str) -> io::Result<Option<String>> {
+        match passwords::get_generic_password(SERVICE, item) {
+            Ok(token) => String::from_utf8(token).map(Some).map_err(other),
+            Err(e) if e.code() == NOT_FOUND => Ok(None),
+            Err(e) => Err(other(e)),
+        }
+    }
+
+    pub fn forget(item: &str) -> io::Result<()> {
+        match passwords::delete_generic_password(SERVICE, item) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == NOT_FOUND => Ok(()),
+            Err(e) => Err(other(e)),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 mod keychain {
     use super::*;
 
