@@ -40,9 +40,8 @@ fn home() -> std::path::PathBuf {
 fn folder(name: &str, org: &Org) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("harbor-{name}-{}", org.runner_id));
     std::fs::create_dir_all(&dir).unwrap();
-    let dir = dir.canonicalize().unwrap();
-    // Windows writes a canonical path as `\\?\C:\...`, a form no program is given as its folder.
-    std::path::PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"))
+    // The path as a person would write it: on Windows, std's own is `\\?\C:\...`, a form no program is given.
+    dunce::canonicalize(dir).unwrap()
 }
 
 /// The runner for `org`'s runner `local`, as a person's own: going by a settings file in `dir`, its token kept in a
@@ -367,7 +366,7 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
     let elsewhere = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("outside-{fox}.txt"));
     std::fs::create_dir_all(home()).unwrap();
     std::fs::write(home().join("some.token"), "harbor_r_secret").unwrap();
-    let token = home().canonicalize().unwrap().join("some.token");
+    let token = dunce::canonicalize(home()).unwrap().join("some.token");
     let _runner = runner_with_settings(&org, &dir, settings, &[]);
     let mut ask =
         async |text: String| ask_and_wait(&org, &mut stream, &fox, &text).await["text"].as_str().unwrap().to_owned();

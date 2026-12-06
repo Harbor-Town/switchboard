@@ -172,16 +172,11 @@ fn home() -> PathBuf {
 /// Where Harbor keeps its files for this user, the app and the runner alike: the app's sign-in, every runner's
 /// settings, and the tokens kept in files. It is the place each system gives an app's settings, named for the Mac
 /// app's bundle id: `~/Library/Application Support/town.harbor.Harbor` on a Mac, `~/.config/harbor` (or
-/// `$XDG_CONFIG_HOME/harbor`) on Linux, `%APPDATA%\Harbor` on Windows. `HARBOR_HOME` moves it, for a test or a second
-/// copy.
+/// `$XDG_CONFIG_HOME/harbor`) on Linux, `%APPDATA%\harbor\Harbor\config` on Windows. One library (`directories`) says
+/// where on each, and nothing here names a system. `HARBOR_HOME` moves it, for a test or a second copy.
 pub fn dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HARBOR_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
-    }
-    // Where Windows programs keep a person's settings, read as they would: from the variable.
-    #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA").filter(|d| !d.is_empty()) {
-        return PathBuf::from(appdata).join("Harbor");
     }
     directories::ProjectDirs::from("town", "harbor", "Harbor")
         .map_or_else(|| home().join(".harbor"), |dirs| dirs.config_dir().to_owned())

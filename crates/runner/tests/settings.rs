@@ -64,14 +64,19 @@ fn with_nothing_said_the_settings_are_in_the_one_folder_the_system_gives_harbor(
         .env_remove("XDG_CONFIG_HOME")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
-        .env("APPDATA", home.join("AppData/Roaming"));
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"));
+    // Windows gives a program its settings folder only where the person's AppData is, as every real one's is.
+    for dir in ["AppData/Roaming", "AppData/Local"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
     let out = cmd.output().unwrap();
     let path = String::from_utf8(out.stdout).unwrap();
     let path = Path::new(path.trim());
     let want = if cfg!(target_os = "macos") {
         home.join("Library/Application Support/town.harbor.Harbor")
     } else if cfg!(windows) {
-        home.join("AppData/Roaming/Harbor")
+        home.join("AppData/Roaming/harbor/Harbor/config")
     } else {
         home.join(".config/harbor")
     };
