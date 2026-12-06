@@ -23,3 +23,5 @@ libc = "0.2"
 harbor-sdk = { path = "../sdk", features = ["testing"] }
 rstest.workspace = true
 pretty_assertions.workspace = true
+# Real paths as a person writes them, on Windows too: std gives `\\?\C:\...` there.
+dunce = "1"

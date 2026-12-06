@@ -39,7 +39,8 @@ fn home() -> std::path::PathBuf {
 fn folder(name: &str, org: &Org) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("harbor-{name}-{}", org.runner_id));
     std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    // The path as a person would write it: on Windows, std's own is `\\?\C:\...`, a form no program is given.
+    dunce::canonicalize(dir).unwrap()
 }
 
 /// The runner for `org`'s runner `local`, as a person's own: going by a settings file in `dir`, its token kept in a
@@ -188,7 +189,8 @@ async fn an_agent_made_while_the_runner_runs_is_hosted_and_one_changed_begins_a_
 #[tokio::test]
 async fn an_agent_set_to_a_harness_the_runner_does_not_know_is_refused_and_nothing_runs() {
     let org = Org::new().await;
-    let program = env!("CARGO_BIN_EXE_mock-harness");
+    // With / for \\ on Windows, which takes either: a label never holds a \\.
+    let program = env!("CARGO_BIN_EXE_mock-harness").replace('\\', "/");
     let fox =
         org.agent_with(json!({"handle": "fox", "harness": program})).await.ok()["id"].as_str().unwrap().to_owned();
     let owl = org.agent_with(json!({"handle": "owl", "harness": "mock"})).await.ok()["id"].as_str().unwrap().to_owned();
@@ -265,14 +267,14 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
 
     assert_eq!(
         ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents/fox").display())
+        format!("cwd {}", dir.join("agents").join("fox").display())
     );
     assert_eq!(
         ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents/owl").display())
+        format!("cwd {}", dir.join("agents").join("owl").display())
     );
     let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
-    assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents/fox")}));
+    assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents").join("fox")}));
 
     let elsewhere = dir.join("elsewhere");
     assert!(config(&dir, &["agent", "fox", elsewhere.to_str().unwrap()]).status.success());
@@ -280,7 +282,7 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
     assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", elsewhere.display()));
     assert_eq!(
         ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents/owl").display())
+        format!("cwd {}", dir.join("agents").join("owl").display())
     );
 }
 
@@ -345,10 +347,12 @@ fn the_runner_says_its_version_and_shows_its_settings() {
     assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("neither on nor off"));
 }
 
+#[cfg(unix)]
 fn alive(pid: &str) -> bool {
     std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
 }
 
+#[cfg(unix)]
 async fn gone(pid: &str) -> bool {
     for _ in 0..100 {
         if !alive(pid) {
@@ -379,7 +383,7 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
     let elsewhere = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("outside-{fox}.txt"));
     std::fs::create_dir_all(home()).unwrap();
     std::fs::write(home().join("some.token"), "harbor_r_secret").unwrap();
-    let token = home().canonicalize().unwrap().join("some.token");
+    let token = dunce::canonicalize(home()).unwrap().join("some.token");
     let _runner = runner_with_settings(&org, &dir, settings, &[]);
     let mut ask =
         async |text: String| ask_and_wait(&org, &mut stream, &fox, &text).await["text"].as_str().unwrap().to_owned();
@@ -557,7 +561,12 @@ async fn a_runner_whose_token_is_revoked_signs_in_with_the_new_one_in_its_file(#
         std::fs::write(&file, json!({"url": org.url(), "runner_token": new}).to_string()).unwrap();
     }
     assert!(stream.reply_to(&task).await["body"]["text"].as_str().unwrap().contains("You said: @me says: two"));
-    std::fs::remove_dir_all(&dir).unwrap();
+    // Windows keeps a folder while the runner or its harness still works in it, so there it is only tidying. Elsewhere
+    // a folder that will not go says something was left running.
+    let removed = std::fs::remove_dir_all(&dir);
+    if cfg!(unix) {
+        removed.unwrap();
+    }
 }
 
 /// A token given in HARBOR_RUNNER_TOKEN cannot be replaced, so the runner stops and says so rather than retrying forever.
@@ -615,7 +624,12 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
         "and the runner carries on in the same session"
     );
     assert_eq!(org.log().await.iter().filter(|e| e["body"]["closes"] == task).count(), 1, "the reply is stored once");
-    std::fs::remove_dir_all(&dir).unwrap();
+    // Windows keeps a folder while the runner or its harness still works in it, so there it is only tidying. Elsewhere
+    // a folder that will not go says something was left running.
+    let removed = std::fs::remove_dir_all(&dir);
+    if cfg!(unix) {
+        removed.unwrap();
+    }
 }
 
 /// A switchboard that is counting requests refuses some with 429. The runner waits as asked and sends them again, so

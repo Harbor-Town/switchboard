@@ -319,15 +319,17 @@ mod tests {
     #[test]
     fn config_sets_a_setting_and_an_agents_folder() {
         let file = tmp("command").join("runner.json");
+        // A whole path on this system: on Windows, one with a drive.
+        let work = if cfg!(windows) { r"C:\work" } else { "/work" };
         command(&file, &words("set sandbox off"), false).unwrap();
-        command(&file, &words("agent 0190a0c8-1111-7222-8333-444455556666 /work/fox"), false).unwrap();
+        command(&file, &words(&format!("agent 0190a0c8-1111-7222-8333-444455556666 {work}/fox")), false).unwrap();
         let s = Settings::load(&file).unwrap();
         assert_eq!(
             (s.sandbox, s.agents["0190a0c8-1111-7222-8333-444455556666"].folder.clone()),
-            (false, PathBuf::from("/work/fox"))
+            (false, Path::new(work).join("fox"))
         );
         assert!(
-            command(&file, &words("agent fox /work/other"), false).is_err(),
+            command(&file, &words(&format!("agent fox {work}/other")), false).is_err(),
             "an agent never hosted is named by its id"
         );
         assert!(command(&file, &words("set token harbor_r_x"), false).is_err());

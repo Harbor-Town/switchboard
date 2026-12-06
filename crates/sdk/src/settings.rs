@@ -172,14 +172,19 @@ fn home() -> PathBuf {
 /// Where Harbor keeps its files for this user, the app and the runner alike: the app's sign-in, every runner's
 /// settings, and the tokens kept in files. It is the place each system gives an app's settings, named for the Mac
 /// app's bundle id: `~/Library/Application Support/town.harbor.Harbor` on a Mac, `~/.config/harbor` (or
-/// `$XDG_CONFIG_HOME/harbor`) on Linux, `%APPDATA%\harbor\Harbor\config` on Windows. `HARBOR_HOME` moves it, for a
-/// test or a second copy.
+/// `$XDG_CONFIG_HOME/harbor`) on Linux, `%LOCALAPPDATA%\Harbor\config` on Windows. One library (`directories`) says
+/// where on each, and nothing here names a system. `HARBOR_HOME` moves it, for a test or a second copy.
+///
+/// It is the folder kept on this machine, not one that follows the person to others (Windows' roaming AppData): what
+/// is in it, a runner registered here, its folders here and its token, belongs to this machine alone. On a Mac and
+/// Linux there is only the one.
 pub fn dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HARBOR_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    directories::ProjectDirs::from("town", "harbor", "Harbor")
-        .map_or_else(|| home().join(".harbor"), |dirs| dirs.config_dir().to_owned())
+    // No organization: the bundle id is still town.harbor.Harbor, and Windows has Harbor rather than harbor\Harbor.
+    directories::ProjectDirs::from("town.harbor", "", "Harbor")
+        .map_or_else(|| home().join(".harbor"), |dirs| dirs.config_local_dir().to_owned())
 }
 
 /// Hold the lock on a settings file while it is read and written again, so that two programs changing it at once
@@ -415,7 +420,7 @@ mod tests {
             (&d["options"][1]["value"], &d["options"][1]["default"], &d["options"][1]["flag"]),
             (&json!(false), &json!(true), &json!("--unrestricted"))
         );
-        assert!(d["options"][5]["default"].as_str().unwrap().ends_with("Harbor/acme"));
+        assert!(Path::new(d["options"][5]["default"].as_str().unwrap()).ends_with("Harbor/acme"));
         // Every option can be set from what `describe` says of it.
         for o in OPTIONS {
             assert!(matches!(o.kind, "switch" | "text" | "choice" | "folder"), "{}", o.key);
