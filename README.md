@@ -82,7 +82,7 @@ runner logout                                    # revoke the token and forget i
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
   kept (never the token), the harness and model, the switches below, and each agent's folder. It is
   `runner.json` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
-  on a Mac, `~/.config/harbor` on Linux and `%APPDATA%\harbor\Harbor\config` on Windows (`HARBOR_HOME` moves it).
+  on a Mac, `~/.config/harbor` on Linux and `%LOCALAPPDATA%\Harbor\config` on Windows (`HARBOR_HOME` moves it).
   Every change to it is made under a lock, so the runner, `runner config` and the app never lose each other's, and a
   file that cannot be read is never written over. `--config <file>` names another, which is how one machine runs a second runner. `runner config show --json`
   describes every setting for a program that draws them. A flag on `runner run` overrides a setting for that run.

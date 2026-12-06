@@ -76,7 +76,7 @@ fn with_nothing_said_the_settings_are_in_the_one_folder_the_system_gives_harbor(
     let want = if cfg!(target_os = "macos") {
         home.join("Library/Application Support/town.harbor.Harbor")
     } else if cfg!(windows) {
-        home.join("AppData/Roaming/harbor/Harbor/config")
+        home.join("AppData/Local/Harbor/config")
     } else {
         home.join(".config/harbor")
     };
