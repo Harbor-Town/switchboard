@@ -411,7 +411,7 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let mut runner = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let _runner = Command::new(env!("CARGO_BIN_EXE_runner"))
         .args(["run", "--url", org.url(), "--unrestricted", "--parent-pipe"])
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
@@ -523,7 +523,7 @@ async fn a_runner_whose_token_is_revoked_signs_in_with_the_new_one_in_its_file(#
     let file = dir.join(".harbor.json");
     std::fs::write(&file, json!({"url": org.url(), "runner_token": org.runner.token}).to_string()).unwrap();
     let mut stream = org.me.stream(None).await;
-    let mut runner = runner_from_file(&dir);
+    let _runner = runner_from_file(&dir);
     ask_and_wait(&org, &mut stream, &fox, "one").await;
 
     let new = rotate(&org, &file, saved_first).await;
@@ -537,9 +537,8 @@ async fn a_runner_whose_token_is_revoked_signs_in_with_the_new_one_in_its_file(#
         std::fs::write(&file, json!({"url": org.url(), "runner_token": new}).to_string()).unwrap();
     }
     assert!(stream.reply_to(&task).await["body"]["text"].as_str().unwrap().contains("You said: @me says: two"));
-    // Stopped first: Windows keeps a folder that a running program works in.
-    runner.kill().await.unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    // Tidying, not part of the test: Windows keeps a folder while the runner or its harness still works in it.
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A token given in HARBOR_RUNNER_TOKEN cannot be replaced, so the runner stops and says so rather than retrying forever.
@@ -566,7 +565,7 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     let file = dir.join(".harbor.json");
     std::fs::write(&file, json!({"url": org.url(), "runner_token": org.runner.token}).to_string()).unwrap();
     let mut stream = org.me.stream(None).await;
-    let mut runner = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let _runner = Command::new(env!("CARGO_BIN_EXE_runner"))
         .arg("run")
         .args(NO_SANDBOX)
         .current_dir(&dir)
@@ -594,9 +593,8 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
         "and the runner carries on in the same session"
     );
     assert_eq!(org.log().await.iter().filter(|e| e["body"]["closes"] == task).count(), 1, "the reply is stored once");
-    // Stopped first: Windows keeps a folder that a running program works in.
-    runner.kill().await.unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    // Tidying, not part of the test: Windows keeps a folder while the runner or its harness still works in it.
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A switchboard that is counting requests refuses some with 429. The runner waits as asked and sends them again, so
