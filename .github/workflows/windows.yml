@@ -1,0 +1,51 @@
+# The runner and harbor-acp on Windows: clippy, then their tests and the sdk's, against a test switchboard and a
+# Postgres 18 on the same machine. Harbor is not released for Windows yet; this says how far from it the code is.
+#
+# By hand, and when this file changes: Windows minutes count twice. The tests that need what Windows lacks (stopping
+# what a harness started, the sandboxes, another user to run harnesses as) are Unix-only and not run here.
+name: windows
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/windows.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Where `just test-db` puts it on a developer's machine, so the tests find it without being told.
+      - uses: ikalnytskyi/action-setup-postgres@325155bfd7807b2a21ac9c2c7bb9b9a6eacc44df # v9
+        with:
+          username: harbor
+          password: harbor
+          port: '54330'
+          postgres-version: '18'
+          max-connections: '300'
+      - name: Clippy
+        run: cargo clippy --locked -p runner -p harbor-acp -p harbor-sdk --all-targets -- -D warnings
+      - name: The test switchboard
+        run: cargo build --locked -p switchboard --features testing --bin test-switchboard
+      - name: Tests
+        run: cargo nextest run --locked -p runner -p harbor-acp -p harbor-sdk

@@ -328,10 +328,12 @@ fn the_runner_says_its_version_and_shows_its_settings() {
     assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("neither on nor off"));
 }
 
+#[cfg(unix)]
 fn alive(pid: &str) -> bool {
     std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
 }
 
+#[cfg(unix)]
 async fn gone(pid: &str) -> bool {
     for _ in 0..100 {
         if !alive(pid) {

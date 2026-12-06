@@ -17,6 +17,9 @@
 //! the runner's own memory and environment, where a token handed to it is, are closed to other processes of the
 //! same user (`close_to_others`).
 
+// Off Unix there are no other users to run a harness as, and no sandbox: what is about them goes unused there.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};

@@ -4,11 +4,13 @@
 //! a runner at a time, and the machine is kept awake while a task is being worked.
 
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 /// How long a group has to end after it is asked to, before it is killed.
+#[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(2);
 
 /// The groups of the harnesses running now.
