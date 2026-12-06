@@ -540,8 +540,9 @@ async fn a_runner_whose_token_is_revoked_signs_in_with_the_new_one_in_its_file(#
     // Windows keeps a folder while the runner or its harness still works in it, so there it is only tidying. Elsewhere
     // a folder that will not go says something was left running.
     let removed = std::fs::remove_dir_all(&dir);
-    #[cfg(unix)]
-    removed.unwrap();
+    if cfg!(unix) {
+        removed.unwrap();
+    }
 }
 
 /// A token given in HARBOR_RUNNER_TOKEN cannot be replaced, so the runner stops and says so rather than retrying forever.
@@ -599,8 +600,9 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     // Windows keeps a folder while the runner or its harness still works in it, so there it is only tidying. Elsewhere
     // a folder that will not go says something was left running.
     let removed = std::fs::remove_dir_all(&dir);
-    #[cfg(unix)]
-    removed.unwrap();
+    if cfg!(unix) {
+        removed.unwrap();
+    }
 }
 
 /// A switchboard that is counting requests refuses some with 429. The runner waits as asked and sends them again, so
