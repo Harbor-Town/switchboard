@@ -37,7 +37,8 @@ pub async fn a_reply_can_close_a_task_that_was_never_started(t: Target) {
 }
 
 pub async fn a_task_moves_once(t: Target) {
-    let cases: [(&[&str], &str); 6] = [(&["start"], "start"), (&["close"], "start"), (&["close"], "close"), (&["stop"], "stop"), (&["close"], "stop"), (&["close"], "step")];
+    // A task asked to stop before it began is not begun: its runner closes it instead.
+    let cases: [(&[&str], &str); 7] = [(&["start"], "start"), (&["close"], "start"), (&["stop"], "start"), (&["close"], "close"), (&["stop"], "stop"), (&["close"], "stop"), (&["close"], "step")];
     for (before, then) in cases {
         let org = Org::new(&t).await;
         let fox = org.agent("fox").await;

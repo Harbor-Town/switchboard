@@ -26,7 +26,6 @@ fn runner(dir: &Path, words: &[&str]) -> Command {
     cmd.env("HARBOR_TOKEN_STORE", "file")
         .env("HARBOR_HOME", dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
-        .env("MOCK_DELAY_MS", "1")
         .current_dir(std::env::temp_dir())
         .kill_on_drop(true);
     cmd

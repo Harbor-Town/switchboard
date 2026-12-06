@@ -39,6 +39,41 @@ fn program() -> PathBuf {
     built("test-switchboard", "HARBOR_TEST_SWITCHBOARD")
 }
 
+/// A turn of the mock harness held open: it types its first word and waits. For a test that must do something while
+/// a turn is under way, whatever the speed of the machine. The runner is started with `MOCK_HOLD` set to `path()`,
+/// and every turn of its harnesses is held until `release()`; those after it run straight through.
+///
+/// The file is in the temporary folder, which the harness must see: Seatbelt (a Mac) and `--unrestricted` let it, but
+/// bubblewrap gives the harness a /tmp of its own, so a held turn there is never let go.
+pub struct Hold(PathBuf);
+
+impl Hold {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!("harbor-hold-{}-{n}", std::process::id()));
+        // One left by an earlier process with this id would let the turn go at once.
+        let _ = std::fs::remove_file(&file);
+        Self(file)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// Let the held turn go on, and hold no later one.
+    pub fn release(&self) {
+        std::fs::write(&self.0, "").expect("the file that lets a held turn go is written");
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// The real runner: HARBOR_RUNNER, or the one in the switchboard's own debug build. Its `mock-harness` is beside it,
 /// where it looks for it. Building the workspace's tests builds both, since the runner's own tests run them.
 pub fn runner_program() -> PathBuf {
@@ -292,8 +327,24 @@ impl Caller {
     /// The org's stream from after `after`, or from now, open as this caller for as long as it is held, with its
     /// hello read.
     pub async fn stream(&self, after: Option<i64>) -> Stream {
-        let ws = crate::Client::new(&self.url, &self.token, None).stream(after).await.expect("the stream opens");
-        let mut stream = Stream { ws, hello: 0, protocol: 0 };
+        let mut ws = crate::Client::new(&self.url, &self.token, None).stream(after).await.expect("the stream opens");
+        let (tx, frames) = tokio::sync::mpsc::unbounded_channel();
+        // Read all the while, not only when the test asks for a frame: the socket answers a ping when it is read, and
+        // a test busy elsewhere for longer than the server waits would have its stream closed under it.
+        let reader = tokio::spawn(async move {
+            while let Some(frame) = ws.next().await {
+                let frame = match frame {
+                    Ok(Message::Text(t)) => Ok(t.to_string()),
+                    Ok(_) => continue,
+                    // Passed on, so the test fails saying why rather than only that the stream ended.
+                    Err(e) => Err(e.to_string()),
+                };
+                if tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut stream = Stream { frames, reader, hello: 0, protocol: 0 };
         let hello = stream.next().await;
         assert_eq!(hello["kind"], "hello", "a stream starts with hello, got {hello}");
         stream.hello = hello["seq"].as_i64().expect("hello carries the org's seq");
@@ -302,9 +353,11 @@ impl Caller {
     }
 }
 
-/// The org's stream, read a frame at a time.
+/// The org's stream, read a frame at a time. It is closed when dropped.
 pub struct Stream {
-    ws: crate::Stream,
+    /// The text frames, in order, as a task that reads the socket all the while passes them on.
+    frames: tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
+    reader: tokio::task::JoinHandle<()>,
     /// The org's seq when the stream opened.
     pub hello: i64,
     /// The version of the protocol the server said it speaks.
@@ -319,14 +372,9 @@ impl Stream {
 
     /// The next frame, if one comes within `wait`.
     pub async fn within(&mut self, wait: Duration) -> Option<Value> {
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            let frame = tokio::time::timeout_at(deadline, self.ws.next()).await.ok()?;
-            // Anything else is skipped. A ping is answered by the socket itself, on the next read.
-            if let Message::Text(t) = frame.expect("the stream stays open").expect("the stream is readable") {
-                return Some(serde_json::from_str(&t).expect("every frame is JSON"));
-            }
-        }
+        let frame = tokio::time::timeout(wait, self.frames.recv()).await.ok()?.expect("the stream stays open");
+        let frame = frame.unwrap_or_else(|e| panic!("the stream is readable: {e}"));
+        Some(serde_json::from_str(&frame).expect("every frame is JSON"))
     }
 
     /// The first frame that `want` accepts. Those before it are skipped.
@@ -342,5 +390,12 @@ impl Stream {
     /// The message that closes this task: the reply to it.
     pub async fn reply_to(&mut self, task: &str) -> Value {
         self.until(|e| e["kind"] == "message" && e["body"]["closes"] == task).await
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // The socket goes with the task that reads it.
+        self.reader.abort();
     }
 }
