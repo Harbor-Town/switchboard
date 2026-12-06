@@ -47,7 +47,7 @@ struct Editor {
 impl Editor {
     /// harbor-acp with these flags and, when given, this token in `HARBOR_TOKEN`.
     fn start(flags: &[&str], token: Option<&str>) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_harbor-acp"))
+        let mut child = Command::new(harbor_sdk::testing::under_test("HARBOR_ACP", env!("CARGO_BIN_EXE_harbor-acp")))
             .args(flags)
             // Nothing from the machine running the tests: no .harbor.json, no HARBOR_ variables.
             .current_dir(std::env::temp_dir())

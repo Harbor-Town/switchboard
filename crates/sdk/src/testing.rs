@@ -34,6 +34,13 @@ fn built(name: &str, variable: &str) -> PathBuf {
     program
 }
 
+/// A program the tests run as a person would: the one `variable` names, or else `built`, the one cargo built for these
+/// tests (`env!("CARGO_BIN_EXE_<name>")`). A release names the files it made (HARBOR_RUNNER, HARBOR_ACP), and its
+/// end-to-end tests are then these same tests, run against what people will download.
+pub fn under_test(variable: &str, built: &str) -> PathBuf {
+    std::env::var_os(variable).map(PathBuf::from).unwrap_or_else(|| built.into())
+}
+
 /// The `test-switchboard` program: HARBOR_TEST_SWITCHBOARD, or the one in the switchboard's own debug build.
 fn program() -> PathBuf {
     built("test-switchboard", "HARBOR_TEST_SWITCHBOARD")
