@@ -9,7 +9,7 @@ use tokio::process::{Child, Command};
 /// The runner for `org`'s runner `local`, with these flags and these settings for the mock harness. It is killed
 /// when dropped.
 fn runner(org: &Org, flags: &[&str], env: &[(&str, &str)]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_runner"))
+    Command::new(exe())
         .args(["run", "--url", org.url()])
         .args(flags)
         .args(NO_SANDBOX)
@@ -49,7 +49,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
     all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
     std::fs::write(dir.join("runner.json"), all.to_string()).unwrap();
     std::fs::write(dir.join("runner.token"), format!("{} {}", org.runner.token, org.url())).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_runner"))
+    Command::new(exe())
         .args(["run", "--config"])
         .arg(dir.join("runner.json"))
         .args(flags)
@@ -62,7 +62,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
 }
 
 fn config(dir: &std::path::Path, words: &[&str]) -> std::process::Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_runner"))
+    std::process::Command::new(exe())
         .args(["config", "--config"])
         .arg(dir.join("runner.json"))
         .args(words)
@@ -318,7 +318,7 @@ async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(
 fn a_runner_with_no_settings_says_how_to_sign_in() {
     let dir = std::env::temp_dir().join(format!("harbor-none-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_runner"))
+    let out = std::process::Command::new(exe())
         .arg("run")
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", &dir)
@@ -333,7 +333,7 @@ fn a_runner_with_no_settings_says_how_to_sign_in() {
 fn the_runner_says_its_version_and_shows_its_settings() {
     let dir = std::env::temp_dir().join(format!("harbor-show-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let version = std::process::Command::new(env!("CARGO_BIN_EXE_runner")).arg("--version").output().unwrap();
+    let version = std::process::Command::new(exe()).arg("--version").output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&version.stdout).trim(),
         format!("runner {} (protocol 1)", env!("CARGO_PKG_VERSION"))
@@ -425,7 +425,7 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
     let hold = Hold::new();
-    let mut runner = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let mut runner = Command::new(exe())
         .args(["run", "--url", org.url(), "--unrestricted", "--parent-pipe"])
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
@@ -504,7 +504,7 @@ async fn the_machine_is_kept_awake_while_a_task_runs_and_no_longer() {
 
 /// The runner signed in from `.harbor.json` in `dir`, as `runner run` with no flags does.
 fn runner_from_file(dir: &std::path::Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_runner"))
+    Command::new(exe())
         .arg("run")
         .args(NO_SANDBOX)
         .current_dir(dir)
@@ -586,7 +586,7 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
     let mut stream = org.me.stream(None).await;
     // The turn is held until the token is revoked, so its reply is sure to come after.
     let hold = Hold::new();
-    let _runner = Command::new(env!("CARGO_BIN_EXE_runner"))
+    let _runner = Command::new(exe())
         .arg("run")
         .args(NO_SANDBOX)
         .current_dir(&dir)
@@ -632,4 +632,9 @@ async fn a_runner_told_to_slow_down_still_answers() {
     assert_eq!(kinds(&events), vec!["task.started", "step", "step", "message"]);
     assert_eq!(reply(&events)["text"], "Mock turn 1 (tool allowed). You said: @me says: hello");
     assert_eq!(org.log().await.iter().filter(|e| e["body"]["closes"] == task).count(), 1);
+}
+
+/// The runner under test: the one cargo built, or a released one that HARBOR_RUNNER names.
+fn exe() -> std::path::PathBuf {
+    harbor_sdk::testing::under_test("HARBOR_RUNNER", env!("CARGO_BIN_EXE_runner"))
 }

@@ -16,7 +16,7 @@ fn folder(name: &str) -> PathBuf {
 
 /// `runner config ...` against `dir/runner.json`, as its own program.
 fn config(dir: &Path, words: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runner"));
+    let mut cmd = Command::new(exe());
     cmd.arg("config").args(words).arg("--config").arg(dir.join("runner.json"));
     cmd.env("HARBOR_HOME", dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
@@ -58,7 +58,7 @@ fn programs_changing_the_file_at_once_each_keep_the_others_changes() {
 #[test]
 fn with_nothing_said_the_settings_are_in_the_one_folder_the_system_gives_harbor() {
     let home = folder("home");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runner"));
+    let mut cmd = Command::new(exe());
     cmd.args(["config", "path"])
         .env_remove("HARBOR_HOME")
         .env_remove("XDG_CONFIG_HOME")
@@ -76,4 +76,9 @@ fn with_nothing_said_the_settings_are_in_the_one_folder_the_system_gives_harbor(
         home.join(".config/harbor")
     };
     assert_eq!(path, want.join("runner.json"));
+}
+
+/// The runner under test: the one cargo built, or a released one that HARBOR_RUNNER names.
+fn exe() -> std::path::PathBuf {
+    harbor_sdk::testing::under_test("HARBOR_RUNNER", env!("CARGO_BIN_EXE_runner"))
 }
