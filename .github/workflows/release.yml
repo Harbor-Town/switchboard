@@ -16,8 +16,9 @@
 # the released programs, on an x86 and an arm machine. On Linux they run unsandboxed, as the tests do everywhere but
 # on a Mac: the Linux sandbox is not tested here.
 #
-# Everything is built on GitHub's ordinary x86 machines, the arm builds cross-compiled: arm machines, like build
-# provenance, are free only while the repository is public. Once it is, each file and image also gets provenance:
+# Everything is built on GitHub's ordinary x86 machines, the arm builds cross-compiled; only the arm end-to-end tests
+# run on an arm machine (a standard runner, which a private repository has too). Build provenance is free only while
+# the repository is public. Once it is, each file and image also gets provenance:
 # a statement signed by GitHub that it came from this commit of this repository, which anyone can check with
 #
 #   gh attestation verify harbor-runner-0.1.0-linux-x86_64.tar.gz --repo Harbor-Town/switchboard
@@ -61,7 +62,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           rc=false
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            if grep -Eqx "v${version//./\\.}-rc\.[0-9]+" <<< "$GITHUB_REF_NAME"; then
+            if grep -Eqx "v${version//./\\.}-rc\.[1-9][0-9]*" <<< "$GITHUB_REF_NAME"; then
               version=${GITHUB_REF_NAME#v} rc=true
             elif [ "v$version" != "$GITHUB_REF_NAME" ]; then
               echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1
@@ -139,10 +140,11 @@ jobs:
           if-no-files-found: error
 
   # Both kinds of each image in one build: the programs are cross-compiled (see the Dockerfile), and only the few
-  # commands that set up the final image run under emulation.
+  # commands that set up the final image run under emulation. Pushed only once the end-to-end tests have passed, since
+  # a server that pulls :latest takes what is pushed at once.
   image:
     name: ${{ matrix.image }} image
-    needs: version
+    needs: [version, e2e]
     strategy:
       fail-fast: false
       matrix:
@@ -281,7 +283,8 @@ jobs:
           # Only a release with no SHA256SUMS starts from none: failing to fetch one that is there stops here, rather
           # than replace it with a file that has lost the other lines.
           touch theirs
-          if grep -qx SHA256SUMS <<< "$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"; then
+          names=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if grep -qx SHA256SUMS <<< "$names"; then
             gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output theirs --clobber
           fi
           # A file built again here replaces its old line; every other line stays.
