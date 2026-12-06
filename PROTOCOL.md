@@ -392,6 +392,7 @@ These take the server's admin token.
 | Route | Body | Returns |
 | --- | --- | --- |
 | `POST /v1/admin/orgs` | `slug`, `name` | `{"id", "slug"}` |
+| `GET /v1/admin/organizations?email=` | | `{"email", "organizations": [{"id", "slug", "name"}]}`: the organizations the email is known to, as `POST /v1/sign-in/organizations` answers its owner. Percent-encode the email: a bare `+` reads as a space. |
 | `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
 | `POST /v1/admin/orgs/{id}/runners` | `name`, optionally `days`, `owner` (a person's id) | `{"id", "name", "owner", "token", "expires_at"}`. Without `owner` the runner is the org's own. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
@@ -465,6 +466,18 @@ An ID token is believed when all of these hold. Any failure is a 401 that says w
   a new ID token from the issuer.
 
 Nothing else in the token matters. Two issuers that vouch for the same email are the same person.
+
+`POST /v1/sign-in/organizations` takes no token and a body of `{"id_token": "..."}`. It answers which organizations
+the ID token's email is known to on this server, in the order of their slugs:
+
+```json
+{"email": "bob@example.com", "organizations": [{"id": "<uuid>", "slug": "acme", "name": "Acme"}]}
+```
+
+It is a question and nothing more: it gives no token, makes no one, uses no invite and does not spend the ID token,
+which signs in afterwards as it would have. The list is empty for an email no organization knows. The ID token is
+believed as a sign-in believes it, less the last check, and a bad one is the same 401. 403 where no issuer is
+trusted. A front door asks this to show someone their organizations before they pick one to sign in to.
 
 ### Invites
 

@@ -28,7 +28,7 @@
 //!
 //!   GET  /v1/tokens?all=1          every token of my org (an org admin), who can also revoke any of them
 //!
-//!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/invites, /v1/people
+//!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/sign-in/organizations, /v1/invites, /v1/people
 //!
 //!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
 //!
@@ -85,6 +85,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/events", get(events))
         .route("/v1/stream", get(stream))
         .route("/v1/admin/orgs", post(admin_org))
+        .route("/v1/admin/organizations", get(admin_organizations))
         .route("/v1/admin/orgs/{id}/asks", post(admin_asks))
         .route("/v1/admin/orgs/{id}/people", post(admin_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
@@ -95,6 +96,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/tokens/{token}/revoke", post(admin_revoke_token))
         .route("/v1/admin/orgs/{id}/tokens/revoke-all", post(admin_revoke_all_tokens))
         .route("/v1/sign-in", get(accounts::accepts).post(accounts::sign_in))
+        .route("/v1/sign-in/organizations", post(accounts::sign_in_organizations))
         .route("/v1/invites", get(accounts::invites).post(accounts::new_invite))
         .route("/v1/invites/check", post(accounts::check_invite))
         .route("/v1/invites/{id}/revoke", post(accounts::revoke_invite))
@@ -868,6 +870,22 @@ async fn admin_asks(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b):
 
 async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
     Ok(Json(json!({"id": db::create_org(&app.pool, slug(&b.slug)?, name("name", &b.name)?).await?, "slug": b.slug})))
+}
+
+#[derive(Deserialize)]
+struct Known {
+    email: Option<String>,
+}
+
+/// The organizations an email is known to: where it is someone's who was not removed, or has an open invite. The
+/// same answer `POST /v1/sign-in/organizations` gives the email's owner, for whoever runs the server.
+async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) -> Reply {
+    let Some(email) = accounts::given(q.email.as_deref())? else {
+        return Err(ApiError::new(422, "say whose: ?email="));
+    };
+    let organizations: Vec<Value> =
+        db::orgs_of(&app.pool, &email).await?.into_iter().map(accounts::organization).collect();
+    Ok(Json(json!({"email": email, "organizations": organizations})))
 }
 
 #[derive(Deserialize)]

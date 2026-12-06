@@ -125,6 +125,80 @@ async fn an_id_token_signs_in_to_an_org_once() {
     sign_in(&acme, json!({"id_token": issuer.token("bob@example.test"), "org": acme.id})).await.ok();
 }
 
+/// Asking which organizations an email is known to is only a question: it gives no token, makes no one, and leaves
+/// the ID token good for the sign-in that follows.
+#[tokio::test]
+async fn an_id_token_lists_the_organizations_its_email_is_known_to_and_is_not_spent() {
+    let (issuer, acme) = trusting().await;
+    let beta = acme.server.org("beta").await;
+    let gone = acme.server.org("gone").await;
+    acme.server.org("other").await;
+    let listed = async |token: &str| anyone(&acme).post("/v1/sign-in/organizations", json!({"id_token": token})).await;
+    let named = |org: &Org, slug: &str| json!({"id": org.id, "slug": slug, "name": slug});
+
+    // Known to no organization: an empty list, not a refusal.
+    let token = issuer.token("bob@example.test");
+    assert_eq!(listed(&token).await.ok(), json!({"email": "bob@example.test", "organizations": []}));
+
+    // An open invite makes the email known, and so does being someone there. A person who was removed is not.
+    invite(&acme.me, "Bob@Example.test", "member").await;
+    invite(&beta.me, "bob@example.test", "admin").await;
+    invite(&gone.me, "bob@example.test", "member").await;
+    let there = sign_in(&gone, json!({"id_token": issuer.token("bob@example.test"), "org": gone.id, "handle": "bob"}))
+        .await
+        .ok();
+    gone.me.post(&format!("/v1/people/{}/remove", there["person"]["id"].as_str().unwrap()), json!({})).await.ok();
+    for _ in 0..2 {
+        assert_eq!(
+            listed(&token).await.ok(),
+            json!({"email": "bob@example.test", "organizations": [named(&acme, "acme"), named(&beta, "beta")]}),
+            "in the order of their slugs, as often as it is asked"
+        );
+    }
+    assert_eq!(acme.me.get("/v1/people").await.ok()["people"].as_array().unwrap().len(), 1, "no one was made");
+    assert_eq!(acme.me.get("/v1/invites").await.ok()["invites"][0]["state"], "open", "and no invite was used");
+
+    // The same ID token still signs in, to each of them.
+    let made = sign_in(&acme, json!({"id_token": token, "org": acme.id, "handle": "bob"})).await.ok();
+    assert_eq!(made["person"]["handle"], "bob");
+    sign_in(&acme, json!({"id_token": token, "org": beta.id, "handle": "bob"})).await.ok();
+    // Spent on signing in, it still answers the question: the answer is nothing to sign in with.
+    assert_eq!(listed(&token).await.ok()["organizations"].as_array().unwrap().len(), 2);
+
+    // What is not a good ID token is refused as a sign-in refuses it.
+    assert!(listed("a.b.c").await.fails(401).contains("that ID token was not accepted"));
+    let (signed, _) = token.rsplit_once('.').unwrap();
+    listed(&format!("{signed}.AAAA")).await.fails(401);
+    assert_eq!(anyone(&acme).post("/v1/sign-in/organizations", json!({})).await.fails(422), "send an `id_token`");
+
+    // A server that trusts no issuer has no one to believe an ID token from.
+    let plain = Org::new().await;
+    let why = anyone(&plain).post("/v1/sign-in/organizations", json!({"id_token": token})).await.fails(403);
+    assert!(why.contains("trusts no issuer"), "{why}");
+}
+
+/// Whoever runs the server can ask the same of any email, with the admin token and nothing of the person's.
+#[tokio::test]
+async fn the_admin_lists_the_organizations_an_email_is_known_to() {
+    let acme = Org::new().await;
+    let beta = acme.server.org("beta").await;
+    let known = async |email: &str| acme.server.admin().get(&format!("/v1/admin/organizations?email={email}")).await;
+    assert_eq!(known("bob@example.test").await.ok(), json!({"email": "bob@example.test", "organizations": []}));
+
+    invite(&beta.me, "bob@example.test", "member").await;
+    assert_eq!(
+        known("Bob@Example.test").await.ok(),
+        json!({"email": "bob@example.test", "organizations": [{"id": beta.id, "slug": "beta", "name": "beta"}]}),
+        "however the email is written"
+    );
+
+    assert_eq!(acme.server.admin().get("/v1/admin/organizations").await.fails(422), "say whose: ?email=");
+    acme.server.admin().get("/v1/admin/organizations?email=nobody").await.fails(422);
+    // Not for a person of an organization, admin of it or not.
+    acme.me.get("/v1/admin/organizations?email=bob@example.test").await.fails(401);
+    anyone(&acme).get("/v1/admin/organizations?email=bob@example.test").await.fails(401);
+}
+
 /// Shown many times at once, it still gives one token.
 #[tokio::test]
 async fn an_id_token_shown_many_times_at_once_gives_one_token() {
