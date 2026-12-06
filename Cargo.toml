@@ -4,7 +4,7 @@ members = ["crates/switchboard", "crates/sdk", "crates/runner", "crates/harbor-a
 
 [workspace.package]
 edition = "2024"
-version = "0.2.1"
+version = "0.2.2"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Harbor-Town/switchboard"
 

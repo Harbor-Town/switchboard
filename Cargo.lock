@@ -310,7 +310,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bench"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1036,7 +1036,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "harbor-acp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-sdk"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "directories",
  "futures-util",
@@ -2116,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "runner"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "dunce",
@@ -2460,7 +2460,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "switchboard"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "switchboard-conformance"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "futures-util",
  "libtest-mimic",
