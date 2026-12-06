@@ -499,6 +499,7 @@ code out of it. The code is after the `#` so that opening the link by mistake se
 | `GET /v1/people` | anyone in the org | | `{"people": [...]}`: the org's people as the directory has them, removed ones too. An admin sees everyone's `email`; anyone else sees their own, and null for the rest. |
 | `PUT /v1/people/{id}/role` | an admin | `role` | Makes them an `admin` or a `member`. |
 | `POST /v1/people/{id}/remove` | an admin | `{}` | Removes them. Every token of theirs is revoked, so their streams close with `4001`, and no new token can be made for them. Their runners are removed with them. What they said stays. |
+| `POST /v1/me/delete` | the person themself | `{}` | Deletes their own account in the org. They are removed as above, and their email is forgotten, with the invites sent to it: an invite to that email later makes someone new. What they said stays, under the name they had. 409 if they are the org's only admin and others are in it. |
 | `PUT /v1/people/{id}/email` | see below | `email` or `id_token`, or neither | Says what their email is, for someone made without one; with neither, takes it away. 409 if someone else in the org has it. |
 
 A change of role and a removal each write `actor.changed`. An org always has an admin: removing or demoting the only

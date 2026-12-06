@@ -456,6 +456,50 @@ async fn an_org_always_has_an_admin() {
     assert!(bob.post(&format!("/v1/people/{bob_id}/remove"), json!({})).await.fails(409).contains("only admin"));
 }
 
+/// Deleting an account is the person's own to do. It signs them out everywhere and forgets their email, so the same
+/// email invited later is someone new. What they said keeps its name.
+#[tokio::test]
+async fn a_person_deletes_their_own_account_and_their_email_is_forgotten() {
+    let (issuer, org) = trusting().await;
+    invite(&org.me, "bob@example.test", "member").await;
+    let made = sign_in(&org, json!({"id_token": issuer.token("bob@example.test"), "handle": "bob"})).await.ok();
+    let (bob, bob_id) = (client(&org, &made), made["person"]["id"].as_str().unwrap());
+    let mut mine = org.me.stream(None).await;
+    let mut bobs = Client::new(&org.server.another().await, &bob.token).stream(None).await;
+    org.runner.post("/v1/me/delete", json!({})).await.fails(403);
+
+    let gone = bob.post("/v1/me/delete", json!({})).await.ok();
+    assert!(gone["removed_at"].is_string() && gone["email"].is_null(), "{gone}");
+    let said = mine.until(|e| e["kind"] == "actor.changed" && e["body"]["id"] == bob_id).await;
+    assert!(said["body"]["removed_at"].is_string(), "{said}");
+    assert_eq!(bobs.closed().await.0, 4001, "their stream closes, on whichever instance it is");
+    bob.get("/v1/me").await.fails(401);
+    let people = org.me.get("/v1/people").await.ok();
+    let theirs = people["people"].as_array().unwrap().iter().find(|p| p["id"] == bob_id).unwrap();
+    assert_eq!((&theirs["handle"], &theirs["email"]), (&json!("bob"), &Value::Null), "the name stays, the email goes");
+    let invites = org.me.get("/v1/invites").await.ok().to_string();
+    assert!(!invites.contains("bob@example.test"), "{invites}");
+
+    // The email is no one's now: without an invite it signs no one in, and with one it is a new person.
+    sign_in(&org, json!({"id_token": issuer.token("bob@example.test"), "org": org.id})).await.fails(403);
+    invite(&org.me, "bob@example.test", "member").await;
+    let again = sign_in(&org, json!({"id_token": issuer.token("bob@example.test"), "handle": "bobby"})).await.ok();
+    assert_ne!(again["person"]["id"], json!(bob_id));
+}
+
+/// An org with people in it keeps an admin, so its only admin hands that on before deleting their account. The last
+/// person of all has no one to hand it to, and may go.
+#[tokio::test]
+async fn an_only_admin_deletes_their_account_once_nobody_else_is_in_the_org() {
+    let org = Org::new().await;
+    let (_, code) = invite(&org.me, "bob@example.test", "member").await;
+    let bob = client(&org, &sign_in(&org, json!({"invite": code, "handle": "bob"})).await.ok());
+    assert!(org.me.post("/v1/me/delete", json!({})).await.fails(409).contains("you are the org's only admin"));
+    bob.post("/v1/me/delete", json!({})).await.ok();
+    org.me.post("/v1/me/delete", json!({})).await.ok();
+    org.me.get("/v1/me").await.fails(401);
+}
+
 /// Someone made without an email, such as an org's first person, proves one so they can sign in with it.
 #[tokio::test]
 async fn a_person_made_without_an_email_proves_one() {

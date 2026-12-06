@@ -285,10 +285,14 @@ pub(super) async fn check_invite(State(app): Ctx, Json(b): Json<Code>) -> Reply 
 /// Remove a person or change their role, and wake the org's tail for the event that says so.
 async fn change_person(app: Arc<App>, p: Principal, them: &str, change: db::PersonChange<'static>) -> Reply {
     let by = org_admin(&app, p).await?;
-    let them = id(them)?;
+    changed(app, p, by.id, id(them)?, change).await
+}
+
+/// Make the change to `them` as `by`, who may: an admin, or the person themself deleting their account.
+async fn changed(app: Arc<App>, p: Principal, by: Uuid, them: Uuid, change: db::PersonChange<'static>) -> Reply {
     // Run it to the end even if the caller hangs up, as a post is.
     let done = tokio::spawn(async move {
-        let done = db::change_person(&app.pool, p.org, by.id, them, change).await;
+        let done = db::change_person(&app.pool, p.org, by, them, change).await;
         if let Ok(db::PersonChanged::Done(_, revoked)) = &done {
             revoked.iter().for_each(|t| app.forget_token(*t));
             app.directory_changed(p.org);
@@ -300,10 +304,23 @@ async fn change_person(app: Arc<App>, p: Principal, them: &str, change: db::Pers
     match done {
         db::PersonChanged::Done(a, _) | db::PersonChanged::Same(a) => Ok(Json(person(&a, true))),
         db::PersonChanged::NoSuchPerson => Err(ApiError::new(404, format!("no person in this org has the id {them}"))),
+        db::PersonChanged::LastAdmin if by == them => {
+            Err(ApiError::new(409, "you are the org's only admin; make someone else an admin first"))
+        }
         db::PersonChanged::LastAdmin => {
             Err(ApiError::new(409, "they are the org's only admin; make someone else an admin first"))
         }
     }
+}
+
+/// Delete one's own account in the org. Every token of theirs stops working at once, this one too, and their
+/// runners go with them. Their email is forgotten, with the invites that were sent to it, so nothing here says who
+/// they were outside the org. What they said stays, under the name they had.
+pub(super) async fn delete_me(State(app): Ctx, p: Principal) -> Reply {
+    let Who::Person(me) = p.who else {
+        return Err(ApiError::new(403, "only a person has an account to delete"));
+    };
+    changed(app, p, me, me, db::PersonChange::Delete).await
 }
 
 /// Remove a person from the org. Every token of theirs stops working at once. What they said stays.
