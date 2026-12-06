@@ -18,8 +18,8 @@ name: rc
 on:
   push:
     branches: [main]
-    # What is not built makes no candidate.
-    paths-ignore: ["**.md"]
+    # What is not built makes no candidate. Nor does the pull request check.
+    paths-ignore: ["**.md", ".github/workflows/check.yml"]
   workflow_dispatch:
 
 permissions:
@@ -37,12 +37,13 @@ jobs:
     steps:
       - name: The key
         env:
+          GH_TOKEN: ${{ github.token }}
           RC_KEY: ${{ secrets.RC_KEY }}
         run: |
           install -d -m 700 ~/.ssh
           ( umask 077; printf '%s\n' "$RC_KEY" > ~/.ssh/rc )
           # GitHub's host keys, as its API says them over HTTPS.
-          curl -fsS https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
       - name: Main
         run: |
           git clone --quiet --depth 1 --no-checkout "git@github.com:$GITHUB_REPOSITORY.git" repo \

@@ -380,9 +380,11 @@ jobs:
       # again, its files are replaced.
       - name: Put them on the release
         run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2> why; then
             gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+          elif ! grep -q "release not found" why; then
+            cat why; exit 1
           else
             gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --prerelease --verify-tag \
               --title "Harbor switchboard ${{ needs.version.outputs.image }}" --generate-notes
