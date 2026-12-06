@@ -64,6 +64,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/version", get(version))
         .route("/v1/me", get(me))
+        .route("/v1/me/delete", post(accounts::delete_me))
         .route("/v1/directory", get(directory))
         .route("/v1/runners", get(runners).post(post_runner))
         .route("/v1/runners/{id}/remove", post(remove_runner))
