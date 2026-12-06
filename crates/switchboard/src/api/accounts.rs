@@ -84,7 +84,7 @@ pub(super) struct Proof {
 }
 
 /// An organization as a sign-in names it.
-fn organization((id, slug, name): (Uuid, String, String)) -> Value {
+pub(super) fn organization((id, slug, name): (Uuid, String, String)) -> Value {
     json!({"id": id, "slug": slug, "name": name})
 }
 

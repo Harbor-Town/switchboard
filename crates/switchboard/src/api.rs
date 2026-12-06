@@ -85,6 +85,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/events", get(events))
         .route("/v1/stream", get(stream))
         .route("/v1/admin/orgs", post(admin_org))
+        .route("/v1/admin/organizations", get(admin_organizations))
         .route("/v1/admin/orgs/{id}/asks", post(admin_asks))
         .route("/v1/admin/orgs/{id}/people", post(admin_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
@@ -869,6 +870,22 @@ async fn admin_asks(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b):
 
 async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
     Ok(Json(json!({"id": db::create_org(&app.pool, slug(&b.slug)?, name("name", &b.name)?).await?, "slug": b.slug})))
+}
+
+#[derive(Deserialize)]
+struct Known {
+    email: Option<String>,
+}
+
+/// The organizations an email is known to: where it is someone's who was not removed, or has an open invite. The
+/// same answer `POST /v1/sign-in/organizations` gives the email's owner, for whoever runs the server.
+async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) -> Reply {
+    let Some(email) = accounts::given(q.email.as_deref())? else {
+        return Err(ApiError::new(422, "say whose: ?email="));
+    };
+    let organizations: Vec<Value> =
+        db::orgs_of(&app.pool, &email).await?.into_iter().map(accounts::organization).collect();
+    Ok(Json(json!({"email": email, "organizations": organizations})))
 }
 
 #[derive(Deserialize)]

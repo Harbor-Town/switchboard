@@ -177,6 +177,28 @@ async fn an_id_token_lists_the_organizations_its_email_is_known_to_and_is_not_sp
     assert!(why.contains("trusts no issuer"), "{why}");
 }
 
+/// Whoever runs the server can ask the same of any email, with the admin token and nothing of the person's.
+#[tokio::test]
+async fn the_admin_lists_the_organizations_an_email_is_known_to() {
+    let acme = Org::new().await;
+    let beta = acme.server.org("beta").await;
+    let known = async |email: &str| acme.server.admin().get(&format!("/v1/admin/organizations?email={email}")).await;
+    assert_eq!(known("bob@example.test").await.ok(), json!({"email": "bob@example.test", "organizations": []}));
+
+    invite(&beta.me, "bob@example.test", "member").await;
+    assert_eq!(
+        known("Bob@Example.test").await.ok(),
+        json!({"email": "bob@example.test", "organizations": [{"id": beta.id, "slug": "beta", "name": "beta"}]}),
+        "however the email is written"
+    );
+
+    assert_eq!(acme.server.admin().get("/v1/admin/organizations").await.fails(422), "say whose: ?email=");
+    acme.server.admin().get("/v1/admin/organizations?email=nobody").await.fails(422);
+    // Not for a person of an organization, admin of it or not.
+    acme.me.get("/v1/admin/organizations?email=bob@example.test").await.fails(401);
+    anyone(&acme).get("/v1/admin/organizations?email=bob@example.test").await.fails(401);
+}
+
 /// Shown many times at once, it still gives one token.
 #[tokio::test]
 async fn an_id_token_shown_many_times_at_once_gives_one_token() {
