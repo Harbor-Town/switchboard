@@ -1,20 +1,22 @@
-# What a server needs to run Harbor: the runner and harbor-acp for Linux, and the two Docker images (the switchboard,
-# and a runner that is its own sandbox), for x86 and arm machines alike, with their checksums.
+# What a server needs to run Harbor, built for a release candidate: the runner and harbor-acp for Linux and Windows,
+# and the two Docker images (the switchboard, and a runner that is its own sandbox), for x86 and arm machines alike,
+# with their checksums.
 #
-# A tag like v0.1.0 publishes: the files go on the tag's GitHub release, a draft until a person publishes it, and the
-# images to ghcr.io as harbor-town/<image>:0.1.0 and :latest. Started by hand, it builds everything, keeps the files
-# with the run, and publishes nothing, whatever branch or tag it is started on. The tag must name the version in Cargo.toml.
+# A candidate is the tag v0.2.1-rc.3 on a commit whose Cargo.toml says 0.2.1, which rc.yml makes on every merge to
+# main that changes what is built. Its files are named for the version, as the release's will be
+# (harbor-runner-0.2.1-linux-x86_64.tar.gz), since they are the release's files if it is the one shipped; its images
+# are tagged :0.2.1-rc.3, never :latest. Once everything below has passed, its GitHub release is published as a
+# prerelease: that is what says it passed. Nothing links to it, and no app is told of it.
 #
-# A release candidate is tagged v0.1.0-rc.1 on a commit whose Cargo.toml says 0.1.0. It is built just as the release
-# would be, its files named for the candidate (harbor-runner-0.1.0-rc.1-linux-x86_64.tar.gz) and its images tagged
-# :0.1.0-rc.1 alone, never :latest. Its release is a prerelease, published as soon as everything has passed: nothing
-# links to it, and no app is told of it. The ship workflow at the root ships 0.1.0 only from a commit whose candidate
-# passed, here and on the client.
+# The release itself is never built: the ship workflow at the root tags v0.2.1 on the candidate's commit, naming the
+# candidate, and promote.yml copies the candidate's files to the release and tags its images :0.2.1 and :latest.
+# Started by hand, this builds everything, keeps the files with the run, and publishes nothing.
 #
 # Before anything is put on a release, the end-to-end tests run against the files people will download, not against
 # a build of the tests' own: the runner's and harbor-acp's integration tests, with HARBOR_RUNNER and HARBOR_ACP naming
-# the released programs, on an x86 and an arm machine. On Linux they run unsandboxed, as the tests do everywhere but
-# on a Mac: the Linux sandbox is not tested here.
+# the released programs, on an x86 and an arm Linux machine and on Windows. On Linux they run unsandboxed, as the
+# tests do everywhere but on a Mac: the Linux sandbox is not tested here. Windows has no sandbox: there the runner
+# hosts no agent until it is started with --unrestricted, and the tests that need what Windows lacks are not run.
 #
 # Everything is built on GitHub's ordinary x86 machines, the arm builds cross-compiled; only the arm end-to-end tests
 # run on an arm machine (a standard runner, which a private repository has too). Build provenance is free only while
@@ -25,13 +27,12 @@
 #   gh attestation verify oci://ghcr.io/harbor-town/runner:0.1.0 --repo Harbor-Town/switchboard
 #
 # The Mac runner and harbor-acp are not built here: they are built with the Mac app and signed with it, by the
-# client's mac-release.yml (or `just release` at the root), and are on the client's release. If this release already has files (the Mac runner put there by
-# hand, say), they stay, and so do their lines in SHA256SUMS.
+# client's mac-release.yml from the switchboard tag its candidate names, and are on the client's release.
 name: release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*-rc.*"]
   workflow_dispatch:
 
 permissions:
@@ -50,9 +51,10 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     outputs:
+      # Cargo.toml's: what the programs say they are, and what the files are named for.
       version: ${{ steps.v.outputs.version }}
-      # A release candidate: v<Cargo.toml's version>-rc.<n>.
-      rc: ${{ steps.v.outputs.rc }}
+      # The images' tag: the candidate's (0.2.1-rc.3), or the version for a run by hand, which pushes none.
+      image: ${{ steps.v.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,16 +62,14 @@ jobs:
       - id: v
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          rc=false
+          image=$version
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            if grep -Eqx "v${version//./\\.}-rc\.[1-9][0-9]*" <<< "$GITHUB_REF_NAME"; then
-              version=${GITHUB_REF_NAME#v} rc=true
-            elif [ "v$version" != "$GITHUB_REF_NAME" ]; then
-              echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1
-            fi
+            grep -Eqx "v${version//./\\.}-rc\.[1-9][0-9]*" <<< "$GITHUB_REF_NAME" \
+              || { echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version"; exit 1; }
+            image=${GITHUB_REF_NAME#v}
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
 
   # The runner, and harbor-acp for an editor on the same machine: built together, as they share most of what they
   # compile.
@@ -144,7 +144,7 @@ jobs:
   # a server that pulls :latest takes what is pushed at once.
   image:
     name: ${{ matrix.image }} image
-    needs: [version, e2e]
+    needs: [version, e2e, windows-e2e]
     strategy:
       fail-fast: false
       matrix:
@@ -176,9 +176,8 @@ jobs:
           target: ${{ matrix.image == 'runner' && 'runner' || '' }}
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name == 'push' }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ matrix.image }}:${{ needs.version.outputs.version }}
-            ${{ needs.version.outputs.rc != 'true' && format('{0}/{1}:latest', env.REGISTRY, matrix.image) || '' }}
+          # The candidate's tag alone: promote.yml adds the version's and :latest to the one shipped.
+          tags: ${{ env.REGISTRY }}/${{ matrix.image }}:${{ needs.version.outputs.image }}
           provenance: mode=max
           sbom: true
           labels: |
@@ -254,10 +253,111 @@ jobs:
       - name: Tests
         run: HARBOR_RUNNER="$RUNNER" HARBOR_ACP="$ACP" cargo nextest run --locked --no-fail-fast -p runner -p harbor-acp -E 'kind(test)'
 
+  # The runner and harbor-acp for Windows, built on Windows: a .zip each, holding a folder of the same name. Windows
+  # minutes count twice, and a tag's run starts from no cache, as the Linux builds do.
+  windows:
+    name: runner and harbor-acp (x86_64-windows)
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: cargo build --release --locked -p runner -p harbor-acp
+      - name: Pack
+        run: |
+          mkdir out
+          for program in runner harbor-acp; do
+            name="harbor-${program#harbor-}-$VERSION-windows-x86_64"
+            mkdir "$name"
+            cp "target/release/$program.exe" LICENSE "$name/"
+            "$name/$program.exe" --version
+            7z a -tzip -bso0 "out/$name.zip" "$name"
+            # sha256sum here marks files as binary with a *, which the other platforms' lines have not.
+            (cd out && sha256sum "$name.zip" | sed 's/ \*/  /' > "$name.zip.sha256" && cat "$name.zip.sha256")
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.event_name == 'push' && env.ATTEST == 'true'
+        with:
+          subject-path: out/*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64
+          path: out/*
+          if-no-files-found: error
+
+  # As on Linux: the integration tests run against the released programs. What the tests build of their own starts
+  # from the cache windows.yml keeps on main.
+  windows-e2e:
+    name: end to end (x86_64-windows)
+    needs: [version, windows]
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows
+          save-if: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x86_64
+          path: files
+      - name: The released programs
+        run: |
+          mkdir released
+          for program in runner acp; do
+            name="harbor-$program-$VERSION-windows-x86_64"
+            (cd files && sha256sum --check "$name.zip.sha256")
+            7z x -bso0 "files/$name.zip" -oreleased
+          done
+          echo "RUNNER=$(cygpath -w "$PWD/released/harbor-runner-$VERSION-windows-x86_64/runner.exe")" >> "$GITHUB_ENV"
+          echo "ACP=$(cygpath -w "$PWD/released/harbor-acp-$VERSION-windows-x86_64/harbor-acp.exe")" >> "$GITHUB_ENV"
+      - name: The test switchboard and the mock harness
+        run: |
+          cargo build --locked -p switchboard --features testing --bin test-switchboard
+          cargo build --locked -p runner --bin mock-harness
+          cp target/debug/mock-harness.exe "released/harbor-runner-$VERSION-windows-x86_64/"
+      # Where `just test-db` puts it on a developer's machine, so the tests find it without being told.
+      - uses: ikalnytskyi/action-setup-postgres@325155bfd7807b2a21ac9c2c7bb9b9a6eacc44df # v9
+        with:
+          username: harbor
+          password: harbor
+          port: '54330'
+          postgres-version: '18'
+          max-connections: '300'
+      - name: Tests
+        run: HARBOR_RUNNER="$RUNNER" HARBOR_ACP="$ACP" cargo nextest run --locked --no-fail-fast -p runner -p harbor-acp -E 'kind(test)'
+
   publish:
-    name: files on the release
+    name: the candidate's release
     if: github.event_name == 'push'
-    needs: [version, programs, image, e2e]
+    needs: [version, programs, windows, image, e2e, windows-e2e]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -266,34 +366,26 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          # The programs' artifacts alone: the image jobs leave build records too.
+          pattern: "{linux,windows}-*"
           path: files
-          pattern: linux-*
           merge-multiple: true
-      - name: The release, made as a draft if there is none
-        run: |
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-                 --title "Harbor ${{ needs.version.outputs.version }}" --generate-notes
-      - name: Checksums in one file, with those already on the release
+      - name: Checksums in one file
         working-directory: files
         run: |
-          cat ./*.sha256 > ours
+          cat ./*.sha256 | sort -k2 > SHA256SUMS
           rm ./*.sha256
-          sha256sum --check ours
-          # Only a release with no SHA256SUMS starts from none: failing to fetch one that is there stops here, rather
-          # than replace it with a file that has lost the other lines.
-          touch theirs
-          names=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          if grep -qx SHA256SUMS <<< "$names"; then
-            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output theirs --clobber
-          fi
-          # A file built again here replaces its old line; every other line stays.
-          awk 'NR == FNR { ours[$2] = 1; print; next } !($2 in ours)' ours theirs | sort -k2 > SHA256SUMS
-          rm ours theirs
-          cat SHA256SUMS
+          sha256sum --check SHA256SUMS
+      # Published, as a prerelease: that it is says the candidate passed, and the ship workflow looks for it. Run
+      # again, its files are replaced.
       - name: Put them on the release
-        run: gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
-      # A candidate is published as soon as it has passed, as a prerelease: the ship workflow looks for it.
-      - name: A candidate, published
-        if: needs.version.outputs.rc == 'true'
-        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2> why; then
+            gh release upload "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+          elif ! grep -q "release not found" why; then
+            cat why; exit 1
+          else
+            gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --prerelease --verify-tag \
+              --title "Harbor switchboard ${{ needs.version.outputs.image }}" --generate-notes
+          fi

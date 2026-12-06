@@ -1,0 +1,71 @@
+# Every merge to main that changes what is built makes the switchboard's next release candidate: the tag
+# v<version>-rc.<n> on main's newest commit, which starts release.yml. Once that has passed, the candidate's GitHub
+# release is a published prerelease, and the ship workflow at the root can make it the release, from the very files
+# that were tested: nothing is built again.
+#
+# The version is Cargo.toml's, set by hand (`just bump switchboard 0.2.2` at the root). No candidate is made for a
+# version already released: bump it first. n is one more than the highest the version has.
+#
+# The switchboard and the client each have their own version and their own candidates: a change to one builds and
+# ships that one alone. The client's rc.yml names, in each of its candidates, the switchboard candidate or release it
+# was built and tested with.
+#
+# The tag is pushed with a deploy key, as a push by this workflow's own token would start no workflow. It is in the
+# `rc` environment, which only main may use:
+#   RC_KEY  the private half of a deploy key on this repository that may write
+name: rc
+
+on:
+  push:
+    branches: [main]
+    # What is not built makes no candidate. Nor does the pull request check.
+    paths-ignore: ["**.md", ".github/workflows/check.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: rc
+    steps:
+      - name: The key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC_KEY: ${{ secrets.RC_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          ( umask 077; printf '%s\n' "$RC_KEY" > ~/.ssh/rc )
+          # GitHub's host keys, as its API says them over HTTPS.
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
+      - name: Main
+        run: |
+          git clone --quiet --depth 1 --no-checkout "git@github.com:$GITHUB_REPOSITORY.git" repo \
+            -c core.sshCommand="ssh -i ~/.ssh/rc -o IdentitiesOnly=yes"
+      - name: The candidate
+        working-directory: repo
+        run: |
+          v=$(git show HEAD:Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$v")" ]; then
+            echo "::notice::no candidate: $v is released. Bump the version (\`just bump switchboard <version>\` at the root)."
+            exit 0
+          fi
+          # One candidate a commit: two merges close together both see main's newest.
+          rcs=$(git ls-remote --tags origin "refs/tags/v$v-rc.*")
+          if grep -q "^$(git rev-parse HEAD)" <<< "$rcs"; then
+            echo "::notice::main's newest commit already has a candidate"
+            exit 0
+          fi
+          highest=$(sed -n "s|.*refs/tags/v${v//./\\.}-rc\.\([1-9][0-9]*\)$|\1|p" <<< "$rcs" | sort -n | tail -1)
+          tag="v$v-rc.$(( ${highest:-0} + 1 ))"
+          git push --quiet origin "HEAD:refs/tags/$tag"
+          echo "$tag: $(git rev-parse --short HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Forget the key
+        if: always()
+        run: rm -f ~/.ssh/rc

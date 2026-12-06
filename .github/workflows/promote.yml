@@ -1,0 +1,78 @@
+# Makes a release of a candidate that passed, without building anything again. The ship workflow at the root tags
+# v0.2.1 on the candidate's commit, as an annotated tag whose message names the candidate (v0.2.1-rc.3). This then:
+#
+#   - checks the candidate is on the same commit and passed: its release is published as a prerelease, which
+#     release.yml does only once everything has;
+#   - puts the candidate's files, which are already named for the version, on a draft release of the version, which
+#     the ship workflow publishes at the end;
+#   - tags the candidate's images :0.2.1 and :latest. A server that pulls :latest takes them at once.
+#
+# The client's promote.yml does the same there, without images.
+name: promote
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/harbor-town
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: The candidate
+        run: |
+          repo=$GITHUB_REPOSITORY
+          v=${TAG#v}
+          ref=$(gh api "repos/$repo/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          [ "${ref% *}" = tag ] || { echo "::error::$TAG is not an annotated tag naming its candidate: the ship workflow makes it"; exit 1; }
+          rc=$(gh api "repos/$repo/git/tags/${ref#* }" --jq .message | head -1 | tr -d '[:space:]')
+          grep -Eqx "v${v//./\\.}-rc\.[1-9][0-9]*" <<< "$rc" || { echo "::error::$TAG names no candidate of $v: '$rc'"; exit 1; }
+          [ "$(gh api "repos/$repo/commits/$rc" --jq .sha)" = "$(gh api "repos/$repo/commits/$TAG" --jq .sha)" ] \
+            || { echo "::error::$rc and $TAG are on different commits"; exit 1; }
+          [ "$(gh release view "$rc" --repo "$repo" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')" = "false true" ] \
+            || { echo "::error::$rc has not passed: its release is not a published prerelease"; exit 1; }
+          echo "RC=$rc" >> "$GITHUB_ENV"
+          echo "$TAG is $rc" >> "$GITHUB_STEP_SUMMARY"
+      - name: Its files, on the version's draft
+        run: |
+          mkdir files
+          gh release download "$RC" --repo "$GITHUB_REPOSITORY" --dir files
+          (cd files && sha256sum --check SHA256SUMS)
+          # A published release's files are never replaced: people have downloaded them. A draft from an earlier
+          # promote is made again, so it holds this candidate's files and no others; its tag stays.
+          if shown=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> why); then
+            [ "$shown" = true ] || { echo "::error::$TAG is published: its files stay as they are"; exit 1; }
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+          elif ! grep -q "release not found" why; then
+            cat why; exit 1
+          fi
+          gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Harbor switchboard ${TAG#v}" --generate-notes
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Its images, as the version's and :latest
+        run: |
+          for image in switchboard runner; do
+            docker buildx imagetools create \
+              -t "$REGISTRY/$image:${TAG#v}" -t "$REGISTRY/$image:latest" "$REGISTRY/$image:${RC#v}"
+          done

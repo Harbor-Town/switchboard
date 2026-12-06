@@ -1,5 +1,6 @@
 # The runner and harbor-acp on Windows: clippy, then their tests and the sdk's, against a test switchboard and a
-# Postgres 18 on the same machine. Harbor is not released for Windows yet; this says how far from it the code is.
+# Postgres 18 on the same machine. Each release candidate also builds them for Windows and tests what it built
+# (release.yml).
 #
 # On a pull request that changes what it builds, and on main after one merges, which keeps the cache a pull request
 # starts from: Windows minutes count twice, so not on every pull request. And by hand. The tests that need what
@@ -37,8 +38,10 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest
+      # Also what a release candidate's Windows end-to-end tests start from (release.yml).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Where `just test-db` puts it on a developer's machine, so the tests find it without being told.
       - uses: ikalnytskyi/action-setup-postgres@325155bfd7807b2a21ac9c2c7bb9b9a6eacc44df # v9
