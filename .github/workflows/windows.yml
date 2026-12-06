@@ -48,4 +48,4 @@ jobs:
       - name: The test switchboard
         run: cargo build --locked -p switchboard --features testing --bin test-switchboard
       - name: Tests
-        run: cargo nextest run --locked -p runner -p harbor-acp -p harbor-sdk
+        run: cargo nextest run --locked --no-fail-fast -p runner -p harbor-acp -p harbor-sdk

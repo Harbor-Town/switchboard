@@ -23,9 +23,11 @@ pub const AUDIENCE: &str = "harbor-test-app";
 
 /// A program the switchboard's workspace built: the one `variable` names, or `name` in its debug build.
 fn built(name: &str, variable: &str) -> PathBuf {
-    let program = std::env::var_os(variable)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug").join(name));
+    let program = std::env::var_os(variable).map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    });
     assert!(
         program.is_file(),
         "there is no {name} at {}: `just test` in the switchboard's folder builds it, or name one in {variable}",

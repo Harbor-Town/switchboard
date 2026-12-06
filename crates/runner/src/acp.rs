@@ -282,7 +282,9 @@ pub const HARNESSES: [(&str, &str); 5] = [
 pub fn known(harness: &str) -> Option<Vec<String>> {
     if harness == "mock" {
         // The mock is built next to the runner.
-        let exe = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("mock-harness")));
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.parent()?.join(format!("mock-harness{}", std::env::consts::EXE_SUFFIX))));
         return Some(vec![exe.map(|p| p.to_string_lossy().into_owned()).unwrap_or("mock-harness".into())]);
     }
     let (_, line) = HARNESSES.iter().find(|(name, _)| *name == harness)?;
