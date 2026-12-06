@@ -28,7 +28,7 @@
 //!
 //!   GET  /v1/tokens?all=1          every token of my org (an org admin), who can also revoke any of them
 //!
-//!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/invites, /v1/people
+//!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/sign-in/organizations, /v1/invites, /v1/people
 //!
 //!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
 //!
@@ -95,6 +95,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/tokens/{token}/revoke", post(admin_revoke_token))
         .route("/v1/admin/orgs/{id}/tokens/revoke-all", post(admin_revoke_all_tokens))
         .route("/v1/sign-in", get(accounts::accepts).post(accounts::sign_in))
+        .route("/v1/sign-in/organizations", post(accounts::sign_in_organizations))
         .route("/v1/invites", get(accounts::invites).post(accounts::new_invite))
         .route("/v1/invites/check", post(accounts::check_invite))
         .route("/v1/invites/{id}/revoke", post(accounts::revoke_invite))

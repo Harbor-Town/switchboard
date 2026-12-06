@@ -466,6 +466,18 @@ An ID token is believed when all of these hold. Any failure is a 401 that says w
 
 Nothing else in the token matters. Two issuers that vouch for the same email are the same person.
 
+`POST /v1/sign-in/organizations` takes no token and a body of `{"id_token": "..."}`. It answers which organizations
+the ID token's email is known to on this server, in the order of their slugs:
+
+```json
+{"email": "bob@example.com", "organizations": [{"id": "<uuid>", "slug": "acme", "name": "Acme"}]}
+```
+
+It is a question and nothing more: it gives no token, makes no one, uses no invite and does not spend the ID token,
+which signs in afterwards as it would have. The list is empty for an email no organization knows. The ID token is
+believed as a sign-in believes it, less the last check, and a bad one is the same 401. 403 where no issuer is
+trusted. A front door asks this to show someone their organizations before they pick one to sign in to.
+
 ### Invites
 
 An invite lets whoever proves they hold an email into the org, once.

@@ -77,6 +77,32 @@ pub(super) struct SignIn {
     days: Option<i64>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct Proof {
+    /// An ID token from the issuer this server trusts.
+    id_token: Option<String>,
+}
+
+/// An organization as a sign-in names it.
+fn organization((id, slug, name): (Uuid, String, String)) -> Value {
+    json!({"id": id, "slug": slug, "name": name})
+}
+
+/// The organizations the email of an ID token is known to here, as `POST /v1/sign-in` would find them. It gives no
+/// token, makes no one and spends nothing: the same ID token signs in afterwards.
+pub(super) async fn sign_in_organizations(State(app): Ctx, Json(b): Json<Proof>) -> Reply {
+    let Some(oidc) = &app.oidc else {
+        return Err(ApiError::new(403, "this server trusts no issuer; sign in with an invite"));
+    };
+    let Some(id_token) = &b.id_token else {
+        return Err(ApiError::new(422, "send an `id_token`"));
+    };
+    let proved = oidc.prove(id_token).await?;
+    let organizations: Vec<Value> =
+        db::orgs_of(&app.pool, &proved.email).await?.into_iter().map(organization).collect();
+    Ok(Json(json!({"email": proved.email, "organizations": organizations})))
+}
+
 /// A refusal the caller can act on: `needs` says what to send next time.
 fn needs(status: StatusCode, what: &str, why: &str, more: Value) -> Response {
     let mut body = json!({"error": why, "needs": what});
@@ -110,10 +136,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                         0 => return Err(not_invited()),
                         1 => orgs.remove(0).0,
                         _ => {
-                            let orgs: Vec<Value> = orgs
-                                .into_iter()
-                                .map(|(id, slug, name)| json!({"id": id, "slug": slug, "name": name}))
-                                .collect();
+                            let orgs: Vec<Value> = orgs.into_iter().map(organization).collect();
                             return Ok(needs(
                                 StatusCode::CONFLICT,
                                 "org",
