@@ -65,5 +65,7 @@ jobs:
           tool: just,cargo-nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # The key the one job before the split saved under, so this, the slow job, starts from main's cache.
+          shared-key: check
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: just test

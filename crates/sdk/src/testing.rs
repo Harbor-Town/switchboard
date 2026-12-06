@@ -42,6 +42,9 @@ fn program() -> PathBuf {
 /// A turn of the mock harness held open: it types its first word and waits. For a test that must do something while
 /// a turn is under way, whatever the speed of the machine. The runner is started with `MOCK_HOLD` set to `path()`,
 /// and every turn of its harnesses is held until `release()`; those after it run straight through.
+///
+/// The file is in the temporary folder, which the harness must see: Seatbelt (a Mac) and `--unrestricted` let it, but
+/// bubblewrap gives the harness a /tmp of its own, so a held turn there is never let go.
 pub struct Hold(PathBuf);
 
 impl Hold {
@@ -329,10 +332,14 @@ impl Caller {
         // Read all the while, not only when the test asks for a frame: the socket answers a ping when it is read, and
         // a test busy elsewhere for longer than the server waits would have its stream closed under it.
         let reader = tokio::spawn(async move {
-            while let Some(Ok(frame)) = ws.next().await {
-                if let Message::Text(t) = frame
-                    && tx.send(t.to_string()).is_err()
-                {
+            while let Some(frame) = ws.next().await {
+                let frame = match frame {
+                    Ok(Message::Text(t)) => Ok(t.to_string()),
+                    Ok(_) => continue,
+                    // Passed on, so the test fails saying why rather than only that the stream ended.
+                    Err(e) => Err(e.to_string()),
+                };
+                if tx.send(frame).is_err() {
                     break;
                 }
             }
@@ -349,7 +356,7 @@ impl Caller {
 /// The org's stream, read a frame at a time. It is closed when dropped.
 pub struct Stream {
     /// The text frames, in order, as a task that reads the socket all the while passes them on.
-    frames: tokio::sync::mpsc::UnboundedReceiver<String>,
+    frames: tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>,
     reader: tokio::task::JoinHandle<()>,
     /// The org's seq when the stream opened.
     pub hello: i64,
@@ -366,6 +373,7 @@ impl Stream {
     /// The next frame, if one comes within `wait`.
     pub async fn within(&mut self, wait: Duration) -> Option<Value> {
         let frame = tokio::time::timeout(wait, self.frames.recv()).await.ok()?.expect("the stream stays open");
+        let frame = frame.unwrap_or_else(|e| panic!("the stream is readable: {e}"));
         Some(serde_json::from_str(&frame).expect("every frame is JSON"))
     }
 

@@ -722,7 +722,17 @@ async fn turn(
             "closed an interrupted turn for",
         ));
     }
-    api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await?;
+    if let Err(e) = api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await {
+        // The stop came after the check above but before the start: the switchboard refuses to start a task asked to
+        // stop, and it is closed as though the stop had come first.
+        if e.status() == Some(409) && !api.get(&format!("/v1/tasks/{}", job.task)).await?["stop_seq"].is_null() {
+            return Ok((
+                json!({"as": agent, "closes": job.task, "stopped": true, "text": "(Stopped before I started.)"}),
+                "was stopped before answering",
+            ));
+        }
+        return Err(e.into());
+    }
 
     // The agent was renamed or given new instructions, a new harness or a new model: begin again with those.
     if setup.changed.lock().unwrap().remove(agent) {
