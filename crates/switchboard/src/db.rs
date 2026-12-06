@@ -1104,12 +1104,12 @@ pub async fn change_person(
             if matches!(change, PersonChange::Role(role) if them.role.as_deref() == Some(role)) {
                 return Err(Stop::With(PersonChanged::Same(them)));
             }
+            // The last person of all may delete their account: nobody is left for an admin to be the admin of.
+            let alone = matches!(change, PersonChange::Delete)
+                && people.filter(actor::id.ne(id)).count().get_result::<i64>(c).await? == 0;
             if them.is_admin() && !stays_admin {
                 let others: i64 =
                     people.filter(actor::role.eq("admin")).filter(actor::id.ne(id)).count().get_result(c).await?;
-                // The last person of all may delete their account: nobody is left for an admin to be the admin of.
-                let alone = matches!(change, PersonChange::Delete)
-                    && people.filter(actor::id.ne(id)).count().get_result::<i64>(c).await? == 0;
                 if others == 0 && !alone {
                     return Err(Stop::With(PersonChanged::LastAdmin));
                 }
@@ -1129,15 +1129,27 @@ pub async fn change_person(
                         .returning(Actor::as_returning())
                         .get_result(c)
                         .await?;
-                    if matches!(change, PersonChange::Delete)
-                        && let Some(email) = gone.email.take()
-                    {
-                        diesel::update(actor::table.find(id)).set(actor::email.eq(None::<String>)).execute(c).await?;
-                        diesel::delete(
-                            invite::table.filter(invite::organization_id.eq(org)).filter(invite::email.eq(email)),
-                        )
-                        .execute(c)
-                        .await?;
+                    if matches!(change, PersonChange::Delete) {
+                        // Their email goes from every invite too: the one they came in by, whatever email it was
+                        // to, and any to the email they have now.
+                        let theirs = invite::table.filter(invite::organization_id.eq(org));
+                        diesel::delete(theirs.filter(invite::accepted_by.eq(id))).execute(c).await?;
+                        if let Some(email) = gone.email.take() {
+                            diesel::update(actor::table.find(id))
+                                .set(actor::email.eq(None::<String>))
+                                .execute(c)
+                                .await?;
+                            diesel::delete(theirs.filter(invite::email.eq(email))).execute(c).await?;
+                        }
+                        // With nobody left, an invite still open would bring someone into an org with no admin.
+                        if alone {
+                            diesel::update(
+                                theirs.filter(invite::accepted_at.is_null()).filter(invite::revoked_at.is_null()),
+                            )
+                            .set(invite::revoked_at.eq(diesel::dsl::now))
+                            .execute(c)
+                            .await?;
+                        }
                     }
                     let theirs = token::table
                         .filter(token::organization_id.eq(org))
@@ -1196,7 +1208,9 @@ pub async fn set_email(
         let them = actor::table
             .filter(actor::organization_id.eq(org))
             .filter(actor::id.eq(id))
-            .filter(actor::kind.eq("person"));
+            .filter(actor::kind.eq("person"))
+            // Someone removed stays removed: an email given to them afterwards would let an invite bring them back.
+            .filter(actor::removed_at.is_null());
         let changed = diesel::update(them)
             .set(actor::email.eq(email))
             .returning(Actor::as_returning())

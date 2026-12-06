@@ -496,8 +496,11 @@ async fn an_only_admin_deletes_their_account_once_nobody_else_is_in_the_org() {
     let bob = client(&org, &sign_in(&org, json!({"invite": code, "handle": "bob"})).await.ok());
     assert!(org.me.post("/v1/me/delete", json!({})).await.fails(409).contains("you are the org's only admin"));
     bob.post("/v1/me/delete", json!({})).await.ok();
+    let (_, open) = invite(&org.me, "carol@example.test", "member").await;
     org.me.post("/v1/me/delete", json!({})).await.ok();
     org.me.get("/v1/me").await.fails(401);
+    // An invite left open would bring someone into an org with no admin, so it went with the last person.
+    sign_in(&org, json!({"invite": open, "handle": "carol"})).await.fails(401);
 }
 
 /// Someone made without an email, such as an org's first person, proves one so they can sign in with it.

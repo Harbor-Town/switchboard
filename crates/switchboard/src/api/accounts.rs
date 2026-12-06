@@ -7,6 +7,7 @@
 //!   POST /v1/invites/{id}/revoke     take an invite back
 //!   GET  /v1/people                  the org's people, with what the caller may know of each
 //!   POST /v1/people/{id}/remove      remove a person
+//!   POST /v1/me/delete              delete your own account: removed, signed out everywhere, email forgotten
 //!   PUT  /v1/people/{id}/role        make a person an admin or a member
 //!   PUT  /v1/people/{id}/email       say what a person's email is: your own, with proof where there is an issuer
 //!
