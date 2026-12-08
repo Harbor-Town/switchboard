@@ -70,7 +70,9 @@ ENTRYPOINT ["/usr/local/bin/runner"]
 CMD ["run", "--config", "/data/runner.json"]
 
 FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 --no-create-home switchboard
+# The certificates the switchboard trusts when it calls out (the issuer's keys): reqwest uses the system's.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home switchboard
 COPY --from=build /out/switchboard /usr/local/bin/switchboard
 USER 10001
 ENV SB_LISTEN=0.0.0.0:4600

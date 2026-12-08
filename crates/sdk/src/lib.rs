@@ -250,6 +250,16 @@ mod tests {
 
     use super::*;
 
+    // A connection's key exchange is the hybrid of X25519 and ML-KEM before anything else: what is recorded today
+    // cannot be read later by whoever breaks X25519 alone. rustls is on aws-lc-rs alone (two providers would leave it
+    // to each program to say which, and the WebSocket would panic), and offers the hybrid first.
+    #[test]
+    fn connections_offer_the_post_quantum_hybrid_first() {
+        let config = rustls::ClientConfig::builder();
+        let groups: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768), "{groups:?}");
+    }
+
     #[rstest]
     #[case::what_it_says(Some("3"), 3000)]
     #[case::nothing_said(None, 1000)]

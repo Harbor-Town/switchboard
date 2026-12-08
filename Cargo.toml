@@ -18,7 +18,12 @@ chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# rustls on aws-lc-rs, with the certificates the system trusts. aws-lc-rs has ML-KEM, so every connection offers
+# X25519MLKEM768 first (rustls's prefer-post-quantum, below); ring, which reqwest 0.12 used, has no ML-KEM.
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }
+# Named only for its features: X25519MLKEM768 offered first, ahead of plain X25519. Without it rustls offers the hybrid
+# last, and a server such as Caddy then settles on X25519 alone.
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "uuid", "chrono", "serde_json"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
