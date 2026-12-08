@@ -85,11 +85,6 @@ pub async fn send(r: reqwest::RequestBuilder) -> Result<Value, Error> {
     send_up_to(r, TRIES).await
 }
 
-/// Send a request once. For what is not worth sending late, such as a piece of a reply as it is typed.
-pub async fn send_once(r: reqwest::RequestBuilder) -> Result<Value, Error> {
-    send_up_to(r, 1).await
-}
-
 async fn send_up_to(r: reqwest::RequestBuilder, tries: u32) -> Result<Value, Error> {
     let mut next = Some(r);
     let mut sent = 0;

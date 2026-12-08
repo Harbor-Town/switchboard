@@ -10,7 +10,6 @@ publish = false
 harbor-sdk = { path = "../sdk" }
 anyhow.workspace = true
 tokio.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
