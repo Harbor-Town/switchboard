@@ -231,7 +231,7 @@ pub async fn login(
             (me["name"].as_str().map(str::to_owned), me["org_slug"].as_str().map(str::to_owned));
         (id, token)
     } else {
-        let http = reqwest::Client::new();
+        let http = harbor_sdk::tls::client();
         let id_token = who(&http, &url, no_browser).await?;
         let (me, person_token, slug) = person(&http, &url, &id_token, org.as_deref()).await?;
         let name = name.unwrap_or_else(machine);

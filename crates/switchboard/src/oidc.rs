@@ -70,7 +70,7 @@ fn refused(why: impl std::fmt::Display) -> ApiError {
 impl Oidc {
     pub fn new(cfg: OidcConfig) -> Self {
         let http =
-            reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("an HTTP client can be made");
+            harbor_sdk::tls::http().timeout(Duration::from_secs(10)).build().expect("an HTTP client can be made");
         Self { cfg, http, keys: Default::default() }
     }
 

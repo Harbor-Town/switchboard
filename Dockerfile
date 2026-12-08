@@ -39,7 +39,7 @@ RUN set -eu; \
     fi; \
     rustup target add "$triple"; \
     echo "$triple" > /triple
-# Each kind's linker and C compiler (ring has some C), named as Debian names them, native or cross.
+# Each kind's linker and C compiler (aws-lc-sys, under rustls, is C), named as Debian names them, native or cross.
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 WORKDIR /src
@@ -70,7 +70,9 @@ ENTRYPOINT ["/usr/local/bin/runner"]
 CMD ["run", "--config", "/data/runner.json"]
 
 FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 --no-create-home switchboard
+# The certificates the switchboard trusts when it calls out (the issuer's keys): reqwest uses the system's.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home switchboard
 COPY --from=build /out/switchboard /usr/local/bin/switchboard
 USER 10001
 ENV SB_LISTEN=0.0.0.0:4600

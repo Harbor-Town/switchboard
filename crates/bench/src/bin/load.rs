@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
     let (orgs, posters, subs, secs): (usize, usize, usize, u64) =
         (arg("--orgs", 1), arg("--posters", 32), arg("--subs", 100), arg("--secs", 5));
     let admin = std::env::var("SB_ADMIN_TOKEN").unwrap_or("dev-admin".into());
-    let http = reqwest::Client::new();
+    let http = harbor_sdk::tls::client();
     let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
 
     let t0 = Instant::now();
@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
                 url.replacen("http", "ws", 1)
             ))?;
             req.headers_mut().insert("authorization", format!("Bearer {token}").parse()?);
-            let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
+            let (mut ws, _) = harbor_sdk::tls::connect(req).await?;
             let (stop, received) = (stop.clone(), received.clone());
             sub_tasks.push(tokio::spawn(async move {
                 let mut lat = Vec::new();

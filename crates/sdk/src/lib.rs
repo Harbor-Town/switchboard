@@ -11,6 +11,7 @@ pub mod secret;
 pub mod settings;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod tls;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -136,7 +137,7 @@ impl Client {
     /// `saved` is the file the token was read from and its key there (`person_token` or `runner_token`), if it was.
     pub fn new(url: &str, token: &str, saved: Option<(PathBuf, &'static str)>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: tls::client(),
             url: url.trim_end_matches('/').to_owned(),
             token: Arc::new(Mutex::new(token.to_owned())),
             saved,
@@ -222,7 +223,7 @@ impl Client {
             |e: tungstenite::http::header::InvalidHeaderValue| stream(tungstenite::Error::HttpFormat(e.into())),
         )?;
         req.headers_mut().insert("authorization", bearer);
-        match tokio_tungstenite::connect_async(req).await {
+        match tls::connect(req).await {
             Ok((ws, _)) => Ok(ws),
             Err(tungstenite::Error::Http(r)) if r.status() == 401 => {
                 let body: Value =

@@ -151,7 +151,7 @@ impl TestServer {
         Self(Arc::new(Server {
             url: text("url").unwrap(),
             admin_token: text("admin_token").unwrap(),
-            issuer: text("issuer").map(|url| Issuer { url, http: reqwest::Client::new() }),
+            issuer: text("issuer").map(|url| Issuer { url, http: crate::tls::client() }),
             input: Mutex::new(child.stdin.take()),
             child: Mutex::new(child),
         }))
@@ -320,7 +320,7 @@ impl Reply {
 
 impl Caller {
     pub fn new(url: &str, token: &str) -> Self {
-        Self { url: url.to_owned(), token: token.to_owned(), http: reqwest::Client::new() }
+        Self { url: url.to_owned(), token: token.to_owned(), http: crate::tls::client() }
     }
 
     pub async fn get(&self, path: &str) -> Reply {
