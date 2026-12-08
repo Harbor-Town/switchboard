@@ -296,6 +296,20 @@ async fn an_id_token_no_key_of_the_issuer_signed_is_refused() {
     );
 }
 
+// The header alone is changed: the token is refused for what it names before any key is looked for.
+#[rstest]
+#[case::p256("eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3QifQ")] // {"alg":"ES256","kid":"test"}
+#[case::ed25519("eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3QifQ")] // {"alg":"EdDSA","kid":"test"}
+#[tokio::test]
+async fn an_id_token_signed_on_a_curve_smaller_than_p384_is_refused(#[case] header: &str) {
+    let (issuer, org) = trusting().await;
+    invite(&org.me, "bob@example.test", "member").await;
+    let token = issuer.token("bob@example.test");
+    let (_, rest) = token.split_once('.').unwrap();
+    let refused = sign_in(&org, json!({"id_token": format!("{header}.{rest}"), "handle": "bob"})).await.fails(401);
+    assert!(refused.contains("RSA or P-384 only"), "{refused}");
+}
+
 #[tokio::test]
 async fn a_proved_email_no_one_invited_is_not_let_in() {
     let (issuer, org) = trusting().await;

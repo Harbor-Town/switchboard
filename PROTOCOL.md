@@ -455,7 +455,8 @@ Who signs in is decided by the email alone: the ID token's, or the invite's.
 An ID token is believed when all of these hold. Any failure is a 401 that says which.
 
 - It is signed by a key of the issuer, found through the issuer's `/.well-known/openid-configuration` and its
-  `jwks_uri`, with a key-pair algorithm. A shared-secret algorithm (`HS256` and its kin) is never accepted.
+  `jwks_uri`, with RSA (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`) or P-384 (`ES384`). A shared-secret
+  algorithm (`HS256` and its kin) is never accepted, and neither is a smaller curve (`ES256`, `EdDSA`).
 - `iss` is the issuer exactly, and `aud`, a string or an array, contains `client_id`.
 - It has not passed `exp`, and `iat` is no more than ten minutes ago: it is shown once, straight after signing in.
 - `email` is there and `email_verified` is true.

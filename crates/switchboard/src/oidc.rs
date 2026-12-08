@@ -123,9 +123,22 @@ impl Oidc {
     pub async fn prove(&self, id_token: &str) -> Result<Proved, ApiError> {
         let header = jsonwebtoken::decode_header(id_token).map_err(|_| refused("it is not a signed token"))?;
         // Only signatures made with a private key. A shared-secret signature could be made by anyone who has read
-        // the public key and passed it off as the secret.
-        if matches!(header.alg, Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512) {
-            return Err(refused("it is not signed with a key pair"));
+        // the public key and passed it off as the secret. Of the key pairs, RSA and P-384 alone: the NSA's advice of
+        // 2 December 2026 keeps no smaller curve, so not ES256 (P-256) or EdDSA (Ed25519), whatever the issuer offers.
+        match header.alg {
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::ES384 => {}
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+                return Err(refused("it is not signed with a key pair"));
+            }
+            _ => {
+                return Err(refused("it is signed with a curve this server does not accept (RSA or P-384 only)"));
+            }
         }
         let key = self.key(header.kid.as_deref()).await?;
         let mut v = Validation::new(header.alg);
