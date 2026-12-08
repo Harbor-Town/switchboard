@@ -18,7 +18,8 @@ serde_json.workspace = true
 uuid.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
+# Its connections are made as every Harbor program makes them (harbor_sdk::tls).
+harbor-sdk = { path = "../sdk" }
 tokio-tungstenite.workspace = true
 pretty_assertions.workspace = true
 libtest-mimic.workspace = true

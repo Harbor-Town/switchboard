@@ -55,7 +55,7 @@ impl Client {
     /// A client that gives back every answer as it came, 429s included.
     pub fn new(url: &str, token: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: harbor_sdk::tls::client(),
             url: url.trim_end_matches('/').into(),
             token: token.into(),
             patient: false,
@@ -115,7 +115,7 @@ impl Client {
         // http becomes ws, and https becomes wss.
         let mut req = format!("{}/v1/stream{after}", self.url.replacen("http", "ws", 1)).into_client_request().unwrap();
         req.headers_mut().insert("authorization", format!("Bearer {}", self.token).parse().unwrap());
-        let mut ws = match tokio_tungstenite::connect_async(req).await {
+        let mut ws = match harbor_sdk::tls::connect(req).await {
             Ok((ws, _)) => ws,
             Err(tokio_tungstenite::tungstenite::Error::Http(r)) => return Err(r.status().as_u16()),
             Err(e) => panic!("the stream could not connect: {e}"),

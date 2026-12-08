@@ -12,6 +12,9 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+# The system's certificates, and Mozilla's where a system has none (see src/tls.rs).
+rustls-platform-verifier = "0.7"
+webpki-roots = "1"
 tokio-tungstenite.workspace = true
 # Each system's own place for an app's settings.
 directories = "6"

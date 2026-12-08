@@ -99,7 +99,7 @@ async fn invite(
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let http = reqwest::Client::new();
+    let http = harbor_sdk::tls::client();
     let cmd = if args.is_empty() { String::new() } else { args.remove(0) };
 
     if cmd == "init" {
@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
     let stream = || async {
         let mut req = format!("{}/v1/stream", url.replacen("http", "ws", 1)).into_client_request()?;
         req.headers_mut().insert("authorization", format!("Bearer {token}").parse()?);
-        Ok::<_, anyhow::Error>(tokio_tungstenite::connect_async(req).await?.0)
+        Ok::<_, anyhow::Error>(harbor_sdk::tls::connect(req).await?.0)
     };
 
     // A person types a handle; the switchboard is sent the id the directory gives for it.

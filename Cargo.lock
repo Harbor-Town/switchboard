@@ -338,8 +338,8 @@ version = "0.2.2"
 dependencies = [
  "anyhow",
  "futures-util",
+ "harbor-sdk",
  "reqwest",
- "rustls",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -1110,11 +1110,13 @@ dependencies = [
  "reqwest",
  "rstest",
  "rustls",
+ "rustls-platform-verifier",
  "security-framework",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -2709,10 +2711,10 @@ name = "switchboard-conformance"
 version = "0.2.2"
 dependencies = [
  "futures-util",
+ "harbor-sdk",
  "libtest-mimic",
  "pretty_assertions",
  "reqwest",
- "rustls",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.30.0",
