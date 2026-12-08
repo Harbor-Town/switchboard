@@ -2126,7 +2126,6 @@ dependencies = [
  "pretty_assertions",
  "reqwest",
  "rstest",
- "serde",
  "serde_json",
  "tokio",
 ]
