@@ -278,7 +278,7 @@ async fn an_id_token_no_key_of_the_issuer_signed_is_refused() {
     let shared = jsonwebtoken::encode(
         &header,
         &issuer.claims("bob@example.test"),
-        &jsonwebtoken::EncodingKey::from_secret(b"anything"),
+        &jsonwebtoken::EncodingKey::from_secret(b"anything").unwrap(),
     )
     .unwrap();
     assert!(

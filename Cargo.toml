@@ -19,13 +19,13 @@ futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "uuid", "chrono", "serde_json"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
 axum = { version = "0.8", features = ["ws"] }
 sha2 = "0.10"
 base64 = "0.22"
-jsonwebtoken = { version = "9", default-features = false }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 tower-http = { version = "0.6", features = ["cors"] }
 rstest = "0.29"
 pretty_assertions = "1.4"
