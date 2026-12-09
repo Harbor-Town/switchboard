@@ -1,0 +1,92 @@
+# The installers that make a machine a runner (install/), run on the machines people have: GitHub's own Ubuntu and
+# Windows machines, x86 and arm, where the whole of it runs, the sandbox and a real harness in it included; and
+# containers of other distributions, which test that the installer finds its commands there and installs the pinned
+# programs (a container may be refused the sandbox by its host, and then the test is that the installer says so).
+#
+# It installs the released runner the installers pin, not a build of this commit, so it needs no Rust. Every week it
+# runs again, as what it downloads and the machines it runs on change without a commit here.
+#
+# Not tested here: the sign-in that works, and the service that then starts. Both need a switchboard.
+name: install
+
+on:
+  pull_request:
+    paths: [install/**, .github/workflows/install.yml]
+  push:
+    branches: [main]
+    paths: [install/**, .github/workflows/install.yml]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The shell scripts
+        run: shellcheck install/*.sh
+      - name: The PowerShell scripts parse
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem install/*.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $errors | ForEach-Object { Write-Output "$($file.Name):$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+          }
+      - name: The pins are what their publishers serve
+        run: sh install/pins.sh --check
+
+  linux:
+    name: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-22.04, ubuntu-24.04, ubuntu-22.04-arm, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo sh install/test.sh
+
+  containers:
+    name: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "debian:13", "amazonlinux:2023", "fedora:42", "rockylinux:9"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker run --rm --privileged -v "$PWD/install:/src/install:ro" "${{ matrix.image }}" sh /src/install/test.sh --container
+
+  windows:
+    name: ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Windows PowerShell 5.1, which every Windows has, not the newer one GitHub's machines also carry.
+      - shell: powershell
+        run: ./install/test.ps1

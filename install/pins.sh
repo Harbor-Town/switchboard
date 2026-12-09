@@ -1,0 +1,63 @@
+#!/bin/sh
+# The installers name every file they download with its SHA-256. This keeps those lines true.
+#
+#   sh install/pins.sh --check                      compare them with the lists the publishers serve; changes nothing
+#   sh install/pins.sh <runner version> [<node version>]   pin another release, in install.sh and install.ps1 alike
+#
+# The lists are the release's own SHA256SUMS on dl.harbor.town and Node's SHASUMS256.txt on nodejs.org. Read the
+# diff this makes before committing it: it is the whole of what a new installer would put on a machine.
+set -eu
+cd "$(dirname "$0")"
+die() {
+  printf 'pins.sh: %s\n' "$*" >&2
+  exit 1
+}
+now() { sed -n "s/^$1=//p" install.sh; }
+now_ps1() { sed -n "s/^\\\$$1 = '\\(.*\\)'\$/\\1/p" install.ps1; }
+
+case ${1:-} in
+  --check) runner=$(now RUNNER_VERSION) node=$(now NODE_VERSION) check=1 ;;
+  '' | -*) die "say --check, or the runner's version to pin" ;;
+  *) runner=$1 node=${2:-$(now NODE_VERSION)} check=0 ;;
+esac
+runners=$(curl -fsSL "$(now RUNNER_FROM)/$runner/SHA256SUMS") || die "there is no list of checksums for the runner $runner"
+nodes=$(curl -fsSL "$(now NODE_FROM)/v$node/SHASUMS256.txt") || die "there is no list of checksums for Node $node"
+# sum <list> <file>: the SHA-256 the list gives for the file.
+sum() {
+  found=$(printf '%s\n' "$1" | awk -v f="$2" '$2 == f { print $1 }')
+  [ ${#found} = 64 ] || die "the publisher's list has no SHA-256 for $2"
+  printf '%s' "$found"
+}
+
+# Each pin: the file it is in, its name there, and what it should be.
+pins="install.sh RUNNER_VERSION $runner
+install.sh RUNNER_SHA256_x86_64 $(sum "$runners" "harbor-runner-$runner-linux-x86_64.tar.gz")
+install.sh RUNNER_SHA256_aarch64 $(sum "$runners" "harbor-runner-$runner-linux-aarch64.tar.gz")
+install.sh NODE_VERSION $node
+install.sh NODE_SHA256_x64 $(sum "$nodes" "node-v$node-linux-x64.tar.xz")
+install.sh NODE_SHA256_arm64 $(sum "$nodes" "node-v$node-linux-arm64.tar.xz")
+install.ps1 RunnerVersion $runner
+install.ps1 RunnerSha256 $(sum "$runners" "harbor-runner-$runner-windows-x86_64.zip")
+install.ps1 NodeVersion $node
+install.ps1 NodeSha256 $(sum "$nodes" "node-v$node-win-x64.zip")"
+
+wrong=0
+while read -r file name want; do
+  if [ "$file" = install.sh ]; then has=$(now "$name"); else has=$(now_ps1 "$name"); fi
+  [ -n "$has" ] || die "$file has no pin called $name"
+  [ "$has" = "$want" ] && continue
+  if [ "$check" = 1 ]; then
+    printf '%s: %s is %s, and its publisher says %s\n' "$file" "$name" "$has" "$want" >&2
+    wrong=1
+  elif [ "$file" = install.sh ]; then
+    sed "s|^$name=.*|$name=$want|" "$file" >"$file.new" && cat "$file.new" >"$file" && rm "$file.new"
+    printf '%s: %s=%s\n' "$file" "$name" "$want"
+  else
+    sed "s|^\\\$$name = .*|\$$name = '$want'|" "$file" >"$file.new" && cat "$file.new" >"$file" && rm "$file.new"
+    printf '%s: %s=%s\n' "$file" "$name" "$want"
+  fi
+done <<PINS
+$pins
+PINS
+[ "$wrong" = 0 ] || exit 1
+[ "$check" = 0 ] || printf 'the pins are what their publishers serve: the runner %s, Node %s\n' "$runner" "$node"

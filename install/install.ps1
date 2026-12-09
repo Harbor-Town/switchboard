@@ -1,0 +1,249 @@
+<#
+.SYNOPSIS
+Makes this Windows machine a Harbor runner: the machine where agents live. Run it as an administrator:
+
+    powershell -ExecutionPolicy Bypass -File install.ps1 -Url https://switchboard.example
+
+.DESCRIPTION
+It does the same things in the same order every time, and a second run changes only what is not yet as it should be:
+
+  1. checks the machine;
+  2. downloads Node, which the harnesses run on, and keeps it only if it is the file pinned below;
+  3. downloads the runner, and keeps it only if it is the file pinned below;
+  4. makes the folder the runner keeps its settings and its token in, which only administrators and the system read;
+  5. signs the runner in to the switchboard, when -Url is given;
+  6. runs it as a task that starts with the machine, once it is signed in.
+
+Everything it downloads is named below with its SHA-256, so this file says exactly what ends up on the machine.
+-DryRun prints what it would do and changes nothing. A token is never printed and never written by this script.
+
+Windows has no sandbox for agents yet. A runner here hosts no agent until that is chosen with -Unrestricted, and its
+agents then run as the system account, able to do anything on this machine.
+
+.PARAMETER Url
+The switchboard to sign in to. `runner login` then shows a short code and a page to type it into, in a browser on
+any machine. Without -Url the machine is set up and nothing is signed in.
+.PARAMETER Name
+The runner's name in its org (default: the machine's name).
+.PARAMETER Harness
+What an agent that names no harness runs on: claude, codex, gemini, opencode, or a command line.
+.PARAMETER TokenStdin
+With -Url: the runner is already made, and its token is on standard input.
+.PARAMETER Unrestricted
+Let agents run on this machine with no sandbox.
+.PARAMETER DryRun
+Print the plan and stop.
+#>
+[CmdletBinding()]
+param(
+    [string]$Url = '',
+    [string]$Name = '',
+    [string]$Harness = '',
+    [switch]$TokenStdin,
+    [switch]$Unrestricted,
+    [switch]$DryRun
+)
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+# What is installed. Only install/pins.sh changes these lines, and `pins.sh --check` compares them with the lists
+# their publishers serve.
+$RunnerVersion = '0.2.3'
+$RunnerSha256 = 'e5e98dcd390e2a5a6a56c3eae861074b0f3829921610457e9cf6b2bd37ed18fe'
+$NodeVersion = '22.12.0'
+$NodeSha256 = '2b8f2256382f97ad51e29ff71f702961af466c4616393f767455501e6aece9b8'
+$RunnerFrom = 'https://dl.harbor.town/harbor'
+$NodeFrom = 'https://nodejs.org/dist'
+
+# Where it goes. Programs are where only an administrator can change them; settings, the token and the log are in a
+# folder closed to everyone but administrators and the system.
+$Prefix = Join-Path $env:ProgramFiles 'Harbor'
+$Home_ = Join-Path $env:ProgramData 'Harbor'
+$Task = 'HarborRunner'
+$RunnerExe = Join-Path $Prefix 'bin\runner.exe'
+$NodeDir = Join-Path $Prefix 'node'
+
+function Step($text) { Write-Output ''; Write-Output "== $text" }
+function Die($text) { throw "install.ps1: $text" }
+
+if ($TokenStdin -and -not $Url) { Die '-TokenStdin needs -Url: the switchboard the token is for' }
+if ($env:OS -ne 'Windows_NT') { Die 'this is the installer for Windows. On Linux use install.sh; on a Mac the runner comes with the Harbor app' }
+if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { Die "there is no runner for a $($env:PROCESSOR_ARCHITECTURE) Windows machine: only x86_64" }
+
+$RunnerFile = "harbor-runner-$RunnerVersion-windows-x86_64"
+$RunnerUrl = "$RunnerFrom/$RunnerVersion/$RunnerFile.zip"
+$NodeFile = "node-v$NodeVersion-win-x64"
+$NodeUrl = "$NodeFrom/v$NodeVersion/$NodeFile.zip"
+
+Step 'The plan'
+Write-Output "machine      $($env:PROCESSOR_ARCHITECTURE), $([Environment]::OSVersion.VersionString)"
+Write-Output "node         $NodeUrl"
+Write-Output "  sha256     $NodeSha256"
+Write-Output "  into       $NodeDir"
+Write-Output "runner       $RunnerUrl"
+Write-Output "  sha256     $RunnerSha256"
+Write-Output "  into       $RunnerExe"
+Write-Output "settings     $Home_"
+Write-Output "runs as      the system account"
+Write-Output "agents       $(if ($Unrestricted) { 'run with no sandbox' } else { 'none until -Unrestricted is chosen: Windows has no sandbox' })"
+Write-Output "sign-in      $(if ($Url) { $Url } else { 'none: set up only' })$(if ($TokenStdin) { ', with the token on standard input' })"
+Write-Output "task         $Task"
+if ($DryRun) {
+    Write-Output ''
+    Write-Output 'A dry run: nothing was changed.'
+    exit 0
+}
+$me = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Die 'run this as an administrator: it installs programs and makes a task'
+}
+
+$script:Changed = $false
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# Download a file, and keep it only if it is the one pinned.
+function Fetch($from, $sha256, $file) {
+    try { Invoke-WebRequest -Uri $from -OutFile $file -UseBasicParsing } catch { Die "could not download ${from}: $_" }
+    $got = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
+    if ($got -ne $sha256) {
+        Remove-Item -Force $file
+        Die "$from is not the file this installer pins: its SHA-256 is $got, not $sha256. Nothing of it was installed"
+    }
+}
+
+# What is installed is remembered by its SHA-256, so a second run downloads nothing.
+function Installed($stamp, $sha256) { (Test-Path $stamp) -and ((Get-Content -Raw $stamp).Trim() -eq $sha256) }
+
+# The runner, with its settings in this installer's folder and its token in a file there, whoever runs it.
+function Runner {
+    & $RunnerExe @args
+    if ($LASTEXITCODE -ne 0) { Die "runner $($args -join ' ') failed ($LASTEXITCODE)" }
+}
+
+$work = Join-Path ([IO.Path]::GetTempPath()) "harbor-install-$PID"
+New-Item -ItemType Directory -Force -Path $work, $Prefix, (Join-Path $Prefix 'bin') | Out-Null
+try {
+    Step "2. Node $NodeVersion"
+    $stamp = Join-Path $Prefix 'node.sha256'
+    if ((Installed $stamp $NodeSha256) -and (Test-Path (Join-Path $NodeDir 'node.exe'))) {
+        Write-Output 'already installed'
+    }
+    else {
+        Fetch $NodeUrl $NodeSha256 (Join-Path $work 'node.zip')
+        Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $NodeDir, $stamp
+        Expand-Archive -Path (Join-Path $work 'node.zip') -DestinationPath $work
+        Move-Item -Path (Join-Path $work $NodeFile) -Destination $NodeDir
+        Set-Content -Encoding ASCII -Path $stamp -Value $NodeSha256
+        Write-Output "installed in $NodeDir"
+        $script:Changed = $true
+    }
+    & (Join-Path $NodeDir 'node.exe') --version | Out-Null
+    if ($LASTEXITCODE -ne 0) { Die 'this Node does not start on this machine' }
+
+    Step "3. The runner $RunnerVersion"
+    $stamp = Join-Path $Prefix 'runner.sha256'
+    if ((Installed $stamp $RunnerSha256) -and (Test-Path $RunnerExe)) {
+        Write-Output 'already installed'
+    }
+    else {
+        Fetch $RunnerUrl $RunnerSha256 (Join-Path $work 'runner.zip')
+        # Windows does not let a program that is running be replaced.
+        Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
+        Remove-Item -Force -ErrorAction SilentlyContinue $stamp
+        Expand-Archive -Path (Join-Path $work 'runner.zip') -DestinationPath $work
+        Copy-Item -Force -Path (Join-Path $work "$RunnerFile\runner.exe") -Destination $RunnerExe
+        Set-Content -Encoding ASCII -Path $stamp -Value $RunnerSha256
+        Write-Output "installed in $(Join-Path $Prefix 'bin')"
+        $script:Changed = $true
+    }
+    & $RunnerExe --version | Out-Null
+    if ($LASTEXITCODE -ne 0) { Die 'this runner does not start on this machine' }
+
+    Step '4. The settings folder'
+    if (Test-Path $Home_) {
+        Write-Output 'already here'
+    }
+    else {
+        New-Item -ItemType Directory -Path $Home_ | Out-Null
+        $script:Changed = $true
+        Write-Output 'made'
+    }
+    # Closed to everyone but the system account (S-1-5-18) and administrators (S-1-5-32-544), by their ids, which are
+    # the same in every language of Windows.
+    & icacls.exe $Home_ /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { Die "could not close $Home_ to other users" }
+    $env:HARBOR_HOME = $Home_
+    $env:HARBOR_TOKEN_STORE = 'file'
+    $env:PATH = "$NodeDir;$env:PATH"
+
+    Step '5. Sign-in'
+    function SignedIn { -not ((& $RunnerExe config show | Out-String) -match 'not signed in') }
+    if (SignedIn) {
+        (& $RunnerExe config show)[1]
+    }
+    elseif (-not $Url) {
+        Write-Output 'not signed in, as no -Url was given. To sign in: run this again with -Url <switchboard>'
+    }
+    elseif ($TokenStdin) {
+        [Console]::In.ReadToEnd() | & $RunnerExe login --url $Url --token-stdin
+        if ($LASTEXITCODE -ne 0) { Die "the sign-in failed ($LASTEXITCODE)" }
+        $script:Changed = $true
+    }
+    else {
+        if ($Name) { Runner login --url $Url --no-browser --name $Name } else { Runner login --url $Url --no-browser }
+        $script:Changed = $true
+    }
+    if ($Harness) {
+        Runner config set harness $Harness
+        Write-Output "harness: $Harness"
+    }
+    if ($Unrestricted) {
+        Runner config set sandbox off
+        Write-Output 'agents run with no sandbox'
+    }
+
+    Step '6. The task'
+    $runCmd = Join-Path $Prefix 'run.cmd'
+    $run = @(
+        '@echo off'
+        "set `"HARBOR_HOME=$Home_`""
+        'set "HARBOR_TOKEN_STORE=file"'
+        "set `"PATH=$NodeDir;%PATH%`""
+        "`"$RunnerExe`" run >> `"$(Join-Path $Home_ 'runner.log')`" 2>&1"
+    ) -join "`r`n"
+    if (-not (Test-Path $runCmd) -or ((Get-Content -Raw $runCmd).TrimEnd() -ne $run)) {
+        Set-Content -Encoding ASCII -Path $runCmd -Value $run
+        $script:Changed = $true
+    }
+    if (-not (Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue)) {
+        $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') -Argument "/c `"`"$runCmd`"`""
+        $trigger = New-ScheduledTaskTrigger -AtStartup
+        $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+            -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        Register-ScheduledTask -TaskName $Task -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+        $script:Changed = $true
+    }
+    if (-not (SignedIn)) {
+        Write-Output 'not started: the runner is not signed in yet'
+    }
+    elseif ($script:Changed -or (Get-ScheduledTask -TaskName $Task).State -ne 'Running') {
+        # Started again only when something of it changed: a start ends the turns that are running.
+        Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
+        Start-ScheduledTask -TaskName $Task
+        Write-Output 'started'
+    }
+    else {
+        Write-Output 'already running'
+    }
+
+    Step 'Done'
+    Write-Output "runner       $(& $RunnerExe --version)"
+    Write-Output "node         $(& (Join-Path $NodeDir 'node.exe') --version)"
+    Write-Output "changed      $(if ($script:Changed) { 'yes' } else { 'nothing: the machine was already as this installer leaves it' })"
+}
+finally {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $work
+}
