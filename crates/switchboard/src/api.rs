@@ -171,6 +171,15 @@ impl FromRequestParts<Arc<App>> for Principal {
 }
 
 /// The admin token, checked.
+/// The address a request came from, for a route that takes no token.
+struct From(IpAddr);
+impl FromRequestParts<Arc<App>> for From {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiError> {
+        Ok(From(peer(parts, app)))
+    }
+}
+
 struct Admin;
 impl FromRequestParts<Arc<App>> for Admin {
     type Rejection = ApiError;
@@ -665,8 +674,8 @@ async fn post_enrolment(State(app): Ctx, p: Principal, Json(b): Json<NewEnrolmen
         return Err(ApiError::new(403, "a machine is added by the person whose machine it is"));
     };
     let runner_name = name("name", &b.name)?;
-    let expires_at = match b.minutes.unwrap_or(ENROL_MINUTES) {
-        m @ 1..=ENROL_MINUTES_MAX => Utc::now() + chrono::Duration::minutes(m),
+    let minutes = match b.minutes.unwrap_or(ENROL_MINUTES) {
+        m @ 1..=ENROL_MINUTES_MAX => m as i32,
         m => return Err(ApiError::new(422, format!("a code lasts 1 to {ENROL_MINUTES_MAX} minutes, not {m}"))),
     };
     // Said now and not on the machine, where nobody can change the name. Whether it still holds is asked there too.
@@ -681,7 +690,7 @@ async fn post_enrolment(State(app): Ctx, p: Principal, Json(b): Json<NewEnrolmen
         owner,
         runner_name,
         &hash_token(&code),
-        expires_at,
+        minutes,
         ENROLMENTS_EACH,
         p.token,
     )
@@ -729,8 +738,10 @@ struct Enrol {
 /// Swap a code for adding a machine for that machine's runner and its token. The code is the whole of the proof,
 /// so no token comes with this. It works once: a second request with it, beside the first or after, gets a 404.
 ///
-/// Wrong codes are not counted per address as wrong admin tokens are: a code is 256 random bits that last minutes.
-async fn enrol(State(app): Ctx, Json(b): Json<Enrol>) -> Reply {
+/// A code is 256 random bits that last minutes, so nobody guesses one. Codes that are not waiting are counted per
+/// address all the same, because each is a read of the database by someone with no token (see `App::may_enrol`).
+async fn enrol(State(app): Ctx, From(from): From, Json(b): Json<Enrol>) -> Reply {
+    app.may_enrol(from)?;
     let no = || {
         ApiError::new(
             404,
@@ -742,6 +753,7 @@ async fn enrol(State(app): Ctx, Json(b): Json<Enrol>) -> Reply {
         .strip_prefix("harbor_e_")
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit()));
     if !shaped {
+        app.wrong_code(from);
         return Err(no());
     }
     let expires_at = expiry(None)?;
@@ -753,11 +765,16 @@ async fn enrol(State(app): Ctx, Json(b): Json<Enrol>) -> Reply {
         match done {
             Ok(db::Enrolled::Made(made)) => {
                 let (e, t) = *made;
+                // For the machine to keep beside the token, so it need ask nothing more to be signed in.
+                let (org_slug, _) = db::org_info(&app.pool, e.organization_id).await?;
                 Ok(Json(
-                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "token": token, "expires_at": t.expires_at}),
+                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "org_slug": org_slug, "token": token, "expires_at": t.expires_at}),
                 ))
             }
-            Ok(db::Enrolled::NoSuchCode) => Err(no()),
+            Ok(db::Enrolled::NoSuchCode) => {
+                app.wrong_code(from);
+                Err(no())
+            }
             Ok(db::Enrolled::Not(db::RunnerMade::TooMany)) => Err(ApiError::new(
                 409,
                 format!("whoever is adding this machine already has {RUNNERS_EACH} runners: they remove one, then this code works"),

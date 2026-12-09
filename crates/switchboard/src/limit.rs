@@ -37,7 +37,8 @@ pub struct Limits {
     pub person: Option<Rate>,
     /// Requests by one runner, for all the agents it hosts. A typing agent posts a delta about 12 times a second.
     pub runner: Option<Rate>,
-    /// Wrong admin tokens from one address. A wrong person's or runner's token is refused and not counted.
+    /// Wrong admin tokens from one address, and, counted apart, codes for adding a machine that add none. A wrong
+    /// person's or runner's token is refused and not counted.
     pub wrong_admin: Option<Rate>,
     /// Streams one caller can hold open at once.
     pub streams: usize,

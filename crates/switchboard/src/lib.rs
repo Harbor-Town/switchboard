@@ -77,6 +77,9 @@ pub struct App {
     people: Buckets<Uuid>,
     runners: Buckets<Uuid>,
     failures: Buckets<IpAddr>,
+    /// Codes for adding a machine that were not waiting, left per address. Its own count, so that a mistyped code
+    /// never keeps the admin out.
+    wrong_codes: Buckets<IpAddr>,
     /// Streams open, per caller.
     streams: Mutex<HashMap<Who, usize>>,
     directories: Mutex<HashMap<Uuid, Arc<Directory>>>,
@@ -155,6 +158,21 @@ impl App {
         }
         self.failures.take(from, now);
         Err(ApiError::new(401, "admin token needed"))
+    }
+
+    /// Whether this address may still try a code for adding a machine. Nobody can guess a code, but each try is a
+    /// read of the database from someone with no token, so codes that are not waiting are counted per address, at
+    /// the rate wrong admin tokens are.
+    pub fn may_enrol(&self, from: IpAddr) -> Result<(), ApiError> {
+        if self.wrong_codes.has(&from, Instant::now()) {
+            return Ok(());
+        }
+        Err(too_many("too many codes from this address that add no machine"))
+    }
+
+    /// Count a code that was not waiting against the address it came from.
+    pub fn wrong_code(&self, from: IpAddr) {
+        self.wrong_codes.take(from, Instant::now());
     }
 
     /// Whether the token with this hash still holds, and whose it is. Takes nothing from any allowance.
@@ -357,6 +375,7 @@ impl App {
             people: Buckets::new(limits.person),
             runners: Buckets::new(limits.runner),
             failures: Buckets::new(limits.wrong_admin),
+            wrong_codes: Buckets::new(limits.wrong_admin),
             streams: Mutex::default(),
             limits,
             directories: Mutex::default(),

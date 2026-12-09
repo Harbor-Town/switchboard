@@ -299,7 +299,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `POST /v1/enrolments` | `name`, optionally `minutes` | `{"id", "name", "owner", "created_at", "expires_at", "code"}`: a code for adding a machine as a runner of the caller's, a person, shown this once. See Adding a machine. 409 when the org has a runner of that name, or the caller has as many codes waiting as the server allows. |
 | `GET /v1/enrolments` | | `{"enrolments": [...]}`, newest first: the caller's codes that are still waiting, without the codes. |
 | `POST /v1/enrolments/{id}/withdraw` | `{}` | `{"id", "withdrawn": true}`. The code makes nothing from then on. 404 unless it is the caller's and still waiting. |
-| `POST /v1/enrol` | `code` | `{"id", "name", "owner", "token", "expires_at"}`, as `POST /v1/runners` answers. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
+| `POST /v1/enrol` | `code` | `{"id", "name", "owner", "org_slug", "token", "expires_at"}`, as `POST /v1/runners` answers, with the org's slug. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
 | `POST /v1/runners/{id}/remove` | `{}` | The runner, with `deleted_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
 
 A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's
@@ -335,7 +335,8 @@ A person who is signed in on one machine adds another without signing in on it. 
 - It works once. Of several requests with one code, at once or one after another, exactly one gets the runner.
 - It works for `minutes`, 15 unless asked otherwise and 60 at most.
 - It is as good as a token of its owner's until it is used, so it ends when theirs do: revoking all of a person's
-  tokens withdraws the codes they have waiting, and a code whose owner was removed from the org makes nothing.
+  tokens withdraws the codes they have waiting, and so does removing them from the org.
+- A server may count the codes one address sends that are not waiting, and answer 429 past a limit.
 - Nothing is made until the code is used: the runner is not listed, and counts toward no cap, before then.
 
 ### What a client can know about an agent

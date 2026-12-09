@@ -118,6 +118,11 @@ async fn main() -> Result<()> {
                 (false, true) => login::Given::Code,
                 (false, false) => login::Given::Nothing,
             };
+            if given != login::Given::Nothing && (org.is_some() || name.is_some()) {
+                anyhow::bail!(
+                    "--org and --name are for signing in here: a token or a code is a runner's already, with its org and its name"
+                );
+            }
             login::login(&conf::file(config), url, org, name, given, args.flag("--no-browser")).await
         }
         Some("logout") => login::logout(&conf::file(config)).await,

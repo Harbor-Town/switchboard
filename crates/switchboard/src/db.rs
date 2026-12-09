@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use diesel::dsl::IntervalDsl;
 use diesel::prelude::*;
 use diesel::sql_types as st;
 use diesel_async::pooled_connection::deadpool::Pool as DeadPool;
@@ -1182,6 +1183,12 @@ pub async fn change_person(
                         revoked.extend(revoke_tokens_of(c, org, Who::Runner(r)).await?);
                         announce_runner(c, r).await?;
                     }
+                    // And the machines they were adding: a code of theirs is not there to work if they come back.
+                    let adding = enrolment::table
+                        .filter(enrolment::organization_id.eq(org))
+                        .filter(enrolment::owner_id.eq(id))
+                        .filter(enrolment::used_at.is_null());
+                    diesel::delete(adding).execute(c).await?;
                     (gone, revoked)
                 }
             };
@@ -1429,7 +1436,7 @@ pub async fn create_enrolment(
     owner: Uuid,
     name: &str,
     code_hash: &[u8],
-    expires_at: DateTime<Utc>,
+    minutes: i32,
     at_most: i64,
     by: Uuid,
 ) -> Result<EnrolmentMade, diesel::result::Error> {
@@ -1468,7 +1475,9 @@ pub async fn create_enrolment(
                 enrolment::owner_id.eq(owner),
                 enrolment::name.eq(name),
                 enrolment::code_hash.eq(code_hash),
-                enrolment::expires_at.eq(expires_at),
+                // By the database's clock, which is the one that says when it has run out.
+                enrolment::expires_at
+                    .eq(diesel::dsl::sql::<st::Timestamptz>("now() + ").bind::<st::Interval, _>(minutes.minutes())),
             ))
             .returning(Enrolment::as_returning())
             .get_result(c)
@@ -1578,7 +1587,8 @@ pub async fn withdraw_enrolment(pool: &Pool, org: Uuid, owner: Uuid, id: Uuid) -
         .filter(enrolment::organization_id.eq(org))
         .filter(enrolment::owner_id.eq(owner))
         .filter(enrolment::id.eq(id))
-        .filter(enrolment::used_at.is_null());
+        .filter(enrolment::used_at.is_null())
+        .filter(enrolment::expires_at.gt(diesel::dsl::now));
     Ok(diesel::delete(it).execute(&mut c).await? > 0)
 }
 

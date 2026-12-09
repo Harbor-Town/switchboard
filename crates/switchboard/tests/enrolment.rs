@@ -32,7 +32,10 @@ async fn a_code_makes_one_runner_of_whoever_asked_for_it() {
     assert!(!names(&bob.get("/v1/runners").await.ok()).contains(&"bobs desk"), "nothing is made until it is used");
 
     let made = machine(&org).post("/v1/enrol", json!({"code": code})).await.ok();
-    assert_eq!((&made["name"], &made["owner"]), (&json!("bobs desk"), &json!(bob_id)));
+    assert_eq!(
+        (&made["name"], &made["owner"], &made["org_slug"]),
+        (&json!("bobs desk"), &json!(bob_id), &json!("acme"))
+    );
     let token = made["token"].as_str().unwrap();
     assert!(token.starts_with("harbor_r_"), "{token}");
     let me = Client::new(org.url(), token).get("/v1/me").await.ok();
@@ -74,6 +77,8 @@ async fn a_code_that_ran_out_was_withdrawn_or_never_was_makes_nothing() {
         .await
         .unwrap();
     assert!(machine(&org).post("/v1/enrol", json!({"code": late})).await.fails(404).starts_with(no));
+    let late_id = bob.get("/v1/enrolments").await.ok();
+    assert_eq!(late_id, json!({"enrolments": []}), "one that ran out is not waiting");
 
     let asked = bob.post("/v1/enrolments", json!({"name": "gone"})).await.ok();
     let id = asked["id"].as_str().unwrap();
@@ -156,7 +161,6 @@ async fn signing_out_everywhere_or_being_removed_ends_the_codes_too() {
     assert_eq!(bob.post("/v1/enrolments", json!({"name": "after"})).await.status, 401);
 
     org.me.post(&format!("/v1/people/{carol_id}/remove"), json!({})).await.ok();
-    let status = machine(&org).post("/v1/enrol", json!({"code": carols})).await.status;
-    assert!([403, 404].contains(&status), "{status}");
+    machine(&org).post("/v1/enrol", json!({"code": carols})).await.fails(404);
     assert!(!names(&org.me.get("/v1/runners").await.ok()).iter().any(|n| ["bobs", "carols"].contains(n)));
 }
