@@ -66,6 +66,9 @@ pub struct App {
     pub oidc: Option<oidc::Oidc>,
     pub allowed_origins: Vec<String>,
     tokens: Mutex<HashMap<[u8; 32], (Principal, Instant)>>,
+    /// Counts the times a token was forgotten, so a read that raced a revoke is not kept. Changed only with
+    /// `tokens` held.
+    forgotten: AtomicU64,
     /// Tokens known to be revoked or expired, and what their holder is told. Neither is ever undone, so these are
     /// refused from here for good, without a read.
     dead: Mutex<HashMap<[u8; 32], String>>,
@@ -199,6 +202,7 @@ impl App {
             Some(_) => None,
             None => Some(self.lookups.acquire().await.map_err(|_| ApiError::new(500, "the server is stopping"))?),
         };
+        let before = self.forgotten.load(Ordering::SeqCst);
         let t = db::token_by_hash(&self.pool, hash).await?.ok_or(ApiError::new(401, "unknown token"))?;
         let why = match t.revoked_at {
             Some(at) => Some(format!("this token was revoked at {}", at.format("%Y-%m-%d %H:%M UTC"))),
@@ -218,13 +222,22 @@ impl App {
         }
         let who = t.holder().ok_or(ApiError::new(401, "unknown token"))?;
         let p = Principal { org: t.organization_id, who, token: t.id, hash: *hash, expires_at: t.expires_at };
-        self.tokens.lock().unwrap().insert(*hash, (p, Instant::now()));
+        // A token revoked while it was being read is not kept as good: the read may be from before the revoke, and
+        // the stream that hears of the revoke asks here whether its token still holds. This request alone is let by.
+        let mut tokens = self.tokens.lock().unwrap();
+        if self.forgotten.load(Ordering::SeqCst) == before {
+            tokens.insert(*hash, (p, Instant::now()));
+        }
         Ok(p)
     }
 
     /// A token was revoked, here or on another instance. Nil means any may have been.
     pub fn forget_token(&self, id: Uuid) {
-        self.tokens.lock().unwrap().retain(|_, (p, _)| !id.is_nil() && p.token != id);
+        {
+            let mut tokens = self.tokens.lock().unwrap();
+            self.forgotten.fetch_add(1, Ordering::SeqCst);
+            tokens.retain(|_, (p, _)| !id.is_nil() && p.token != id);
+        }
         let _ = self.revoked.send(id);
     }
 
@@ -369,6 +382,7 @@ impl App {
             oidc: None,
             allowed_origins: Vec::new(),
             tokens: Mutex::default(),
+            forgotten: AtomicU64::new(0),
             dead: Mutex::default(),
             lookups: tokio::sync::Semaphore::new((pool_size / 4).max(1)),
             revoked: tokio::sync::broadcast::channel(64).0,
