@@ -3,10 +3,13 @@
 #
 #   sh install/pins.sh --check                      compare them with the lists the publishers serve; changes nothing
 #   sh install/pins.sh <runner version> [<node version>]   pin another release, in install.sh and install.ps1 alike
+#   sh install/pins.sh --from <SHA256SUMS> <runner version>   the same, with the runner's list read from a file: a
+#                                                             release pins its own installers before it is published
 #
 # The lists are the release's own SHA256SUMS on dl.harbor.town and Node's SHASUMS256.txt on nodejs.org. Read the
 # diff this makes before committing it: it is the whole of what a new installer would put on a machine.
 set -eu
+start=$(pwd)
 cd "$(dirname "$0")"
 die() {
   printf 'pins.sh: %s\n' "$*" >&2
@@ -15,12 +18,23 @@ die() {
 now() { sed -n "s/^$1=//p" install.sh; }
 now_ps1() { sed -n "s/^\\\$$1 = '\\(.*\\)'\$/\\1/p" install.ps1; }
 
+from=''
 case ${1:-} in
   --check) runner=$(now RUNNER_VERSION) node=$(now NODE_VERSION) check=1 ;;
+  --from)
+    [ $# = 3 ] || die "--from needs the file and the runner's version"
+    # The file is named from where this was started, not from this folder.
+    case $2 in /*) from=$2 ;; *) from=$start/$2 ;; esac
+    runner=$3 node=$(now NODE_VERSION) check=0
+    ;;
   '' | -*) die "say --check, or the runner's version to pin" ;;
   *) runner=$1 node=${2:-$(now NODE_VERSION)} check=0 ;;
 esac
-runners=$(curl -fsSL "$(now RUNNER_FROM)/$runner/SHA256SUMS") || die "there is no list of checksums for the runner $runner"
+if [ -n "$from" ]; then
+  runners=$(cat "$from") || die "there is no list of checksums in $from"
+else
+  runners=$(curl -fsSL "$(now RUNNER_FROM)/$runner/SHA256SUMS") || die "there is no list of checksums for the runner $runner"
+fi
 nodes=$(curl -fsSL "$(now NODE_FROM)/v$node/SHASUMS256.txt") || die "there is no list of checksums for Node $node"
 # sum <list> <file>: the SHA-256 the list gives for the file.
 sum() {

@@ -14,6 +14,23 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Url https://switchboard.ex
 It shows a short code and a page to type it into, in a browser on any machine, and the machine is then a runner of
 the person who typed it. The machine needs no open port: it only calls out.
 
+With a code from "Add a machine" in the Harbor app, nothing is typed anywhere:
+
+```sh
+sudo sh install.sh --url https://switchboard.example --code harbor_e_…
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Url https://switchboard.example -Code harbor_e_…
+```
+
+The machine is then a runner of whoever asked for the code, under the name they gave it there. A code works once, and
+for some minutes, and adds one machine: it is no token, and what it gives the machine is a runner's token of its own.
+
+Every release has its own installers among its files, pinned to that release's runner and listed in its
+`SHA256SUMS`: `harbor-install-<version>-linux.sh` and `harbor-install-<version>-windows.ps1`. The two files here
+pin the release before.
+
 ## What it does
 
 Each file begins by saying what it does, step by step, and is short enough to read whole. In brief:
@@ -28,8 +45,10 @@ Each file begins by saying what it does, step by step, and is short enough to re
 - It ends with the runner running, or with an error: a runner that stops as soon as it starts is not reported as started.
 - On Windows the settings folder is open to the system account and administrators alone, and a folder someone else
   made there first is refused.
-- It never prints or stores a token. With `--token-stdin` (`-TokenStdin`), for a runner made already, the token is
-  read from standard input and handed to `runner login`.
+- It never prints or stores a token or a code. With `--token-stdin` (`-TokenStdin`), for a runner made already, the
+  token is read from standard input and handed to `runner login`. A code goes to `runner login` by standard input
+  too, so the only command line it is ever on is the installer's own; `--code-stdin` (`-CodeStdin`) keeps it off
+  that one as well, where other users of the machine must not read it.
 - On Linux it checks that the sandbox works for the user the agents run as, and stops if it does not.
 
 | | Linux | Windows |
@@ -46,6 +65,8 @@ It does not give the machine a key for any model: see the harness's own sign-in,
 
 - `sh install/pins.sh --check` compares the pinned SHA-256s with the lists the publishers serve.
 - `sh install/pins.sh 0.2.4` pins another release in both files. Do it after a release is out, and read the diff.
+  A release pins its own installers the same way, from its own list of checksums (`pins.sh --from`, in
+  `.github/workflows/release.yml`).
 - `sh install/test.sh` and `install/test.ps1` test an installer on the machine they run on, which they change: a dry
   run changes nothing, a file with another SHA-256 is refused, the pinned programs are installed, a second run
   changes nothing, a sign-in that fails is an error, and a real harness starts in the sandbox.
