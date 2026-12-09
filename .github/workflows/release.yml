@@ -361,6 +361,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -397,6 +399,10 @@ jobs:
           sha256sum "harbor-install-$VERSION-linux.sh" "harbor-install-$VERSION-windows.ps1" >> SHA256SUMS
           sort -k2 -o SHA256SUMS SHA256SUMS
           sha256sum --check SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: env.ATTEST == 'true'
+        with:
+          subject-path: files/harbor-install-*
       # Published, as a prerelease: that it is says the candidate passed, and the ship workflow looks for it. Run
       # again, its files are replaced.
       - name: Put them on the release

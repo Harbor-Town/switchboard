@@ -37,6 +37,7 @@ Ok 'a dry run prints the plan and changes nothing'
 
 if (Install $installer "$out\args" @('-TokenStdin')) { Fail '-TokenStdin without -Url was taken' }
 if (Install $installer "$out\args" @('-Code', 'harbor_e_0')) { Fail '-Code without -Url was taken' }
+if (Install $installer "$out\args" @('-Url', 'http://127.0.0.1:9', '-Code', '')) { Fail 'a code of nothing was taken' }
 if (Install $installer "$out\args" @('-Url', 'http://127.0.0.1:9', '-Code', 'harbor_e_0', '-TokenStdin')) { Fail 'a code and a token were both taken' }
 if (Install $installer "$out\args" @('-Url', 'http://127.0.0.1:9', '-Code', 'harbor_e_0', '-Name', 'other')) { Fail 'a name was taken beside a code' }
 if (Test-Path $prefix) { Fail 'options that were refused changed the machine' }
@@ -93,13 +94,19 @@ if (Install $installer "$out\refused" @('-Url', 'http://127.0.0.1:9', '-TokenStd
 }
 if (-not (Install $installer "$out\third")) { Fail 'the run after a refused sign-in failed' "$out\third" }
 if (-not (Select-String -Quiet -SimpleMatch 'not signed in' "$out\third")) { Fail 'a refused sign-in left the runner signed in' "$out\third" }
-# The same for a code, given either way.
+# The same for a code, and by what the runner says of it: that it was the code it was handed, by standard input.
+# The runner pinned here until 0.2.4 is out knows no codes, and then the installer must say so itself.
+$old = [version]$runnerVersion -lt [version]'0.2.4'
+$byHand = if ($old) { 'is from before codes' } else { 'could not reach the switchboard' }
+$byStdin = if ($old) { 'is from before codes' } else { 'no code came on standard input' }
 if (Install $installer "$out\refused" @('-Url', 'http://127.0.0.1:9', '-Code', 'harbor_e_not-a-code')) {
     Fail 'a code that could not have worked was reported as done' "$out\refused"
 }
-if (Install $installer "$out\refused" @('-Url', 'http://127.0.0.1:9', '-CodeStdin') 'harbor_e_not-a-code') {
-    Fail 'a code on standard input that could not have worked was reported as done' "$out\refused"
+if (-not (Select-String -Quiet -SimpleMatch $byHand "$out\refused")) { Fail 'the code failed, but not as a code does' "$out\refused" }
+if (Install $installer "$out\refused" @('-Url', 'http://127.0.0.1:9', '-CodeStdin') '') {
+    Fail 'a code that never came was reported as done' "$out\refused"
 }
+if (-not (Select-String -Quiet -SimpleMatch $byStdin "$out\refused")) { Fail 'the code on standard input failed, but not as a code does' "$out\refused" }
 if (-not (Install $installer "$out\third")) { Fail 'the run after a refused code failed' "$out\third" }
 if (-not (Select-String -Quiet -SimpleMatch 'not signed in' "$out\third")) { Fail 'a refused code left the runner signed in' "$out\third" }
 Ok 'a sign-in that fails is an error, and leaves the runner signed out'

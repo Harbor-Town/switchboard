@@ -16,7 +16,7 @@
 # Everything it downloads is named below with its SHA-256, so this file says exactly what ends up on the machine.
 # `--dry-run` prints what it would do and changes nothing. Nothing here reads, prints or stores a token or a code:
 # `--token-stdin` and `--code-stdin` hand this script's standard input to `runner login` untouched, and the code of
-# `--code` is handed to it the same way, never on a command line.
+# `--code` is handed to it the same way, so it is on no command line but this script's own.
 #
 #   --url URL        the switchboard to sign in to. `runner login` then shows a short code and a page to type it into,
 #                    in a browser on any machine. Without --url the machine is set up and nothing is signed in.
@@ -81,6 +81,11 @@ done
 [ -z "$given" ] || [ -n "$url" ] || die "--$given needs --url: the switchboard it is for"
 [ "$given" != code ] || [ -n "$code" ] || die "--code needs the code"
 case $given in code*) [ -z "$name" ] || die "--name is not for a machine added with a code: its name was given where the code was asked for" ;; esac
+# A runner from before 0.2.4 knows no codes, and would sign in by the browser instead. Until this file pins a later
+# one, it refuses a code; pins.sh then leaves this check with nothing to refuse, and it goes.
+case $given:$RUNNER_VERSION in
+  code*:0.[01].* | code*:0.2.[0-3]) die "this installer pins the runner $RUNNER_VERSION, which is from before codes. Use the installer of a release from 0.2.4 on: harbor-install-<version>-linux.sh among its files" ;;
+esac
 # Standard input is kept aside for the sign-in alone, so that no other command here can read a token from it.
 exec 3<&0 </dev/null
 
@@ -265,9 +270,12 @@ signed_in() {
 }
 if signed_in; then
   as_runner runner config show | sed -n 2p
-  # A token or a code handed to a machine that is signed in already would be dropped, and the machine not moved.
-  [ -z "$given" ] || die "this machine is signed in already, so what --$given gave was not used. To sign it in anew: runuser -u $RUN_AS -- runner logout, then this again"
-  [ -z "$url" ] || say "signed in already, so --url was not used. To sign in elsewhere, sign out first: runuser -u $RUN_AS -- runner logout"
+  # A token handed to a machine that is signed in already would be dropped, and the machine not moved.
+  [ "$given" != token-stdin ] || die "this machine is signed in already, so the token was not used. To sign it in anew: runuser -u $RUN_AS -- runner logout, then this again"
+  # A code is not an error here: the same line run again, after a run that signed in and then failed, must finish
+  # the machine. Signing out for it would lose the machine, as a code that was used adds no other.
+  case $given in code*) say "signed in already, so the code was not used. If it is this machine's own, it is spent; if not, withdraw it where it was asked for" ;; esac
+  [ -z "$url" ] || [ -n "$given" ] || say "signed in already, so --url was not used. To sign in elsewhere, sign out first: runuser -u $RUN_AS -- runner logout"
 elif [ -z "$url" ]; then
   say "not signed in, as no --url was given. To sign in: run this again with --url <switchboard>"
 elif [ "$given" = token-stdin ]; then

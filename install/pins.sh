@@ -35,7 +35,9 @@ if [ -n "$from" ]; then
 else
   runners=$(curl -fsSL "$(now RUNNER_FROM)/$runner/SHA256SUMS") || die "there is no list of checksums for the runner $runner"
 fi
-nodes=$(curl -fsSL "$(now NODE_FROM)/v$node/SHASUMS256.txt") || die "there is no list of checksums for Node $node"
+# A release that pins itself leaves Node as it is, and so needs nothing of nodejs.org.
+nodes=''
+[ -n "$from" ] || nodes=$(curl -fsSL "$(now NODE_FROM)/v$node/SHASUMS256.txt") || die "there is no list of checksums for Node $node"
 # sum <list> <file>: the SHA-256 the list gives for the file.
 sum() {
   found=$(printf '%s\n' "$1" | awk -v f="$2" '$2 == f { print $1 }')
@@ -48,9 +50,13 @@ sum() {
 r_x86=$(sum "$runners" "harbor-runner-$runner-linux-x86_64.tar.gz") || exit 1
 r_arm=$(sum "$runners" "harbor-runner-$runner-linux-aarch64.tar.gz") || exit 1
 r_win=$(sum "$runners" "harbor-runner-$runner-windows-x86_64.zip") || exit 1
-n_x64=$(sum "$nodes" "node-v$node-linux-x64.tar.xz") || exit 1
-n_arm=$(sum "$nodes" "node-v$node-linux-arm64.tar.xz") || exit 1
-n_win=$(sum "$nodes" "node-v$node-win-x64.zip") || exit 1
+if [ -n "$from" ]; then
+  n_x64=$(now NODE_SHA256_x64) n_arm=$(now NODE_SHA256_arm64) n_win=$(now_ps1 NodeSha256)
+else
+  n_x64=$(sum "$nodes" "node-v$node-linux-x64.tar.xz") || exit 1
+  n_arm=$(sum "$nodes" "node-v$node-linux-arm64.tar.xz") || exit 1
+  n_win=$(sum "$nodes" "node-v$node-win-x64.zip") || exit 1
+fi
 pins="install.sh RUNNER_VERSION $runner
 install.sh RUNNER_SHA256_x86_64 $r_x86
 install.sh RUNNER_SHA256_aarch64 $r_arm

@@ -77,11 +77,15 @@ function Step($text) { Write-Output ''; Write-Output "== $text" }
 function Die($text) { throw "install.ps1: $text" }
 
 # How the sign-in is handed over, which is one way at most.
+if ($PSBoundParameters.ContainsKey('Code') -and -not $Code) { Die '-Code needs the code' }
 $Given = @(if ($Code) { 'Code' }; if ($CodeStdin) { 'CodeStdin' }; if ($TokenStdin) { 'TokenStdin' })
 if ($Given.Count -gt 1) { Die "-$($Given[0]) and -$($Given[1]) are two ways to sign in: give one" }
 $Given = if ($Given.Count) { $Given[0] } else { '' }
 if ($Given -and -not $Url) { Die "-$Given needs -Url: the switchboard it is for" }
 if ($Given -like 'Code*' -and $Name) { Die '-Name is not for a machine added with a code: its name was given where the code was asked for' }
+# A runner from before 0.2.4 knows no codes, and would sign in by the browser instead. Until this file pins a later
+# one, it refuses a code; pins.sh then leaves this check with nothing to refuse, and it goes.
+if ($Given -like 'Code*' -and [version]$RunnerVersion -lt [version]'0.2.4') { Die "this installer pins the runner $RunnerVersion, which is from before codes. Use the installer of a release from 0.2.4 on: harbor-install-<version>-windows.ps1 among its files" }
 if ($env:OS -ne 'Windows_NT') { Die 'this is the installer for Windows. On Linux use install.sh; on a Mac the runner comes with the Harbor app' }
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Die 'this is a 32-bit PowerShell on a 64-bit Windows: run the installer from the 64-bit one' }
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { Die "there is no runner for a $($env:PROCESSOR_ARCHITECTURE) Windows machine: only x86_64" }
@@ -257,9 +261,12 @@ try {
     }
     if (SignedIn) {
         (& $RunnerExe config show)[1]
-        # A token or a code handed to a machine that is signed in already would be dropped, and the machine not moved.
-        if ($Given) { Die "this machine is signed in already, so what -$Given gave was not used. To sign it in anew: `"$RunnerExe`" logout (with HARBOR_HOME=$Home_ and HARBOR_TOKEN_STORE=file), then this again" }
-        if ($Url) { Write-Output "signed in already, so -Url was not used. To sign in elsewhere, sign out first: runner logout" }
+        # A token handed to a machine that is signed in already would be dropped, and the machine not moved.
+        if ($Given -eq 'TokenStdin') { Die "this machine is signed in already, so the token was not used. To sign it in anew: `"$RunnerExe`" logout (with HARBOR_HOME=$Home_ and HARBOR_TOKEN_STORE=file), then this again" }
+        # A code is not an error here: the same line run again, after a run that signed in and then failed, must
+        # finish the machine. Signing out for it would lose the machine, as a code that was used adds no other.
+        if ($Given -like 'Code*') { Write-Output 'signed in already, so the code was not used. If it is this machine''s own, it is spent; if not, withdraw it where it was asked for' }
+        elseif ($Url) { Write-Output "signed in already, so -Url was not used. To sign in elsewhere, sign out first: runner logout" }
     }
     elseif (-not $Url) {
         Write-Output 'not signed in, as no -Url was given. To sign in: run this again with -Url <switchboard>'

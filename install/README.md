@@ -14,7 +14,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Url https://switchboard.ex
 It shows a short code and a page to type it into, in a browser on any machine, and the machine is then a runner of
 the person who typed it. The machine needs no open port: it only calls out.
 
-With a code from "Add a machine" in the Harbor app, nothing is typed anywhere:
+With a code from "Add a machine" in the Harbor app, nothing is typed anywhere. This needs the installer of a release
+from 0.2.4 on (see below):
 
 ```sh
 sudo sh install.sh --url https://switchboard.example --code harbor_e_…
@@ -45,10 +46,13 @@ Each file begins by saying what it does, step by step, and is short enough to re
 - It ends with the runner running, or with an error: a runner that stops as soon as it starts is not reported as started.
 - On Windows the settings folder is open to the system account and administrators alone, and a folder someone else
   made there first is refused.
-- It never prints or stores a token or a code. With `--token-stdin` (`-TokenStdin`), for a runner made already, the
-  token is read from standard input and handed to `runner login`. A code goes to `runner login` by standard input
-  too, so the only command line it is ever on is the installer's own; `--code-stdin` (`-CodeStdin`) keeps it off
-  that one as well, where other users of the machine must not read it.
+- It never prints or stores a token or a code itself. With `--token-stdin` (`-TokenStdin`), for a runner made
+  already, the token is read from standard input and handed to `runner login`. A code goes to `runner login` by
+  standard input too. Given with `--code`, though, it is on the installer's own command line: other users of the
+  machine can read it while that runs, and the shell's history and sudo's log keep it. It works once and for some
+  minutes, so what they keep is a spent code. Where even that must not be, `--code-stdin` (`-CodeStdin`) takes it
+  from standard input.
+- A machine that is signed in already uses no code: the same line run again finishes what an earlier run began.
 - On Linux it checks that the sandbox works for the user the agents run as, and stops if it does not.
 
 | | Linux | Windows |
