@@ -70,6 +70,8 @@ function Die($text) { throw "install.ps1: $text" }
 if ($TokenStdin -and -not $Url) { Die '-TokenStdin needs -Url: the switchboard the token is for' }
 if ($env:OS -ne 'Windows_NT') { Die 'this is the installer for Windows. On Linux use install.sh; on a Mac the runner comes with the Harbor app' }
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { Die "there is no runner for a $($env:PROCESSOR_ARCHITECTURE) Windows machine: only x86_64" }
+# The runner is downloaded over TLS 1.3 and nothing older, which Windows has from Windows 11 and Server 2022 on.
+if ([Environment]::OSVersion.Version.Build -lt 20348) { Die 'this Windows is too old to download the runner, which needs TLS 1.3: Windows 11 or Windows Server 2022, or later' }
 
 $RunnerFile = "harbor-runner-$RunnerVersion-windows-x86_64"
 $RunnerUrl = "$RunnerFrom/$RunnerVersion/$RunnerFile.zip"
@@ -100,7 +102,8 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
 }
 
 $script:Changed = $false
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# TLS 1.2 and 1.3, by their numbers: the name of 1.3 is missing from the oldest .NET this may run on.
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType](3072 -bor 12288)
 
 # Download a file, and keep it only if it is the one pinned.
 function Fetch($from, $sha256, $file) {
@@ -179,7 +182,14 @@ try {
     $env:PATH = "$NodeDir;$env:PATH"
 
     Step '5. Sign-in'
-    function SignedIn { -not ((& $RunnerExe config show | Out-String) -match 'not signed in') }
+    # Whether the runner is signed in, by what it says of itself. If it cannot say, that is an error, not a no.
+    function SignedIn {
+        $settings = & $RunnerExe config show | Out-String
+        if ($LASTEXITCODE -ne 0) { Die 'the runner could not read its settings' }
+        if ($settings -match 'signed in as runner') { return $true }
+        if ($settings -match 'not signed in') { return $false }
+        Die "the runner did not say whether it is signed in: $settings"
+    }
     if (SignedIn) {
         (& $RunnerExe config show)[1]
     }

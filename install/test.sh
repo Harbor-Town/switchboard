@@ -60,7 +60,8 @@ if [ "${1:-}" = --container ] && ! runuser -u nobody -- unshare -Ur true 2>/dev/
   exit 0
 fi
 
-sh "$installer" >"$out/first" 2>&1 || fail "the install failed" "$out/first"
+# Run as CI's machines do, with another user's settings folder named in the environment: the runner's own are used.
+XDG_CONFIG_HOME=/root/.config sh "$installer" >"$out/first" 2>&1 || fail "the install failed" "$out/first"
 programs
 grep -q 'the sandbox works for it' "$out/first" || fail "the sandbox was not checked" "$out/first"
 grep -q 'not signed in' "$out/first" || fail "it did not say that nothing is signed in" "$out/first"
@@ -78,7 +79,7 @@ grep -q 'not signed in' "$out/third" || fail "a refused sign-in left the runner 
 ok "a sign-in that fails is an error, and leaves the runner signed out"
 
 home=$(getent passwd harbor | cut -d: -f6)
-(cd "$home" && runuser -u harbor -- env HOME="$home" PATH="/opt/harbor/node/bin:/usr/local/bin:/usr/bin:/bin" \
+(cd "$home" && runuser -u harbor -- env -i HOME="$home" PATH="/opt/harbor/node/bin:/usr/local/bin:/usr/bin:/bin" \
   runner probe opencode --handshake-only --sandbox --timeout 300) >"$out/probe" 2>&1 || fail "a harness did not start in the sandbox" "$out/probe"
 ok "a harness starts in the sandbox, on the installed Node"
 done_on

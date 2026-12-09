@@ -214,8 +214,12 @@ else
   changed=1
 fi
 home=$(getent passwd "$RUN_AS" | cut -d: -f6)
-# as_runner <command>: run it as that user, in its home, with this installer's Node first on the path.
-as_runner() { (cd "$home" && runuser -u "$RUN_AS" -- env HOME="$home" PATH="$SERVICE_PATH" "$@"); }
+# as_runner <command>: run it as that user, in its home, with this installer's Node first on the path, and with
+# nothing else of the environment this was started in: where the runner keeps its settings must not depend on who
+# ran the installer, or how.
+as_runner() {
+  (cd "$home" && runuser -u "$RUN_AS" -- env -i HOME="$home" USER="$RUN_AS" LOGNAME="$RUN_AS" PATH="$SERVICE_PATH" "$@")
+}
 # The sandbox lets a harness write its own state only in folders that are there already, and a first npx needs ~/.npm.
 as_runner mkdir -p .claude .codex .gemini .config/opencode .local/share/opencode .local/state .cache .npm
 as_runner bwrap --ro-bind / / --dev /dev --proc /proc true 2>"$work/bwrap" ||
@@ -223,7 +227,15 @@ as_runner bwrap --ro-bind / / --dev /dev --proc /proc true 2>"$work/bwrap" ||
 say "the sandbox works for it"
 
 step "6. Sign-in"
-signed_in() { ! as_runner runner config show | grep -q 'not signed in'; }
+# Whether the runner is signed in, by what it says of itself. If it cannot say, that is an error, not a no.
+signed_in() {
+  settings=$(as_runner runner config show) || die "the runner could not read its settings"
+  case $settings in
+    *'signed in as runner'*) return 0 ;;
+    *'not signed in'*) return 1 ;;
+    *) die "the runner did not say whether it is signed in: $settings" ;;
+  esac
+}
 if signed_in; then
   as_runner runner config show | sed -n 2p
 elif [ -z "$url" ]; then
