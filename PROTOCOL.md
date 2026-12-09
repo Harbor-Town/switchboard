@@ -296,6 +296,10 @@ conversation listing again, as is an event in a conversation it does not know.
 | `PUT /v1/conversations/{id}/read` | `seq` | `{"last_read_seq": N}`. For a person in the conversation. It only moves forward, and never past the org's newest `seq`. |
 | `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
 | `POST /v1/runners` | `name`, optionally `days` | `{"id", "name", "owner", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. 409 when they have as many as the server allows, or the org has a runner of that name. |
+| `POST /v1/enrolments` | `name`, optionally `minutes` | `{"id", "name", "owner", "created_at", "expires_at", "code"}`: a code for adding a machine as a runner of the caller's, a person, shown this once. See Adding a machine. 409 when the org has a runner of that name, or the caller has as many codes waiting as the server allows. |
+| `GET /v1/enrolments` | | `{"enrolments": [...]}`, newest first: the caller's codes that are still waiting, without the codes. |
+| `POST /v1/enrolments/{id}/withdraw` | `{}` | `{"id", "withdrawn": true}`. The code makes nothing from then on. 404 unless it is the caller's and still waiting. |
+| `POST /v1/enrol` | `code` | `{"id", "name", "owner", "token", "expires_at"}`, as `POST /v1/runners` answers. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
 | `POST /v1/runners/{id}/remove` | `{}` | The runner, with `deleted_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
 
 A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's
@@ -320,6 +324,19 @@ that person's files and logins, so it belongs to one person:
   open clients to drop it. The agents it hosted stay in the directory, still naming it as their `runner`, until
   their owner moves each to another with `POST /v1/agents/{id}`.
 - When a person is removed from the org, their runners are removed with them.
+
+#### Adding a machine
+
+A person who is signed in on one machine adds another without signing in on it. They ask for an enrolment with
+`POST /v1/enrolments`, naming the runner, and carry its `code` to the new machine, which gives it to
+`POST /v1/enrol` and gets a runner that person owns and the runner's token (`runner login --code-stdin` does this).
+
+- A code is `harbor_e_` and 64 hex digits. A server stores only its hash.
+- It works once. Of several requests with one code, at once or one after another, exactly one gets the runner.
+- It works for `minutes`, 15 unless asked otherwise and 60 at most.
+- It is as good as a token of its owner's until it is used, so it ends when theirs do: revoking all of a person's
+  tokens withdraws the codes they have waiting, and a code whose owner was removed from the org makes nothing.
+- Nothing is made until the code is used: the runner is not listed, and counts toward no cap, before then.
 
 ### What a client can know about an agent
 

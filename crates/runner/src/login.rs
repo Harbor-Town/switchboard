@@ -7,6 +7,9 @@
 //!
 //! `runner login --token-stdin` is for a program, such as the app, that has already made the runner: it writes the
 //! runner's token to this command's standard input, where no other program can see it.
+//!
+//! `runner login --code-stdin` is for a machine someone is adding from where they are signed in already: the app
+//! gives them a code that works once and for minutes, and this swaps it for a runner of theirs and its token.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -195,14 +198,38 @@ async fn person(
     }
 }
 
-/// `runner login`: make this machine a runner of the person who signs in, or with `token_stdin` the runner whose
-/// token is written to standard input.
+/// Where `runner login` gets its runner from, when not from a person signing in at a terminal.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Given {
+    Nothing,
+    /// The token of a runner that is made already, on standard input.
+    Token,
+    /// A code for adding a machine, on standard input: `POST /v1/enrol` swaps it for a runner and its token.
+    Code,
+}
+
+/// Swap a code for adding a machine for its runner's token.
+async fn enrol(url: &str, code: &str) -> Result<String> {
+    let http = harbor_sdk::tls::client();
+    let (status, a) =
+        answer(http.post(format!("{url}/v1/enrol")).json(&json!({"code": code})), "the switchboard").await?;
+    match a["token"].as_str() {
+        Some(token) if (200..=299).contains(&status) => Ok(token.to_owned()),
+        _ if status == 404 && a["error"].is_null() => {
+            bail!("{url} does not add machines by a code (404); is that a switchboard's address, and is it up to date?")
+        }
+        _ => bail!("the switchboard would not add this machine: {status} {}", a["error"].as_str().unwrap_or_default()),
+    }
+}
+
+/// `runner login`: make this machine a runner of the person who signs in, or the runner whose token or whose code
+/// is written to standard input.
 pub async fn login(
     file: &Path,
     url: Option<String>,
     org: Option<String>,
     name: Option<String>,
-    token_stdin: bool,
+    given: Given,
     no_browser: bool,
 ) -> Result<()> {
     let mut settings = conf::load_or_new(file)?;
@@ -219,11 +246,16 @@ pub async fn login(
     let url = url.trim_end_matches('/').to_owned();
     let dir = file.parent().map(Path::to_owned).unwrap_or_default();
 
-    let (id, token) = if token_stdin {
-        let token = std::io::read_to_string(std::io::stdin())
-            .context("could not read the token from standard input")?
+    let (id, token) = if given != Given::Nothing {
+        let what = if given == Given::Code { "code" } else { "token" };
+        let read = std::io::read_to_string(std::io::stdin())
+            .with_context(|| format!("could not read the {what} from standard input"))?
             .trim()
             .to_owned();
+        if read.is_empty() {
+            bail!("no {what} came on standard input");
+        }
+        let token = if given == Given::Code { enrol(&url, &read).await? } else { read };
         let me =
             Client::new(&url, &token, None).get("/v1/me").await.context("the switchboard did not take that token")?;
         let id = me["runner"].as_str().context("that token is a person's, not a runner's")?.to_owned();

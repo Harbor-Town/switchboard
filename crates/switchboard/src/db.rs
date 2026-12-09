@@ -45,6 +45,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init", include_str!("../../../migrations/0001_init.sql")),
     ("0002_spent_sign_in", include_str!("../../../migrations/0002_spent_sign_in.sql")),
     ("0003_no_start_after_stop", include_str!("../../../migrations/0003_no_start_after_stop.sql")),
+    ("0004_enrolment", include_str!("../../../migrations/0004_enrolment.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -1343,48 +1344,242 @@ pub async fn create_runner(
     cap: Option<i64>,
 ) -> Result<RunnerMade, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let done = c
-        .transaction(async |c| {
-            if let Some(owner) = owner {
-                // The owner's row is locked, so two requests from one person are counted one after the other.
-                let person = actor::table
-                    .filter(actor::organization_id.eq(org))
-                    .filter(actor::id.eq(owner))
-                    .filter(actor::kind.eq("person"))
-                    .filter(actor::removed_at.is_null());
-                if person.select(actor::id).for_no_key_update().first::<Uuid>(c).await.optional()?.is_none() {
-                    return Err(Stop::With(RunnerMade::NoSuchOwner));
-                }
-                let theirs: i64 = runner::table
-                    .filter(runner::organization_id.eq(org))
-                    .filter(runner::owner_id.eq(owner))
-                    .filter(runner::deleted_at.is_null())
-                    .count()
-                    .get_result(c)
-                    .await?;
-                if cap.is_some_and(|cap| theirs >= cap) {
-                    return Err(Stop::With(RunnerMade::TooMany));
-                }
-            }
-            let id = Uuid::now_v7();
-            // Not announced: a runner is news to the org once it is here, and it says so itself by connecting.
-            diesel::insert_into(runner::table)
-                .values((
-                    runner::id.eq(id),
-                    runner::organization_id.eq(org),
-                    runner::name.eq(name),
-                    runner::owner_id.eq(owner),
-                ))
-                .execute(c)
-                .await?;
-            Ok(id)
-        })
-        .await;
-    match done {
+    match c.transaction(async |c| make_runner(c, org, name, owner, cap).await).await {
         Ok(id) => Ok(RunnerMade::Made(id)),
         Err(Stop::With(answer)) => Ok(answer),
         Err(Stop::Db(e)) => Err(e),
     }
+}
+
+/// `create_runner`, inside a transaction of the caller's.
+async fn make_runner(
+    c: &mut AsyncPgConnection,
+    org: Uuid,
+    name: &str,
+    owner: Option<Uuid>,
+    cap: Option<i64>,
+) -> Result<Uuid, Stop<RunnerMade>> {
+    if let Some(owner) = owner {
+        // The owner's row is locked, so two requests from one person are counted one after the other.
+        let person = actor::table
+            .filter(actor::organization_id.eq(org))
+            .filter(actor::id.eq(owner))
+            .filter(actor::kind.eq("person"))
+            .filter(actor::removed_at.is_null());
+        if person.select(actor::id).for_no_key_update().first::<Uuid>(c).await.optional()?.is_none() {
+            return Err(Stop::With(RunnerMade::NoSuchOwner));
+        }
+        let theirs: i64 = runner::table
+            .filter(runner::organization_id.eq(org))
+            .filter(runner::owner_id.eq(owner))
+            .filter(runner::deleted_at.is_null())
+            .count()
+            .get_result(c)
+            .await?;
+        if cap.is_some_and(|cap| theirs >= cap) {
+            return Err(Stop::With(RunnerMade::TooMany));
+        }
+    }
+    let id = Uuid::now_v7();
+    // Not announced: a runner is news to the org once it is here, and it says so itself by connecting.
+    diesel::insert_into(runner::table)
+        .values((runner::id.eq(id), runner::organization_id.eq(org), runner::name.eq(name), runner::owner_id.eq(owner)))
+        .execute(c)
+        .await?;
+    Ok(id)
+}
+
+/// A machine a person is adding, as they see it. Its code is never stored, so it is never shown again.
+#[derive(Queryable, Selectable, Serialize, Clone, Debug)]
+#[diesel(table_name = enrolment)]
+pub struct Enrolment {
+    pub id: Uuid,
+    #[serde(skip)]
+    pub organization_id: Uuid,
+    #[serde(rename = "owner")]
+    pub owner_id: Uuid,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<DateTime<Utc>>,
+    #[serde(rename = "runner", skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<Uuid>,
+}
+
+/// What asking for an enrolment came to.
+pub enum EnrolmentMade {
+    Made(Enrolment),
+    /// The owner has as many waiting as they can.
+    TooMany,
+    /// The token the caller came with was revoked, or expired, before this could be made.
+    CallerRevoked,
+}
+
+/// Keep a code for adding a machine called `name` as `owner`, who came with the token `by`, unless they have
+/// `at_most` waiting already. The org's enrolments that ended a day ago or more are removed here.
+///
+/// The owner's row is held, so the count holds however many are asked for at once, and so that it is made only
+/// while the caller's token still works: `revoke_all_tokens` holds the same row while it withdraws their codes, so
+/// none is made beside it and left working after.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_enrolment(
+    pool: &Pool,
+    org: Uuid,
+    owner: Uuid,
+    name: &str,
+    code_hash: &[u8],
+    expires_at: DateTime<Utc>,
+    at_most: i64,
+    by: Uuid,
+) -> Result<EnrolmentMade, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        hold(c, org, Who::Person(owner)).await?;
+        let works = token::table
+            .filter(token::id.eq(by))
+            .filter(token::revoked_at.is_null())
+            .filter(token::expires_at.gt(diesel::dsl::now))
+            .count()
+            .get_result::<i64>(c)
+            .await?;
+        if works == 0 {
+            return Ok(EnrolmentMade::CallerRevoked);
+        }
+        let old = enrolment::table
+            .filter(enrolment::organization_id.eq(org))
+            .filter(enrolment::expires_at.lt(Utc::now() - chrono::Duration::days(1)));
+        diesel::delete(old).execute(c).await?;
+        let waiting: i64 = enrolment::table
+            .filter(enrolment::organization_id.eq(org))
+            .filter(enrolment::owner_id.eq(owner))
+            .filter(enrolment::used_at.is_null())
+            .filter(enrolment::expires_at.gt(diesel::dsl::now))
+            .count()
+            .get_result(c)
+            .await?;
+        if waiting >= at_most {
+            return Ok(EnrolmentMade::TooMany);
+        }
+        diesel::insert_into(enrolment::table)
+            .values((
+                enrolment::id.eq(Uuid::now_v7()),
+                enrolment::organization_id.eq(org),
+                enrolment::owner_id.eq(owner),
+                enrolment::name.eq(name),
+                enrolment::code_hash.eq(code_hash),
+                enrolment::expires_at.eq(expires_at),
+            ))
+            .returning(Enrolment::as_returning())
+            .get_result(c)
+            .await
+            .map(EnrolmentMade::Made)
+    })
+    .await
+}
+
+/// What swapping an enrolment's code came to.
+pub enum Enrolled {
+    /// The runner it made, and that runner's first token.
+    Made(Box<(Enrolment, Token)>),
+    /// No enrolment that is still waiting has this code: it was never one, was used, ran out or was withdrawn.
+    NoSuchCode,
+    /// The runner could not be made. The code was not used, so it works once what is in the way is gone.
+    Not(RunnerMade),
+}
+
+/// Swap an enrolment's code for a runner of its owner's, with a token whose hash is `token_hash`. All of it happens
+/// or none: a code is used by exactly one request, and the runner it makes always has its token.
+///
+/// The owner's row is held first, as `revoke_all_tokens` holds it: a person who signs out everywhere withdraws the
+/// codes they had waiting, and a swap beside that is either done before, and its token revoked with the rest, or
+/// finds no code.
+#[allow(clippy::too_many_arguments)]
+pub async fn enrol(
+    pool: &Pool,
+    code_hash: &[u8],
+    cap: i64,
+    token_hash: &[u8],
+    token_last_six: &str,
+    token_expires_at: DateTime<Utc>,
+) -> Result<Enrolled, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let done = c
+        .transaction(async |c| {
+            let found = enrolment::table
+                .filter(enrolment::code_hash.eq(code_hash))
+                .select(Enrolment::as_select())
+                .first(c)
+                .await
+                .optional()?;
+            let Some(e) = found else { return Err(Stop::With(Enrolled::NoSuchCode)) };
+            let org = e.organization_id;
+            // Whether it is still waiting is asked only with the owner's row held: of two requests with one code,
+            // the second waits for the first here and then finds the code used.
+            hold(c, org, Who::Person(e.owner_id)).await?;
+            let waiting = enrolment::table
+                .filter(enrolment::id.eq(e.id))
+                .filter(enrolment::used_at.is_null())
+                .filter(enrolment::expires_at.gt(diesel::dsl::now));
+            if waiting.select(enrolment::id).for_update().first::<Uuid>(c).await.optional()?.is_none() {
+                return Err(Stop::With(Enrolled::NoSuchCode));
+            }
+            let runner =
+                make_runner(c, org, &e.name, Some(e.owner_id), Some(cap)).await.map_err(|stop| match stop {
+                    Stop::With(why) => Stop::With(Enrolled::Not(why)),
+                    Stop::Db(e) => Stop::Db(e),
+                })?;
+            let used = diesel::update(enrolment::table.filter(enrolment::id.eq(e.id)))
+                .set((enrolment::used_at.eq(diesel::dsl::now), enrolment::runner_id.eq(runner)))
+                .returning(Enrolment::as_returning())
+                .get_result(c)
+                .await?;
+            let token = diesel::insert_into(token::table)
+                .values((
+                    token::id.eq(Uuid::now_v7()),
+                    token::hash.eq(token_hash),
+                    token::organization_id.eq(org),
+                    token::runner_id.eq(runner),
+                    token::label.eq(""),
+                    token::last_six.eq(token_last_six),
+                    token::expires_at.eq(token_expires_at),
+                ))
+                .returning(Token::as_returning())
+                .get_result(c)
+                .await?;
+            Ok((used, token))
+        })
+        .await;
+    match done {
+        Ok(made) => Ok(Enrolled::Made(Box::new(made))),
+        Err(Stop::With(answer)) => Ok(answer),
+        Err(Stop::Db(e)) => Err(e),
+    }
+}
+
+/// The enrolments this person has waiting, newest first.
+pub async fn enrolments(pool: &Pool, org: Uuid, owner: Uuid) -> Result<Vec<Enrolment>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    enrolment::table
+        .filter(enrolment::organization_id.eq(org))
+        .filter(enrolment::owner_id.eq(owner))
+        .filter(enrolment::used_at.is_null())
+        .filter(enrolment::expires_at.gt(diesel::dsl::now))
+        .order(enrolment::id.desc())
+        .select(Enrolment::as_select())
+        .load(&mut c)
+        .await
+}
+
+/// Withdraw an enrolment of this person's that is still waiting: false if they have no such one.
+pub async fn withdraw_enrolment(pool: &Pool, org: Uuid, owner: Uuid, id: Uuid) -> Result<bool, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let it = enrolment::table
+        .filter(enrolment::organization_id.eq(org))
+        .filter(enrolment::owner_id.eq(owner))
+        .filter(enrolment::id.eq(id))
+        .filter(enrolment::used_at.is_null());
+    Ok(diesel::delete(it).execute(&mut c).await? > 0)
 }
 
 /// The org's runners that have not been removed, by name.
@@ -1497,6 +1692,12 @@ pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<U
             for r in theirs {
                 revoked.extend(revoke_tokens_of(c, org, Who::Runner(r)).await?);
             }
+            // A code for adding a machine is as good as a token of theirs until it is used.
+            let waiting = enrolment::table
+                .filter(enrolment::organization_id.eq(org))
+                .filter(enrolment::owner_id.eq(owner))
+                .filter(enrolment::used_at.is_null());
+            diesel::delete(waiting).execute(c).await?;
         }
         Ok(revoked)
     })

@@ -45,6 +45,20 @@ diesel::table! {
 }
 
 diesel::table! {
+    enrolment (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        owner_id -> Uuid,
+        name -> Text,
+        code_hash -> Bytea,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        used_at -> Nullable<Timestamptz>,
+        runner_id -> Nullable<Uuid>,
+    }
+}
+
+diesel::table! {
     event (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -144,6 +158,7 @@ diesel::table! {
 
 diesel::joinable!(actor -> organization (organization_id));
 diesel::joinable!(conversation -> organization (organization_id));
+diesel::joinable!(enrolment -> organization (organization_id));
 diesel::joinable!(event -> organization (organization_id));
 diesel::joinable!(invite -> organization (organization_id));
 diesel::joinable!(runner -> organization (organization_id));
@@ -155,6 +170,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     actor,
     conversation,
     conversation_member,
+    enrolment,
     event,
     invite,
     organization,
