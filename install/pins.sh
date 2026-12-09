@@ -29,22 +29,30 @@ sum() {
   printf '%s' "$found"
 }
 
-# Each pin: the file it is in, its name there, and what it should be.
+# Each pin: the file it is in, its name there, and what it should be. A sum is looked up on a line of its own: a
+# failure inside a longer assignment would be lost.
+r_x86=$(sum "$runners" "harbor-runner-$runner-linux-x86_64.tar.gz") || exit 1
+r_arm=$(sum "$runners" "harbor-runner-$runner-linux-aarch64.tar.gz") || exit 1
+r_win=$(sum "$runners" "harbor-runner-$runner-windows-x86_64.zip") || exit 1
+n_x64=$(sum "$nodes" "node-v$node-linux-x64.tar.xz") || exit 1
+n_arm=$(sum "$nodes" "node-v$node-linux-arm64.tar.xz") || exit 1
+n_win=$(sum "$nodes" "node-v$node-win-x64.zip") || exit 1
 pins="install.sh RUNNER_VERSION $runner
-install.sh RUNNER_SHA256_x86_64 $(sum "$runners" "harbor-runner-$runner-linux-x86_64.tar.gz")
-install.sh RUNNER_SHA256_aarch64 $(sum "$runners" "harbor-runner-$runner-linux-aarch64.tar.gz")
+install.sh RUNNER_SHA256_x86_64 $r_x86
+install.sh RUNNER_SHA256_aarch64 $r_arm
 install.sh NODE_VERSION $node
-install.sh NODE_SHA256_x64 $(sum "$nodes" "node-v$node-linux-x64.tar.xz")
-install.sh NODE_SHA256_arm64 $(sum "$nodes" "node-v$node-linux-arm64.tar.xz")
+install.sh NODE_SHA256_x64 $n_x64
+install.sh NODE_SHA256_arm64 $n_arm
 install.ps1 RunnerVersion $runner
-install.ps1 RunnerSha256 $(sum "$runners" "harbor-runner-$runner-windows-x86_64.zip")
+install.ps1 RunnerSha256 $r_win
 install.ps1 NodeVersion $node
-install.ps1 NodeSha256 $(sum "$nodes" "node-v$node-win-x64.zip")"
+install.ps1 NodeSha256 $n_win"
 
 wrong=0
 while read -r file name want; do
   if [ "$file" = install.sh ]; then has=$(now "$name"); else has=$(now_ps1 "$name"); fi
   [ -n "$has" ] || die "$file has no pin called $name"
+  [ -n "$want" ] || die "there is nothing to pin $name of $file to"
   [ "$has" = "$want" ] && continue
   if [ "$check" = 1 ]; then
     printf '%s: %s is %s, and its publisher says %s\n' "$file" "$name" "$has" "$want" >&2

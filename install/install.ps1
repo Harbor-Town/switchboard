@@ -69,6 +69,7 @@ function Die($text) { throw "install.ps1: $text" }
 
 if ($TokenStdin -and -not $Url) { Die '-TokenStdin needs -Url: the switchboard the token is for' }
 if ($env:OS -ne 'Windows_NT') { Die 'this is the installer for Windows. On Linux use install.sh; on a Mac the runner comes with the Harbor app' }
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Die 'this is a 32-bit PowerShell on a 64-bit Windows: run the installer from the 64-bit one' }
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { Die "there is no runner for a $($env:PROCESSOR_ARCHITECTURE) Windows machine: only x86_64" }
 # The runner is downloaded over TLS 1.3 and nothing older, which Windows has from Windows 11 and Server 2022 on.
 if ([Environment]::OSVersion.Version.Build -lt 20348) { Die 'this Windows is too old to download the runner, which needs TLS 1.3: Windows 11 or Windows Server 2022, or later' }
@@ -124,6 +125,20 @@ function Runner {
     if ($LASTEXITCODE -ne 0) { Die "runner $($args -join ' ') failed ($LASTEXITCODE)" }
 }
 
+# Windows does not let a program that is running be replaced, and stopping the task does not wait for what it
+# started: so stop it, and wait until nothing of this installer's programs still runs.
+function StopRunner {
+    Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
+    $until = (Get-Date).AddSeconds(30)
+    do {
+        $ours = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$Prefix\", [StringComparison]::OrdinalIgnoreCase) })
+        if ($ours.Count -eq 0) { return }
+        if ((Get-Date) -ge $until) { $ours | Stop-Process -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $until.AddSeconds(10))
+    Die "programs in $Prefix are still running and could not be stopped: $(($ours | ForEach-Object { $_.Path }) -join ', ')"
+}
+
 $work = Join-Path ([IO.Path]::GetTempPath()) "harbor-install-$PID"
 New-Item -ItemType Directory -Force -Path $work, $Prefix, (Join-Path $Prefix 'bin') | Out-Null
 try {
@@ -134,8 +149,9 @@ try {
     }
     else {
         Fetch $NodeUrl $NodeSha256 (Join-Path $work 'node.zip')
-        Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $NodeDir, $stamp
+        StopRunner
+        if (Test-Path $stamp) { Remove-Item -Force $stamp }
+        if (Test-Path $NodeDir) { Remove-Item -Recurse -Force $NodeDir }
         Expand-Archive -Path (Join-Path $work 'node.zip') -DestinationPath $work
         Move-Item -Path (Join-Path $work $NodeFile) -Destination $NodeDir
         Set-Content -Encoding ASCII -Path $stamp -Value $NodeSha256
@@ -152,9 +168,8 @@ try {
     }
     else {
         Fetch $RunnerUrl $RunnerSha256 (Join-Path $work 'runner.zip')
-        # Windows does not let a program that is running be replaced.
-        Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
-        Remove-Item -Force -ErrorAction SilentlyContinue $stamp
+        StopRunner
+        if (Test-Path $stamp) { Remove-Item -Force $stamp }
         Expand-Archive -Path (Join-Path $work 'runner.zip') -DestinationPath $work
         Copy-Item -Force -Path (Join-Path $work "$RunnerFile\runner.exe") -Destination $RunnerExe
         Set-Content -Encoding ASCII -Path $stamp -Value $RunnerSha256
@@ -165,18 +180,53 @@ try {
     if ($LASTEXITCODE -ne 0) { Die 'this runner does not start on this machine' }
 
     Step '4. The settings folder'
+    # Open to the system account (S-1-5-18) and administrators (S-1-5-32-544) alone, by their ids, which are the same
+    # in every language of Windows. Any user can make a folder in C:\ProgramData, so one that is here already is taken
+    # only if it and all in it belong to those two: what another user left there would be run as the system account.
+    $trusted = 'S-1-5-18', 'S-1-5-32-544'
+    function Owner($path) { (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value }
     if (Test-Path $Home_) {
-        Write-Output 'already here'
+        $others = @(@(Get-Item -Force -LiteralPath $Home_) + @(Get-ChildItem -Force -Recurse -LiteralPath $Home_) |
+                Where-Object { $trusted -notcontains (Owner $_.FullName) })
+        if ($others.Count -gt 0) {
+            Die "$($others[0].FullName) belongs to neither the system account nor the administrators, so this installer did not make it. Look at what is in $Home_, remove it, and run this again"
+        }
     }
     else {
         New-Item -ItemType Directory -Path $Home_ | Out-Null
+        & icacls.exe $Home_ /setowner '*S-1-5-32-544' /Q | Out-Null
+        if ($LASTEXITCODE -ne 0) { Die "could not give $Home_ to the administrators" }
         $script:Changed = $true
         Write-Output 'made'
     }
-    # Closed to everyone but the system account (S-1-5-18) and administrators (S-1-5-32-544), by their ids, which are
-    # the same in every language of Windows.
-    & icacls.exe $Home_ /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-    if ($LASTEXITCODE -ne 0) { Die "could not close $Home_ to other users" }
+    # The whole list of who may do what is written, not added to: nothing granted there before is kept.
+    function Closed {
+        $acl = Get-Acl -LiteralPath $Home_
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object {
+                "$($_.IdentityReference.Value) $($_.AccessControlType) $([int]$_.FileSystemRights) $([int]$_.InheritanceFlags) $([int]$_.PropagationFlags)"
+            } | Sort-Object)
+        $acl.AreAccessRulesProtected -and (($rules -join ';') -eq 'S-1-5-18 Allow 2032127 3 0;S-1-5-32-544 Allow 2032127 3 0')
+    }
+    if (Closed) {
+        Write-Output 'already closed to all but the system account and administrators'
+    }
+    else {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($id in $trusted) {
+            $who = New-Object Security.Principal.SecurityIdentifier($id)
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($who, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+        }
+        Set-Acl -LiteralPath $Home_ -AclObject $acl
+        if (-not (Closed)) { Die "could not close $Home_ to other users" }
+        # And what is in it has that list and no other.
+        if (@(Get-ChildItem -Force -LiteralPath $Home_).Count -gt 0) {
+            & icacls.exe (Join-Path $Home_ '*') /reset /T /C /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { Die "could not close what is in $Home_ to other users" }
+        }
+        $script:Changed = $true
+        Write-Output 'closed to all but the system account and administrators'
+    }
     $env:HARBOR_HOME = $Home_
     $env:HARBOR_TOKEN_STORE = 'file'
     $env:PATH = "$NodeDir;$env:PATH"
@@ -192,6 +242,9 @@ try {
     }
     if (SignedIn) {
         (& $RunnerExe config show)[1]
+        # A token handed to a machine that is signed in already would be dropped, and the machine not moved.
+        if ($TokenStdin) { Die "this machine is signed in already, so the token was not used. To sign it in anew: `"$RunnerExe`" logout (with HARBOR_HOME=$Home_ and HARBOR_TOKEN_STORE=file), then this again" }
+        if ($Url) { Write-Output "signed in already, so -Url was not used. To sign in elsewhere, sign out first: runner logout" }
     }
     elseif (-not $Url) {
         Write-Output 'not signed in, as no -Url was given. To sign in: run this again with -Url <switchboard>'
@@ -221,18 +274,27 @@ try {
         "set `"HARBOR_HOME=$Home_`""
         'set "HARBOR_TOKEN_STORE=file"'
         "set `"PATH=$NodeDir;%PATH%`""
-        "`"$RunnerExe`" run >> `"$(Join-Path $Home_ 'runner.log')`" 2>&1"
+        "set `"LOG=$(Join-Path $Home_ 'runner.log')`""
+        'rem The log of a start is added to the last, until it is 10 MB: then it is kept as runner.log.1 and begun anew.'
+        'for %%F in ("%LOG%") do if %%~zF GTR 10485760 move /y "%LOG%" "%LOG%.1" >nul'
+        "`"$RunnerExe`" run >> `"%LOG%`" 2>&1"
     ) -join "`r`n"
     if (-not (Test-Path $runCmd) -or ((Get-Content -Raw $runCmd).TrimEnd() -ne $run)) {
         Set-Content -Encoding ASCII -Path $runCmd -Value $run
         $script:Changed = $true
+    }
+    # The task names its account in the language of this Windows; only the id is the same everywhere.
+    function IsSystem($account) {
+        if ($account -eq 'S-1-5-18') { return $true }
+        try { (New-Object Security.Principal.NTAccount($account)).Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18' }
+        catch { $false }
     }
     # A task of this name that runs something else, as one from an older set-up would, is not this installer's task.
     $execute = Join-Path $env:SystemRoot 'System32\cmd.exe'
     $argument = "/c `"`"$runCmd`"`""
     $has = Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
     $same = $has -and @($has.Actions).Count -eq 1 -and $has.Actions[0].Execute -eq $execute -and
-        $has.Actions[0].Arguments -eq $argument -and $has.Principal.UserId -eq 'SYSTEM'
+        $has.Actions[0].Arguments -eq $argument -and (IsSystem $has.Principal.UserId)
     if (-not $same) {
         if ($has) { Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue }
         $action = New-ScheduledTaskAction -Execute $execute -Argument $argument

@@ -23,6 +23,11 @@ Each file begins by saying what it does, step by step, and is short enough to re
   installer always puts the same programs on a machine.
 - `--dry-run` (`-DryRun`) prints the plan (each address, SHA-256 and folder) and changes nothing.
 - A second run changes only what is not yet as it should be, and says `changed      nothing` when that is nothing.
+- A machine that is signed in stays signed in as it is: a token handed to it is refused, not dropped. To move a
+  machine, sign it out first (`runner logout`).
+- It ends with the runner running, or with an error: a runner that stops as soon as it starts is not reported as started.
+- On Windows the settings folder is open to the system account and administrators alone, and a folder someone else
+  made there first is refused.
 - It never prints or stores a token. With `--token-stdin` (`-TokenStdin`), for a runner made already, the token is
   read from standard input and handed to `runner login`.
 - On Linux it checks that the sandbox works for the user the agents run as, and stops if it does not.

@@ -193,11 +193,18 @@ include <tunables/global>
 profile bwrap /usr/bin/bwrap flags=(unconfined) {
   userns,
 }'
-  if [ "$(cat /etc/apparmor.d/bwrap 2>/dev/null)" = "$profile" ]; then
+  # Later releases of Ubuntu come with a profile of their own for bubblewrap, which must stay the one in force.
+  theirs=$(grep -lsE '^[[:space:]]*profile[^{]*[[:space:]]/usr/bin/bwrap[[:space:]]' /etc/apparmor.d/* | grep -vx /etc/apparmor.d/bwrap | head -n 1 || true)
+  if [ -n "$theirs" ]; then
+    say "this system has its own profile for bubblewrap: $theirs"
+  elif [ "$(cat /etc/apparmor.d/bwrap 2>/dev/null)" = "$profile" ]; then
     say "bubblewrap already has its profile"
   else
-    say "$profile" >/etc/apparmor.d/bwrap
-    apparmor_parser -r /etc/apparmor.d/bwrap
+    command -v apparmor_parser >/dev/null || die "this machine keeps user namespaces from programs with no AppArmor profile, and has no apparmor_parser to load one for bubblewrap. Install the package apparmor"
+    # Kept only once it is loaded: a profile that is there is taken as loaded by the next run.
+    say "$profile" >"$work/bwrap.profile"
+    apparmor_parser -r "$work/bwrap.profile" || die "AppArmor did not take the profile for bubblewrap"
+    install -m 644 "$work/bwrap.profile" /etc/apparmor.d/bwrap
     say "gave bubblewrap a profile that lets it make user namespaces: /etc/apparmor.d/bwrap"
     changed=1
   fi
@@ -238,6 +245,9 @@ signed_in() {
 }
 if signed_in; then
   as_runner runner config show | sed -n 2p
+  # A token handed to a machine that is signed in already would be dropped, and the machine not moved.
+  [ "$token_stdin" = 0 ] || die "this machine is signed in already, so the token was not used. To sign it in anew: runuser -u $RUN_AS -- runner logout, then this again"
+  [ -z "$url" ] || say "signed in already, so --url was not used. To sign in elsewhere, sign out first: runuser -u $RUN_AS -- runner logout"
 elif [ -z "$url" ]; then
   say "not signed in, as no --url was given. To sign in: run this again with --url <switchboard>"
 elif [ "$token_stdin" = 1 ]; then
@@ -290,6 +300,9 @@ else
   # Started again only when something of it changed: a start ends the turns that are running.
   if [ "$changed" = 1 ] || ! systemctl is-active -q harbor-runner; then
     systemctl restart harbor-runner
+    # A runner that cannot start says so and stops within a second, and is then between two tries, not active.
+    sleep 3
+    systemctl is-active -q harbor-runner || die "the runner did not stay running. It says why in: journalctl -u harbor-runner"
     say "started"
   else
     say "already running"

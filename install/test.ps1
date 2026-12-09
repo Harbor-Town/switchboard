@@ -46,6 +46,15 @@ if (-not ((Get-Content -Raw "$out\tampered") -match 'is not the file this')) { F
 if (Test-Path "$prefix\node") { Fail 'a Node with another SHA-256 was left on the machine' }
 Ok 'a download with another SHA-256 is refused and nothing of it is kept'
 
+# Any user can make a folder in C:\ProgramData: one that is not the system's or the administrators' is not taken.
+$settings = Join-Path $env:ProgramData 'Harbor'
+New-Item -ItemType Directory -Path $settings | Out-Null
+& icacls.exe $settings /setowner '*S-1-5-32-545' /Q | Out-Null
+if (Install $installer "$out\planted") { Fail 'a settings folder that belongs to other users was taken' "$out\planted" }
+if (-not ((Get-Content -Raw "$out\planted") -match 'belongs to neither')) { Fail 'it failed, but not for the folder' "$out\planted" }
+Remove-Item -Recurse -Force $settings
+Ok 'a settings folder that someone else made is refused'
+
 if (-not (Install $installer "$out\first")) { Fail 'the install failed' "$out\first" }
 $runner = "$prefix\bin\runner.exe"
 if (-not ((& $runner --version) -like "runner $runnerVersion*")) { Fail "the runner is not ${runnerVersion}: $(& $runner --version)" }
@@ -57,6 +66,14 @@ Ok "it installs the runner $runnerVersion and Node $nodeVersion, and makes the t
 if (-not (Install $installer "$out\second")) { Fail 'a second run failed' "$out\second" }
 if (-not (Select-String -Quiet -Pattern '^changed      nothing' "$out\second")) { Fail 'a second run changed something' "$out\second" }
 Ok 'a second run changes nothing'
+
+# What another user was granted in the settings folder is taken away again.
+& icacls.exe $settings /grant '*S-1-5-32-545:(OI)(CI)F' /Q | Out-Null
+if (-not (Install $installer "$out\granted")) { Fail 'the run over an opened settings folder failed' "$out\granted" }
+if ((& icacls.exe $settings | Out-String) -match 'BUILTIN\\Users') { Fail 'other users kept their way into the settings folder' "$out\granted" }
+if (-not (Install $installer "$out\closed")) { Fail 'the run after that failed' "$out\closed" }
+if (-not (Select-String -Quiet -Pattern '^changed      nothing' "$out\closed")) { Fail 'a closed settings folder was closed again' "$out\closed" }
+Ok 'a settings folder opened to other users is closed again'
 
 # A task of the same name that runs something else (the lab had one from an older set-up) is replaced, not kept.
 $other = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument '/c exit 0'
