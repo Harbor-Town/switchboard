@@ -227,13 +227,20 @@ try {
         Set-Content -Encoding ASCII -Path $runCmd -Value $run
         $script:Changed = $true
     }
-    if (-not (Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue)) {
-        $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') -Argument "/c `"`"$runCmd`"`""
+    # A task of this name that runs something else, as one from an older set-up would, is not this installer's task.
+    $execute = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    $argument = "/c `"`"$runCmd`"`""
+    $has = Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
+    $same = $has -and @($has.Actions).Count -eq 1 -and $has.Actions[0].Execute -eq $execute -and
+        $has.Actions[0].Arguments -eq $argument -and $has.Principal.UserId -eq 'SYSTEM'
+    if (-not $same) {
+        if ($has) { Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue }
+        $action = New-ScheduledTaskAction -Execute $execute -Argument $argument
         $trigger = New-ScheduledTaskTrigger -AtStartup
         $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
             -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        Register-ScheduledTask -TaskName $Task -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+        Register-ScheduledTask -Force -TaskName $Task -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
         $script:Changed = $true
     }
     if (-not (SignedIn)) {
@@ -243,6 +250,11 @@ try {
         # Started again only when something of it changed: a start ends the turns that are running.
         Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
         Start-ScheduledTask -TaskName $Task
+        # A runner that cannot start says so and stops within a second, which leaves the task ready, not running.
+        Start-Sleep -Seconds 3
+        if ((Get-ScheduledTask -TaskName $Task).State -ne 'Running') {
+            Die "the task did not stay running (result $((Get-ScheduledTaskInfo -TaskName $Task).LastTaskResult)); see $(Join-Path $Home_ 'runner.log')"
+        }
         Write-Output 'started'
     }
     else {

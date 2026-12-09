@@ -58,6 +58,14 @@ if (-not (Install $installer "$out\second")) { Fail 'a second run failed' "$out\
 if (-not (Select-String -Quiet -Pattern '^changed      nothing' "$out\second")) { Fail 'a second run changed something' "$out\second" }
 Ok 'a second run changes nothing'
 
+# A task of the same name that runs something else (the lab had one from an older set-up) is replaced, not kept.
+$other = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument '/c exit 0'
+Register-ScheduledTask -Force -TaskName HarborRunner -Action $other -User SYSTEM | Out-Null
+if (-not (Install $installer "$out\task")) { Fail 'the run over a task of another kind failed' "$out\task" }
+if ((Get-ScheduledTask -TaskName HarborRunner).Actions[0].Arguments -notlike '*run.cmd*') { Fail 'a task that runs something else was kept' "$out\task" }
+if (-not (Select-String -Quiet -Pattern '^changed      yes' "$out\task")) { Fail 'replacing the task was not reported as a change' "$out\task" }
+Ok 'a task of the same name that runs something else is replaced'
+
 # A token the switchboard does not take (here: no switchboard at all) is an error, and leaves nothing signed in.
 if (Install $installer "$out\refused" @('-Url', 'http://127.0.0.1:9', '-TokenStdin') 'harbor_r_not-a-token') {
     Fail 'a sign-in that could not have worked was reported as done' "$out\refused"
