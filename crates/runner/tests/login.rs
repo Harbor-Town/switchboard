@@ -183,6 +183,33 @@ async fn a_program_hands_a_runner_its_token_on_standard_input() {
     assert!(!ok && said.contains("a person's, not a runner's"), "{said}");
 }
 
+/// A machine is added with a code that someone signed in elsewhere asked for: the runner is theirs, called what they
+/// said, and the code is not kept and does not work again.
+#[tokio::test]
+async fn a_code_on_stdin_makes_the_machine_a_runner_of_whoever_asked() {
+    let org = Org::new().await;
+    let dir = folder("code", &org);
+    let asked = org.me.post("/v1/enrolments", json!({"name": "the desk"})).await.ok();
+    let code = asked["code"].as_str().unwrap();
+    let (ok, said) =
+        ran(runner(&dir, &["login", "--url", org.url(), "--code-stdin"]), Some(&format!("{code}\n"))).await;
+    assert!(ok, "{said}");
+    assert!(!said.contains(code), "the code is never shown");
+    let saved = settings(&dir);
+    assert_eq!((&saved["name"], &saved["org"]), (&json!("the desk"), &json!("acme")));
+    let id = saved["runner"].as_str().unwrap();
+    let token = kept_for(&dir.join("runner-tokens").join(format!("runner-{id}.token")), org.url());
+    let me = Client::new(org.url(), &token).get("/v1/me").await.ok();
+    assert_eq!((&me["runner"], &me["owner"]), (&json!(id), &asked["owner"]));
+
+    let again = folder("code-again", &org);
+    let (ok, said) = ran(runner(&again, &["login", "--url", org.url(), "--code-stdin"]), Some(code)).await;
+    assert!(!ok && said.contains("would not add this machine: 404") && said.contains("ask for a new one"), "{said}");
+    assert!(!again.join("runner.json").exists(), "nothing is saved");
+    let (ok, said) = ran(runner(&again, &["login", "--url", org.url(), "--code-stdin"]), Some("")).await;
+    assert!(!ok && said.contains("no code came on standard input"), "{said}");
+}
+
 /// A runner that keeps its own token makes a new one when the old is close to running out, keeps it where the old
 /// one was, and revokes the old. One handed its token each time it starts is left alone: it has nowhere to keep one.
 /// One kept loose beside the settings, as runners signed in before `runner-tokens` keep it, is moved there.

@@ -66,6 +66,9 @@ pub struct App {
     pub oidc: Option<oidc::Oidc>,
     pub allowed_origins: Vec<String>,
     tokens: Mutex<HashMap<[u8; 32], (Principal, Instant)>>,
+    /// Counts the times a token was forgotten, so a read that raced a revoke is not kept. Changed only with
+    /// `tokens` held.
+    forgotten: AtomicU64,
     /// Tokens known to be revoked or expired, and what their holder is told. Neither is ever undone, so these are
     /// refused from here for good, without a read.
     dead: Mutex<HashMap<[u8; 32], String>>,
@@ -77,6 +80,9 @@ pub struct App {
     people: Buckets<Uuid>,
     runners: Buckets<Uuid>,
     failures: Buckets<IpAddr>,
+    /// Codes for adding a machine that were not waiting, left per address. Its own count, so that a mistyped code
+    /// never keeps the admin out.
+    wrong_codes: Buckets<IpAddr>,
     /// Streams open, per caller.
     streams: Mutex<HashMap<Who, usize>>,
     directories: Mutex<HashMap<Uuid, Arc<Directory>>>,
@@ -157,6 +163,21 @@ impl App {
         Err(ApiError::new(401, "admin token needed"))
     }
 
+    /// Whether this address may still try a code for adding a machine. Nobody can guess a code, but each try is a
+    /// read of the database from someone with no token, so codes that are not waiting are counted per address, at
+    /// the rate wrong admin tokens are.
+    pub fn may_enrol(&self, from: IpAddr) -> Result<(), ApiError> {
+        if self.wrong_codes.has(&from, Instant::now()) {
+            return Ok(());
+        }
+        Err(too_many("too many codes from this address that add no machine"))
+    }
+
+    /// Count a code that was not waiting against the address it came from.
+    pub fn wrong_code(&self, from: IpAddr) {
+        self.wrong_codes.take(from, Instant::now());
+    }
+
     /// Whether the token with this hash still holds, and whose it is. Takes nothing from any allowance.
     ///
     /// Three things keep tokens that do not work from costing the callers whose tokens do:
@@ -181,6 +202,7 @@ impl App {
             Some(_) => None,
             None => Some(self.lookups.acquire().await.map_err(|_| ApiError::new(500, "the server is stopping"))?),
         };
+        let before = self.forgotten.load(Ordering::SeqCst);
         let t = db::token_by_hash(&self.pool, hash).await?.ok_or(ApiError::new(401, "unknown token"))?;
         let why = match t.revoked_at {
             Some(at) => Some(format!("this token was revoked at {}", at.format("%Y-%m-%d %H:%M UTC"))),
@@ -200,13 +222,22 @@ impl App {
         }
         let who = t.holder().ok_or(ApiError::new(401, "unknown token"))?;
         let p = Principal { org: t.organization_id, who, token: t.id, hash: *hash, expires_at: t.expires_at };
-        self.tokens.lock().unwrap().insert(*hash, (p, Instant::now()));
+        // A token revoked while it was being read is not kept as good: the read may be from before the revoke, and
+        // the stream that hears of the revoke asks here whether its token still holds. This request alone is let by.
+        let mut tokens = self.tokens.lock().unwrap();
+        if self.forgotten.load(Ordering::SeqCst) == before {
+            tokens.insert(*hash, (p, Instant::now()));
+        }
         Ok(p)
     }
 
     /// A token was revoked, here or on another instance. Nil means any may have been.
     pub fn forget_token(&self, id: Uuid) {
-        self.tokens.lock().unwrap().retain(|_, (p, _)| !id.is_nil() && p.token != id);
+        {
+            let mut tokens = self.tokens.lock().unwrap();
+            self.forgotten.fetch_add(1, Ordering::SeqCst);
+            tokens.retain(|_, (p, _)| !id.is_nil() && p.token != id);
+        }
         let _ = self.revoked.send(id);
     }
 
@@ -351,12 +382,14 @@ impl App {
             oidc: None,
             allowed_origins: Vec::new(),
             tokens: Mutex::default(),
+            forgotten: AtomicU64::new(0),
             dead: Mutex::default(),
             lookups: tokio::sync::Semaphore::new((pool_size / 4).max(1)),
             revoked: tokio::sync::broadcast::channel(64).0,
             people: Buckets::new(limits.person),
             runners: Buckets::new(limits.runner),
             failures: Buckets::new(limits.wrong_admin),
+            wrong_codes: Buckets::new(limits.wrong_admin),
             streams: Mutex::default(),
             limits,
             directories: Mutex::default(),

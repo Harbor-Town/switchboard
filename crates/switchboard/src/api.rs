@@ -14,6 +14,10 @@
 //!   GET  /v1/runners               my org's runners, whose each is, and whether each is here now
 //!   POST /v1/runners               make a runner of my own, for a machine of mine; gives its first token
 //!   POST /v1/runners/{id}/remove   remove a runner for good and revoke its tokens (its owner, or an org admin)
+//!   POST /v1/enrolments            a code for adding a machine of mine, which works once and for minutes
+//!   GET  /v1/enrolments            my codes that are still waiting
+//!   POST /v1/enrolments/{id}/withdraw   withdraw one, so it makes nothing
+//!   POST /v1/enrol                 swap such a code for the machine's runner and its token (no token: the code)
 //!   GET  /v1/conversations         the conversations I am or was in, who is in each, and what I have not read
 //!   POST /v1/conversations, /v1/agents   make a group conversation; make an agent I own
 //!   POST /v1/conversations/{id}/members           add someone to a group I am in
@@ -68,6 +72,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/directory", get(directory))
         .route("/v1/runners", get(runners).post(post_runner))
         .route("/v1/runners/{id}/remove", post(remove_runner))
+        .route("/v1/enrolments", get(enrolments).post(post_enrolment))
+        .route("/v1/enrolments/{id}/withdraw", post(withdraw_enrolment))
+        .route("/v1/enrol", post(enrol))
         .route("/v1/messages", post(post_message))
         .route("/v1/conversations", get(conversations).post(post_conversation))
         .route("/v1/conversations/{id}/members", post(add_member))
@@ -164,6 +171,15 @@ impl FromRequestParts<Arc<App>> for Principal {
 }
 
 /// The admin token, checked.
+/// The address a request came from, for a route that takes no token.
+struct From(IpAddr);
+impl FromRequestParts<Arc<App>> for From {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiError> {
+        Ok(From(peer(parts, app)))
+    }
+}
+
 struct Admin;
 impl FromRequestParts<Arc<App>> for Admin {
     type Rejection = ApiError;
@@ -628,6 +644,150 @@ async fn remove_runner(State(app): Ctx, p: Principal, Path(runner): Path<String>
     revoked.into_iter().for_each(|t| app.forget_token(t));
     let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
     Ok(Json(json!(it)))
+}
+
+/// How long a code for adding a machine works unless asked otherwise, and the longest it can be asked to. It is
+/// typed or pasted on another machine, so it is good for as long as that takes and no longer.
+const ENROL_MINUTES: i64 = 15;
+const ENROL_MINUTES_MAX: i64 = 60;
+
+/// How many codes one person can have waiting at once.
+const ENROLMENTS_EACH: i64 = 10;
+
+/// A code for adding a machine: 256 random bits after a prefix that says what it is, as a token's does.
+fn new_enrol_code() -> String {
+    format!("harbor_e_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+#[derive(Deserialize)]
+struct NewEnrolment {
+    /// What the machine's runner will be called.
+    name: String,
+    /// How many minutes the code works for.
+    minutes: Option<i64>,
+}
+
+/// Ask to add a machine of the caller's own without signing in on it. The code is in the answer, once: whoever
+/// gives it to `POST /v1/enrol` within its minutes gets a runner of the caller's, so it is theirs to carry there.
+async fn post_enrolment(State(app): Ctx, p: Principal, Json(b): Json<NewEnrolment>) -> Reply {
+    let Who::Person(owner) = p.who else {
+        return Err(ApiError::new(403, "a machine is added by the person whose machine it is"));
+    };
+    let runner_name = name("name", &b.name)?;
+    let minutes = match b.minutes.unwrap_or(ENROL_MINUTES) {
+        m @ 1..=ENROL_MINUTES_MAX => m as i32,
+        m => return Err(ApiError::new(422, format!("a code lasts 1 to {ENROL_MINUTES_MAX} minutes, not {m}"))),
+    };
+    // Said now and not on the machine, where nobody can change the name. Whether it still holds is asked there too.
+    let runners = db::runners(&app.pool, p.org, app.limits.silent()).await?;
+    if runners.iter().any(|r| r.name == runner_name) {
+        return Err(ApiError::new(409, format!("a runner here is already called {runner_name}: choose another name")));
+    }
+    let code = new_enrol_code();
+    let made = db::create_enrolment(
+        &app.pool,
+        p.org,
+        owner,
+        runner_name,
+        &hash_token(&code),
+        minutes,
+        ENROLMENTS_EACH,
+        p.token,
+    )
+    .await?;
+    let e = match made {
+        db::EnrolmentMade::Made(e) => e,
+        db::EnrolmentMade::TooMany => {
+            return Err(ApiError::new(
+                409,
+                format!(
+                    "you already have {ENROLMENTS_EACH} codes waiting: use or withdraw one, or wait for one to run out"
+                ),
+            ));
+        }
+        db::EnrolmentMade::CallerRevoked => return Err(ApiError::new(401, "the token this came with was revoked")),
+    };
+    let mut answer = json!(e);
+    answer["code"] = json!(code);
+    Ok(Json(answer))
+}
+
+/// The codes the caller has waiting, without the codes themselves, which are never stored.
+async fn enrolments(State(app): Ctx, p: Principal) -> Reply {
+    let Who::Person(owner) = p.who else {
+        return Err(ApiError::new(403, "a machine is added by the person whose machine it is"));
+    };
+    Ok(Json(json!({"enrolments": db::enrolments(&app.pool, p.org, owner).await?})))
+}
+
+/// Withdraw a code of the caller's that is still waiting, so it makes nothing.
+async fn withdraw_enrolment(State(app): Ctx, p: Principal, Path(enrolment): Path<String>) -> Reply {
+    let enrolment = id(&enrolment)?;
+    let mine = matches!(p.who, Who::Person(owner) if db::withdraw_enrolment(&app.pool, p.org, owner, enrolment).await?);
+    if !mine {
+        return Err(ApiError::new(404, format!("you have no code waiting with the id {enrolment}")));
+    }
+    Ok(Json(json!({"id": enrolment, "withdrawn": true})))
+}
+
+#[derive(Deserialize)]
+struct Enrol {
+    code: String,
+}
+
+/// Swap a code for adding a machine for that machine's runner and its token. The code is the whole of the proof,
+/// so no token comes with this. It works once: a second request with it, beside the first or after, gets a 404.
+///
+/// A code is 256 random bits that last minutes, so nobody guesses one. Codes that are not waiting are counted per
+/// address all the same, because each is a read of the database by someone with no token (see `App::may_enrol`).
+async fn enrol(State(app): Ctx, From(from): From, Json(b): Json<Enrol>) -> Reply {
+    app.may_enrol(from)?;
+    let no = || {
+        ApiError::new(
+            404,
+            "no machine is waiting to be added with that code: it was used, withdrawn or ran out; ask for a new one where you are signed in",
+        )
+    };
+    let shaped = b
+        .code
+        .strip_prefix("harbor_e_")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|c| c.is_ascii_hexdigit()));
+    if !shaped {
+        app.wrong_code(from);
+        return Err(no());
+    }
+    let expires_at = expiry(None)?;
+    // Runs to the end even if the caller hangs up, so that the answer is at least made whole.
+    tokio::spawn(async move {
+        let token = new_token(Who::Runner(Uuid::nil()));
+        let last_six = &token[token.len() - 6..];
+        let done = db::enrol(&app.pool, &hash_token(&b.code), RUNNERS_EACH, &hash_token(&token), last_six, expires_at).await;
+        match done {
+            Ok(db::Enrolled::Made(made)) => {
+                let (e, t) = *made;
+                // For the machine to keep beside the token, so it need ask nothing more to be signed in.
+                let (org_slug, _) = db::org_info(&app.pool, e.organization_id).await?;
+                Ok(Json(
+                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "org_slug": org_slug, "token": token, "expires_at": t.expires_at}),
+                ))
+            }
+            Ok(db::Enrolled::NoSuchCode) => {
+                app.wrong_code(from);
+                Err(no())
+            }
+            Ok(db::Enrolled::Not(db::RunnerMade::TooMany)) => Err(ApiError::new(
+                409,
+                format!("whoever is adding this machine already has {RUNNERS_EACH} runners: they remove one, then this code works"),
+            )),
+            Ok(db::Enrolled::Not(_)) => Err(ApiError::new(403, "whoever was adding this machine was removed from the org")),
+            Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
+                Err(ApiError::new(409, "a runner in that org already has this machine's name: ask for a code with another name"))
+            }
+            Err(e) => Err(e.into()),
+        }
+    })
+    .await
+    .map_err(|e| ApiError::new(500, format!("adding the machine stopped: {e}")))?
 }
 
 #[derive(Deserialize)]

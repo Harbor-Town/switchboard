@@ -66,6 +66,21 @@ async fn wrong_admin_tokens_block_the_address_even_for_the_right_one() {
     org.me.get("/v1/me").await.ok();
 }
 
+/// A code for adding a machine comes with no token, so the ones that add nothing are counted per address. A code
+/// that works is not held up by the admin's count, nor the admin by this one.
+#[tokio::test]
+async fn codes_that_add_no_machine_are_counted_per_address() {
+    let org = server(Limits { wrong_admin: FIVE, ..Limits::off() }).await;
+    let machine = Client::new(org.url(), "");
+    let good = org.me.post("/v1/enrolments", json!({"name": "desk"})).await.ok();
+    for _ in 0..5 {
+        machine.post("/v1/enrol", json!({"code": format!("harbor_e_{}", "0".repeat(64))})).await.fails(404);
+    }
+    let r = machine.post("/v1/enrol", json!({"code": good["code"]})).await;
+    assert_eq!(r.fails(429), "too many codes from this address that add no machine");
+    org.server.admin().get(&format!("/v1/admin/orgs/{}/tokens", org.id)).await.ok();
+}
+
 /// Behind a proxy every caller comes from the proxy's address, so one guessing at the admin token would lock out the
 /// real admin too. With the proxy trusted, each is counted as the address the proxy heard from, and what a caller
 /// writes in the header themself is not believed.

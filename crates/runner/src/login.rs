@@ -7,6 +7,9 @@
 //!
 //! `runner login --token-stdin` is for a program, such as the app, that has already made the runner: it writes the
 //! runner's token to this command's standard input, where no other program can see it.
+//!
+//! `runner login --code-stdin` is for a machine someone is adding from where they are signed in already: the app
+//! gives them a code that works once and for minutes, and this swaps it for a runner of theirs and its token.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -195,14 +198,38 @@ async fn person(
     }
 }
 
-/// `runner login`: make this machine a runner of the person who signs in, or with `token_stdin` the runner whose
-/// token is written to standard input.
+/// Where `runner login` gets its runner from, when not from a person signing in at a terminal.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Given {
+    Nothing,
+    /// The token of a runner that is made already, on standard input.
+    Token,
+    /// A code for adding a machine, on standard input: `POST /v1/enrol` swaps it for a runner and its token.
+    Code,
+}
+
+/// Swap a code for adding a machine for its runner: the whole answer, with `id`, `name`, `org_slug` and `token`.
+async fn enrol(url: &str, code: &str) -> Result<Value> {
+    let http = harbor_sdk::tls::client();
+    let (status, a) =
+        answer(http.post(format!("{url}/v1/enrol")).json(&json!({"code": code})), "the switchboard").await?;
+    match (a["token"].as_str(), a["id"].as_str()) {
+        (Some(_), Some(_)) if (200..=299).contains(&status) => Ok(a),
+        _ if status == 404 && a["error"].is_null() => {
+            bail!("{url} does not add machines by a code (404); is that a switchboard's address, and is it up to date?")
+        }
+        _ => bail!("the switchboard would not add this machine: {status} {}", a["error"].as_str().unwrap_or_default()),
+    }
+}
+
+/// `runner login`: make this machine a runner of the person who signs in, or the runner whose token or whose code
+/// is written to standard input.
 pub async fn login(
     file: &Path,
     url: Option<String>,
     org: Option<String>,
     name: Option<String>,
-    token_stdin: bool,
+    given: Given,
     no_browser: bool,
 ) -> Result<()> {
     let mut settings = conf::load_or_new(file)?;
@@ -219,17 +246,35 @@ pub async fn login(
     let url = url.trim_end_matches('/').to_owned();
     let dir = file.parent().map(Path::to_owned).unwrap_or_default();
 
-    let (id, token) = if token_stdin {
-        let token = std::io::read_to_string(std::io::stdin())
-            .context("could not read the token from standard input")?
+    // Made before anything is asked of the switchboard: a code works once, so what can fail here fails first.
+    let token_folder = tokens(&dir)?;
+    let mut enrolled = None;
+    let (id, token) = if given != Given::Nothing {
+        let what = if given == Given::Code { "code" } else { "token" };
+        let read = std::io::read_to_string(std::io::stdin())
+            .with_context(|| format!("could not read the {what} from standard input"))?
             .trim()
             .to_owned();
-        let me =
-            Client::new(&url, &token, None).get("/v1/me").await.context("the switchboard did not take that token")?;
-        let id = me["runner"].as_str().context("that token is a person's, not a runner's")?.to_owned();
-        (settings.name, settings.org) =
-            (me["name"].as_str().map(str::to_owned), me["org_slug"].as_str().map(str::to_owned));
-        (id, token)
+        if read.is_empty() {
+            bail!("no {what} came on standard input");
+        }
+        if given == Given::Code {
+            // The answer says all there is to keep, so nothing more is asked that could fail with the code spent.
+            let made = enrol(&url, &read).await?;
+            let text = |key: &str| made[key].as_str().map(str::to_owned);
+            (settings.name, settings.org) = (text("name"), text("org_slug"));
+            enrolled = text("name");
+            (text("id").unwrap_or_default(), text("token").unwrap_or_default())
+        } else {
+            let me = Client::new(&url, &read, None)
+                .get("/v1/me")
+                .await
+                .context("the switchboard did not take that token")?;
+            let id = me["runner"].as_str().context("that token is a person's, not a runner's")?.to_owned();
+            (settings.name, settings.org) =
+                (me["name"].as_str().map(str::to_owned), me["org_slug"].as_str().map(str::to_owned));
+            (id, read)
+        }
     } else {
         let http = harbor_sdk::tls::client();
         let id_token = who(&http, &url, no_browser).await?;
@@ -246,8 +291,15 @@ pub async fn login(
         (id.to_owned(), token.to_owned())
     };
 
-    let kept = secret::place(&format!("runner-{id}"), &tokens(&dir)?);
-    kept.save_for(&token, &url).with_context(|| format!("could not keep the runner's token in {kept}"))?;
+    // A code is spent by now and its runner made, so someone whose machine could not keep the token is told what
+    // is left behind: the runner holds its name until it is removed.
+    let left = enrolled.map(|name| {
+        format!(". The code is used and made the runner {name}, which this machine cannot be: remove that runner in the app, then ask for a new code")
+    });
+    let kept = secret::place(&format!("runner-{id}"), &token_folder);
+    kept.save_for(&token, &url).with_context(|| {
+        format!("could not keep the runner's token in {kept}{}", left.as_deref().unwrap_or_default())
+    })?;
     // Only what signing in says is written, over the file as it is now: a setting changed while this waited for the
     // browser is kept.
     let signed_in = |s: &mut Settings| {
@@ -255,7 +307,8 @@ pub async fn login(
             (url.clone(), Some(id.clone()), kept.clone(), settings.name.clone(), settings.org.clone());
         Ok(())
     };
-    Settings::change(file, true, signed_in).with_context(|| format!("could not write {}", file.display()))?;
+    Settings::change(file, true, signed_in)
+        .with_context(|| format!("could not write {}{}", file.display(), left.as_deref().unwrap_or_default()))?;
     println!(
         "Signed in as runner {} ({id}) of {}.\nIts token is kept in {kept}, and its settings in {}.\nStart it with `runner run`.",
         settings.name.as_deref().unwrap_or("?"),

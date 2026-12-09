@@ -5,7 +5,8 @@
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
 //!                 [--no-keep-awake] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
-//!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser] [--token-stdin] [--config FILE]
+//!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser] [--token-stdin | --code-stdin]
+//!                 [--config FILE]
 //!   runner logout [--config FILE]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
 //!   runner --version [--json]
@@ -111,8 +112,18 @@ async fn main() -> Result<()> {
         }
         Some("login") => {
             let (url, org, name) = (args.value("--url"), args.value("--org"), args.value("--name"));
-            login::login(&conf::file(config), url, org, name, args.flag("--token-stdin"), args.flag("--no-browser"))
-                .await
+            let given = match (args.flag("--token-stdin"), args.flag("--code-stdin")) {
+                (true, true) => anyhow::bail!("give a token or a code, not both"),
+                (true, false) => login::Given::Token,
+                (false, true) => login::Given::Code,
+                (false, false) => login::Given::Nothing,
+            };
+            if given != login::Given::Nothing && (org.is_some() || name.is_some()) {
+                anyhow::bail!(
+                    "--org and --name are for signing in here: a token or a code is a runner's already, with its org and its name"
+                );
+            }
+            login::login(&conf::file(config), url, org, name, given, args.flag("--no-browser")).await
         }
         Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
