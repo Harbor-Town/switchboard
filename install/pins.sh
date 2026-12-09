@@ -3,10 +3,13 @@
 #
 #   sh install/pins.sh --check                      compare them with the lists the publishers serve; changes nothing
 #   sh install/pins.sh <runner version> [<node version>]   pin another release, in install.sh and install.ps1 alike
+#   sh install/pins.sh --from <SHA256SUMS> <runner version>   the same, with the runner's list read from a file: a
+#                                                             release pins its own installers before it is published
 #
 # The lists are the release's own SHA256SUMS on dl.harbor.town and Node's SHASUMS256.txt on nodejs.org. Read the
 # diff this makes before committing it: it is the whole of what a new installer would put on a machine.
 set -eu
+start=$(pwd)
 cd "$(dirname "$0")"
 die() {
   printf 'pins.sh: %s\n' "$*" >&2
@@ -15,13 +18,26 @@ die() {
 now() { sed -n "s/^$1=//p" install.sh; }
 now_ps1() { sed -n "s/^\\\$$1 = '\\(.*\\)'\$/\\1/p" install.ps1; }
 
+from=''
 case ${1:-} in
   --check) runner=$(now RUNNER_VERSION) node=$(now NODE_VERSION) check=1 ;;
+  --from)
+    [ $# = 3 ] || die "--from needs the file and the runner's version"
+    # The file is named from where this was started, not from this folder.
+    case $2 in /*) from=$2 ;; *) from=$start/$2 ;; esac
+    runner=$3 node=$(now NODE_VERSION) check=0
+    ;;
   '' | -*) die "say --check, or the runner's version to pin" ;;
   *) runner=$1 node=${2:-$(now NODE_VERSION)} check=0 ;;
 esac
-runners=$(curl -fsSL "$(now RUNNER_FROM)/$runner/SHA256SUMS") || die "there is no list of checksums for the runner $runner"
-nodes=$(curl -fsSL "$(now NODE_FROM)/v$node/SHASUMS256.txt") || die "there is no list of checksums for Node $node"
+if [ -n "$from" ]; then
+  runners=$(cat "$from") || die "there is no list of checksums in $from"
+else
+  runners=$(curl -fsSL "$(now RUNNER_FROM)/$runner/SHA256SUMS") || die "there is no list of checksums for the runner $runner"
+fi
+# A release that pins itself leaves Node as it is, and so needs nothing of nodejs.org.
+nodes=''
+[ -n "$from" ] || nodes=$(curl -fsSL "$(now NODE_FROM)/v$node/SHASUMS256.txt") || die "there is no list of checksums for Node $node"
 # sum <list> <file>: the SHA-256 the list gives for the file.
 sum() {
   found=$(printf '%s\n' "$1" | awk -v f="$2" '$2 == f { print $1 }')
@@ -34,9 +50,13 @@ sum() {
 r_x86=$(sum "$runners" "harbor-runner-$runner-linux-x86_64.tar.gz") || exit 1
 r_arm=$(sum "$runners" "harbor-runner-$runner-linux-aarch64.tar.gz") || exit 1
 r_win=$(sum "$runners" "harbor-runner-$runner-windows-x86_64.zip") || exit 1
-n_x64=$(sum "$nodes" "node-v$node-linux-x64.tar.xz") || exit 1
-n_arm=$(sum "$nodes" "node-v$node-linux-arm64.tar.xz") || exit 1
-n_win=$(sum "$nodes" "node-v$node-win-x64.zip") || exit 1
+if [ -n "$from" ]; then
+  n_x64=$(now NODE_SHA256_x64) n_arm=$(now NODE_SHA256_arm64) n_win=$(now_ps1 NodeSha256)
+else
+  n_x64=$(sum "$nodes" "node-v$node-linux-x64.tar.xz") || exit 1
+  n_arm=$(sum "$nodes" "node-v$node-linux-arm64.tar.xz") || exit 1
+  n_win=$(sum "$nodes" "node-v$node-win-x64.zip") || exit 1
+fi
 pins="install.sh RUNNER_VERSION $runner
 install.sh RUNNER_SHA256_x86_64 $r_x86
 install.sh RUNNER_SHA256_aarch64 $r_arm

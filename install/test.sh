@@ -34,8 +34,13 @@ grep -q "$(pin "RUNNER_SHA256_$(uname -m)")" "$out/dry" || fail "the plan does n
 ok "a dry run prints the plan and changes nothing"
 
 sh "$installer" --token-stdin >"$out/args" 2>&1 && fail "--token-stdin without --url was taken"
+sh "$installer" --code harbor_e_0 >"$out/args" 2>&1 && fail "--code without --url was taken"
+sh "$installer" --url http://127.0.0.1:9 --code '' >"$out/args" 2>&1 && fail "a code of nothing was taken"
+sh "$installer" --url http://127.0.0.1:9 --code harbor_e_0 --token-stdin >"$out/args" 2>&1 && fail "a code and a token were both taken"
+sh "$installer" --url http://127.0.0.1:9 --code harbor_e_0 --name other >"$out/args" 2>&1 && fail "a name was taken beside a code"
 sh "$installer" --nonsense >"$out/args" 2>&1 && fail "an unknown option was taken"
-ok "options it does not know are refused"
+[ ! -e /opt/harbor ] || fail "options that were refused changed the machine"
+ok "options it does not know, or that cannot work together, are refused"
 
 # A download that is not the pinned file is never installed.
 sed 's/^\(NODE_SHA256_[a-z0-9_]*\)=.*/\1=0000000000000000000000000000000000000000000000000000000000000000/' "$installer" >"$out/tampered.sh"
@@ -76,6 +81,20 @@ printf 'harbor_r_not-a-token' | sh "$installer" --url http://127.0.0.1:9 --token
   fail "a sign-in that could not have worked was reported as done" "$out/refused"
 sh "$installer" >"$out/third" 2>&1 || fail "the run after a refused sign-in failed" "$out/third"
 grep -q 'not signed in' "$out/third" || fail "a refused sign-in left the runner signed in" "$out/third"
+# The same for a code, and by what the runner says of it: that it was the code it was handed, by standard input.
+# The runner pinned here until 0.2.4 is out knows no codes, and then the installer must say so itself.
+case $runner_version in
+  0.2.[0-3]) by_hand='is from before codes' by_stdin='is from before codes' ;;
+  *) by_hand='could not reach the switchboard' by_stdin='no code came on standard input' ;;
+esac
+sh "$installer" --url http://127.0.0.1:9 --code harbor_e_not-a-code >"$out/refused" 2>&1 &&
+  fail "a code that could not have worked was reported as done" "$out/refused"
+grep -q "$by_hand" "$out/refused" || fail "the code failed, but not as a code does" "$out/refused"
+sh "$installer" --url http://127.0.0.1:9 --code-stdin </dev/null >"$out/refused" 2>&1 &&
+  fail "a code that never came was reported as done" "$out/refused"
+grep -q "$by_stdin" "$out/refused" || fail "the code on standard input failed, but not as a code does" "$out/refused"
+sh "$installer" >"$out/third" 2>&1 || fail "the run after a refused code failed" "$out/third"
+grep -q 'not signed in' "$out/third" || fail "a refused code left the runner signed in" "$out/third"
 ok "a sign-in that fails is an error, and leaves the runner signed out"
 
 home=$(getent passwd harbor | cut -d: -f6)

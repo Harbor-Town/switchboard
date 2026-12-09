@@ -15,7 +15,8 @@ It does the same things in the same order every time, and a second run changes o
   6. runs it as a task that starts with the machine, once it is signed in.
 
 Everything it downloads is named below with its SHA-256, so this file says exactly what ends up on the machine.
--DryRun prints what it would do and changes nothing. A token is never printed and never written by this script.
+-DryRun prints what it would do and changes nothing. A token or a code is never printed and never written by this
+script, and is handed to `runner login` by its standard input, never on a command line.
 
 Windows has no sandbox for agents yet. A runner here hosts no agent until that is chosen with -Unrestricted, and its
 agents then run as the system account, able to do anything on this machine.
@@ -23,8 +24,14 @@ agents then run as the system account, able to do anything on this machine.
 .PARAMETER Url
 The switchboard to sign in to. `runner login` then shows a short code and a page to type it into, in a browser on
 any machine. Without -Url the machine is set up and nothing is signed in.
+.PARAMETER Code
+With -Url: the code that "Add a machine" in the Harbor app gave. Nothing is typed anywhere: the machine becomes a
+runner of whoever asked for the code, under the name they gave it there. A code works once, and for some minutes.
+Other users of this machine can read a command line while it runs: where that matters, use -CodeStdin.
+.PARAMETER CodeStdin
+The same, with the code on standard input.
 .PARAMETER Name
-The runner's name in its org (default: the machine's name).
+The runner's name in its org (default: the machine's name). Not with a code, which has its name.
 .PARAMETER Harness
 What an agent that names no harness runs on: claude, codex, gemini, opencode, or a command line.
 .PARAMETER TokenStdin
@@ -37,6 +44,8 @@ Print the plan and stop.
 [CmdletBinding()]
 param(
     [string]$Url = '',
+    [string]$Code = '',
+    [switch]$CodeStdin,
     [string]$Name = '',
     [string]$Harness = '',
     [switch]$TokenStdin,
@@ -67,7 +76,16 @@ $NodeDir = Join-Path $Prefix 'node'
 function Step($text) { Write-Output ''; Write-Output "== $text" }
 function Die($text) { throw "install.ps1: $text" }
 
-if ($TokenStdin -and -not $Url) { Die '-TokenStdin needs -Url: the switchboard the token is for' }
+# How the sign-in is handed over, which is one way at most.
+if ($PSBoundParameters.ContainsKey('Code') -and -not $Code) { Die '-Code needs the code' }
+$Given = @(if ($Code) { 'Code' }; if ($CodeStdin) { 'CodeStdin' }; if ($TokenStdin) { 'TokenStdin' })
+if ($Given.Count -gt 1) { Die "-$($Given[0]) and -$($Given[1]) are two ways to sign in: give one" }
+$Given = if ($Given.Count) { $Given[0] } else { '' }
+if ($Given -and -not $Url) { Die "-$Given needs -Url: the switchboard it is for" }
+if ($Given -like 'Code*' -and $Name) { Die '-Name is not for a machine added with a code: its name was given where the code was asked for' }
+# A runner from before 0.2.4 knows no codes, and would sign in by the browser instead. Until this file pins a later
+# one, it refuses a code; pins.sh then leaves this check with nothing to refuse, and it goes.
+if ($Given -like 'Code*' -and [version]$RunnerVersion -lt [version]'0.2.4') { Die "this installer pins the runner $RunnerVersion, which is from before codes. Use the installer of a release from 0.2.4 on: harbor-install-<version>-windows.ps1 among its files" }
 if ($env:OS -ne 'Windows_NT') { Die 'this is the installer for Windows. On Linux use install.sh; on a Mac the runner comes with the Harbor app' }
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Die 'this is a 32-bit PowerShell on a 64-bit Windows: run the installer from the 64-bit one' }
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { Die "there is no runner for a $($env:PROCESSOR_ARCHITECTURE) Windows machine: only x86_64" }
@@ -90,7 +108,8 @@ Write-Output "  into       $RunnerExe"
 Write-Output "settings     $Home_"
 Write-Output "runs as      the system account"
 Write-Output "agents       $(if ($Unrestricted) { 'run with no sandbox' } else { 'none until -Unrestricted is chosen: Windows has no sandbox' })"
-Write-Output "sign-in      $(if ($Url) { $Url } else { 'none: set up only' })$(if ($TokenStdin) { ', with the token on standard input' })"
+$How = switch ($Given) { 'TokenStdin' { ', with the token on standard input' } 'CodeStdin' { ', with the code on standard input' } 'Code' { ', with the code given' } default { '' } }
+Write-Output "sign-in      $(if ($Url) { $Url } else { 'none: set up only' })$How"
 Write-Output "task         $Task"
 if ($DryRun) {
     Write-Output ''
@@ -243,14 +262,19 @@ try {
     if (SignedIn) {
         (& $RunnerExe config show)[1]
         # A token handed to a machine that is signed in already would be dropped, and the machine not moved.
-        if ($TokenStdin) { Die "this machine is signed in already, so the token was not used. To sign it in anew: `"$RunnerExe`" logout (with HARBOR_HOME=$Home_ and HARBOR_TOKEN_STORE=file), then this again" }
-        if ($Url) { Write-Output "signed in already, so -Url was not used. To sign in elsewhere, sign out first: runner logout" }
+        if ($Given -eq 'TokenStdin') { Die "this machine is signed in already, so the token was not used. To sign it in anew: `"$RunnerExe`" logout (with HARBOR_HOME=$Home_ and HARBOR_TOKEN_STORE=file), then this again" }
+        # A code is not an error here: the same line run again, after a run that signed in and then failed, must
+        # finish the machine. Signing out for it would lose the machine, as a code that was used adds no other.
+        if ($Given -like 'Code*') { Write-Output 'signed in already, so the code was not used. If it is this machine''s own, it is spent; if not, withdraw it where it was asked for' }
+        elseif ($Url) { Write-Output "signed in already, so -Url was not used. To sign in elsewhere, sign out first: runner logout" }
     }
     elseif (-not $Url) {
         Write-Output 'not signed in, as no -Url was given. To sign in: run this again with -Url <switchboard>'
     }
-    elseif ($TokenStdin) {
-        [Console]::In.ReadToEnd() | & $RunnerExe login --url $Url --token-stdin
+    elseif ($Given) {
+        # By standard input, so that a code is on no command line but the one this was started with.
+        $how = if ($Given -eq 'TokenStdin') { '--token-stdin' } else { '--code-stdin' }
+        $(if ($Given -eq 'Code') { $Code } else { [Console]::In.ReadToEnd() }) | & $RunnerExe login --url $Url $how
         if ($LASTEXITCODE -ne 0) { Die "the sign-in failed ($LASTEXITCODE)" }
         $script:Changed = $true
     }

@@ -14,12 +14,18 @@
 #   7. runs it as a service that starts with the machine, once it is signed in.
 #
 # Everything it downloads is named below with its SHA-256, so this file says exactly what ends up on the machine.
-# `--dry-run` prints what it would do and changes nothing. Nothing here reads or prints a token: `--token-stdin`
-# hands this script's standard input to `runner login` untouched.
+# `--dry-run` prints what it would do and changes nothing. Nothing here reads, prints or stores a token or a code:
+# `--token-stdin` and `--code-stdin` hand this script's standard input to `runner login` untouched, and the code of
+# `--code` is handed to it the same way, so it is on no command line but this script's own.
 #
 #   --url URL        the switchboard to sign in to. `runner login` then shows a short code and a page to type it into,
 #                    in a browser on any machine. Without --url the machine is set up and nothing is signed in.
-#   --name NAME      the runner's name in its org (default: the machine's name)
+#   --code CODE      with --url: the code that "Add a machine" in the Harbor app gave. Nothing is typed anywhere: the
+#                    machine becomes a runner of whoever asked for the code, under the name they gave it there. A code
+#                    works once, and for some minutes. Other users of this machine can read a command line while it
+#                    runs: where that matters, use --code-stdin
+#   --code-stdin     the same, with the code on standard input
+#   --name NAME      the runner's name in its org (default: the machine's name). Not with a code, which has its name
 #   --harness NAME   what an agent that names no harness runs on: claude, codex, gemini, opencode, or a command line
 #   --token-stdin    with --url: the runner is already made, and its token is on standard input
 #   --dry-run        print the plan and stop
@@ -49,15 +55,21 @@ die() {
   exit 1
 }
 
-url='' name='' harness='' token_stdin=0 dry_run=0
+url='' name='' harness='' code='' given='' dry_run=0
+# give <how>: how the sign-in is handed over, which is one way at most.
+give() {
+  [ -z "$given" ] || [ "$given" = "$1" ] || die "--$given and --$1 are two ways to sign in: give one"
+  given=$1
+}
 while [ $# -gt 0 ]; do
   case $1 in
-    --url | --name | --harness)
+    --url | --name | --harness | --code)
       [ $# -ge 2 ] || die "$1 needs a value"
-      case $1 in --url) url=$2 ;; --name) name=$2 ;; --harness) harness=$2 ;; esac
+      case $1 in --url) url=$2 ;; --name) name=$2 ;; --harness) harness=$2 ;; --code) code=$2 && give code ;; esac
       shift 2
       ;;
-    --token-stdin) token_stdin=1 && shift ;;
+    --token-stdin) give token-stdin && shift ;;
+    --code-stdin) give code-stdin && shift ;;
     --dry-run) dry_run=1 && shift ;;
     -h | --help)
       sed -n '2,/^set -eu$/p' "$0" | sed '$d; s/^# \{0,1\}//'
@@ -66,7 +78,14 @@ while [ $# -gt 0 ]; do
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
-[ "$token_stdin" = 0 ] || [ -n "$url" ] || die "--token-stdin needs --url: the switchboard the token is for"
+[ -z "$given" ] || [ -n "$url" ] || die "--$given needs --url: the switchboard it is for"
+[ "$given" != code ] || [ -n "$code" ] || die "--code needs the code"
+case $given in code*) [ -z "$name" ] || die "--name is not for a machine added with a code: its name was given where the code was asked for" ;; esac
+# A runner from before 0.2.4 knows no codes, and would sign in by the browser instead. Until this file pins a later
+# one, it refuses a code; pins.sh then leaves this check with nothing to refuse, and it goes.
+case $given:$RUNNER_VERSION in
+  code*:0.[01].* | code*:0.2.[0-3]) die "this installer pins the runner $RUNNER_VERSION, which is from before codes. Use the installer of a release from 0.2.4 on: harbor-install-<version>-linux.sh among its files" ;;
+esac
 # Standard input is kept aside for the sign-in alone, so that no other command here can read a token from it.
 exec 3<&0 </dev/null
 
@@ -110,7 +129,13 @@ say "runner       $runner_url"
 say "  sha256     $runner_sha"
 say "  into       $PREFIX/bin/runner"
 say "runs as      the user $RUN_AS"
-say "sign-in      ${url:-none: set up only}$([ "$token_stdin" = 1 ] && say ', with the token on standard input')"
+case $given in
+  token-stdin) how=', with the token on standard input' ;;
+  code-stdin) how=', with the code on standard input' ;;
+  code) how=', with the code given' ;;
+  *) how='' ;;
+esac
+say "sign-in      ${url:-none: set up only}$how"
 say "service      $UNIT"
 if [ "$dry_run" = 1 ]; then
   say
@@ -246,15 +271,25 @@ signed_in() {
 if signed_in; then
   as_runner runner config show | sed -n 2p
   # A token handed to a machine that is signed in already would be dropped, and the machine not moved.
-  [ "$token_stdin" = 0 ] || die "this machine is signed in already, so the token was not used. To sign it in anew: runuser -u $RUN_AS -- runner logout, then this again"
-  [ -z "$url" ] || say "signed in already, so --url was not used. To sign in elsewhere, sign out first: runuser -u $RUN_AS -- runner logout"
+  [ "$given" != token-stdin ] || die "this machine is signed in already, so the token was not used. To sign it in anew: runuser -u $RUN_AS -- runner logout, then this again"
+  # A code is not an error here: the same line run again, after a run that signed in and then failed, must finish
+  # the machine. Signing out for it would lose the machine, as a code that was used adds no other.
+  case $given in code*) say "signed in already, so the code was not used. If it is this machine's own, it is spent; if not, withdraw it where it was asked for" ;; esac
+  [ -z "$url" ] || [ -n "$given" ] || say "signed in already, so --url was not used. To sign in elsewhere, sign out first: runuser -u $RUN_AS -- runner logout"
 elif [ -z "$url" ]; then
   say "not signed in, as no --url was given. To sign in: run this again with --url <switchboard>"
-elif [ "$token_stdin" = 1 ]; then
+elif [ "$given" = token-stdin ]; then
   as_runner runner login --url "$url" --token-stdin <&3
   changed=1
+elif [ "$given" = code-stdin ]; then
+  as_runner runner login --url "$url" --code-stdin <&3
+  changed=1
+elif [ "$given" = code ]; then
+  # By standard input, so that the code is on no command line but the one this was started with.
+  printf '%s' "$code" | as_runner runner login --url "$url" --code-stdin
+  changed=1
 else
-  [ -t 3 ] || die "signing in shows a code for a person to type into a browser, and this is not a terminal. Run it from one, or hand it the token of a runner made already: --token-stdin"
+  [ -t 3 ] || die "signing in shows a code for a person to type into a browser, and this is not a terminal. Run it from one, or give it the code from \"Add a machine\" in the Harbor app: --code"
   if [ -n "$name" ]; then
     as_runner runner login --url "$url" --no-browser --name "$name" <&3
   else

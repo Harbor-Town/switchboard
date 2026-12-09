@@ -361,6 +361,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -376,6 +378,31 @@ jobs:
           cat ./*.sha256 | sort -k2 > SHA256SUMS
           rm ./*.sha256
           sha256sum --check SHA256SUMS
+      # The installers of this very release: install/ as it is at this commit, pinned to the files above. They are
+      # among the release's files, so `Add a machine` can name one installer for one version, with its SHA-256.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          sparse-checkout: install
+          persist-credentials: false
+      - name: Its installers
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sh repo/install/pins.sh --from files/SHA256SUMS "$VERSION"
+          cp repo/install/install.sh "files/harbor-install-$VERSION-linux.sh"
+          cp repo/install/install.ps1 "files/harbor-install-$VERSION-windows.ps1"
+          cd files
+          sh "harbor-install-$VERSION-linux.sh" --dry-run
+          grep -Fxq "RUNNER_VERSION=$VERSION" "harbor-install-$VERSION-linux.sh"
+          grep -Fxq "\$RunnerVersion = '$VERSION'" "harbor-install-$VERSION-windows.ps1"
+          sha256sum "harbor-install-$VERSION-linux.sh" "harbor-install-$VERSION-windows.ps1" >> SHA256SUMS
+          sort -k2 -o SHA256SUMS SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: env.ATTEST == 'true'
+        with:
+          subject-path: files/harbor-install-*
       # Published, as a prerelease: that it is says the candidate passed, and the ship workflow looks for it. Run
       # again, its files are replaced.
       - name: Put them on the release
