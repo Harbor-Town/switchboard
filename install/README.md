@@ -1,0 +1,55 @@
+# Adding a machine
+
+One file makes a machine a Harbor runner: `install.sh` on Linux, `install.ps1` on Windows. (On a Mac the runner
+comes with the Harbor app.) Download it, read it, and run it:
+
+```sh
+sudo sh install.sh --url https://switchboard.example
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Url https://switchboard.example
+```
+
+It shows a short code and a page to type it into, in a browser on any machine, and the machine is then a runner of
+the person who typed it. The machine needs no open port: it only calls out.
+
+## What it does
+
+Each file begins by saying what it does, step by step, and is short enough to read whole. In brief:
+
+- It names every file it downloads with its SHA-256: the runner, from `dl.harbor.town`, and Node, from
+  `nodejs.org`. A download that is not the pinned file is refused and nothing of it is kept. So one version of the
+  installer always puts the same programs on a machine.
+- `--dry-run` (`-DryRun`) prints the plan (each address, SHA-256 and folder) and changes nothing.
+- A second run changes only what is not yet as it should be, and says `changed      nothing` when that is nothing.
+- A machine that is signed in stays signed in as it is: a token handed to it is refused, not dropped. To move a
+  machine, sign it out first (`runner logout`).
+- It ends with the runner running, or with an error: a runner that stops as soon as it starts is not reported as started.
+- On Windows the settings folder is open to the system account and administrators alone, and a folder someone else
+  made there first is refused.
+- It never prints or stores a token. With `--token-stdin` (`-TokenStdin`), for a runner made already, the token is
+  read from standard input and handed to `runner login`.
+- On Linux it checks that the sandbox works for the user the agents run as, and stops if it does not.
+
+| | Linux | Windows |
+| --- | --- | --- |
+| Programs | `/opt/harbor` | `C:\Program Files\Harbor` |
+| Settings and token | the home of the user `harbor` | `C:\ProgramData\Harbor`, closed to all but administrators |
+| Runs as | the user `harbor`, agents in a sandbox | the system account; agents only with `-Unrestricted`, unsandboxed |
+| Starts with the machine | the systemd service `harbor-runner` | the scheduled task `HarborRunner` |
+
+It does not give the machine a key for any model: see the harness's own sign-in, or put `NAME=value` lines in
+`/etc/harbor/keys.env`, readable by root alone.
+
+## Keeping it true
+
+- `sh install/pins.sh --check` compares the pinned SHA-256s with the lists the publishers serve.
+- `sh install/pins.sh 0.2.4` pins another release in both files. Do it after a release is out, and read the diff.
+- `sh install/test.sh` and `install/test.ps1` test an installer on the machine they run on, which they change: a dry
+  run changes nothing, a file with another SHA-256 is refused, the pinned programs are installed, a second run
+  changes nothing, a sign-in that fails is an error, and a real harness starts in the sandbox.
+  `.github/workflows/install.yml` runs them on Ubuntu (x86 and arm), Windows, and containers of Debian, Amazon
+  Linux, Fedora and Rocky Linux. `just install-test debian:13` runs one in a container here.
+- The sign-in that works and the service it starts need a switchboard, and are tested in the lab
+  (`infrastructure/lab`), not yet in CI.

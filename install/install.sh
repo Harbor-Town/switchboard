@@ -1,0 +1,316 @@
+#!/bin/sh
+# Makes this Linux machine a Harbor runner: the machine where agents live. Run it as root:
+#
+#   sh install.sh --url https://switchboard.example
+#
+# It does the same things in the same order every time, and a second run changes only what is not yet as it should be:
+#
+#   1. checks the machine, and installs the few system commands that are missing (the sandbox is bubblewrap);
+#   2. downloads Node, which the harnesses run on, and keeps it only if it is the file pinned below;
+#   3. downloads the runner, and keeps it only if it is the file pinned below;
+#   4. lets bubblewrap make its sandbox where AppArmor would stop it (Ubuntu 24.04 and later);
+#   5. makes the user `harbor`, which the runner and its agents run as, and checks that the sandbox works for it;
+#   6. signs the runner in to the switchboard, when --url is given;
+#   7. runs it as a service that starts with the machine, once it is signed in.
+#
+# Everything it downloads is named below with its SHA-256, so this file says exactly what ends up on the machine.
+# `--dry-run` prints what it would do and changes nothing. Nothing here reads or prints a token: `--token-stdin`
+# hands this script's standard input to `runner login` untouched.
+#
+#   --url URL        the switchboard to sign in to. `runner login` then shows a short code and a page to type it into,
+#                    in a browser on any machine. Without --url the machine is set up and nothing is signed in.
+#   --name NAME      the runner's name in its org (default: the machine's name)
+#   --harness NAME   what an agent that names no harness runs on: claude, codex, gemini, opencode, or a command line
+#   --token-stdin    with --url: the runner is already made, and its token is on standard input
+#   --dry-run        print the plan and stop
+set -eu
+
+# What is installed. Only install/pins.sh changes these lines, and `pins.sh --check` compares them with the lists
+# their publishers serve.
+RUNNER_VERSION=0.2.3
+RUNNER_SHA256_x86_64=70c25702b16ac98b6b9b49e5e50fe04dfad7503ec51d3fb58a77abb0fe6d6783
+RUNNER_SHA256_aarch64=40d5a1fec286bfc5e54ccf250cfb1b24559063409f535dba6c688172f4ada4c0
+NODE_VERSION=22.12.0
+NODE_SHA256_x64=22982235e1b71fa8850f82edd09cdae7e3f32df1764a9ec298c72d25ef2c164f
+NODE_SHA256_arm64=8cfd5a8b9afae5a2e0bd86b0148ca31d2589c0ea669c2d0b11c132e35d90ed68
+RUNNER_FROM=https://dl.harbor.town/harbor
+NODE_FROM=https://nodejs.org/dist
+
+# Where it goes.
+PREFIX=/opt/harbor
+RUN_AS=harbor
+UNIT=/etc/systemd/system/harbor-runner.service
+SERVICE_PATH=$PREFIX/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+say() { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+die() {
+  printf 'install.sh: %s\n' "$*" >&2
+  exit 1
+}
+
+url='' name='' harness='' token_stdin=0 dry_run=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --url | --name | --harness)
+      [ $# -ge 2 ] || die "$1 needs a value"
+      case $1 in --url) url=$2 ;; --name) name=$2 ;; --harness) harness=$2 ;; esac
+      shift 2
+      ;;
+    --token-stdin) token_stdin=1 && shift ;;
+    --dry-run) dry_run=1 && shift ;;
+    -h | --help)
+      sed -n '2,/^set -eu$/p' "$0" | sed '$d; s/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) die "unknown option $1 (see --help)" ;;
+  esac
+done
+[ "$token_stdin" = 0 ] || [ -n "$url" ] || die "--token-stdin needs --url: the switchboard the token is for"
+# Standard input is kept aside for the sign-in alone, so that no other command here can read a token from it.
+exec 3<&0 </dev/null
+
+[ "$(uname -s)" = Linux ] || die "this is the installer for Linux. On Windows use install.ps1; on a Mac the runner comes with the Harbor app"
+case $(uname -m) in
+  x86_64) arch=x86_64 node_arch=x64 runner_sha=$RUNNER_SHA256_x86_64 node_sha=$NODE_SHA256_x64 ;;
+  aarch64 | arm64) arch=aarch64 node_arch=arm64 runner_sha=$RUNNER_SHA256_aarch64 node_sha=$NODE_SHA256_arm64 ;;
+  *) die "there is no runner for a $(uname -m) machine: only x86_64 and aarch64" ;;
+esac
+runner_file=harbor-runner-$RUNNER_VERSION-linux-$arch
+runner_url=$RUNNER_FROM/$RUNNER_VERSION/$runner_file.tar.gz
+node_file=node-v$NODE_VERSION-linux-$node_arch
+node_url=$NODE_FROM/v$NODE_VERSION/$node_file.tar.xz
+
+# The commands this needs, each with the package that has it where apt-get or dnf installs packages.
+#   command:apt package:dnf package
+NEEDS='curl:curl:curl tar:tar:tar gzip:gzip:gzip xz:xz-utils:xz sha256sum:coreutils:coreutils
+useradd:passwd:shadow-utils runuser:util-linux:util-linux bwrap:bubblewrap:bubblewrap'
+missing_commands='' apt_packages='' dnf_packages=''
+for need in $NEEDS; do
+  command=${need%%:*} packages=${need#*:}
+  command -v "$command" >/dev/null 2>&1 && continue
+  missing_commands="$missing_commands $command"
+  apt_packages="$apt_packages ${packages%%:*}"
+  dnf_packages="$dnf_packages ${packages#*:}"
+done
+# Without the certificate authorities no download can be checked to come from where it says.
+[ -e /etc/ssl/certs/ca-certificates.crt ] || [ -e /etc/pki/tls/certs/ca-bundle.crt ] || {
+  missing_commands="$missing_commands (certificate-authorities)"
+  apt_packages="$apt_packages ca-certificates"
+  dnf_packages="$dnf_packages ca-certificates"
+}
+
+step "The plan"
+say "machine      $(uname -m), $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
+say "missing      ${missing_commands:- nothing}"
+say "node         $node_url"
+say "  sha256     $node_sha"
+say "  into       $PREFIX/node"
+say "runner       $runner_url"
+say "  sha256     $runner_sha"
+say "  into       $PREFIX/bin/runner"
+say "runs as      the user $RUN_AS"
+say "sign-in      ${url:-none: set up only}$([ "$token_stdin" = 1 ] && say ', with the token on standard input')"
+say "service      $UNIT"
+if [ "$dry_run" = 1 ]; then
+  say
+  say "A dry run: nothing was changed."
+  exit 0
+fi
+[ "$(id -u)" = 0 ] || die "run this as root: it installs programs, makes a user and a service"
+
+changed=0
+
+step "1. System commands"
+if [ -z "$missing_commands" ]; then
+  say "all here"
+elif command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  # shellcheck disable=SC2086 # a list of packages, one word each
+  apt-get install -y -qq --no-install-recommends $apt_packages >/dev/null
+  say "installed:$apt_packages"
+  changed=1
+elif command -v dnf >/dev/null 2>&1; then
+  # shellcheck disable=SC2086
+  dnf install -y -q $dnf_packages >/dev/null
+  say "installed:$dnf_packages"
+  changed=1
+else
+  die "these are missing and this machine has neither apt-get nor dnf to install them: $missing_commands. Install them and run this again"
+fi
+
+# fetch <url> <sha256> <file>: download a file, and keep it only if it is the one pinned.
+fetch() {
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$3" "$1" || die "could not download $1"
+  got=$(sha256sum "$3" | cut -d' ' -f1)
+  [ "$got" = "$2" ] || die "$1 is not the file this installer pins: its SHA-256 is $got, not $2. Nothing of it was installed"
+}
+
+# What is installed is remembered by its SHA-256, so a second run downloads nothing.
+installed() { [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$PREFIX/bin"
+
+step "2. Node $NODE_VERSION"
+if installed "$PREFIX/node.sha256" "$node_sha" && [ -x "$PREFIX/node/bin/node" ]; then
+  say "already installed"
+else
+  fetch "$node_url" "$node_sha" "$work/node.tar.xz"
+  rm -rf "$PREFIX/node" "$PREFIX/node.sha256"
+  mkdir "$PREFIX/node"
+  tar -xJf "$work/node.tar.xz" -C "$PREFIX/node" --strip-components=1 --no-same-owner
+  say "$node_sha" >"$PREFIX/node.sha256"
+  say "installed in $PREFIX/node"
+  changed=1
+fi
+"$PREFIX/node/bin/node" --version >/dev/null || die "this Node does not start on this machine"
+
+step "3. The runner $RUNNER_VERSION"
+if installed "$PREFIX/runner.sha256" "$runner_sha" && [ -x "$PREFIX/bin/runner" ]; then
+  say "already installed"
+else
+  fetch "$runner_url" "$runner_sha" "$work/runner.tar.gz"
+  tar -xzf "$work/runner.tar.gz" -C "$work" --no-same-owner
+  rm -f "$PREFIX/runner.sha256"
+  # Put beside the old one and renamed over it, so a runner that is running keeps the file it started from.
+  install -m 755 "$work/$runner_file/runner" "$PREFIX/bin/runner.new"
+  mv -f "$PREFIX/bin/runner.new" "$PREFIX/bin/runner"
+  say "$runner_sha" >"$PREFIX/runner.sha256"
+  say "installed in $PREFIX/bin"
+  changed=1
+fi
+"$PREFIX/bin/runner" --version >/dev/null || die "this runner does not start on this machine: its C library may be too old"
+ln -sf "$PREFIX/bin/runner" /usr/local/bin/runner
+
+step "4. AppArmor"
+# Ubuntu 24.04 and later refuse user namespaces to a program without an AppArmor profile, and bubblewrap has none.
+if [ -d /etc/apparmor.d ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+  profile='abi <abi/4.0>,
+include <tunables/global>
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}'
+  # Later releases of Ubuntu come with a profile of their own for bubblewrap, which must stay the one in force.
+  theirs=$(grep -lsE '^[[:space:]]*profile[^{]*[[:space:]]/usr/bin/bwrap[[:space:]]' /etc/apparmor.d/* | grep -vx /etc/apparmor.d/bwrap | head -n 1 || true)
+  if [ -n "$theirs" ]; then
+    say "this system has its own profile for bubblewrap: $theirs"
+  elif [ "$(cat /etc/apparmor.d/bwrap 2>/dev/null)" = "$profile" ]; then
+    say "bubblewrap already has its profile"
+  else
+    command -v apparmor_parser >/dev/null || die "this machine keeps user namespaces from programs with no AppArmor profile, and has no apparmor_parser to load one for bubblewrap. Install the package apparmor"
+    # Kept only once it is loaded: a profile that is there is taken as loaded by the next run.
+    say "$profile" >"$work/bwrap.profile"
+    apparmor_parser -r "$work/bwrap.profile" || die "AppArmor did not take the profile for bubblewrap"
+    install -m 644 "$work/bwrap.profile" /etc/apparmor.d/bwrap
+    say "gave bubblewrap a profile that lets it make user namespaces: /etc/apparmor.d/bwrap"
+    changed=1
+  fi
+else
+  say "nothing to do here"
+fi
+
+step "5. The user $RUN_AS"
+if id "$RUN_AS" >/dev/null 2>&1; then
+  say "already here"
+else
+  useradd --create-home --shell /bin/sh "$RUN_AS"
+  say "made"
+  changed=1
+fi
+home=$(getent passwd "$RUN_AS" | cut -d: -f6)
+# as_runner <command>: run it as that user, in its home, with this installer's Node first on the path, and with
+# nothing else of the environment this was started in: where the runner keeps its settings must not depend on who
+# ran the installer, or how.
+as_runner() {
+  (cd "$home" && runuser -u "$RUN_AS" -- env -i HOME="$home" USER="$RUN_AS" LOGNAME="$RUN_AS" PATH="$SERVICE_PATH" "$@")
+}
+# The sandbox lets a harness write its own state only in folders that are there already, and a first npx needs ~/.npm.
+as_runner mkdir -p .claude .codex .gemini .config/opencode .local/share/opencode .local/state .cache .npm
+as_runner bwrap --ro-bind / / --dev /dev --proc /proc true 2>"$work/bwrap" ||
+  die "the sandbox does not work here, so no agent would run: $(cat "$work/bwrap"). This machine must let its users make user namespaces"
+say "the sandbox works for it"
+
+step "6. Sign-in"
+# Whether the runner is signed in, by what it says of itself. If it cannot say, that is an error, not a no.
+signed_in() {
+  settings=$(as_runner runner config show) || die "the runner could not read its settings"
+  case $settings in
+    *'signed in as runner'*) return 0 ;;
+    *'not signed in'*) return 1 ;;
+    *) die "the runner did not say whether it is signed in: $settings" ;;
+  esac
+}
+if signed_in; then
+  as_runner runner config show | sed -n 2p
+  # A token handed to a machine that is signed in already would be dropped, and the machine not moved.
+  [ "$token_stdin" = 0 ] || die "this machine is signed in already, so the token was not used. To sign it in anew: runuser -u $RUN_AS -- runner logout, then this again"
+  [ -z "$url" ] || say "signed in already, so --url was not used. To sign in elsewhere, sign out first: runuser -u $RUN_AS -- runner logout"
+elif [ -z "$url" ]; then
+  say "not signed in, as no --url was given. To sign in: run this again with --url <switchboard>"
+elif [ "$token_stdin" = 1 ]; then
+  as_runner runner login --url "$url" --token-stdin <&3
+  changed=1
+else
+  [ -t 3 ] || die "signing in shows a code for a person to type into a browser, and this is not a terminal. Run it from one, or hand it the token of a runner made already: --token-stdin"
+  if [ -n "$name" ]; then
+    as_runner runner login --url "$url" --no-browser --name "$name" <&3
+  else
+    as_runner runner login --url "$url" --no-browser <&3
+  fi
+  changed=1
+fi
+if [ -n "$harness" ]; then
+  as_runner runner config set harness "$harness"
+  say "harness: $harness"
+fi
+
+step "7. The service"
+unit="[Unit]
+Description=Harbor runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$RUN_AS
+Environment=PATH=$SERVICE_PATH
+# Keys for the models, if this machine keeps any: lines of NAME=value, readable by root alone.
+EnvironmentFile=-/etc/harbor/keys.env
+ExecStart=$PREFIX/bin/runner run
+Restart=always
+RestartSec=5
+# Without this, one harness out of memory takes the runner and every other agent's turn with it.
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target"
+if [ ! -d /run/systemd/system ]; then
+  say "this machine does not run systemd, so no service was made. Start the runner yourself, as $RUN_AS: runner run"
+elif ! signed_in; then
+  say "not started: the runner is not signed in yet"
+else
+  if [ "$(cat "$UNIT" 2>/dev/null)" != "$unit" ]; then
+    say "$unit" >"$UNIT"
+    systemctl daemon-reload
+    changed=1
+  fi
+  systemctl enable -q harbor-runner
+  # Started again only when something of it changed: a start ends the turns that are running.
+  if [ "$changed" = 1 ] || ! systemctl is-active -q harbor-runner; then
+    systemctl restart harbor-runner
+    # A runner that cannot start says so and stops within a second, and is then between two tries, not active.
+    sleep 3
+    systemctl is-active -q harbor-runner || die "the runner did not stay running. It says why in: journalctl -u harbor-runner"
+    say "started"
+  else
+    say "already running"
+  fi
+fi
+
+step "Done"
+say "runner       $("$PREFIX/bin/runner" --version)"
+say "node         $("$PREFIX/node/bin/node" --version)"
+say "sandbox      $(bwrap --version)"
+if [ "$changed" = 1 ]; then say "changed      yes"; else say "changed      nothing: the machine was already as this installer leaves it"; fi

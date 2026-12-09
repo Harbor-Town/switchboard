@@ -97,3 +97,12 @@ clippy:
 
 # What CI runs on a pull request (.github/workflows/check.yml). Needs Docker, for `just test-db`.
 check: lint test
+
+# The installers (install/): lint the shell, and compare the pinned SHA-256s with what their publishers serve.
+install-check:
+    shellcheck install/*.sh
+    sh install/pins.sh --check
+
+# Test install.sh in a fresh container of a distribution: `just install-test debian:13`. See install/README.md.
+install-test image="ubuntu:24.04":
+    docker run --rm --privileged -v "$PWD/install:/src/install:ro" {{image}} sh /src/install/test.sh --container
