@@ -15,6 +15,10 @@ fn runner(org: &Org, flags: &[&str], env: &[(&str, &str)]) -> Child {
         .args(NO_SANDBOX)
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
+        // The mock harness is on no key, whatever the one running the tests keeps in their environment for real ones.
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .current_dir(std::env::temp_dir())
         // A harness that will not stop is given half a second, not the five a real one is.
         .env("HARBOR_STOP_GRACE_MS", "500")

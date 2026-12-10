@@ -177,6 +177,11 @@ impl Harness {
         }
     }
 
+    /// Whether it was started with no key, to run on what it is signed in to (`Given::plan`).
+    pub fn on_its_sign_in(&self) -> bool {
+        self.plan
+    }
+
     /// The handshake. Returns what the harness says about itself, and remembers the ways it offers to take a key.
     pub async fn initialize(&mut self) -> Result<Value> {
         let params = json!({
@@ -291,7 +296,7 @@ pub struct Refused {
 }
 
 impl Refused {
-    /// ACP's "authentication required": the harness has no key and is signed in to nothing.
+    /// ACP's "authentication required". From a harness started with no key, it is signed in to nothing.
     pub fn not_signed_in(&self) -> bool {
         self.error["code"] == -32000
     }

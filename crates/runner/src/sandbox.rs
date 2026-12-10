@@ -246,6 +246,18 @@ const STATE: &[&str] = &[
 /// harness started that way may (`wrap`).
 const PLAN_STATE: &str = "Library/Keychains";
 
+/// An empty folder every Mac has and no harness needs, which the Seatbelt profile refuses to read: how the runner
+/// tells that it was itself started inside the sandbox, by an agent (`inside`). Not from the environment, which an
+/// agent sets as it likes, and not a path where nothing is, which is answered "not found" before the sandbox is asked.
+const INSIDE: &str = "/private/var/empty";
+
+/// Whether this program runs inside the sandbox agents are kept in. On a Mac the keychain answers a `runner`
+/// wherever it runs, so one started by an agent must not read the kept keys for it. Elsewhere the keys are files,
+/// which the sandbox hides.
+pub fn inside() -> bool {
+    std::fs::metadata(INSIDE).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 /// Under the home folder: where keys are kept. An agent can neither read nor write these.
 const SECRETS: &[&str] = &[
     ".aws",
@@ -368,6 +380,8 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool) -> String {
         // Claude Code keeps its settings beside its folder, and replaces them through a copy next to it.
         format!("(allow file-write* (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
         format!("(deny file-read* file-write* {})", subpaths(&secrets())),
+        // How a runner started in here knows where it is, and reads no kept key (`inside`).
+        format!("(deny file-read* (literal {}))", quoted(Path::new(INSIDE))),
         // SSH private keys, by their usual names. The config, the known hosts and the public halves stay readable,
         // and the agent holding the keys can still be asked to sign with them.
         format!("(deny file-read* file-write* (regex #\"{ssh}/id_[^/]*$\"))"),
@@ -448,6 +462,20 @@ mod tests {
         assert!(!deny.contains("/work/fox"));
         let (denied, allowed) = (profile.find("/id_[^/]*$").unwrap(), profile.find("\\.pub$").unwrap());
         assert!(denied < allowed, "a public key is let through after the private ones are refused");
+    }
+
+    /// A program started in the sandbox can tell that it is, whatever its environment says.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_in_the_seatbelt_sandbox_is_refused_the_path_that_says_so() {
+        assert!(!inside());
+        let profile = seatbelt(Path::new("/work"), &[], false);
+        let out = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/ls", INSIDE])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("Operation not permitted"), "{said}");
     }
 
     /// Only a harness that runs on its owner's plan may write the login keychain, where that sign-in is kept.

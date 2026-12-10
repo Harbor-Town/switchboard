@@ -320,7 +320,7 @@ async fn probe(
         if sandboxed { format!("  (in the {} sandbox)", sandbox::kind().name()) } else { String::new() }
     );
     let plan = given.plan;
-    let asked = cmd.clone();
+    let asked = plan.then(|| cmd.clone());
     let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, &[], plan)? } else { cmd };
     let t0 = Instant::now();
     let mut h = Harness::spawn(&cmd, cwd, &given)?;
@@ -343,7 +343,7 @@ async fn probe(
     let session = tokio::time::timeout(timeout, h.new_session(cwd))
         .await
         .context("session/new timed out")?
-        .map_err(|e| signed_out(e, &asked))?;
+        .map_err(|e| signed_out(e, asked.as_deref()))?;
     let auth = match &h.signed_in_with {
         Some(m) => format!("  (its key given with {m})"),
         None if plan => "  (no key: on what it is signed in to on this machine)".to_owned(),
@@ -356,7 +356,7 @@ async fn probe(
     let stop = tokio::time::timeout(timeout, h.prompt(&session, prompt, &tx, std::future::pending()))
         .await
         .context("the prompt timed out")?
-        .map_err(|e| signed_out(e, &asked))?;
+        .map_err(|e| signed_out(e, asked.as_deref()))?;
     drop(tx);
     let (mut text, mut chunks, mut steps) = (String::new(), 0, 0);
     while let Some(u) = rx.recv().await {
@@ -813,7 +813,7 @@ async fn turn(
         let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd))
             .await
             .context("the harness did not open a session")?
-            .map_err(|e| signed_out(e, &cmd))?;
+            .map_err(|e| signed_out(e, given.plan.then_some(&cmd[..])))?;
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
             prompt = format!("{text}\n\n");
         }
@@ -865,16 +865,17 @@ async fn turn(
             *session = None;
             true
         }
-        Err(e) => return Err(signed_out(e, cmd)),
+        Err(e) => return Err(signed_out(e, harness.on_its_sign_in().then_some(&cmd[..]))),
     };
     Ok((closing(agent, &job.task, full, stopped), if stopped { "was stopped answering" } else { "answered" }))
 }
 
-/// A harness's "authentication required" as what the agent says of it: how to give it a key or sign it in. Any
-/// other error is passed on as it is.
-fn signed_out(e: anyhow::Error, cmd: &[String]) -> anyhow::Error {
-    match e.downcast_ref::<acp::Refused>() {
-        Some(refused) if refused.not_signed_in() => anyhow::anyhow!(keys::not_signed_in(cmd)),
+/// A harness's "authentication required" as what the agent says of it: how to give it a key or sign it in. `cmd`
+/// is the harness's command line if it was started with no key. Any other error is passed on as it is, and so is
+/// this one from a harness that was given a key: the key is what was refused, and the harness says why.
+fn signed_out(e: anyhow::Error, cmd: Option<&[String]>) -> anyhow::Error {
+    match (cmd, e.downcast_ref::<acp::Refused>()) {
+        (Some(cmd), Some(refused)) if refused.not_signed_in() => anyhow::anyhow!(keys::not_signed_in(cmd)),
         _ => e,
     }
 }

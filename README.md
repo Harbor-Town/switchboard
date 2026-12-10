@@ -72,7 +72,8 @@ Three things the runner does not check:
 - **A key replaces that harness's own sign-in on the machine.** `codex` and `gemini` are signed in with the key in
   their own folders (`~/.codex`, `~/.gemini`), which the same programs use outside Harbor. Someone signed in to
   Gemini with Google who then gives the runner a Gemini key will find the Gemini CLI on that key too, and may need to
-  sign in again after removing the key.
+  sign in again after removing the key. And `runner key remove` takes the key from the runner, not from the harness:
+  `codex` goes on with the key it saved until `codex logout`.
 
 A key kept or removed is taken up at an agent's next task: its harness starts again with the keys kept then.
 

@@ -100,9 +100,11 @@ pub fn decide(cmd: &[String], env: impl Fn(&str) -> Option<String>, kept: impl F
         return Given { keys, plan: false };
     }
     let Some((_, keys)) = KEYS.iter().find(|(name, _)| harness == Some(name)) else {
-        // A command line of the runner's own is its owner's to set up: no key is handed to it, and it is left
-        // what is signed in on the machine, as any other harness is.
-        return Given { keys: Vec::new(), plan: true };
+        // A command line of the runner's own is its owner's to set up: no key is handed to it. With a key of any
+        // harness's in the environment it is taken to run on that, and otherwise is left what is signed in on the
+        // machine, as any other harness is.
+        let has_a_key = KEYS.iter().flat_map(|(_, keys)| *keys).any(|k| env(k).is_some_and(|v| gives_a_key(k, &v)));
+        return Given { keys: Vec::new(), plan: !has_a_key };
     };
     if keys.iter().any(|k| env(k).is_some_and(|value| gives_a_key(k, &value))) {
         return Given::default();
@@ -176,7 +178,22 @@ fn store(name: &str) -> Kept {
 }
 
 fn load(name: &str) -> Result<Option<String>> {
+    if crate::sandbox::inside() {
+        bail!("a runner started inside the agents' sandbox reads no kept key");
+    }
     Ok(store(name).load()?)
+}
+
+/// Say that the kept keys changed (`changed`). A key is kept or gone by now, so failing to say so is only told.
+fn mark() {
+    let marker = marker();
+    let made = marker.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&marker, b""));
+    if let Err(e) = made {
+        eprintln!(
+            "runner: could not write {}: {e}. A runner that is running takes this up when it is started again",
+            marker.display()
+        );
+    }
 }
 
 /// The name a key is kept under, from what a person wrote: a harness (`claude`, which is its first name) or the
@@ -245,7 +262,7 @@ pub fn describe(env: impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Opt
 /// machine can see.
 fn read_key() -> Result<String> {
     if std::io::stdin().is_terminal() {
-        eprintln!("Paste the key and press Enter (it is not shown):");
+        eprintln!("Paste the key and press Enter{}:", if cfg!(unix) { " (it is not shown)" } else { "" });
         let mut line = String::new();
         let read = unseen(|| std::io::stdin().read_line(&mut line));
         eprintln!();
@@ -284,7 +301,17 @@ fn unseen<T>(read: impl FnOnce() -> T) -> T {
 pub fn command(words: &[String], json: bool) -> Result<()> {
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["list"] => {
-            let d = describe(in_env, |name| load(name).ok().flatten());
+            // A kept key that cannot be read fails every turn (`given`), so the list does not call it no key.
+            let unread = std::cell::RefCell::new(None);
+            let d = describe(in_env, |name| {
+                load(name).unwrap_or_else(|e| {
+                    unread.borrow_mut().get_or_insert(e.context(format!("could not read the key kept for {name}")));
+                    None
+                })
+            });
+            if let Some(e) = unread.into_inner() {
+                return Err(e);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
                 return Ok(());
@@ -314,14 +341,14 @@ pub fn command(words: &[String], json: bool) -> Result<()> {
             }
             let store = store(name);
             store.save(&key).with_context(|| format!("could not keep the key in {store}"))?;
-            let _ = std::fs::write(marker(), b"");
+            mark();
             println!("{name} is kept in {store}. Agents take it up at their next task.");
         }
         ["remove", word] => {
             let name = named(word)?;
             let store = store(name);
             store.forget().with_context(|| format!("could not remove the key from {store}"))?;
-            let _ = std::fs::write(marker(), b"");
+            mark();
             println!("{name} is no longer kept on this machine. Agents go without it from their next task.");
         }
         _ => bail!("usage: runner key [list [--json] | set <harness or name> | remove <harness or name>]"),
@@ -383,6 +410,8 @@ mod tests {
         // It is handed no key, and left what is signed in on the machine, as a known harness is.
         let said = decide(&own, |_| None, held(&[("ANTHROPIC_API_KEY", "k")]));
         assert_eq!(said, Given { keys: Vec::new(), plan: true });
+        // With a key in the environment, which it reads for itself, it is asked to take that.
+        assert_eq!(decide(&own, held(&[("OPENAI_API_KEY", "k")]), |_| None), Given::default());
     }
 
     /// A known harness at another version is still that harness: it takes the same keys.
