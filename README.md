@@ -50,9 +50,17 @@ git-ignored `.env` here or in the folder above:
 | `gemini` | `GEMINI_API_KEY` |
 | `opencode` | none for its free models |
 
-A harness runs on that key and nothing else: the runner does not start `claude`, `codex` or `gemini` without one,
-and a Claude, ChatGPT or Google plan signed in on the machine is not used, since a plan is one person's and its
-terms do not let a program like this one run on it. `--model <name>` asks the harness for one of
+A harness runs on a key: the runner does not start `claude`, `codex` or `gemini` without one. Besides the
+environment, a key can be kept on the machine: `runner key set claude` reads it from standard input and keeps it
+where the runner's token is (the keychain on a Mac and on Windows, elsewhere a file only its owner reads), out of
+reach of the agents in the sandbox. `runner key list` says where each harness's key comes from, never the key, and
+`runner key remove claude` forgets it. The Harbor app's Keys screen does the same.
+
+The one exception is a person's own computer. A Claude, ChatGPT or Google plan signed in on a machine is one
+person's, so a runner uses it only where its owner says the machine is theirs: with `signed_in` on in its settings
+(`runner config set signed_in on`, or `--signed-in` for a run), a harness with no key runs on what that person is
+signed in to there. The Harbor app turns it on for the runner it hosts. A server's runner leaves it off and runs on
+keys alone. `--model <name>` asks the harness for one of
 the models it lists (`just runner gemini --model gemini-3.8-flash`); without it the harness picks. The runner allows
 a harness's tool permission requests; started with `--no-tools` it rejects them.
 

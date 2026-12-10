@@ -242,6 +242,10 @@ const STATE: &[&str] = &[
     "Library/Logs",
 ];
 
+/// Under the home folder: what a harness that runs on its owner's plan writes besides, to stay signed in. Only a
+/// harness started that way may (`wrap`).
+const PLAN_STATE: &str = "Library/Keychains";
+
 /// Under the home folder: where keys are kept. An agent can neither read nor write these.
 const SECRETS: &[&str] = &[
     ".aws",
@@ -299,11 +303,14 @@ fn beside(file: &Path) -> (PathBuf, String) {
 }
 
 /// The command that runs `cmd` in this machine's sandbox, writing only under `folder` and reading none of `hidden`
-/// (from `own_files`).
-pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf]) -> Result<Vec<String>> {
+/// (from `own_files`). `plan` is `acp::Given::plan`: the harness runs on what it is signed in to on this computer,
+/// and may keep that sign-in up to date.
+pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf], plan: bool) -> Result<Vec<String>> {
     let wrapped = match kind() {
         Kind::Container => return Ok(cmd.to_vec()),
-        Kind::Seatbelt => vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder, hidden)],
+        Kind::Seatbelt => {
+            vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder, hidden, plan)]
+        }
         Kind::Bubblewrap => bubblewrap(folder, hidden),
         Kind::None => bail!(
             "this machine has no sandbox the runner can use (on Linux, install bubblewrap or use the runner's Docker image). To let agents run without one, turn it off: `runner config set sandbox off`, or start the runner with --unrestricted"
@@ -330,7 +337,7 @@ fn pattern(path: &Path) -> String {
 }
 
 /// The Seatbelt profile. A later rule wins over an earlier one.
-fn seatbelt(folder: &Path, hidden: &[PathBuf]) -> String {
+fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool) -> String {
     let home = home();
     let subpaths =
         |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<Vec<_>>().join(" ");
@@ -342,6 +349,8 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf]) -> String {
         PathBuf::from("/dev"),
     ];
     writable.extend(STATE.iter().map(|s| home.join(s)));
+    // On a Mac a harness keeps its plan's sign-in in the login keychain, and renews it there.
+    writable.extend(plan.then(|| home.join(PLAN_STATE)));
     let ssh = pattern(&home.join(".ssh"));
     let own = hidden.iter().map(|file| {
         let (lock, copies) = beside(file);
@@ -429,7 +438,7 @@ mod tests {
 
     #[test]
     fn the_seatbelt_profile_lets_an_agent_write_its_folder_and_hides_the_keys() {
-        let profile = seatbelt(Path::new("/work/fox \"quoted\""), &[]);
+        let profile = seatbelt(Path::new("/work/fox \"quoted\""), &[], false);
         let home = home();
         assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/work/fox \\\"quoted\\\"\")"), "{profile}");
         let deny = profile.lines().find(|l| l.starts_with("(deny file-read* file-write* (subpath")).unwrap();
@@ -441,10 +450,21 @@ mod tests {
         assert!(denied < allowed, "a public key is let through after the private ones are refused");
     }
 
+    /// Only a harness that runs on its owner's plan may write the login keychain, where that sign-in is kept.
+    #[test]
+    fn the_seatbelt_profile_opens_the_keychain_only_to_a_harness_on_its_owners_plan() {
+        let keychains = quoted(&home().join("Library/Keychains"));
+        let writable = |plan| {
+            let profile = seatbelt(Path::new("/work"), &[], plan);
+            profile.lines().find(|l| l.starts_with("(allow file-write* (subpath")).unwrap().contains(&keychains)
+        };
+        assert_eq!((writable(false), writable(true)), (false, true));
+    }
+
     #[test]
     fn the_seatbelt_profile_hides_the_runners_own_files_last() {
         let token = PathBuf::from("/conf/runner-r1.token");
-        let profile = seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.json"), token]);
+        let profile = seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.json"), token], false);
         let lines: Vec<&str> = profile.lines().collect();
         let n = lines.len();
         assert_eq!(
@@ -453,7 +473,7 @@ mod tests {
         );
         assert!(lines[n - 1].contains("(literal \"/conf/runner-r1.token\")"), "{profile}");
         assert!(lines[n - 1].contains("^/conf/runner-r1\\.tmp[0-9]+$"), "{profile}");
-        assert!(seatbelt(Path::new("/work"), &[]).lines().last().unwrap().contains(".pub$"));
+        assert!(seatbelt(Path::new("/work"), &[], false).lines().last().unwrap().contains(".pub$"));
     }
 
     #[test]

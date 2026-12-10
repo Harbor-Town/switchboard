@@ -17,6 +17,7 @@ pub const FLAGS: &[(&str, &str, Option<&str>)] = &[
     ("--unrestricted", "sandbox", Some("off")),
     ("--no-tools", "tools", Some("off")),
     ("--no-keep-awake", "keep_awake", Some("off")),
+    ("--signed-in", "signed_in", Some("on")),
 ];
 
 pub struct Conf {

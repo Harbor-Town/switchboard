@@ -3,12 +3,14 @@
 //! the harness says. When someone asks for a task to stop, it cancels that turn, or drops it if it has not begun.
 //!
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
-//!                 [--no-keep-awake] [--parent-pipe]
+//!                 [--no-keep-awake] [--signed-in] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
 //!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser]
 //!                 [--token-stdin | --code-stdin] [--config FILE]
 //!   runner logout [--config FILE]
+//!   runner key    [list [--json] | set NAME | remove NAME] [--config FILE]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
+//!                 [--signed-in]
 //!   runner --version [--json]
 //!
 //! A runner goes by its settings file (`harbor_sdk::settings`): which switchboard, where its token is kept, how its
@@ -30,6 +32,12 @@
 //! `harbor rotate` saved there. While the file holds nothing new it watches the file and calls no one. It warns at
 //! sign-in when 14 days or fewer are left on its token.
 //!
+//! A harness runs on an API key: one in the runner's environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+//! `GEMINI_API_KEY`), or one kept on the machine with `runner key set claude`, which reads it from standard input and
+//! keeps it where the runner's token is. A harness with no key is not started, except on its owner's own computer:
+//! with `signed_in` on in the settings, or `--signed-in` for a run, it runs on what that person is signed in to
+//! there (see `keys`).
+//!
 //! A harness runs inside the machine's sandbox (see `sandbox`), where it writes only in its agent's folder and cannot
 //! read the places keys are kept. `--unrestricted`, or `sandbox` off in the settings, runs it as the person who
 //! started the runner. A machine with no sandbox runs no harness until that is chosen.
@@ -48,6 +56,7 @@
 
 mod acp;
 mod conf;
+mod keys;
 mod login;
 mod procs;
 mod sandbox;
@@ -97,14 +106,14 @@ async fn main() -> Result<()> {
             let model = args.value("--model");
             let prompt = args.value("--prompt").unwrap_or("Reply with exactly: harbor probe ok".into());
             let timeout = Duration::from_secs(args.value("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120));
-            let (handshake_only, trace, sandboxed) =
-                (args.flag("--handshake-only"), args.flag("--trace"), args.flag("--sandbox"));
+            let (handshake_only, trace, sandboxed, signed_in) =
+                (args.flag("--handshake-only"), args.flag("--trace"), args.flag("--sandbox"), args.flag("--signed-in"));
             let harness = args
                 .0
                 .get(1)
                 .context("say which harness: mock, claude, codex, gemini, opencode, or a command line")?
                 .clone();
-            let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, sandboxed, timeout).await;
+            let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, sandboxed, signed_in, timeout).await;
             if let Err(e) = &ok {
                 println!("  FAILED     {e:#}");
             }
@@ -132,6 +141,7 @@ async fn main() -> Result<()> {
         }
         Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
+        Some("key") => keys::command(&args.0[1..], json, conf::load_or_new(&conf::file(config))?.signed_in),
         Some("run") => {
             let parent_pipe = args.flag("--parent-pipe");
             let (conf, api, renews) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
@@ -162,7 +172,7 @@ async fn main() -> Result<()> {
             ended
         }
         _ => bail!(
-            "usage: runner login --url <switchboard> | runner run | runner config | runner logout | runner probe <harness> | runner --version"
+            "usage: runner login --url <switchboard> | runner run | runner config | runner key | runner logout | runner probe <harness> | runner --version"
         ),
     }
 }
@@ -302,17 +312,21 @@ async fn probe(
     handshake_only: bool,
     trace: bool,
     sandboxed: bool,
+    signed_in: bool,
     timeout: Duration,
 ) -> Result<()> {
     let cmd = acp::command(harness);
+    // A session is what needs the key: the handshake says what the harness is without one.
+    let given = keys::given(&cmd, signed_in || handshake_only);
     println!(
         "{harness}: {}{}",
         cmd.join(" "),
         if sandboxed { format!("  (in the {} sandbox)", sandbox::kind().name()) } else { String::new() }
     );
-    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, &[])? } else { cmd };
+    let plan = given.as_ref().is_ok_and(|g| g.plan);
+    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, &[], plan)? } else { cmd };
     let t0 = Instant::now();
-    let mut h = Harness::spawn(&cmd, cwd)?;
+    let mut h = Harness::spawn(&cmd, cwd, &given?)?;
     h.trace = trace;
     h.model = model.clone();
     let info = tokio::time::timeout(timeout, h.initialize()).await.context("initialize timed out")??;
@@ -328,11 +342,13 @@ async fn probe(
     if handshake_only {
         return Ok(());
     }
-    // A session is what needs the key: the handshake says what the harness is without one.
-    acp::key(&acp::command(harness), acp::in_env)?;
     let t1 = Instant::now();
     let session = tokio::time::timeout(timeout, h.new_session(cwd)).await.context("session/new timed out")??;
-    let auth = h.signed_in_with.as_ref().map(|m| format!("  (its key given with {m})")).unwrap_or_default();
+    let auth = match &h.signed_in_with {
+        Some(m) => format!("  (its key given with {m})"),
+        None if plan => "  (no key: on what is signed in on this computer)".to_owned(),
+        None => String::new(),
+    };
     let model = model.map(|m| format!("  (model {m})")).unwrap_or_default();
     println!("  session    {:>6} ms  {session}{auth}{model}", t1.elapsed().as_millis());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -463,9 +479,9 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     // Said once, here, where whoever started the runner reads it: without it they would hear of a missing key only
     // from the conversation, one failed turn at a time. Not an error, since an agent may name a harness of its own.
     if let Ok(now) = hosted.setup.conf.now()
-        && let Err(e) = acp::key(&acp::command(&now.harness), acp::in_env)
+        && let Err(e) = keys::given(&acp::command(&now.harness), now.signed_in)
     {
-        eprintln!("runner: {e:#}. Turns on this harness fail until it is set");
+        eprintln!("runner: {e:#}. Turns on this harness fail until it has one");
     }
     // The settings file is read again when it changes. Each agent takes what changed at its next turn.
     let conf = hosted.setup.conf.clone();
@@ -766,7 +782,7 @@ async fn turn(
     // So do a folder or a setting changed since: the session begins again with what holds now.
     let now = setup.conf.now()?;
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
-    let began_with = format!("{cwd:?} {} {} {} {:?}", now.sandbox, now.tools, now.harness, now.model);
+    let began_with = format!("{cwd:?} {} {} {} {:?} {}", now.sandbox, now.tools, now.harness, now.model, now.signed_in);
     if session.as_ref().is_some_and(|s| s.began_with != began_with) {
         *session = None;
     }
@@ -775,14 +791,15 @@ async fn turn(
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
         let cmd = harness(&startup, &acp::command(&now.harness))?;
-        acp::key(&cmd, acp::in_env)?;
+        let given = keys::given(&cmd, now.signed_in)?;
         let mut h = Harness::spawn(
             &if now.sandbox {
-                sandbox::wrap(&cmd, cwd, &sandbox::own_files(setup.conf.file.as_deref(), &now.token))?
+                sandbox::wrap(&cmd, cwd, &sandbox::own_files(setup.conf.file.as_deref(), &now.token), given.plan)?
             } else {
                 cmd
             },
             cwd,
+            &given,
         )?;
         h.allow_tools = now.tools;
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());

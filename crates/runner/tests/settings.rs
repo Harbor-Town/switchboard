@@ -84,6 +84,86 @@ fn with_nothing_said_the_settings_are_in_the_one_folder_the_system_gives_harbor(
 }
 
 /// The runner under test: the one cargo built, or a released one that HARBOR_RUNNER names.
+/// `runner key ...` with its keys kept as files in `dir`, and `key` on its standard input.
+fn key(dir: &Path, words: &[&str], key: &str) -> std::process::Output {
+    use std::io::Write;
+    let mut cmd = Command::new(exe());
+    cmd.arg("key").args(words).arg("--config").arg(dir.join("runner.json"));
+    cmd.env("HARBOR_HOME", dir).env("HARBOR_TOKEN_STORE", "file").current_dir(std::env::temp_dir());
+    for set in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"] {
+        cmd.env_remove(set);
+    }
+    cmd.env("OPENAI_API_KEY", "sk-from-the-environment").env_remove("CODEX_API_KEY");
+    cmd.env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY");
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(key.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn listed(dir: &Path) -> Vec<(String, Option<String>, Option<String>)> {
+    let out = key(dir, &["list", "--json"], "");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("sk-"), "a key is never shown: {text}");
+    let list: Value = serde_json::from_str(&text).unwrap();
+    let said = |v: &Value| v.as_str().map(str::to_owned);
+    list["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| (h["harness"].as_str().unwrap().to_owned(), said(&h["from"]), said(&h["runs_on"])))
+        .collect()
+}
+
+fn row(harness: &str, from: Option<&str>, runs_on: Option<&str>) -> (String, Option<String>, Option<String>) {
+    (harness.to_owned(), from.map(str::to_owned), runs_on.map(str::to_owned))
+}
+
+#[test]
+fn a_key_is_kept_from_standard_input_listed_without_being_shown_and_removed() {
+    let dir = folder("keys");
+    assert_eq!(
+        listed(&dir),
+        vec![row("claude", None, None), row("codex", Some("environment"), Some("key")), row("gemini", None, None)]
+    );
+
+    let out = key(&dir, &["set", "claude"], "sk-ant-kept\n");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("sk-ant-kept"), "the key is not said back");
+    let file = dir.join("key-ANTHROPIC_API_KEY.token");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "sk-ant-kept");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(listed(&dir)[0], row("claude", Some("kept"), Some("key")));
+
+    // On its owner's own computer, a harness with no key runs on what is signed in there.
+    assert!(config(&dir, &["set", "signed_in", "on"]).status().unwrap().success());
+    assert_eq!(listed(&dir)[2], row("gemini", None, Some("sign-in")));
+
+    assert!(key(&dir, &["remove", "ANTHROPIC_API_KEY"], "").status.success());
+    assert!(!file.exists());
+    assert_eq!(listed(&dir)[0], row("claude", None, Some("sign-in")));
+}
+
+#[test]
+fn a_key_that_is_empty_or_more_than_a_word_or_for_no_harness_is_not_kept() {
+    let dir = folder("keys-refused");
+    for (words, given, why) in [
+        (["set", "claude"], "\n", "no key was given"),
+        (["set", "claude"], "two words\n", "not a key"),
+        (["set", "opencode"], "sk-1\n", "there is no key `opencode`"),
+        (["set", "CLAUDE_CODE_USE_BEDROCK"], "1\n", "there is no key"),
+    ] {
+        let out = key(&dir, &words, given);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains(why), "{words:?}: {said}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is kept");
+}
+
 fn exe() -> std::path::PathBuf {
     harbor_sdk::testing::under_test("HARBOR_RUNNER", env!("CARGO_BIN_EXE_runner"))
 }

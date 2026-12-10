@@ -44,12 +44,14 @@ pub struct Harness {
     /// The ways to give it a key that the harness offered at initialize, and the one used, if any.
     pub auth_methods: Vec<String>,
     pub signed_in_with: Option<String>,
+    /// It was started with no key, on its owner's own computer (`Given::plan`): it is asked to take none.
+    plan: bool,
     /// The model to ask the harness for once a session is open. None leaves the harness's own default.
     pub model: Option<String>,
 }
 
 impl Harness {
-    pub fn spawn(cmd: &[String], cwd: &Path) -> Result<Self> {
+    pub fn spawn(cmd: &[String], cwd: &Path, given: &Given) -> Result<Self> {
         let mut command = Command::new(&cmd[0]);
         command
             .args(&cmd[1..])
@@ -61,10 +63,13 @@ impl Harness {
         for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
             command.env_remove(secret);
         }
-        // A harness here runs on an API key (`key`), never on somebody's plan.
-        for plan in PLAN_TOKENS {
-            command.env_remove(plan);
+        // A harness runs on an API key (`keys`), and on somebody's plan only on their own computer.
+        if !given.plan {
+            for plan in PLAN_TOKENS {
+                command.env_remove(plan);
+            }
         }
+        command.envs(given.keys.iter().map(|(name, key)| (name, key)));
         // In the runner's image, a harness is another user than the runner.
         crate::sandbox::run_apart(&mut command)?;
         crate::procs::own_group(&mut command);
@@ -82,6 +87,7 @@ impl Harness {
             trace: false,
             auth_methods: Vec::new(),
             signed_in_with: None,
+            plan: given.plan,
             model: None,
         })
     }
@@ -189,13 +195,13 @@ impl Harness {
     }
 
     /// Open a session, giving the harness its API key first when it offers a method for one. The key itself comes
-    /// from the harness's own environment variable. A harness that offers the method and has no key is not started
-    /// on whatever else is signed in on the machine: that is somebody's plan, which is theirs alone (`key`). Some
-    /// harnesses (Gemini CLI) open a session without a key and then hang on the first prompt, so this cannot wait
-    /// for session/new to fail.
+    /// from the harness's own environment variable. A harness that will not take its key does not go on to run on
+    /// whatever else is signed in on the machine: some (Gemini CLI) open a session without a key and then hang on
+    /// the first prompt, so this cannot wait for session/new to fail. One started with no key on its owner's own
+    /// computer (`Given::plan`) is asked for none, and opens its session on what it is signed in to.
     pub async fn new_session(&mut self, cwd: &Path) -> Result<String> {
-        if let Some(method) = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned()
-        {
+        let method = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned();
+        if let Some(method) = method.filter(|_| !self.plan) {
             self.request("authenticate", json!({"methodId": method}), None)
                 .await
                 .with_context(|| format!("the harness did not take an API key (`{method}`)"))?;
@@ -277,49 +283,17 @@ pub const HARNESSES: [(&str, &str); 5] = [
     ("opencode", "npx -y opencode-ai@1.19.6 acp"),
 ];
 
-/// What a harness's plan sign-in can be handed to it in. A harness never gets these from the runner.
+/// What a harness's plan sign-in can be handed to it in. A harness gets these from the runner only where it runs on
+/// the plan (`Given::plan`).
 const PLAN_TOKENS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"];
 
-/// What each harness takes its API key from: any one of these is enough. The last two of Claude's are switches
-/// (`SWITCHES`), which say the key is a cloud provider's own. A harness not listed needs none (opencode's free models), or is a command line of the
-/// runner's own, which is its owner's to set up.
-const KEYS: [(&str, &[&str]); 3] = [
-    ("claude", &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]),
-    ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
-    ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
-];
-
-/// The names in `KEYS` that turn something on, and hold no key. One set to `0` or `false` is off, which is how the
-/// harness itself reads it, and so is not a key.
-const SWITCHES: [&str; 2] = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"];
-
-/// Whether `value`, what an environment variable in `KEYS` holds, gives the harness a key.
-fn gives_a_key(name: &str, value: &str) -> bool {
-    if SWITCHES.contains(&name) {
-        return ["1", "true", "yes", "on"].contains(&value.trim().to_ascii_lowercase().as_str());
-    }
-    !value.trim().is_empty()
-}
-
-/// Refuses to start a harness that has no API key. Harnesses run on keys alone: a Claude, ChatGPT or Google plan
-/// signed in on the machine is one person's, and its terms do not let a program like this one run on it. `cmd` is
-/// the harness's command and `held` gives what an environment variable holds, if it is set.
-pub fn key(cmd: &[String], held: impl Fn(&str) -> Option<String>) -> Result<()> {
-    let Some((name, keys)) = KEYS.iter().find(|(name, _)| known(name).is_some_and(|line| line == cmd)) else {
-        return Ok(());
-    };
-    if keys.iter().any(|k| held(k).is_some_and(|value| gives_a_key(k, &value))) {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "my runner has no API key for {name}: set {} where the runner starts. A plan signed in on the machine is not used",
-        keys[0]
-    )
-}
-
-/// What the runner's environment holds for `name`.
-pub fn in_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+/// What a harness is started with, as `keys::decide` settled it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Given {
+    /// API keys kept on this machine, by the names the harness reads them from: added to its environment.
+    pub keys: Vec<(String, String)>,
+    /// It has no key and this is its owner's own computer: it runs on what it is signed in to there.
+    pub plan: bool,
 }
 
 /// The command for a harness this runner knows by name. An agent may ask for one of these and nothing else: what an
@@ -348,40 +322,16 @@ mod tests {
 
     use super::*;
 
-    #[rstest]
-    #[case::claude_without_a_key("claude", &[], false)]
-    #[case::claude_with_its_key("claude", &["ANTHROPIC_API_KEY"], true)]
-    #[case::claude_on_a_cloud_providers("claude", &["CLAUDE_CODE_USE_BEDROCK"], true)]
-    #[case::claude_with_a_plans_token_alone("claude", &["CLAUDE_CODE_OAUTH_TOKEN"], false)]
-    #[case::codex_with_another_harnesss_key("codex", &["ANTHROPIC_API_KEY"], false)]
-    #[case::codex_with_either_of_its_keys("codex", &["CODEX_API_KEY"], true)]
-    #[case::gemini_without_a_key("gemini", &[], false)]
-    #[case::opencode_needs_none("opencode", &[], true)]
-    #[case::the_mock_needs_none("mock", &[], true)]
-    fn a_harness_starts_only_with_an_api_key(#[case] harness: &str, #[case] set: &[&str], #[case] starts: bool) {
-        let said = key(&known(harness).unwrap(), |name| set.contains(&name).then(|| "1".to_owned()));
-        assert_eq!(said.is_ok(), starts, "{said:?}");
-        if let Err(e) = said {
-            let e = e.to_string();
-            assert!(e.contains(harness) && e.contains("API key") && e.contains("plan"), "{e}");
-        }
-    }
-
-    #[rstest]
-    #[case::a_key("ANTHROPIC_API_KEY", "sk-ant-1", true)]
-    #[case::a_key_set_to_nothing("ANTHROPIC_API_KEY", " ", false)]
-    #[case::a_switch_on("CLAUDE_CODE_USE_BEDROCK", "1", true)]
-    #[case::a_switch_said_on("CLAUDE_CODE_USE_VERTEX", "True", true)]
-    #[case::a_switch_off("CLAUDE_CODE_USE_BEDROCK", "0", false)]
-    #[case::a_switch_said_off("CLAUDE_CODE_USE_VERTEX", "false", false)]
-    fn a_switch_that_is_off_is_not_a_key(#[case] name: &str, #[case] value: &str, #[case] starts: bool) {
-        let said = key(&known("claude").unwrap(), |asked| (asked == name).then(|| value.to_owned()));
-        assert_eq!(said.is_ok(), starts, "{said:?}");
-    }
-
-    #[test]
-    fn a_command_line_of_the_runners_own_is_its_owners_to_set_up() {
-        assert!(key(&command("npx -y some-acp-agent"), |_| None).is_ok());
+    /// A key kept on the machine reaches the harness in its environment, under the name the harness reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_harness_is_started_with_the_keys_it_is_given() {
+        let cmd = ["/bin/sh", "-c", "echo \"$HARBOR_TEST_KEPT_KEY\""].map(str::to_owned);
+        let given = Given { keys: vec![("HARBOR_TEST_KEPT_KEY".into(), "sk-kept".into())], plan: false };
+        let mut with = Harness::spawn(&cmd, &std::env::temp_dir(), &given).unwrap();
+        assert_eq!(with.lines.next_line().await.unwrap().as_deref(), Some("sk-kept"));
+        let mut without = Harness::spawn(&cmd, &std::env::temp_dir(), &Given::default()).unwrap();
+        assert_eq!(without.lines.next_line().await.unwrap().as_deref(), Some(""));
     }
 
     fn options() -> Value {
