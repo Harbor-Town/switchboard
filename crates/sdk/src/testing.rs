@@ -250,10 +250,14 @@ impl Org {
         (Caller::new(self.url(), p["token"].as_str().unwrap()), p["id"].as_str().unwrap().to_owned())
     }
 
-    /// Another runner in the org, signed in, and its id.
+    /// Another runner in the org, signed in, and its id. It is `me`'s, as every runner is one person's.
     pub async fn new_runner(&self, name: &str) -> (Caller, String) {
-        let r =
-            self.server.admin().post(&format!("/v1/admin/orgs/{}/runners", self.id), json!({"name": name})).await.ok();
+        let r = self
+            .server
+            .admin()
+            .post(&format!("/v1/admin/orgs/{}/runners", self.id), json!({"name": name, "owner": self.me_id}))
+            .await
+            .ok();
         (Caller::new(self.url(), r["token"].as_str().unwrap()), r["id"].as_str().unwrap().to_owned())
     }
 

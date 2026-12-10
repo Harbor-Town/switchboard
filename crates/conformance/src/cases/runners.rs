@@ -25,7 +25,7 @@ pub async fn a_person_makes_a_runner_of_their_own(t: Target) {
     assert_eq!((&me["runner"], &me["name"], &me["owner"], &me["token"]["expires_in_days"]), (&made["id"], &json!("laptop"), &json!(org.me_id), &json!(7)));
     let all = listed(&org.me).await;
     let names: Vec<_> = all.iter().map(|r| (r["name"].as_str().unwrap(), r["owner"].as_str())).collect();
-    assert_eq!(names, [("laptop", Some(org.me_id.as_str())), ("local", None)], "listed with whose it is; the admin's runner has no owner");
+    assert_eq!(names, [("laptop", Some(org.me_id.as_str())), ("local", Some(org.me_id.as_str()))], "listed with whose it is");
     assert_eq!(all[0].get("token"), None, "the token is shown once, to its maker");
 }
 
@@ -108,11 +108,13 @@ pub async fn an_owner_gives_their_runner_another_token(t: Target) {
     assert_eq!(made["runner"], json!(id));
     assert_eq!(org.client(made["token"].as_str().unwrap()).get("/v1/me").await.ok()["runner"], json!(id));
     ann.post("/v1/tokens", json!({"runner": id})).await.fails(403);
-    org.me.post("/v1/tokens", json!({"runner": org.runner_id})).await.fails(403);
+    // Another person's runner is not an admin's to give a token, and a runner gives none.
+    let (_, hers) = runner_of(&org, &ann, "hers").await;
+    org.me.post("/v1/tokens", json!({"runner": hers})).await.fails(403);
     org.runner.post("/v1/tokens", json!({"runner": id})).await.fails(403);
 }
 
-pub async fn the_admin_makes_a_runner_for_a_person_or_for_the_org(t: Target) {
+pub async fn the_admin_makes_a_runner_for_a_person(t: Target) {
     let org = Org::new(&t).await;
     let (ann, ann_id) = org.person("ann").await;
     let fox = org.agent("fox").await;
@@ -121,7 +123,10 @@ pub async fn the_admin_makes_a_runner_for_a_person_or_for_the_org(t: Target) {
     assert_eq!(made["owner"], json!(ann_id));
     assert_eq!(org.client(made["token"].as_str().unwrap()).get("/v1/me").await.ok()["owner"], json!(ann_id));
     ann.post(&format!("/v1/runners/{}/remove", made["id"].as_str().unwrap()), json!({})).await.ok();
-    assert_eq!(org.admin().post(&path, json!({"name": "shared"})).await.ok()["owner"], Value::Null);
+    // A runner is one person's: the admin says whose, and cannot open it to the rest of the org.
+    let why = org.admin().post(&path, json!({"name": "shared"})).await.fails(422);
+    assert!(why.contains("say whose it is with `owner`"), "{why}");
+    org.admin().post(&path, json!({"name": "shared", "owner": ann_id, "open_to_org": true})).await.fails(422);
     org.admin().post(&path, json!({"name": "nobody's", "owner": uuid::Uuid::new_v4()})).await.fails(404);
     org.admin().post(&path, json!({"name": "an agent's", "owner": fox})).await.fails(404);
 }
@@ -135,7 +140,7 @@ pub async fn a_persons_runner_takes_asks_only_from_its_owner(t: Target) {
     let org = Org::new(&t).await;
     let (ann, ann_id) = org.person("ann").await;
     let (hers, id) = runner_of(&org, &ann, "hers").await;
-    assert_eq!(listed(&org.me).await.iter().find(|r| r["id"] == json!(id)).unwrap()["open_to_org"], json!(false), "closed unless its owner says otherwise");
+    assert_eq!(listed(&org.me).await.iter().find(|r| r["id"] == json!(id)).unwrap()["open_to_org"], json!(false), "its owner alone asks its agents");
     let wren = agent_on(&ann, &id, "wren").await;
     let conversation = ann.post("/v1/conversations", json!({"title": "plan", "members": [org.me_id, wren]})).await.ok()["conversation"].clone();
     let fox = org.agent("fox").await;
@@ -161,48 +166,35 @@ pub async fn a_persons_runner_takes_asks_only_from_its_owner(t: Target) {
     assert!(read.iter().any(|e| e["body"]["closes"] == json!(task)), "{read:?}");
 }
 
-pub async fn an_owner_opens_their_runner_to_the_org_and_closes_it_again(t: Target) {
+/// A runner is one person's. `open_to_org` is still read and still shown, false, for the day one runner serves
+/// several people; until then asking for an open one is refused wherever it is asked, and nothing is made.
+pub async fn a_runner_is_not_opened_to_the_org(t: Target) {
     let org = Org::new(&t).await;
     let (ann, _) = org.person("ann").await;
     let (hers, id) = runner_of(&org, &ann, "hers").await;
     let wren = agent_on(&ann, &id, "wren").await;
     let path = format!("/v1/runners/{id}");
-    // Every person the admin makes is an admin of the org, and an admin does not open someone else's machine.
+    // Who is asking is looked at first: every person the admin makes is an admin of the org, and it is not theirs.
     org.me.post(&path, json!({"open_to_org": true})).await.fails(403);
     hers.post(&path, json!({"open_to_org": true})).await.fails(403);
-    org.me.post(&format!("/v1/runners/{}", org.runner_id), json!({"open_to_org": true})).await.fails(422);
     org.me.post(&format!("/v1/runners/{}", uuid::Uuid::new_v4()), json!({"open_to_org": true})).await.fails(404);
+    let why = ann.post(&path, json!({"open_to_org": true})).await.fails(422);
+    assert!(why.contains("a runner is one person's"), "{why}");
     org.me.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await.fails(403);
+    // Saying it is closed, which it is, changes nothing and is taken.
+    let closed = ann.post(&path, json!({"open_to_org": false})).await.ok();
+    assert_eq!((&closed["id"], &closed["open_to_org"]), (&json!(id), &json!(false)));
+    assert_eq!(hers.get("/v1/me").await.ok()["open_to_org"], json!(false), "a runner is told it is not open");
 
-    let mut watching = org.me.stream(None).await;
-    let opened_up = ann.post(&path, json!({"open_to_org": true})).await.ok();
-    assert_eq!((&opened_up["id"], &opened_up["open_to_org"]), (&json!(id), &json!(true)));
-    let told = watching.until(|e| e["kind"] == "runner.changed" && e["body"]["open_to_org"] == true).await;
-    assert_eq!(told["body"]["id"], json!(id));
-    org.me.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await.ok();
-
-    // A turn asked while it was open is still someone else's once it closes: what it asks is not the owner asking.
-    let owl = agent_on(&ann, &id, "owl").await;
-    let theirs = opened(&org.me.post("/v1/messages", json!({"to": [wren], "text": "a long one"})).await.ok());
-    hers.post("/v1/messages", json!({"as": wren, "task": theirs, "to": [owl], "text": "help"})).await.ok();
-    ann.post(&path, json!({"open_to_org": false})).await.ok();
-    hers.post("/v1/messages", json!({"as": wren, "task": theirs, "to": [owl], "text": "help"})).await.fails(403);
-    hers.post("/v1/messages", json!({"as": wren, "closes": theirs, "to": [owl], "text": "done, owl next"})).await.fails(403);
-    hers.post("/v1/messages", json!({"as": wren, "closes": theirs, "text": "done"})).await.ok();
-    assert_eq!(hers.get("/v1/me").await.ok()["open_to_org"], json!(false), "a runner is told whether it is open");
-    watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(id) && e["body"]["open_to_org"] == false).await;
-    org.me.post("/v1/messages", json!({"to": [wren], "text": "again"})).await.fails(403);
-
-    let made = org.me.post("/v1/runners", json!({"name": "mine", "open_to_org": true})).await.ok();
-    assert_eq!(made["open_to_org"], json!(true), "a runner can be made open");
-    let kit = agent_on(&org.me, made["id"].as_str().unwrap(), "kit").await;
-    ann.post("/v1/messages", json!({"to": [kit], "text": "hi"})).await.ok();
-    let admin = format!("/v1/admin/orgs/{}/runners", org.id);
-    org.admin().post(&admin, json!({"name": "shared", "open_to_org": true})).await.fails(422);
-    assert_eq!(org.admin().post(&admin, json!({"name": "shared"})).await.ok()["open_to_org"], json!(false), "the org's own says nothing here, and everyone asks it");
+    let before = listed(&org.me).await.len();
+    org.me.post("/v1/runners", json!({"name": "mine", "open_to_org": true})).await.fails(422);
+    org.me.post("/v1/enrolments", json!({"name": "mine", "open_to_org": true})).await.fails(422);
+    assert_eq!(listed(&org.me).await.len(), before, "nothing is made of a refused ask");
+    assert_eq!(org.me.get("/v1/enrolments").await.ok(), json!({"enrolments": []}));
+    assert_eq!(org.me.post("/v1/runners", json!({"name": "mine"})).await.ok()["open_to_org"], json!(false));
 
     ann.post(&format!("/v1/runners/{id}/remove"), json!({})).await.ok();
-    ann.post(&path, json!({"open_to_org": true})).await.fails(404);
+    ann.post(&path, json!({"open_to_org": false})).await.fails(404);
 }
 
 pub async fn an_agent_asks_a_closed_runner_only_for_its_owner(t: Target) {
@@ -210,20 +202,21 @@ pub async fn an_agent_asks_a_closed_runner_only_for_its_owner(t: Target) {
     let (ann, _) = org.person("ann").await;
     let (hers, id) = runner_of(&org, &ann, "hers").await;
     let (wren, owl) = (agent_on(&ann, &id, "wren").await, agent_on(&ann, &id, "owl").await);
-    let open = ann.post("/v1/runners", json!({"name": "her other", "open_to_org": true})).await.ok();
-    let other = org.client(open["token"].as_str().unwrap());
-    let kit = agent_on(&ann, open["id"].as_str().unwrap(), "kit").await;
+    let (other, other_id) = runner_of(&org, &ann, "her other").await;
+    let kit = agent_on(&ann, &other_id, "kit").await;
     let fox = org.agent("fox").await;
 
-    // An agent on the same closed machine asks for its owner: nobody else can have it ask.
+    // An agent on the same machine asks for its owner: nobody else can have it ask.
     let sent = hers.post("/v1/messages", json!({"as": wren, "to": [owl], "text": "help me"})).await.ok();
     assert_eq!(sent["body"]["opens"][0]["assignee"], json!(owl));
-    // One anyone can ask is not its owner, wherever it runs: asking through it would reach the closed machine.
+    // So does one on another machine of the same person's.
+    let sent = other.post("/v1/messages", json!({"as": kit, "to": [wren], "text": "do this"})).await.ok();
+    assert_eq!(sent["body"]["opens"][0]["assignee"], json!(wren));
+    // One on someone else's machine asks for them, and they are not its owner.
     let why = org.runner.post("/v1/messages", json!({"as": fox, "to": [wren], "text": "do this"})).await.fails(403);
     assert!(why.contains("@wren runs on @ann's own computer"), "{why}");
-    other.post("/v1/messages", json!({"as": kit, "to": [wren], "text": "do this"})).await.fails(403);
     // A reply that asks no one is a reply, whoever it is for.
-    let task = org.ask(&kit, "hi").await;
-    other.post("/v1/messages", json!({"as": kit, "closes": task, "to": [owl], "text": "done, and owl should look"})).await.fails(403);
-    other.post("/v1/messages", json!({"as": kit, "closes": task, "to": [org.me_id], "text": "done"})).await.ok();
+    let task = org.ask(&fox, "hi").await;
+    org.runner.post("/v1/messages", json!({"as": fox, "closes": task, "to": [owl], "text": "done, and owl should look"})).await.fails(403);
+    org.runner.post("/v1/messages", json!({"as": fox, "closes": task, "to": [org.me_id], "text": "done"})).await.ok();
 }

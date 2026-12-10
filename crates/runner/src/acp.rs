@@ -41,15 +41,17 @@ pub struct Harness {
     pub allow_tools: bool,
     /// Print every line in and out, for the probe.
     pub trace: bool,
-    /// The sign-in methods the harness offered at initialize, and the one used, if any.
+    /// The ways to give it a key that the harness offered at initialize, and the one used, if any.
     pub auth_methods: Vec<String>,
     pub signed_in_with: Option<String>,
+    /// It was started with no key (`Given::plan`): it is asked to take none, and runs on what it is signed in to.
+    plan: bool,
     /// The model to ask the harness for once a session is open. None leaves the harness's own default.
     pub model: Option<String>,
 }
 
 impl Harness {
-    pub fn spawn(cmd: &[String], cwd: &Path) -> Result<Self> {
+    pub fn spawn(cmd: &[String], cwd: &Path, given: &Given) -> Result<Self> {
         let mut command = Command::new(&cmd[0]);
         command
             .args(&cmd[1..])
@@ -61,6 +63,13 @@ impl Harness {
         for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
             command.env_remove(secret);
         }
+        // A harness with a key runs on the key (`keys`), and is handed no plan's sign-in besides.
+        if !given.plan {
+            for plan in PLAN_TOKENS {
+                command.env_remove(plan);
+            }
+        }
+        command.envs(given.keys.iter().map(|(name, key)| (name, key)));
         // In the runner's image, a harness is another user than the runner.
         crate::sandbox::run_apart(&mut command)?;
         crate::procs::own_group(&mut command);
@@ -78,6 +87,7 @@ impl Harness {
             trace: false,
             auth_methods: Vec::new(),
             signed_in_with: None,
+            plan: given.plan,
             model: None,
         })
     }
@@ -140,7 +150,7 @@ impl Harness {
             match (msg.get("method").and_then(Value::as_str), msg.get("id")) {
                 (None, Some(got)) if got.as_u64() == Some(id) => {
                     if let Some(e) = msg.get("error") {
-                        bail!("{method} failed: {e}");
+                        return Err(Refused { method: method.to_owned(), error: e.clone() }.into());
                     }
                     return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
                 }
@@ -167,7 +177,12 @@ impl Harness {
         }
     }
 
-    /// The handshake. Returns what the harness says about itself, and remembers the sign-in methods it offers.
+    /// Whether it was started with no key, to run on what it is signed in to (`Given::plan`).
+    pub fn on_its_sign_in(&self) -> bool {
+        self.plan
+    }
+
+    /// The handshake. Returns what the harness says about itself, and remembers the ways it offers to take a key.
     pub async fn initialize(&mut self) -> Result<Value> {
         let params = json!({
             "protocolVersion": 1,
@@ -184,24 +199,20 @@ impl Harness {
         Ok(info)
     }
 
-    /// Open a session, signing in first with the harness's API-key method when it offers one. The key itself comes
-    /// from the harness's own environment variable or config. Some harnesses (Gemini CLI) open a session without a
-    /// sign-in and then hang on the first prompt, so the sign-in cannot wait for session/new to fail.
+    /// Open a session, giving the harness its API key first when it offers a method for one. The key itself comes
+    /// from the harness's own environment variable. A harness that will not take its key does not go on to run on
+    /// whatever else is signed in on the machine: some (Gemini CLI) open a session without a key and then hang on
+    /// the first prompt, so this cannot wait for session/new to fail. One started with no key (`Given::plan`) is
+    /// asked for none, and opens its session on what it is signed in to.
     pub async fn new_session(&mut self, cwd: &Path) -> Result<String> {
-        let mut signin_error = None;
-        if let Some(method) = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned()
-        {
-            match self.request("authenticate", json!({"methodId": method}), None).await {
-                Ok(_) => self.signed_in_with = Some(method),
-                // No key set is fine if the harness is signed in another way, so this is only reported if session/new fails too.
-                Err(e) => signin_error = Some(format!("signing in with `{method}` failed: {e:#}")),
-            }
+        let method = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned();
+        if let Some(method) = method.filter(|_| !self.plan) {
+            self.request("authenticate", json!({"methodId": method}), None)
+                .await
+                .with_context(|| format!("the harness did not take an API key (`{method}`)"))?;
+            self.signed_in_with = Some(method);
         }
-        let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": []}), None).await;
-        let r = match (r, signin_error) {
-            (Err(e), Some(s)) => return Err(e.context(s)),
-            (r, _) => r?,
-        };
+        let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": []}), None).await?;
         let id = r["sessionId"].as_str().map(str::to_owned).context("session/new gave no sessionId")?;
         if let Some(model) = self.model.clone() {
             // The config option is the current way to choose a model; set_model is the older, unstable one.
@@ -277,6 +288,41 @@ pub const HARNESSES: [(&str, &str); 5] = [
     ("opencode", "npx -y opencode-ai@1.19.6 acp"),
 ];
 
+/// An answer from the harness that is an error, as the harness gave it.
+#[derive(Debug)]
+pub struct Refused {
+    method: String,
+    error: Value,
+}
+
+impl Refused {
+    /// ACP's "authentication required". From a harness started with no key, it is signed in to nothing.
+    pub fn not_signed_in(&self) -> bool {
+        self.error["code"] == -32000
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed: {}", self.method, self.error)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// What a harness's plan sign-in can be handed to it in. A harness gets these from the runner only where it runs on
+/// the plan (`Given::plan`).
+const PLAN_TOKENS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"];
+
+/// What a harness is started with, as `keys::decide` settled it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Given {
+    /// API keys kept on this machine, by the names the harness reads them from: added to its environment.
+    pub keys: Vec<(String, String)>,
+    /// It has no key: it runs on what it is signed in to itself on this machine.
+    pub plan: bool,
+}
+
 /// The command for a harness this runner knows by name. An agent may ask for one of these and nothing else: what an
 /// agent asks for comes from the switchboard, and that must never be able to name a program to run.
 pub fn known(harness: &str) -> Option<Vec<String>> {
@@ -302,6 +348,18 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// A key kept on the machine reaches the harness in its environment, under the name the harness reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_harness_is_started_with_the_keys_it_is_given() {
+        let cmd = ["/bin/sh", "-c", "echo \"$HARBOR_TEST_KEPT_KEY\""].map(str::to_owned);
+        let given = Given { keys: vec![("HARBOR_TEST_KEPT_KEY".into(), "sk-kept".into())], plan: false };
+        let mut with = Harness::spawn(&cmd, &std::env::temp_dir(), &given).unwrap();
+        assert_eq!(with.lines.next_line().await.unwrap().as_deref(), Some("sk-kept"));
+        let mut without = Harness::spawn(&cmd, &std::env::temp_dir(), &Given::default()).unwrap();
+        assert_eq!(without.lines.next_line().await.unwrap().as_deref(), Some(""));
+    }
 
     fn options() -> Value {
         json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}])

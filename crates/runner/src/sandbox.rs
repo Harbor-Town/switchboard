@@ -227,8 +227,8 @@ fn home() -> PathBuf {
     real(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")))
 }
 
-/// Under the home folder: where the harnesses, and the package managers that start them, keep their own state. A
-/// harness that cannot write these cannot stay signed in.
+/// Under the home folder: where the harnesses, and the package managers that start them, keep their own state
+/// (sessions, settings, caches). A harness that cannot write these does not start.
 const STATE: &[&str] = &[
     ".claude",
     ".codex",
@@ -240,8 +240,23 @@ const STATE: &[&str] = &[
     ".npm",
     "Library/Caches",
     "Library/Logs",
-    "Library/Keychains",
 ];
+
+/// Under the home folder: what a harness that runs on its owner's plan writes besides, to stay signed in. Only a
+/// harness started that way may (`wrap`).
+const PLAN_STATE: &str = "Library/Keychains";
+
+/// An empty folder every Mac has and no harness needs, which the Seatbelt profile refuses to read: how the runner
+/// tells that it was itself started inside the sandbox, by an agent (`inside`). Not from the environment, which an
+/// agent sets as it likes, and not a path where nothing is, which is answered "not found" before the sandbox is asked.
+const INSIDE: &str = "/private/var/empty";
+
+/// Whether this program runs inside the sandbox agents are kept in. On a Mac the keychain answers a `runner`
+/// wherever it runs, so one started by an agent must not read the kept keys for it. Elsewhere the keys are files,
+/// which the sandbox hides.
+pub fn inside() -> bool {
+    std::fs::metadata(INSIDE).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
 
 /// Under the home folder: where keys are kept. An agent can neither read nor write these.
 const SECRETS: &[&str] = &[
@@ -300,11 +315,14 @@ fn beside(file: &Path) -> (PathBuf, String) {
 }
 
 /// The command that runs `cmd` in this machine's sandbox, writing only under `folder` and reading none of `hidden`
-/// (from `own_files`).
-pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf]) -> Result<Vec<String>> {
+/// (from `own_files`). `plan` is `acp::Given::plan`: the harness runs on what it is signed in to on this computer,
+/// and may keep that sign-in up to date.
+pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf], plan: bool) -> Result<Vec<String>> {
     let wrapped = match kind() {
         Kind::Container => return Ok(cmd.to_vec()),
-        Kind::Seatbelt => vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder, hidden)],
+        Kind::Seatbelt => {
+            vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder, hidden, plan)]
+        }
         Kind::Bubblewrap => bubblewrap(folder, hidden),
         Kind::None => bail!(
             "this machine has no sandbox the runner can use (on Linux, install bubblewrap or use the runner's Docker image). To let agents run without one, turn it off: `runner config set sandbox off`, or start the runner with --unrestricted"
@@ -331,7 +349,7 @@ fn pattern(path: &Path) -> String {
 }
 
 /// The Seatbelt profile. A later rule wins over an earlier one.
-fn seatbelt(folder: &Path, hidden: &[PathBuf]) -> String {
+fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool) -> String {
     let home = home();
     let subpaths =
         |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<Vec<_>>().join(" ");
@@ -343,6 +361,8 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf]) -> String {
         PathBuf::from("/dev"),
     ];
     writable.extend(STATE.iter().map(|s| home.join(s)));
+    // On a Mac a harness keeps its plan's sign-in in the login keychain, and renews it there.
+    writable.extend(plan.then(|| home.join(PLAN_STATE)));
     let ssh = pattern(&home.join(".ssh"));
     let own = hidden.iter().map(|file| {
         let (lock, copies) = beside(file);
@@ -357,9 +377,11 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf]) -> String {
         "(allow default)".to_owned(),
         "(deny file-write*)".to_owned(),
         format!("(allow file-write* {})", subpaths(&writable)),
-        // Claude Code keeps its sign-in beside its folder, and replaces it through a copy next to it.
+        // Claude Code keeps its settings beside its folder, and replaces them through a copy next to it.
         format!("(allow file-write* (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
         format!("(deny file-read* file-write* {})", subpaths(&secrets())),
+        // How a runner started in here knows where it is, and reads no kept key (`inside`).
+        format!("(deny file-read* (literal {}))", quoted(Path::new(INSIDE))),
         // SSH private keys, by their usual names. The config, the known hosts and the public halves stay readable,
         // and the agent holding the keys can still be asked to sign with them.
         format!("(deny file-read* file-write* (regex #\"{ssh}/id_[^/]*$\"))"),
@@ -430,7 +452,7 @@ mod tests {
 
     #[test]
     fn the_seatbelt_profile_lets_an_agent_write_its_folder_and_hides_the_keys() {
-        let profile = seatbelt(Path::new("/work/fox \"quoted\""), &[]);
+        let profile = seatbelt(Path::new("/work/fox \"quoted\""), &[], false);
         let home = home();
         assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/work/fox \\\"quoted\\\"\")"), "{profile}");
         let deny = profile.lines().find(|l| l.starts_with("(deny file-read* file-write* (subpath")).unwrap();
@@ -442,10 +464,35 @@ mod tests {
         assert!(denied < allowed, "a public key is let through after the private ones are refused");
     }
 
+    /// A program started in the sandbox can tell that it is, whatever its environment says.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_in_the_seatbelt_sandbox_is_refused_the_path_that_says_so() {
+        assert!(!inside());
+        let profile = seatbelt(Path::new("/work"), &[], false);
+        let out = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/bin/ls", INSIDE])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("Operation not permitted"), "{said}");
+    }
+
+    /// Only a harness that runs on its owner's plan may write the login keychain, where that sign-in is kept.
+    #[test]
+    fn the_seatbelt_profile_opens_the_keychain_only_to_a_harness_on_its_owners_plan() {
+        let keychains = quoted(&home().join("Library/Keychains"));
+        let writable = |plan| {
+            let profile = seatbelt(Path::new("/work"), &[], plan);
+            profile.lines().find(|l| l.starts_with("(allow file-write* (subpath")).unwrap().contains(&keychains)
+        };
+        assert_eq!((writable(false), writable(true)), (false, true));
+    }
+
     #[test]
     fn the_seatbelt_profile_hides_the_runners_own_files_last() {
         let token = PathBuf::from("/conf/runner-r1.token");
-        let profile = seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.json"), token]);
+        let profile = seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.json"), token], false);
         let lines: Vec<&str> = profile.lines().collect();
         let n = lines.len();
         assert_eq!(
@@ -454,7 +501,7 @@ mod tests {
         );
         assert!(lines[n - 1].contains("(literal \"/conf/runner-r1.token\")"), "{profile}");
         assert!(lines[n - 1].contains("^/conf/runner-r1\\.tmp[0-9]+$"), "{profile}");
-        assert!(seatbelt(Path::new("/work"), &[]).lines().last().unwrap().contains(".pub$"));
+        assert!(seatbelt(Path::new("/work"), &[], false).lines().last().unwrap().contains(".pub$"));
     }
 
     #[test]

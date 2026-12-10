@@ -48,9 +48,36 @@ git-ignored `.env` here or in the folder above:
 | `claude` | `ANTHROPIC_API_KEY` |
 | `codex` | `OPENAI_API_KEY` |
 | `gemini` | `GEMINI_API_KEY` |
-| `opencode` | none for its free models |
+| `opencode` | none for its free models; `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` or another provider's for the rest |
 
-The runner signs in with a harness's API-key method when it offers one. `--model <name>` asks the harness for one of
+A harness with a key runs on the key. Besides the environment, a key can be kept on the machine: `runner key set
+claude` reads it from standard input and keeps it where the runner's token is (the keychain on a Mac and on
+Windows, elsewhere a file only its owner reads), out of reach of the agents in the sandbox. `runner key list` says
+where each harness's key comes from, never the key, and `runner key remove claude` forgets it. The Harbor app's
+Keys screen does the same. opencode runs models of many providers, so it is handed every kept key it has a name
+for: `runner key set openrouter_api_key` keeps one by its name, and `runner key list --json` names them all.
+
+A harness with no key runs on what it is signed in to itself on the machine: a Claude, ChatGPT or Google plan,
+which is how a person's own computer mostly runs, with nothing to set up. The order is the same on every machine: a
+key in the environment, then a kept key, then the harness's own sign-in. Whose sign-in a machine holds is its
+owner's business, and a runner takes asks from its owner alone. A harness with neither a key nor a sign-in says so
+when it is asked for a session, and its agent answers with how to give it one.
+
+Three things the runner does not check:
+
+- **Whose sign-in it is.** Whatever a harness is signed in to as the runner's user is what it runs on with no key,
+  opencode's `opencode auth login` included. On a machine that should run on keys alone, sign the harnesses out.
+- **A harness given as a command line of your own** (`--harness "npx -y my-agent"`) is yours to set up. The runner
+  hands it no key. A known harness at another version is still that harness.
+- **A key replaces that harness's own sign-in on the machine.** `codex` and `gemini` are signed in with the key in
+  their own folders (`~/.codex`, `~/.gemini`), which the same programs use outside Harbor. Someone signed in to
+  Gemini with Google who then gives the runner a Gemini key will find the Gemini CLI on that key too, and may need to
+  sign in again after removing the key. And `runner key remove` takes the key from the runner, not from the harness:
+  `codex` goes on with the key it saved until `codex logout`.
+
+A key kept or removed is taken up at an agent's next task: its harness starts again with the keys kept then.
+
+`--model <name>` asks the harness for one of
 the models it lists (`just runner gemini --model gemini-3.8-flash`); without it the harness picks. The runner allows
 a harness's tool permission requests; started with `--no-tools` it rejects them.
 
@@ -80,9 +107,8 @@ runner logout                                    # revoke the token and forget i
   switchboard, `runner logout` and `runner login` again. If you are in several orgs, `--org <slug>` says which; a runner belongs to one. A program that has
   already made the runner hands over its token with `runner login --token-stdin`.
 - **Who may ask.** A runner you sign in is your own machine, so its agents take asks from you alone: a message
-  from anyone else that addresses one is refused, though everyone still reads what the agents do. `runner login
-  --open-to-org` makes a runner that everyone in the org may ask, and its owner opens or closes one later in the
-  app (`POST /v1/runners/{id}`).
+  from anyone else that addresses one is refused, though everyone still reads what the agents do. A runner is
+  one person's, on one machine, and is not shared with the rest of the org.
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
   kept (never the token), the harness and model, the switches below, and each agent's folder. It is
   `runner.json` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
@@ -250,8 +276,9 @@ just load --orgs 1 --posters 32 --subs 100 --secs 5
 - **Asks can be paused.** While the admin has paused asks in an org, any post that would open a task is refused
   with 423 and the admin's reason. Replies owed still close their tasks, and nothing about an agent changes.
 - **A person's machine takes asks from that person.** A runner with an owner refuses, with 403, a message from
-  anyone else that would open a task for one of its agents, until its owner sets `open_to_org`. Reading is not
-  limited by this, and the org's own runners, which have no owner, are asked by everyone.
+  anyone else that would open a task for one of its agents. Reading is not limited by this. Every runner a
+  switchboard makes now has an owner and is not opened to the org: `open_to_org` and a runner with no owner are
+  refused with 422, and kept in the schema for the day one runner serves several people.
 
 ## Not in this pass
 

@@ -15,6 +15,10 @@ fn runner(org: &Org, flags: &[&str], env: &[(&str, &str)]) -> Child {
         .args(NO_SANDBOX)
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
+        // The mock harness is on no key, whatever the one running the tests keeps in their environment for real ones.
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("GEMINI_API_KEY")
         .current_dir(std::env::temp_dir())
         // A harness that will not stop is given half a second, not the five a real one is.
         .env("HARBOR_STOP_GRACE_MS", "500")
@@ -183,6 +187,23 @@ async fn an_agent_made_while_the_runner_runs_is_hosted_and_one_changed_begins_a_
         ask_and_wait(&org, &mut stream, &fox, "three").await["text"].as_str().unwrap().starts_with("Mock turn 1 "),
         "a changed agent begins again"
     );
+}
+
+/// A harness with no key that is signed in to nothing says so when asked for a session. The one who asked is told
+/// what to do about it, and is not left waiting.
+#[tokio::test]
+async fn an_agent_whose_harness_is_not_signed_in_says_how_to_mend_it() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let _runner = runner(&org, &[], &[("MOCK_SIGNED_OUT", "1")]);
+
+    let task = org.ask(&fox, "hello").await;
+    let events = turn(&mut stream, &task).await;
+    assert_eq!(kinds(&events), vec!["task.started", "message"]);
+    let text = reply(&events)["text"].as_str().unwrap();
+    assert!(text.contains("not signed in on my runner's machine") && !text.contains("-32000"), "{text}");
+    assert_eq!((&reply(&events)["failed"], org.task(&task).await["state"].as_str()), (&json!(true), Some("closed")));
 }
 
 /// The switchboard lets a harness label hold a path, so an agent can name a real program. The runner must not run it.

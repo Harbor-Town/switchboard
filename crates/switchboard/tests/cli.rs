@@ -80,27 +80,6 @@ async fn rotate_saves_new_tokens_and_revokes_the_old_ones() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `harbor runner open` lets everyone in the org ask the agents of the runner in `.harbor.json`, and `close` keeps
-/// that to its owner again.
-#[tokio::test]
-async fn runner_open_and_close_say_who_may_ask_its_agents() {
-    let org = Org::new().await;
-    let (bob, _) = org.person("bob").await;
-    let mine = org.me.post("/v1/runners", json!({"name": "mine"})).await.ok();
-    let dir = folder(&org, "runner-open", &org.me.token, mine["token"].as_str().unwrap());
-    let agent = json!({"handle": "wren", "name": "wren", "runner": mine["id"]});
-    let wren = org.me.post("/v1/agents", agent).await.ok()["id"].clone();
-    let ask = async || bob.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await.status;
-    assert_eq!(ask().await, 403, "a person's runner starts closed");
-    assert!(ran(&dir, &["runner", "open"]).await.contains("takes asks from everyone in the org"));
-    assert_eq!(ask().await, 200);
-    assert!(ran(&dir, &["runner", "close"]).await.contains("takes asks only from its owner"));
-    assert_eq!(ask().await, 403);
-    let (ok, printed) = harbor(&dir, &["runner", "ajar"]).await;
-    assert!(!ok && printed.contains("harbor runner open|close"), "{printed}");
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 /// The runner's token in the file is dead, which rotate finds only after it has made the person a new one. That one
 /// is taken back, so no token is left active that no one holds.
 #[tokio::test]

@@ -802,19 +802,52 @@ async fn a_removed_persons_runners_go_with_them() {
     );
 }
 
+/// No runner is made with no owner or opened to the org any more, but a database from before holds both, and the
+/// columns stay for the day one runner serves several people. Such a runner is made here as that database has it.
 #[tokio::test]
-async fn a_member_puts_agents_on_their_own_runner_and_on_the_orgs_but_not_on_anothers() {
+async fn a_runner_from_before_that_is_the_orgs_or_open_still_takes_everyones_asks() {
+    let org = Org::new().await;
+    let (bob, _) = member(&org, "bob").await;
+    let (_, bobs) = runner_of(&org, &bob, "bob's laptop").await;
+    let wren = bob.post("/v1/agents", json!({"handle": "wren", "name": "Wren", "runner": bobs})).await.ok();
+    let ask = async |who: &Client, agent: &Value| who.post("/v1/messages", json!({"to": [agent], "text": "hi"})).await;
+    ask(&org.me, &wren["id"]).await.fails(403);
+
+    // Open to the org: everyone asks its agents, until its owner closes it, which is all that is left to say of it.
+    sql(&org, &format!("UPDATE runner SET open_to_org = true WHERE id = '{bobs}'")).await;
+    ask(&org.me, &wren["id"]).await.ok();
+    let path = format!("/v1/runners/{bobs}");
+    bob.post(&path, json!({"open_to_org": true})).await.fails(422);
+    let mut watching = org.me.stream(None).await;
+    assert_eq!(bob.post(&path, json!({"open_to_org": false})).await.ok()["open_to_org"], json!(false));
+    watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(bobs)).await;
+    ask(&org.me, &wren["id"]).await.fails(403);
+
+    // The org's own: a member fills it and asks what is on it, only an admin removes it, and it is nobody's to close.
+    sql(&org, &format!("UPDATE runner SET owner_id = NULL WHERE id = '{}'", org.runner_id)).await;
+    let fox = org.agent("fox").await;
+    ask(&bob, &json!(fox)).await.ok();
+    bob.post("/v1/agents", json!({"handle": "otter", "name": "Otter", "runner": org.runner_id})).await.ok();
+    let hers = format!("/v1/agents/{}", wren["id"].as_str().unwrap());
+    assert_eq!(bob.post(&hers, json!({"runner": org.runner_id})).await.ok()["runner"], json!(org.runner_id));
+    let its = format!("/v1/runners/{}", org.runner_id);
+    assert!(org.me.post(&its, json!({"open_to_org": false})).await.fails(422).contains("the org's own"));
+    bob.post(&format!("{its}/remove"), json!({})).await.fails(403);
+    org.me.post(&format!("{its}/remove"), json!({})).await.ok();
+}
+
+#[tokio::test]
+async fn a_member_puts_agents_on_their_own_runner_and_not_on_anothers() {
     let org = Org::new().await;
     let (bob, _) = member(&org, "bob").await;
     let (_, bobs) = runner_of(&org, &bob, "bob's laptop").await;
     // Another person's machine is theirs alone, even to an admin.
     assert!(org.agent_with(json!({"handle": "fox", "runner": bobs})).await.fails(403).contains("owner"));
     let fox = bob.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": bobs})).await.ok();
-    // The org's own runner holds nobody's files: a member fills it, by making an agent there or moving one there.
-    bob.post("/v1/agents", json!({"handle": "otter", "name": "Otter", "runner": org.runner_id})).await.ok();
-    let moved =
-        bob.post(&format!("/v1/agents/{}", fox["id"].as_str().unwrap()), json!({"runner": org.runner_id})).await.ok();
-    assert_eq!(moved["runner"], json!(org.runner_id));
-    // Filling it is not running it: only an admin removes it.
+    // The runner the org began with is its first person's, so a member neither makes an agent there, nor moves one
+    // there, nor removes it.
+    let why = bob.post("/v1/agents", json!({"handle": "otter", "name": "Otter", "runner": org.runner_id})).await;
+    assert!(why.fails(403).contains("owner"));
+    bob.post(&format!("/v1/agents/{}", fox["id"].as_str().unwrap()), json!({"runner": org.runner_id})).await.fails(403);
     bob.post(&format!("/v1/runners/{}/remove", org.runner_id), json!({})).await.fails(403);
 }

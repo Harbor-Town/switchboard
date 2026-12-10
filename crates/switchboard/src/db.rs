@@ -48,6 +48,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0003_no_start_after_stop", include_str!("../../../migrations/0003_no_start_after_stop.sql")),
     ("0004_enrolment", include_str!("../../../migrations/0004_enrolment.sql")),
     ("0005_runner_open_to_org", include_str!("../../../migrations/0005_runner_open_to_org.sql")),
+    ("0006_one_persons_runner", include_str!("../../../migrations/0006_one_persons_runner.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -1552,12 +1553,11 @@ pub async fn enrol(
             if waiting.select(enrolment::id).for_update().first::<Uuid>(c).await.optional()?.is_none() {
                 return Err(Stop::With(Enrolled::NoSuchCode));
             }
+            // A runner is one person's, whatever a code from before that says.
             let runner =
-                make_runner(c, org, &e.name, Some(e.owner_id), e.open_to_org, Some(cap)).await.map_err(|stop| {
-                    match stop {
-                        Stop::With(why) => Stop::With(Enrolled::Not(why)),
-                        Stop::Db(e) => Stop::Db(e),
-                    }
+                make_runner(c, org, &e.name, Some(e.owner_id), false, Some(cap)).await.map_err(|stop| match stop {
+                    Stop::With(why) => Stop::With(Enrolled::Not(why)),
+                    Stop::Db(e) => Stop::Db(e),
                 })?;
             let used = diesel::update(enrolment::table.filter(enrolment::id.eq(e.id)))
                 .set((enrolment::used_at.eq(diesel::dsl::now), enrolment::runner_id.eq(runner)))
