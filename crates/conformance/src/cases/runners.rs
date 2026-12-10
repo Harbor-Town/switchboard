@@ -143,6 +143,8 @@ pub async fn a_persons_runner_takes_asks_only_from_its_owner(t: Target) {
     let before = org.log().await.len();
     let why = org.me.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await.fails(403);
     assert!(why.contains("@wren runs on @ann's own computer, which takes asks only from them"), "{why}");
+    let direct = |all: Value| all["conversations"].as_array().unwrap().iter().filter(|c| c["kind"] == "dm").count();
+    assert_eq!(direct(org.me.get("/v1/conversations").await.ok()), 0, "no direct conversation is made for a refused ask");
     org.me.post("/v1/messages", json!({"conversation": conversation, "to": [wren, org.me_id], "text": "hi"})).await.fails(403);
     // A message that asks a closed runner's agent among others asks none of them.
     org.me.post("/v1/messages", json!({"conversation": both, "to": [fox, wren], "text": "hi both"})).await.fails(403);
@@ -179,7 +181,15 @@ pub async fn an_owner_opens_their_runner_to_the_org_and_closes_it_again(t: Targe
     assert_eq!(told["body"]["id"], json!(id));
     org.me.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await.ok();
 
+    // A turn asked while it was open is still someone else's once it closes: what it asks is not the owner asking.
+    let owl = agent_on(&ann, &id, "owl").await;
+    let theirs = opened(&org.me.post("/v1/messages", json!({"to": [wren], "text": "a long one"})).await.ok());
+    hers.post("/v1/messages", json!({"as": wren, "task": theirs, "to": [owl], "text": "help"})).await.ok();
     ann.post(&path, json!({"open_to_org": false})).await.ok();
+    hers.post("/v1/messages", json!({"as": wren, "task": theirs, "to": [owl], "text": "help"})).await.fails(403);
+    hers.post("/v1/messages", json!({"as": wren, "closes": theirs, "to": [owl], "text": "done, owl next"})).await.fails(403);
+    hers.post("/v1/messages", json!({"as": wren, "closes": theirs, "text": "done"})).await.ok();
+    assert_eq!(hers.get("/v1/me").await.ok()["open_to_org"], json!(false), "a runner is told whether it is open");
     watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(id) && e["body"]["open_to_org"] == false).await;
     org.me.post("/v1/messages", json!({"to": [wren], "text": "again"})).await.fails(403);
 

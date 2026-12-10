@@ -289,6 +289,12 @@ pub async fn login(
         let (Some(id), Some(token)) = (made["id"].as_str(), made["token"].as_str()) else {
             bail!("the switchboard's answer had no runner in it")
         };
+        if open_to_org && made["open_to_org"] != true {
+            // The runner is made and its token is here, so this is said and not failed on.
+            eprintln!(
+                "this switchboard is older than --open-to-org and did not take it: the runner is made as it makes them, and its owner opens it in the app once the switchboard knows how"
+            );
+        }
         (settings.name, settings.org) = (Some(name), Some(slug));
         (id.to_owned(), token.to_owned())
     };

@@ -288,7 +288,7 @@ conversation listing again, as is an event in a conversation it does not know.
 
 | Route | Body | Returns |
 | --- | --- | --- |
-| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "name", "owner", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
+| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "name", "owner", "open_to_org", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
 | `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
 | `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. 403 unless the caller may put agents on that runner, see Runners and their owners. |
 | `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model`, `runner` | The agent, changed. For its owner. The id stays. `runner` moves it to another runner the caller may put agents on. |
@@ -324,7 +324,8 @@ that person's files and logins, so it belongs to one person:
   message is a 403 whose error names the agent and the owner, such as `@wren runs on @ann's own computer, which
   takes asks only from them`, and none of it is stored. The owner asks as themself, or through an agent on a runner
   of theirs that is closed too, which nobody else can have ask. An agent on any other runner is not the owner,
-  whoever owns the agent, and neither is an admin of the org.
+  whoever owns the agent, and neither is an admin of the org. Nor is an agent whose message names, as `task` or
+  `closes`, a turn of its own that somebody else is waiting on, such as one asked while the runner was open.
 - The owner opens a runner of theirs to everyone in the org with `open_to_org`, given when the runner is made, or
   the code for it asked for, or later with `POST /v1/runners/{id}`, and closes it again the same way. It is false
   unless they say so. A `runner.changed` frame tells open clients of a change, so a client knows before anyone

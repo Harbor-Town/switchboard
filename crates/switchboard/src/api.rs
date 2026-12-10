@@ -363,6 +363,20 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
             to.push(app.actor(p.org, actor).await?.ok_or(no_one(actor))?);
         }
     }
+    let open: Vec<(Uuid, Uuid)> =
+        to.iter().filter(|a| a.kind == "agent" && a.id != from.id).map(|a| (Uuid::now_v7(), a.id)).collect();
+    let idempotency_key = key("an idempotency key", m.idempotency_key)?;
+    // Asked before the conversation is found, since finding a direct one makes it: a refused ask leaves nothing.
+    let asked = to.iter().filter(|a| open.iter().any(|&(_, assignee)| assignee == a.id));
+    if let Err(refused) = may_ask(&app, p.org, &from, m.task.or(m.closes), asked).await {
+        // A retry of an ask that was stored before the runner closed is given its first answer, as any retry is.
+        return match &idempotency_key {
+            Some(c) => {
+                db::event_by_idempotency_key(&app.pool, p.org, from.id, c).await?.map(|e| Json(json!(e))).ok_or(refused)
+            }
+            None => Err(refused),
+        };
+    }
     let (conversation, task, mv) = match (m.closes, m.conversation) {
         // A reply goes to its task's conversation; the write path looks that up.
         (Some(closes), _) => (None, Some(closes), Some("closed")),
@@ -375,10 +389,6 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
             ));
         }
     };
-    let open: Vec<(Uuid, Uuid)> =
-        to.iter().filter(|a| a.kind == "agent" && a.id != from.id).map(|a| (Uuid::now_v7(), a.id)).collect();
-    let may = may_ask(&app, p.org, &from, to.iter().filter(|a| open.iter().any(|&(_, assignee)| assignee == a.id)));
-    let may = may.await;
     let body = body::json(body::Message {
         text: m.text,
         to: to.iter().map(|a| a.id).collect(),
@@ -387,7 +397,6 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
         stopped: m.closes.is_some() && m.stopped,
         failed: m.closes.is_some() && m.failed,
     });
-    let idempotency_key = key("an idempotency key", m.idempotency_key)?;
     let a = db::Append {
         org: p.org,
         actor: from.id,
@@ -399,15 +408,10 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
         idempotency_key: idempotency_key.clone(),
         body,
     };
-    let done = match may {
-        Ok(()) => append(&app, p.org, a).await,
-        Err(refused) => Err(refused),
-    };
-    match done {
+    match append(&app, p.org, a).await {
         Ok(e) => Ok(Json(json!(e))),
         // If this sender already stored a post under this idempotency key, the first try went through and its answer was lost,
-        // and this one failed for that reason (the key is taken, the task it replied to is closed, or the runner it
-        // asked has closed since). Give that answer.
+        // and this one failed for that reason (the key is taken, or the task it replied to is closed). Give that answer.
         Err(e) => match idempotency_key {
             Some(c) => {
                 db::event_by_idempotency_key(&app.pool, p.org, from.id, &c).await?.map(|e| Json(json!(e))).ok_or(e)
@@ -423,7 +427,8 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
 ///
 /// The owner asks as themself, or through an agent on a runner of theirs that is closed too: nobody else can ask
 /// that agent, so whatever it asks, the owner had it ask. An agent on an open runner of theirs is not them, since
-/// anyone in the org can have it ask.
+/// anyone in the org can have it ask. Nor is an agent on a closed one while the turn it says it is in, `turn`, is
+/// one somebody else is waiting on: a task opened before the runner closed, or before the agent was moved there.
 ///
 /// This is asked before the write and not inside it. A runner closed, or an agent moved, while a message is on its
 /// way can still get that one message.
@@ -431,13 +436,23 @@ async fn may_ask(
     app: &App,
     org: Uuid,
     from: &db::Actor,
+    turn: Option<Uuid>,
     asked: impl Iterator<Item = &Arc<db::Actor>>,
 ) -> Result<(), ApiError> {
     let asked: Vec<(&db::Actor, Uuid)> = asked.filter_map(|a| Some((&**a, a.runner_id?))).collect();
     if asked.is_empty() {
         return Ok(());
     }
-    let mut ids: Vec<Uuid> = asked.iter().map(|&(_, runner)| runner).chain(from.runner_id).collect();
+    // Who is waiting on the turn this is sent from, if it is a turn of the sender's.
+    let waiter = match turn.filter(|_| from.runner_id.is_some()) {
+        Some(turn) => match db::task_by_id(&app.pool, org, turn).await?.filter(|t| t.assignee_id == from.id) {
+            Some(task) => app.actor(org, task.waiter_id).await?,
+            None => None,
+        },
+        None => None,
+    };
+    let theirs = waiter.as_ref().and_then(|w| w.runner_id);
+    let mut ids: Vec<Uuid> = asked.iter().map(|&(_, runner)| runner).chain(from.runner_id).chain(theirs).collect();
     ids.sort_unstable();
     ids.dedup();
     let runners = db::runner_asks(&app.pool, org, &ids).await?;
@@ -445,11 +460,12 @@ async fn may_ask(
     let kept_by = |runner: Uuid| {
         runners.iter().find(|&&(id, ..)| id == runner).and_then(|&(_, owner, open)| owner.filter(|_| !open))
     };
-    // Who is asking, as far as a closed runner is concerned.
-    let asker = match from.runner_id {
+    // The person an actor asks for, as far as a closed runner is concerned: themself, or whoever keeps its runner.
+    let behind = |actor: &db::Actor| match actor.runner_id {
         Some(runner) => kept_by(runner),
-        None => Some(from.id),
+        None => Some(actor.id),
     };
+    let asker = behind(from).filter(|&owner| waiter.as_ref().is_none_or(|w| behind(w) == Some(owner)));
     for (agent, runner) in asked {
         let Some(owner) = kept_by(runner) else { continue };
         if asker != Some(owner) {
@@ -624,7 +640,7 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
             let mut agents: Vec<_> = dir.by_id.values().filter(|a| a.runner_id == Some(id)).collect();
             agents.sort_by(|a, b| a.handle.cmp(&b.handle));
             let it = db::runner_by_id(&app.pool, p.org, id, app.limits.silent()).await?;
-            json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "agents": agents})
+            json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "open_to_org": it.as_ref().is_some_and(|r| r.open_to_org), "agents": agents})
         }
     };
     me["org_slug"] = json!(org_slug);
