@@ -48,6 +48,9 @@ pub struct Harness {
     plan: bool,
     /// The model to ask the harness for once a session is open. None leaves the harness's own default.
     pub model: Option<String>,
+    /// It is started to be signed in (`signin`): it is told that a login command of its own can be run for it, so
+    /// that it offers those.
+    pub signs_in: bool,
 }
 
 impl Harness {
@@ -60,7 +63,7 @@ impl Harness {
             .stdout(Stdio::piped())
             .stderr(if std::env::var_os("RUNNER_HARNESS_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() });
         // The runner's own secrets are not an agent's to read.
-        for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
+        for secret in SECRETS {
             command.env_remove(secret);
         }
         // A harness with a key runs on the key (`keys`), and is handed no plan's sign-in besides.
@@ -89,6 +92,7 @@ impl Harness {
             signed_in_with: None,
             plan: given.plan,
             model: None,
+            signs_in: false,
         })
     }
 
@@ -184,9 +188,14 @@ impl Harness {
 
     /// The handshake. Returns what the harness says about itself, and remembers the ways it offers to take a key.
     pub async fn initialize(&mut self) -> Result<Value> {
+        let mut capabilities = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
+        if self.signs_in {
+            capabilities["auth"] = json!({"terminal": true});
+            capabilities["_meta"] = json!({"terminal-auth": true});
+        }
         let params = json!({
             "protocolVersion": 1,
-            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+            "clientCapabilities": capabilities,
             "clientInfo": {"name": "harbor-runner", "title": "Harbor runner", "version": env!("CARGO_PKG_VERSION")},
         });
         let info = self.request("initialize", params, None).await?;
@@ -280,6 +289,9 @@ fn update(u: &Value) -> Option<Update> {
 }
 
 /// The harnesses this runner knows how to start. Anything else is taken as a command line.
+/// The runner's own secrets, which nothing it starts is given.
+pub const SECRETS: [&str; 2] = ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"];
+
 pub const HARNESSES: [(&str, &str); 5] = [
     ("mock", "mock-harness"),
     ("claude", "npx -y @agentclientprotocol/claude-agent-acp@0.113.0"),

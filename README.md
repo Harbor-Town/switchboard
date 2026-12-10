@@ -63,6 +63,19 @@ key in the environment, then a kept key, then the harness's own sign-in. Whose s
 owner's business, and a runner takes asks from its owner alone. A harness with neither a key nor a sign-in says so
 when it is asked for a session, and its agent answers with how to give it one.
 
+`runner sign-in` signs a harness in, by the ways the harness itself offers, as an editor does:
+
+```sh
+runner sign-in codex --list      # chat-gpt, and api-key, which is `runner key set`
+runner sign-in codex chat-gpt    # codex opens the browser and waits for you there
+runner sign-in claude claude-ai-login
+```
+
+The runner knows no provider's sign-in. It starts the harness outside the sandbox, asks it to sign in or runs the
+login command it names, and stops it. What comes of it is the harness's to keep, where it keeps its own; the runner
+never sees it. `--list --json` gives the ways for a program to draw, each with a `kind`: `sign-in` (the harness does
+it), `command` (a login command of its own), `key`, or `other`. A machine with no browser is not served yet.
+
 Three things the runner does not check:
 
 - **Whose sign-in it is.** Whatever a harness is signed in to as the runner's user is what it runs on with no key,
