@@ -41,7 +41,7 @@ pub struct Harness {
     pub allow_tools: bool,
     /// Print every line in and out, for the probe.
     pub trace: bool,
-    /// The sign-in methods the harness offered at initialize, and the one used, if any.
+    /// The ways to give it a key that the harness offered at initialize, and the one used, if any.
     pub auth_methods: Vec<String>,
     pub signed_in_with: Option<String>,
     /// The model to ask the harness for once a session is open. None leaves the harness's own default.
@@ -60,6 +60,10 @@ impl Harness {
         // The runner's own secrets are not an agent's to read.
         for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
             command.env_remove(secret);
+        }
+        // A harness here runs on an API key (`key`), never on somebody's plan.
+        for plan in PLAN_TOKENS {
+            command.env_remove(plan);
         }
         // In the runner's image, a harness is another user than the runner.
         crate::sandbox::run_apart(&mut command)?;
@@ -167,7 +171,7 @@ impl Harness {
         }
     }
 
-    /// The handshake. Returns what the harness says about itself, and remembers the sign-in methods it offers.
+    /// The handshake. Returns what the harness says about itself, and remembers the ways it offers to take a key.
     pub async fn initialize(&mut self) -> Result<Value> {
         let params = json!({
             "protocolVersion": 1,
@@ -184,24 +188,20 @@ impl Harness {
         Ok(info)
     }
 
-    /// Open a session, signing in first with the harness's API-key method when it offers one. The key itself comes
-    /// from the harness's own environment variable or config. Some harnesses (Gemini CLI) open a session without a
-    /// sign-in and then hang on the first prompt, so the sign-in cannot wait for session/new to fail.
+    /// Open a session, giving the harness its API key first when it offers a method for one. The key itself comes
+    /// from the harness's own environment variable. A harness that offers the method and has no key is not started
+    /// on whatever else is signed in on the machine: that is somebody's plan, which is theirs alone (`key`). Some
+    /// harnesses (Gemini CLI) open a session without a key and then hang on the first prompt, so this cannot wait
+    /// for session/new to fail.
     pub async fn new_session(&mut self, cwd: &Path) -> Result<String> {
-        let mut signin_error = None;
         if let Some(method) = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned()
         {
-            match self.request("authenticate", json!({"methodId": method}), None).await {
-                Ok(_) => self.signed_in_with = Some(method),
-                // No key set is fine if the harness is signed in another way, so this is only reported if session/new fails too.
-                Err(e) => signin_error = Some(format!("signing in with `{method}` failed: {e:#}")),
-            }
+            self.request("authenticate", json!({"methodId": method}), None)
+                .await
+                .with_context(|| format!("the harness did not take an API key (`{method}`)"))?;
+            self.signed_in_with = Some(method);
         }
-        let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": []}), None).await;
-        let r = match (r, signin_error) {
-            (Err(e), Some(s)) => return Err(e.context(s)),
-            (r, _) => r?,
-        };
+        let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": []}), None).await?;
         let id = r["sessionId"].as_str().map(str::to_owned).context("session/new gave no sessionId")?;
         if let Some(model) = self.model.clone() {
             // The config option is the current way to choose a model; set_model is the older, unstable one.
@@ -277,6 +277,39 @@ pub const HARNESSES: [(&str, &str); 5] = [
     ("opencode", "npx -y opencode-ai@1.19.6 acp"),
 ];
 
+/// What a harness's plan sign-in can be handed to it in. A harness never gets these from the runner.
+const PLAN_TOKENS: [&str; 1] = ["CLAUDE_CODE_OAUTH_TOKEN"];
+
+/// What each harness takes its API key from: any one of these is enough. The last two of Claude's say the key is a
+/// cloud provider's own. A harness not listed needs none (opencode's free models), or is a command line of the
+/// runner's own, which is its owner's to set up.
+const KEYS: [(&str, &[&str]); 3] = [
+    ("claude", &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]),
+    ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
+    ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+];
+
+/// Refuses to start a harness that has no API key. Harnesses run on keys alone: a Claude, ChatGPT or Google plan
+/// signed in on the machine is one person's, and its terms do not let a program like this one run on it. `cmd` is
+/// the harness's command and `set` says whether an environment variable is set to something.
+pub fn key(cmd: &[String], set: impl Fn(&str) -> bool) -> Result<()> {
+    let Some((name, keys)) = KEYS.iter().find(|(name, _)| known(name).is_some_and(|line| line == cmd)) else {
+        return Ok(());
+    };
+    if keys.iter().any(|k| set(k)) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "my runner has no API key for {name}: set {} where the runner starts. A plan signed in on the machine is not used",
+        keys[0]
+    )
+}
+
+/// Whether the runner's environment has `name` set to something.
+pub fn in_env(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
 /// The command for a harness this runner knows by name. An agent may ask for one of these and nothing else: what an
 /// agent asks for comes from the switchboard, and that must never be able to name a program to run.
 pub fn known(harness: &str) -> Option<Vec<String>> {
@@ -302,6 +335,30 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::claude_without_a_key("claude", &[], false)]
+    #[case::claude_with_its_key("claude", &["ANTHROPIC_API_KEY"], true)]
+    #[case::claude_on_a_cloud_providers("claude", &["CLAUDE_CODE_USE_BEDROCK"], true)]
+    #[case::claude_with_a_plans_token_alone("claude", &["CLAUDE_CODE_OAUTH_TOKEN"], false)]
+    #[case::codex_with_another_harnesss_key("codex", &["ANTHROPIC_API_KEY"], false)]
+    #[case::codex_with_either_of_its_keys("codex", &["CODEX_API_KEY"], true)]
+    #[case::gemini_without_a_key("gemini", &[], false)]
+    #[case::opencode_needs_none("opencode", &[], true)]
+    #[case::the_mock_needs_none("mock", &[], true)]
+    fn a_harness_starts_only_with_an_api_key(#[case] harness: &str, #[case] set: &[&str], #[case] starts: bool) {
+        let said = key(&known(harness).unwrap(), |name| set.contains(&name));
+        assert_eq!(said.is_ok(), starts, "{said:?}");
+        if let Err(e) = said {
+            let e = e.to_string();
+            assert!(e.contains(harness) && e.contains("API key") && e.contains("plan"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_command_line_of_the_runners_own_is_its_owners_to_set_up() {
+        assert!(key(&command("npx -y some-acp-agent"), |_| false).is_ok());
+    }
 
     fn options() -> Value {
         json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}])

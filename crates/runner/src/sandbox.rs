@@ -227,8 +227,8 @@ fn home() -> PathBuf {
     real(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")))
 }
 
-/// Under the home folder: where the harnesses, and the package managers that start them, keep their own state. A
-/// harness that cannot write these cannot stay signed in.
+/// Under the home folder: where the harnesses, and the package managers that start them, keep their own state
+/// (sessions, settings, caches). A harness that cannot write these does not start.
 const STATE: &[&str] = &[
     ".claude",
     ".codex",
@@ -240,7 +240,6 @@ const STATE: &[&str] = &[
     ".npm",
     "Library/Caches",
     "Library/Logs",
-    "Library/Keychains",
 ];
 
 /// Under the home folder: where keys are kept. An agent can neither read nor write these.
@@ -357,7 +356,7 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf]) -> String {
         "(allow default)".to_owned(),
         "(deny file-write*)".to_owned(),
         format!("(allow file-write* {})", subpaths(&writable)),
-        // Claude Code keeps its sign-in beside its folder, and replaces it through a copy next to it.
+        // Claude Code keeps its settings beside its folder, and replaces them through a copy next to it.
         format!("(allow file-write* (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
         format!("(deny file-read* file-write* {})", subpaths(&secrets())),
         // SSH private keys, by their usual names. The config, the known hosts and the public halves stay readable,

@@ -155,7 +155,7 @@ pub async fn a_person_or_runner_asked_for_with_a_bad_lifetime_is_not_made(t: Tar
     let people = format!("/v1/admin/orgs/{}/people", org.id);
     for days in [0, -1, 366] {
         admin.post(&people, json!({"handle": "bob", "name": "Bob", "days": days})).await.fails(422);
-        admin.post(&format!("/v1/admin/orgs/{}/runners", org.id), json!({"name": "spare", "days": days})).await.fails(422);
+        admin.post(&format!("/v1/admin/orgs/{}/runners", org.id), json!({"name": "spare", "owner": org.me_id, "days": days})).await.fails(422);
     }
     assert_eq!(admin.get(&format!("/v1/admin/orgs/{}/tokens", org.id)).await.ok()["tokens"].as_array().unwrap().len(), 2);
     admin.post(&people, json!({"handle": "bob", "name": "Bob", "days": 1})).await.ok();

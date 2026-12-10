@@ -58,7 +58,6 @@ cases! {
         a_bad_change_changes_nothing_and_uses_no_seq,
         only_the_owner_changes_an_agent,
         only_a_runners_owner_puts_an_agent_on_it,
-        everyone_puts_agents_on_the_orgs_own_runner,
         an_agent_moves_to_another_runner_its_owner_may_use,
     ],
     conversations: [
@@ -112,9 +111,9 @@ cases! {
         a_removed_runner_is_gone_for_good,
         a_runner_is_removed_by_its_owner_or_an_admin_of_the_org,
         an_owner_gives_their_runner_another_token,
-        the_admin_makes_a_runner_for_a_person_or_for_the_org,
+        the_admin_makes_a_runner_for_a_person,
         a_persons_runner_takes_asks_only_from_its_owner,
-        an_owner_opens_their_runner_to_the_org_and_closes_it_again,
+        a_runner_is_not_opened_to_the_org,
         an_agent_asks_a_closed_runner_only_for_its_owner,
     ],
     tokens: [

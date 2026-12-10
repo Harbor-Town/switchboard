@@ -99,7 +99,7 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
     );
     let listed = bob_is.get("/v1/runners").await.ok();
     let it = listed["runners"].as_array().unwrap().iter().find(|r| r["id"] == json!(id)).unwrap();
-    assert_eq!(it["open_to_org"], json!(false), "it takes asks from Bob alone unless he says otherwise");
+    assert_eq!(it["open_to_org"], json!(false), "it takes asks from Bob alone");
     // The token that made the runner was Bob's for a moment, and is not left good.
     let tokens = bob_is.get("/v1/tokens").await.ok();
     let made_with: Vec<&Value> =
@@ -154,13 +154,12 @@ async fn someone_in_two_orgs_says_which_the_runner_is_for() {
     };
     let (ok, said) = sign_in(&[]).await;
     assert!(!ok && said.contains("--org") && said.contains("acme") && said.contains("other"), "{said}");
-    let (ok, said) = sign_in(&["--org", "other", "--open-to-org"]).await;
+    let (ok, said) = sign_in(&["--org", "other"]).await;
     assert!(ok, "{said}");
     let saved = settings(&dir);
     assert_eq!(saved["org"], "other");
     let listed = other.me.get("/v1/runners").await.ok();
-    let it = listed["runners"].as_array().unwrap().iter().find(|r| r["id"] == saved["runner"]).unwrap();
-    assert_eq!(it["open_to_org"], json!(true), "--open-to-org lets everyone in the org ask its agents");
+    assert!(listed["runners"].as_array().unwrap().iter().any(|r| r["id"] == saved["runner"]), "{listed}");
 }
 
 #[tokio::test]
@@ -215,10 +214,10 @@ async fn a_code_on_stdin_makes_the_machine_a_runner_of_whoever_asked() {
     assert!(!again.join("runner.json").exists(), "nothing is saved");
     let (ok, said) = ran(runner(&again, &["login", "--url", org.url(), "--code-stdin"]), Some("")).await;
     assert!(!ok && said.contains("no code came on standard input"), "{said}");
-    // Who may ask its agents was said when the code was asked for, so it is not said again here.
-    let open = ["login", "--url", org.url(), "--code-stdin", "--open-to-org"];
-    let (ok, said) = ran(runner(&again, &open), Some(code)).await;
-    assert!(!ok && said.contains("--open-to-org") && said.contains("a runner's already"), "{said}");
+    // The runner's name was said when the code was asked for, so it is not said again here.
+    let named = ["login", "--url", org.url(), "--code-stdin", "--name", "another"];
+    let (ok, said) = ran(runner(&again, &named), Some(code)).await;
+    assert!(!ok && said.contains("--name") && said.contains("a runner's already"), "{said}");
 }
 
 /// A runner that keeps its own token makes a new one when the old is close to running out, keeps it where the old

@@ -5,7 +5,7 @@
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
 //!                 [--no-keep-awake] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
-//!   runner login  --url URL [--org SLUG] [--name NAME] [--open-to-org] [--no-browser]
+//!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser]
 //!                 [--token-stdin | --code-stdin] [--config FILE]
 //!   runner logout [--config FILE]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
@@ -118,15 +118,13 @@ async fn main() -> Result<()> {
                 (false, true) => login::Given::Code,
                 (false, false) => login::Given::Nothing,
             };
-            // Whether anyone in the org may ask this machine's agents, and not only whoever signs in. Off unless asked.
-            let open_to_org = args.flag("--open-to-org");
-            if given != login::Given::Nothing && (org.is_some() || name.is_some() || open_to_org) {
+            if given != login::Given::Nothing && (org.is_some() || name.is_some()) {
                 anyhow::bail!(
-                    "--org, --name and --open-to-org are for signing in here: a token or a code is a runner's already, with its org, its name and who may ask its agents"
+                    "--org and --name are for signing in here: a token or a code is a runner's already, with its org and its name"
                 );
             }
             let no_browser = args.flag("--no-browser");
-            login::login(&conf::file(config), url, org, name, open_to_org, given, no_browser).await
+            login::login(&conf::file(config), url, org, name, given, no_browser).await
         }
         Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
@@ -317,7 +315,7 @@ async fn probe(
     let methods: Vec<&str> =
         info["authMethods"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str()).collect()).unwrap_or_default();
     println!(
-        "  initialize {:>6} ms  protocol {}  agent {} {}  sign-in methods {methods:?}",
+        "  initialize {:>6} ms  protocol {}  agent {} {}  key methods {methods:?}",
         t0.elapsed().as_millis(),
         info["protocolVersion"],
         info["agentInfo"]["name"].as_str().unwrap_or("?"),
@@ -326,9 +324,11 @@ async fn probe(
     if handshake_only {
         return Ok(());
     }
+    // A session is what needs the key: the handshake says what the harness is without one.
+    acp::key(&acp::command(harness), acp::in_env)?;
     let t1 = Instant::now();
     let session = tokio::time::timeout(timeout, h.new_session(cwd)).await.context("session/new timed out")??;
-    let auth = h.signed_in_with.as_ref().map(|m| format!("  (signed in with {m})")).unwrap_or_default();
+    let auth = h.signed_in_with.as_ref().map(|m| format!("  (its key given with {m})")).unwrap_or_default();
     let model = model.map(|m| format!("  (model {m})")).unwrap_or_default();
     println!("  session    {:>6} ms  {session}{auth}{model}", t1.elapsed().as_millis());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -764,6 +764,7 @@ async fn turn(
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
         let cmd = harness(&startup, &acp::command(&now.harness))?;
+        acp::key(&cmd, acp::in_env)?;
         let mut h = Harness::spawn(
             &if now.sandbox {
                 sandbox::wrap(&cmd, cwd, &sandbox::own_files(setup.conf.file.as_deref(), &now.token))?

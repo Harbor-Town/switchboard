@@ -50,7 +50,9 @@ git-ignored `.env` here or in the folder above:
 | `gemini` | `GEMINI_API_KEY` |
 | `opencode` | none for its free models |
 
-The runner signs in with a harness's API-key method when it offers one. `--model <name>` asks the harness for one of
+A harness runs on that key and nothing else: the runner does not start `claude`, `codex` or `gemini` without one,
+and a Claude, ChatGPT or Google plan signed in on the machine is not used, since a plan is one person's and its
+terms do not let a program like this one run on it. `--model <name>` asks the harness for one of
 the models it lists (`just runner gemini --model gemini-3.8-flash`); without it the harness picks. The runner allows
 a harness's tool permission requests; started with `--no-tools` it rejects them.
 
@@ -80,9 +82,8 @@ runner logout                                    # revoke the token and forget i
   switchboard, `runner logout` and `runner login` again. If you are in several orgs, `--org <slug>` says which; a runner belongs to one. A program that has
   already made the runner hands over its token with `runner login --token-stdin`.
 - **Who may ask.** A runner you sign in is your own machine, so its agents take asks from you alone: a message
-  from anyone else that addresses one is refused, though everyone still reads what the agents do. `runner login
-  --open-to-org` makes a runner that everyone in the org may ask, and its owner opens or closes one later in the
-  app (`POST /v1/runners/{id}`).
+  from anyone else that addresses one is refused, though everyone still reads what the agents do. A runner is
+  one person's, on one machine, and is not shared with the rest of the org.
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
   kept (never the token), the harness and model, the switches below, and each agent's folder. It is
   `runner.json` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
@@ -250,8 +251,9 @@ just load --orgs 1 --posters 32 --subs 100 --secs 5
 - **Asks can be paused.** While the admin has paused asks in an org, any post that would open a task is refused
   with 423 and the admin's reason. Replies owed still close their tasks, and nothing about an agent changes.
 - **A person's machine takes asks from that person.** A runner with an owner refuses, with 403, a message from
-  anyone else that would open a task for one of its agents, until its owner sets `open_to_org`. Reading is not
-  limited by this, and the org's own runners, which have no owner, are asked by everyone.
+  anyone else that would open a task for one of its agents. Reading is not limited by this. Every runner a
+  switchboard makes now has an owner and is not opened to the org: `open_to_org` and a runner with no owner are
+  refused with 422, and kept in the schema for the day one runner serves several people.
 
 ## Not in this pass
 

@@ -423,7 +423,10 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
 
 /// Refuse a message that would open a task for an agent whose runner takes asks from its owner alone, unless it is
 /// the owner who asks. A runner with an owner is a machine of theirs, with their files and logins on it, so what
-/// its agents are asked to do there is the owner's to say until they open it to the org.
+/// its agents are asked to do there is the owner's to say.
+///
+/// No runner is open to the org now, and none is made without an owner (see `ONE_PERSONS`); what is said of open
+/// ones below is for a runner made before that, and for the day one runner serves several people.
 ///
 /// The owner asks as themself, or through an agent on a runner of theirs that is closed too: nobody else can ask
 /// that agent, so whatever it asks, the owner had it ask. An agent on an open runner of theirs is not them, since
@@ -674,6 +677,9 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
     if b.owner.is_some() {
         return Err(ApiError::new(422, "a runner you make is yours: `owner` is for the server's admin"));
     }
+    if b.open_to_org {
+        return Err(ApiError::new(422, format!("{ONE_PERSONS}: `open_to_org` is not taken")));
+    }
     let runner_name = name("name", &b.name)?.to_owned();
     let expires_at = expiry(b.days)?;
     // The runner and its token are made even if the caller hangs up, so no runner is left without a token.
@@ -715,11 +721,12 @@ async fn runs(app: &App, p: Principal, runner: &db::Runner) -> Result<bool, ApiE
 
 #[derive(Deserialize)]
 struct RunnerChange {
-    /// Whether anyone in the org may ask the agents the runner hosts.
+    /// Whether anyone in the org may ask the agents the runner hosts. Only false is taken: see `ONE_PERSONS`.
     open_to_org: bool,
 }
 
-/// Open a runner of the caller's own to the org's asks, or close it again. Every open client is told.
+/// Close a runner of the caller's own that was open to the org's asks. Opening one is refused: see `ONE_PERSONS`.
+/// Every open client is told.
 async fn update_runner(
     State(app): Ctx,
     p: Principal,
@@ -739,12 +746,20 @@ async fn update_runner(
     if p.who != Who::Person(owner) {
         return Err(ApiError::new(403, "only the runner's owner says who may ask its agents"));
     }
+    if b.open_to_org {
+        return Err(ApiError::new(422, format!("{ONE_PERSONS}: it cannot be opened to the org")));
+    }
     if !db::open_runner(&app.pool, p.org, runner, b.open_to_org).await? {
         return Err(gone());
     }
     let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
     Ok(Json(json!(it)))
 }
+
+/// What asking for a runner that more than one person asks is told. A runner is one person's, on one machine: its
+/// agents run with that person's files and keys. `open_to_org` and a runner with no owner are kept in the protocol
+/// and the schema for the day one runner serves several people, and refused until then.
+const ONE_PERSONS: &str = "a runner is one person's, and takes asks from them alone";
 
 /// What asking to open a runner with no owner is told.
 const NO_OWNER_TO_OPEN: &str =
@@ -796,6 +811,9 @@ async fn post_enrolment(State(app): Ctx, p: Principal, Json(b): Json<NewEnrolmen
     let Who::Person(owner) = p.who else {
         return Err(ApiError::new(403, "a machine is added by the person whose machine it is"));
     };
+    if b.open_to_org {
+        return Err(ApiError::new(422, format!("{ONE_PERSONS}: `open_to_org` is not taken")));
+    }
     let runner_name = name("name", &b.name)?;
     let minutes = match b.minutes.unwrap_or(ENROL_MINUTES) {
         m @ 1..=ENROL_MINUTES_MAX => m as i32,
@@ -1223,9 +1241,9 @@ struct NewRunner {
     name: String,
     /// How many days the runner's first token lasts.
     days: Option<i64>,
-    /// For the admin: the person whose runner it is. Without it the runner is the org's own.
+    /// For the admin, who must give it: the person whose runner it is.
     owner: Option<String>,
-    /// Whether anyone in the org may ask the agents it hosts, and not its owner alone.
+    /// Whether anyone in the org may ask the agents it hosts, and not its owner alone. Refused: see `ONE_PERSONS`.
     #[serde(default)]
     open_to_org: bool,
 }
@@ -1235,8 +1253,11 @@ async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
     let expires_at = expiry(b.days)?;
     let owner = b.owner.as_deref().map(id).transpose()?;
     // The admin's runners are not capped: the cap is on what a person can make for themself.
-    if b.open_to_org && owner.is_none() {
-        return Err(ApiError::new(422, NO_OWNER_TO_OPEN));
+    if owner.is_none() {
+        return Err(ApiError::new(422, format!("{ONE_PERSONS}: say whose it is with `owner`")));
+    }
+    if b.open_to_org {
+        return Err(ApiError::new(422, format!("{ONE_PERSONS}: `open_to_org` is not taken")));
     }
     let id = match db::create_runner(&app.pool, org, name("name", &b.name)?, owner, b.open_to_org, None)
         .await

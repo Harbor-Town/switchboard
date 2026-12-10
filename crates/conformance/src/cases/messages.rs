@@ -85,7 +85,7 @@ pub async fn an_idempotency_key_is_the_senders_own(t: Target) {
     let fox = org.agent("fox").await;
     let (bob, _) = org.person("bob").await;
     let mine = org.me.post("/v1/messages", json!({"to": [fox], "text": "mine", "idempotency_key": "c-1"})).await.ok();
-    let bobs = bob.post("/v1/messages", json!({"to": [fox], "text": "bob's", "idempotency_key": "c-1"})).await.ok();
+    let bobs = bob.post("/v1/messages", json!({"to": [org.me_id], "text": "bob's", "idempotency_key": "c-1"})).await.ok();
     assert_ne!(mine["seq"], bobs["seq"]);
 }
 
