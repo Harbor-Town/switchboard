@@ -9,6 +9,9 @@
 //!   MOCK_IGNORE_CANCEL=1   go quiet and never answer when cancelled, like a harness that has hung
 //!   MOCK_SIGNED_OUT=1      refuse a session with ACP's "authentication required", like a harness with no key that
 //!                          is signed in to nothing
+//!   MOCK_SIGN_IN=FILE      be signed in when FILE exists and refuse a session until then, and offer ways to sign
+//!                          in that make it: `mock-login`, done when asked to authenticate, and `mock-command`,
+//!                          which is this program run as `mock-harness --sign-in`. `mock-key` is offered and is a key
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
 //! `!write PATH`, `!read PATH`, and `!spawn`, which starts a child that outlives the turn and gives its pid.
@@ -47,6 +50,11 @@ fn send(v: Value) {
 }
 
 fn main() {
+    let sign_in = std::env::var_os("MOCK_SIGN_IN").map(std::path::PathBuf::from);
+    if std::env::args().nth(1).as_deref() == Some("--sign-in") {
+        std::fs::write(sign_in.expect("MOCK_SIGN_IN"), "by its command").unwrap();
+        return;
+    }
     let hold = std::env::var_os("MOCK_HOLD").map(std::path::PathBuf::from);
     let tool = std::env::var("MOCK_TOOL").map(|v| v != "0").unwrap_or(true);
     let ignore_cancel = std::env::var("MOCK_IGNORE_CANCEL").is_ok_and(|v| v == "1");
@@ -72,9 +80,21 @@ fn main() {
                 "protocolVersion": 1,
                 "agentCapabilities": {"loadSession": false},
                 "agentInfo": {"name": "mock-harness", "title": "Mock harness", "version": env!("CARGO_PKG_VERSION")},
-                "authMethods": [],
+                "authMethods": if sign_in.is_some() { json!([
+                    {"id": "mock-login", "name": "Mock account", "description": "Sign in with a mock account"},
+                    {"id": "mock-key", "name": "API key", "description": "Use a key", "_meta": {"api-key": {"provider": "mock"}}},
+                    {"id": "mock-command", "name": "Mock login", "description": "Run the mock's login", "_meta": {"terminal-auth":
+                        {"command": std::env::current_exe().unwrap(), "args": ["--sign-in"]}}},
+                ]) } else { json!([]) },
             })),
-            Some("session/new") if signed_out => send(
+            Some("authenticate") if msg["params"]["methodId"] == "mock-login" && sign_in.is_some() => {
+                std::fs::write(sign_in.as_ref().unwrap(), "by itself").unwrap();
+                reply(json!({}));
+            }
+            Some("authenticate") => send(
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "No such way to sign in"}}),
+            ),
+            Some("session/new") if signed_out || sign_in.as_ref().is_some_and(|file| !file.exists()) => send(
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Authentication required"}}),
             ),
             Some("session/new") => reply(json!({"sessionId": "mock-session"})),

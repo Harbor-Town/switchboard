@@ -48,6 +48,9 @@ pub struct Harness {
     plan: bool,
     /// The model to ask the harness for once a session is open. None leaves the harness's own default.
     pub model: Option<String>,
+    /// It is started to be signed in (`signin`): it is told that a login command of its own can be run for it, so
+    /// that it offers those.
+    pub signs_in: bool,
 }
 
 impl Harness {
@@ -89,6 +92,7 @@ impl Harness {
             signed_in_with: None,
             plan: given.plan,
             model: None,
+            signs_in: false,
         })
     }
 
@@ -184,9 +188,14 @@ impl Harness {
 
     /// The handshake. Returns what the harness says about itself, and remembers the ways it offers to take a key.
     pub async fn initialize(&mut self) -> Result<Value> {
+        let mut capabilities = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
+        if self.signs_in {
+            capabilities["auth"] = json!({"terminal": true});
+            capabilities["_meta"] = json!({"terminal-auth": true});
+        }
         let params = json!({
             "protocolVersion": 1,
-            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+            "clientCapabilities": capabilities,
             "clientInfo": {"name": "harbor-runner", "title": "Harbor runner", "version": env!("CARGO_PKG_VERSION")},
         });
         let info = self.request("initialize", params, None).await?;

@@ -206,6 +206,83 @@ async fn an_agent_whose_harness_is_not_signed_in_says_how_to_mend_it() {
     assert_eq!((&reply(&events)["failed"], org.task(&task).await["state"].as_str()), (&json!(true), Some("closed")));
 }
 
+/// `runner sign-in mock ...` with the mock harness signed in once `file` exists. Gives whether it succeeded and what
+/// it printed.
+async fn sign_in(file: &std::path::Path, words: &[&str]) -> (bool, String) {
+    let out = Command::new(exe())
+        .args(["sign-in", "mock"])
+        .args(words)
+        .env("MOCK_SIGN_IN", file)
+        .env("HARBOR_HOME", home())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+}
+
+/// A harness is signed in by a way it offers itself, and an agent that could not answer for want of it then does,
+/// with no restart of the runner.
+#[rstest]
+#[case::the_harness_does_it_when_asked("mock-login", "by itself")]
+#[case::a_login_command_of_its_own_is_run("mock-command", "by its command")]
+#[tokio::test]
+async fn a_harness_signed_in_from_the_runner_answers_at_the_next_task(#[case] way: &str, #[case] how: &str) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let file = folder("sign-in", &org).join("signed-in");
+    let _runner = runner(&org, &[], &[("MOCK_SIGN_IN", file.to_str().unwrap())]);
+
+    let task = org.ask(&fox, "hello").await;
+    let text = reply(&turn(&mut stream, &task).await)["text"].as_str().unwrap().to_owned();
+    assert!(text.contains("not signed in on my runner's machine"), "{text}");
+
+    let (ok, said) = sign_in(&file, &[way]).await;
+    assert!(ok && said.contains("mock is signed in on this machine"), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), how);
+
+    let answer = ask_and_wait(&org, &mut stream, &fox, "hello again").await;
+    assert_eq!(answer["failed"], Value::Null, "{answer}");
+}
+
+/// The ways are the harness's own, listed for a program to draw as buttons. A key is not a sign-in, and a way the
+/// harness does not offer is refused; neither signs anything in.
+#[tokio::test]
+async fn the_ways_to_sign_a_harness_in_are_listed_and_only_those_are_done() {
+    let org = Org::new().await;
+    let file = folder("sign-in-list", &org).join("signed-in");
+
+    let (ok, said) = sign_in(&file, &["--list", "--json"]).await;
+    assert!(ok, "{said}");
+    let listed: Value = serde_json::from_str(&said).unwrap();
+    let ways: Vec<(&str, &str, &str)> = listed["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["id"].as_str().unwrap(), m["name"].as_str().unwrap(), m["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        (listed["harness"].as_str(), ways),
+        (
+            Some("mock"),
+            vec![
+                ("mock-login", "Mock account", "sign-in"),
+                ("mock-key", "API key", "key"),
+                ("mock-command", "Mock login", "command")
+            ]
+        )
+    );
+
+    let (ok, said) = sign_in(&file, &["mock-key"]).await;
+    assert!(!ok && said.contains("runner key set mock"), "{said}");
+    let (ok, said) = sign_in(&file, &["mock-other"]).await;
+    assert!(!ok && said.contains("offers no `mock-other`"), "{said}");
+    let (ok, said) = sign_in(&file, &[]).await;
+    assert!(!ok && said.contains("runner sign-in mock mock-login") && said.contains("say which way"), "{said}");
+    assert!(!file.exists());
+}
+
 /// The switchboard lets a harness label hold a path, so an agent can name a real program. The runner must not run it.
 #[tokio::test]
 async fn an_agent_set_to_a_harness_the_runner_does_not_know_is_refused_and_nothing_runs() {

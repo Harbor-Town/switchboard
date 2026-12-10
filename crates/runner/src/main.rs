@@ -58,6 +58,7 @@ mod keys;
 mod login;
 mod procs;
 mod sandbox;
+mod signin;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -117,6 +118,10 @@ async fn main() -> Result<()> {
             }
             std::process::exit(if ok.is_ok() { 0 } else { 1 });
         }
+        Some("sign-in") => {
+            let parent_pipe = args.flag("--parent-pipe");
+            signin::command(&args.0[1..], json, parent_pipe).await
+        }
         Some("login") => {
             let (url, org, name) = (args.value("--url"), args.value("--org"), args.value("--name"));
             // Said, since a flag this parser does not know is passed over, and the runner made would be closed.
@@ -170,7 +175,7 @@ async fn main() -> Result<()> {
             ended
         }
         _ => bail!(
-            "usage: runner login --url <switchboard> | runner run | runner config | runner key | runner logout | runner probe <harness> | runner --version"
+            "usage: runner login --url <switchboard> | runner run | runner config | runner key | runner sign-in <harness> | runner logout | runner probe <harness> | runner --version"
         ),
     }
 }
