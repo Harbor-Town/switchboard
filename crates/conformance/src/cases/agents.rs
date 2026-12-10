@@ -111,8 +111,8 @@ pub async fn only_a_runners_owner_puts_an_agent_on_it(t: Target) {
     org.agent_with(json!({"handle": "fox", "runner": hers})).await.fails(403);
     let fox = ann.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": hers})).await.ok();
     assert_eq!((&fox["owner"], &fox["runner"]), (&json!(ann_id), &json!(hers)));
-    // Asking is for everyone: who may ask an agent does not follow from whose machine it is on.
-    org.ask(fox["id"].as_str().unwrap(), "hi").await;
+    // Nor what it is asked to do there, unless she opens it: see the runners' cases.
+    org.me.post("/v1/messages", json!({"to": [fox["id"]], "text": "hi"})).await.fails(403);
 }
 
 pub async fn everyone_puts_agents_on_the_orgs_own_runner(t: Target) {

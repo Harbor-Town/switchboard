@@ -46,6 +46,32 @@ async fn a_code_makes_one_runner_of_whoever_asked_for_it() {
     assert_eq!(bob.get("/v1/enrolments").await.ok(), json!({"enrolments": []}));
 }
 
+/// Whether the runner takes asks from the whole org is said by whoever asks for the code, where they are signed
+/// in, and the code carries it: the machine it is typed on says nothing about it.
+#[tokio::test]
+async fn a_code_carries_whether_its_runner_is_open_to_the_org() {
+    let org = Org::new().await;
+    let (bob, _) = org.person("bob").await;
+    let asked = bob.post("/v1/enrolments", json!({"name": "closed"})).await.ok();
+    assert_eq!(asked["open_to_org"], json!(false), "closed unless asked otherwise");
+    let closed = machine(&org).post("/v1/enrol", json!({"code": asked["code"]})).await.ok();
+    let asked = bob.post("/v1/enrolments", json!({"name": "open", "open_to_org": true})).await.ok();
+    assert_eq!(bob.get("/v1/enrolments").await.ok()["enrolments"][0]["open_to_org"], json!(true));
+    let open = machine(&org).post("/v1/enrol", json!({"code": asked["code"], "open_to_org": false})).await.ok();
+    assert_eq!((&closed["open_to_org"], &open["open_to_org"]), (&json!(false), &json!(true)));
+
+    let listed = org.me.get("/v1/runners").await.ok();
+    let is_open = |id: &Value| {
+        listed["runners"].as_array().unwrap().iter().find(|r| &r["id"] == id).unwrap()["open_to_org"].clone()
+    };
+    assert_eq!((is_open(&closed["id"]), is_open(&open["id"])), (json!(false), json!(true)));
+    let agent = |runner: &Value, handle: &str| json!({"handle": handle, "name": handle, "runner": runner});
+    let wren = bob.post("/v1/agents", agent(&closed["id"], "wren")).await.ok();
+    let kit = bob.post("/v1/agents", agent(&open["id"], "kit")).await.ok();
+    org.me.post("/v1/messages", json!({"to": [wren["id"]], "text": "hi"})).await.fails(403);
+    org.me.post("/v1/messages", json!({"to": [kit["id"]], "text": "hi"})).await.ok();
+}
+
 #[tokio::test]
 async fn of_many_requests_with_one_code_one_gets_the_runner() {
     let org = Org::new().await;

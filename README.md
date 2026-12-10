@@ -79,6 +79,10 @@ runner logout                                    # revoke the token and forget i
   another address in the settings file, `--url` or `HARBOR_URL`, it stops and says so. To move a runner to another
   switchboard, `runner logout` and `runner login` again. If you are in several orgs, `--org <slug>` says which; a runner belongs to one. A program that has
   already made the runner hands over its token with `runner login --token-stdin`.
+- **Who may ask.** A runner you sign in is your own machine, so its agents take asks from you alone: a message
+  from anyone else that addresses one is refused, though everyone still reads what the agents do. `runner login
+  --open-to-org` makes a runner that everyone in the org may ask, and its owner opens or closes one later in the
+  app (`POST /v1/runners/{id}`).
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
   kept (never the token), the harness and model, the switches below, and each agent's folder. It is
   `runner.json` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
@@ -245,6 +249,9 @@ just load --orgs 1 --posters 32 --subs 100 --secs 5
   answers no ping for 25 seconds is closed, so a machine that lost power reads as gone within half a minute.
 - **Asks can be paused.** While the admin has paused asks in an org, any post that would open a task is refused
   with 423 and the admin's reason. Replies owed still close their tasks, and nothing about an agent changes.
+- **A person's machine takes asks from that person.** A runner with an owner refuses, with 403, a message from
+  anyone else that would open a task for one of its agents, until its owner sets `open_to_org`. Reading is not
+  limited by this, and the org's own runners, which have no owner, are asked by everyone.
 
 ## Not in this pass
 

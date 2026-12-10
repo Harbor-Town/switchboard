@@ -47,6 +47,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0002_spent_sign_in", include_str!("../../../migrations/0002_spent_sign_in.sql")),
     ("0003_no_start_after_stop", include_str!("../../../migrations/0003_no_start_after_stop.sql")),
     ("0004_enrolment", include_str!("../../../migrations/0004_enrolment.sql")),
+    ("0005_runner_open_to_org", include_str!("../../../migrations/0005_runner_open_to_org.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -1302,6 +1303,9 @@ pub struct Runner {
     /// When it was removed for good.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<DateTime<Utc>>,
+    /// Whether anyone in the org may ask the agents it hosts. False keeps that to its owner. It is never true for a
+    /// runner with no owner, which everyone may ask whatever this says.
+    pub open_to_org: bool,
     pub here: bool,
 }
 
@@ -1312,6 +1316,7 @@ type RunnerColumns = (
     runner::owner_id,
     runner::last_seen_at,
     runner::deleted_at,
+    runner::open_to_org,
     diesel::expression::SqlLiteral<st::Bool>,
 );
 
@@ -1329,6 +1334,7 @@ fn runner_columns(silent: std::time::Duration) -> RunnerColumns {
         runner::owner_id,
         runner::last_seen_at,
         runner::deleted_at,
+        runner::open_to_org,
         here,
     )
 }
@@ -1342,16 +1348,18 @@ pub enum RunnerMade {
     NoSuchOwner,
 }
 
-/// Make a runner. With an owner and a cap, the owner can have at most that many that are not removed.
+/// Make a runner. With an owner and a cap, the owner can have at most that many that are not removed. `open_to_org`
+/// is whether anyone in the org may ask its agents, which only a runner with an owner can say.
 pub async fn create_runner(
     pool: &Pool,
     org: Uuid,
     name: &str,
     owner: Option<Uuid>,
+    open_to_org: bool,
     cap: Option<i64>,
 ) -> Result<RunnerMade, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    match c.transaction(async |c| make_runner(c, org, name, owner, cap).await).await {
+    match c.transaction(async |c| make_runner(c, org, name, owner, open_to_org, cap).await).await {
         Ok(id) => Ok(RunnerMade::Made(id)),
         Err(Stop::With(answer)) => Ok(answer),
         Err(Stop::Db(e)) => Err(e),
@@ -1364,6 +1372,7 @@ async fn make_runner(
     org: Uuid,
     name: &str,
     owner: Option<Uuid>,
+    open_to_org: bool,
     cap: Option<i64>,
 ) -> Result<Uuid, Stop<RunnerMade>> {
     if let Some(owner) = owner {
@@ -1390,7 +1399,13 @@ async fn make_runner(
     let id = Uuid::now_v7();
     // Not announced: a runner is news to the org once it is here, and it says so itself by connecting.
     diesel::insert_into(runner::table)
-        .values((runner::id.eq(id), runner::organization_id.eq(org), runner::name.eq(name), runner::owner_id.eq(owner)))
+        .values((
+            runner::id.eq(id),
+            runner::organization_id.eq(org),
+            runner::name.eq(name),
+            runner::owner_id.eq(owner),
+            runner::open_to_org.eq(open_to_org),
+        ))
         .execute(c)
         .await?;
     Ok(id)
@@ -1406,6 +1421,8 @@ pub struct Enrolment {
     #[serde(rename = "owner")]
     pub owner_id: Uuid,
     pub name: String,
+    /// Whether the runner it makes takes asks from anyone in the org, and not from its owner alone.
+    pub open_to_org: bool,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1435,6 +1452,7 @@ pub async fn create_enrolment(
     org: Uuid,
     owner: Uuid,
     name: &str,
+    open_to_org: bool,
     code_hash: &[u8],
     minutes: i32,
     at_most: i64,
@@ -1474,6 +1492,7 @@ pub async fn create_enrolment(
                 enrolment::organization_id.eq(org),
                 enrolment::owner_id.eq(owner),
                 enrolment::name.eq(name),
+                enrolment::open_to_org.eq(open_to_org),
                 enrolment::code_hash.eq(code_hash),
                 // By the database's clock, which is the one that says when it has run out.
                 enrolment::expires_at
@@ -1534,9 +1553,11 @@ pub async fn enrol(
                 return Err(Stop::With(Enrolled::NoSuchCode));
             }
             let runner =
-                make_runner(c, org, &e.name, Some(e.owner_id), Some(cap)).await.map_err(|stop| match stop {
-                    Stop::With(why) => Stop::With(Enrolled::Not(why)),
-                    Stop::Db(e) => Stop::Db(e),
+                make_runner(c, org, &e.name, Some(e.owner_id), e.open_to_org, Some(cap)).await.map_err(|stop| {
+                    match stop {
+                        Stop::With(why) => Stop::With(Enrolled::Not(why)),
+                        Stop::Db(e) => Stop::Db(e),
+                    }
                 })?;
             let used = diesel::update(enrolment::table.filter(enrolment::id.eq(e.id)))
                 .set((enrolment::used_at.eq(diesel::dsl::now), enrolment::runner_id.eq(runner)))
@@ -1633,6 +1654,42 @@ pub async fn runner_row(
 ) -> Result<Option<Runner>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     runner::table.find(id).select(runner_columns(silent)).first(&mut c).await.optional()
+}
+
+/// Say whether anyone in the org may ask the agents this runner hosts, and tell every instance. The caller has
+/// checked that the runner has an owner and that it is the owner who asks. False if the org has no such runner
+/// that has an owner and is not removed.
+pub async fn open_runner(pool: &Pool, org: Uuid, id: Uuid, open_to_org: bool) -> Result<bool, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let it = runner::table
+            .filter(runner::organization_id.eq(org))
+            .filter(runner::id.eq(id))
+            .filter(runner::owner_id.is_not_null())
+            .filter(runner::deleted_at.is_null());
+        if diesel::update(it).set(runner::open_to_org.eq(open_to_org)).execute(c).await? == 0 {
+            return Ok(false);
+        }
+        announce_runner(c, id).await?;
+        Ok(true)
+    })
+    .await
+}
+
+/// Who may ask the agents each of these runners hosts: the runner, its owner if it has one, and whether it is open
+/// to the org. A runner that was removed is given as it was left.
+pub async fn runner_asks(
+    pool: &Pool,
+    org: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<(Uuid, Option<Uuid>, bool)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    runner::table
+        .filter(runner::organization_id.eq(org))
+        .filter(runner::id.eq_any(ids))
+        .select((runner::id, runner::owner_id, runner::open_to_org))
+        .load(&mut c)
+        .await
 }
 
 /// Remove a runner for good, and revoke every token it holds. Every instance is told, so its stream closes wherever

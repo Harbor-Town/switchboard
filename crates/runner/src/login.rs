@@ -223,12 +223,14 @@ async fn enrol(url: &str, code: &str) -> Result<Value> {
 }
 
 /// `runner login`: make this machine a runner of the person who signs in, or the runner whose token or whose code
-/// is written to standard input.
+/// is written to standard input. `open_to_org` is for the first: whether the runner made takes asks from anyone in
+/// the org, and not from that person alone.
 pub async fn login(
     file: &Path,
     url: Option<String>,
     org: Option<String>,
     name: Option<String>,
+    open_to_org: bool,
     given: Given,
     no_browser: bool,
 ) -> Result<()> {
@@ -280,7 +282,7 @@ pub async fn login(
         let id_token = who(&http, &url, no_browser).await?;
         let (me, person_token, slug) = person(&http, &url, &id_token, org.as_deref()).await?;
         let name = name.unwrap_or_else(machine);
-        let made = me.post("/v1/runners", &json!({"name": name})).await;
+        let made = me.post("/v1/runners", &json!({"name": name, "open_to_org": open_to_org})).await;
         // The person's token was for making the runner. Made or not, it is not kept.
         let _ = me.post(&format!("/v1/tokens/{person_token}/revoke"), &json!({})).await;
         let made = made.context("could not make the runner")?;
