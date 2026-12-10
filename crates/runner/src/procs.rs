@@ -16,6 +16,9 @@ const GRACE: Duration = Duration::from_secs(2);
 /// The groups of the harnesses running now.
 static GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// The groups being stopped now, each by a thread of its own.
+static STOPPING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
 /// Start this command in a process group of its own.
 pub fn own_group(cmd: &mut tokio::process::Command) {
     #[cfg(unix)]
@@ -47,14 +50,21 @@ impl Drop for Group {
         let Some(at) = groups.iter().position(|g| *g == id) else { return };
         groups.remove(at);
         drop(groups);
-        std::thread::spawn(move || stop(&[id]));
+        let mut stopping = STOPPING.lock().unwrap();
+        stopping.retain(|s| !s.is_finished());
+        stopping.push(std::thread::spawn(move || stop(&[id])));
     }
 }
 
-/// Stop every harness and what it started. Returns when they are gone.
+/// Stop every harness and what it started. Returns when they are gone, those that were already being stopped
+/// too: the runner ends after this, and would take the threads stopping them with it.
 pub fn stop_all() {
     let groups = std::mem::take(&mut *GROUPS.lock().unwrap());
     stop(&groups);
+    let stopping = std::mem::take(&mut *STOPPING.lock().unwrap());
+    for s in stopping {
+        let _ = s.join();
+    }
 }
 
 /// Ask these groups to end, wait for them up to `GRACE`, and kill what is left.

@@ -66,14 +66,16 @@ fn methods(info: &Value, cmd: &[String]) -> Vec<Method> {
         .map(|m| {
             let (id, name, description) = (text(&m["id"]), text(&m["name"]), text(&m["description"]));
             let terminal = &m["_meta"]["terminal-auth"];
-            let says_key =
-                [&id, &name, &description].iter().any(|s| s.to_lowercase().replace('-', " ").contains("api key"));
+            // A key by its id, when the harness does not mark it as one. What it is described as is not gone by:
+            // a sign-in may well say that it needs no API key.
+            let says_key = id.to_lowercase().replace(['-', '_'], " ").contains("api key");
             let how = if let Some(program) = terminal["command"].as_str() {
                 How::Command(program_of(program, cmd).into_iter().chain(words(&terminal["args"])).collect())
             } else if m["type"] == "terminal" {
                 // Without a command of its own, it is the harness's with these words after it.
                 How::Command(cmd.iter().cloned().chain(words(&m["args"])).collect())
-            } else if m["_meta"]["gateway"].is_object() {
+            } else if m["_meta"]["gateway"].is_object() || id.to_lowercase().contains("vertex") {
+                // Vertex AI is set up with Google Cloud's own tools: the runner keeps no key for it.
                 How::Other
             } else if m["_meta"]["api-key"].is_object() || m["type"] == "env_var" || says_key {
                 How::Key
@@ -102,13 +104,19 @@ fn program_of(program: &str, cmd: &[String]) -> Vec<String> {
 /// one holds its standard input, and closing it stops the sign-in.
 pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<()> {
     let (list, words): (Vec<&str>, Vec<&str>) = words.iter().map(String::as_str).partition(|w| *w == "--list");
+    const USAGE: &str = "usage: runner sign-in <harness> --list [--json] | runner sign-in <harness> <method>";
     let (name, method) = match words.as_slice() {
         [name] => (*name, None),
-        [name, method] if list.is_empty() => (*name, Some(*method)),
-        _ => bail!("usage: runner sign-in <harness> --list [--json] | runner sign-in <harness> <method>"),
+        [name, method] if list.is_empty() && !json => (*name, Some(*method)),
+        _ => bail!(USAGE),
     };
+    let cmd = acp::command(name);
+    if cmd.is_empty() {
+        bail!(USAGE);
+    }
+    // `--json` asks for the list, with or without `--list`.
+    let list = !list.is_empty() || json;
     let done = async {
-        let cmd = acp::command(name);
         // No key is handed over: this is about what the harness is signed in to with none.
         let given = Given { keys: Vec::new(), plan: true };
         let mut harness = Harness::spawn(&cmd, &std::env::temp_dir(), &given)?;
@@ -118,7 +126,7 @@ pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<
             .with_context(|| format!("{name} did not answer in {} seconds", STARTS_IN.as_secs()))??;
         let methods = methods(&info, &cmd);
         let Some(id) = method else {
-            if !list.is_empty() && json {
+            if json {
                 let methods: Vec<Value> = methods
                     .iter()
                     .map(|m| json!({"id": m.id, "name": m.name, "description": m.description, "kind": m.kind()}))
@@ -137,7 +145,7 @@ pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<
             if methods.is_empty() {
                 println!("{name} offers no way to sign in.");
             }
-            if list.is_empty() {
+            if !list {
                 bail!("say which way to sign {name} in");
             }
             return Ok(());
@@ -170,16 +178,25 @@ pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<
     ended
 }
 
-/// Run a harness's login command to its end. At a terminal it has the terminal, to ask for what it needs. Started
-/// by a program it is in a group of its own, so that it can be stopped with everything it started.
+/// Run a harness's login command to its end, as a harness is run: as the agents' user where there is one, and
+/// without the runner's own secrets. At a terminal it has the terminal, to ask for what it needs. Started by a
+/// program it is in a group of its own, so that it can be stopped with everything it started, and has nothing to
+/// read: one that asks a question ends there, and does not wait for an answer nobody can give.
 async fn run(line: &[String]) -> Result<()> {
     let mut command = tokio::process::Command::new(&line[0]);
     command.args(&line[1..]);
+    for secret in acp::SECRETS {
+        command.env_remove(secret);
+    }
+    crate::sandbox::run_apart(&mut command)?;
     let said = || format!("`{}`", line.join(" "));
     let ok = if std::io::stdin().is_terminal() {
+        // It is in the terminal's group, which Ctrl-C reaches. Stopped another way, it is killed with this.
+        command.kill_on_drop(true);
         command.status().await.with_context(|| format!("could not start {}", said()))?.success()
     } else {
         procs::own_group(&mut command);
+        command.stdin(std::process::Stdio::null());
         let mut child = command.spawn().with_context(|| format!("could not start {}", said()))?;
         let _group = procs::Group::of(&child);
         child.wait().await?.success()
@@ -238,7 +255,7 @@ mod tests {
             how(&gemini, "gemini --acp"),
             [
                 ("oauth-personal".to_owned(), How::Itself),
-                ("vertex-ai".to_owned(), How::Key),
+                ("vertex-ai".to_owned(), How::Other),
                 ("gateway".to_owned(), How::Other)
             ]
         );

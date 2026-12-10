@@ -63,7 +63,7 @@ impl Harness {
             .stdout(Stdio::piped())
             .stderr(if std::env::var_os("RUNNER_HARNESS_STDERR").is_some() { Stdio::inherit() } else { Stdio::null() });
         // The runner's own secrets are not an agent's to read.
-        for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
+        for secret in SECRETS {
             command.env_remove(secret);
         }
         // A harness with a key runs on the key (`keys`), and is handed no plan's sign-in besides.
@@ -289,6 +289,9 @@ fn update(u: &Value) -> Option<Update> {
 }
 
 /// The harnesses this runner knows how to start. Anything else is taken as a command line.
+/// The runner's own secrets, which nothing it starts is given.
+pub const SECRETS: [&str; 2] = ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"];
+
 pub const HARNESSES: [(&str, &str); 5] = [
     ("mock", "mock-harness"),
     ("claude", "npx -y @agentclientprotocol/claude-agent-acp@0.113.0"),
