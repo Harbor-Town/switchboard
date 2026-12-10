@@ -28,7 +28,8 @@ use crate::acp::{Given, known};
 const KEYS: [(&str, &[&str]); 3] = [
     ("claude", &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]),
     ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
-    ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+    // Not GOOGLE_API_KEY: gemini takes that one for Vertex alone, which the runner does not sign it in to.
+    ("gemini", &["GEMINI_API_KEY"]),
 ];
 
 /// The keys opencode reads, one for each provider whose models it can run: the names opencode itself takes them
@@ -94,7 +95,8 @@ pub fn decide(
     env: impl Fn(&str) -> Option<String>,
     kept: impl Fn(&str) -> Option<String>,
 ) -> Result<Given> {
-    if known("opencode").is_some_and(|line| line == cmd) {
+    let harness = which(cmd);
+    if harness == Some("opencode") {
         let keys = OPENCODE
             .iter()
             .filter(|k| !env(k).is_some_and(|value| gives_a_key(k, &value)))
@@ -102,8 +104,10 @@ pub fn decide(
             .collect();
         return Ok(Given { keys, plan: false });
     }
-    let Some((name, keys)) = KEYS.iter().find(|(name, _)| known(name).is_some_and(|line| line == cmd)) else {
-        return Ok(Given::default());
+    let Some((name, keys)) = KEYS.iter().find(|(name, _)| harness == Some(name)) else {
+        // A command line of the runner's own is its owner's to set up: no key is handed to it, and on their own
+        // computer it is left what is signed in there, as any other harness is.
+        return Ok(Given { keys: Vec::new(), plan: signed_in });
     };
     if keys.iter().any(|k| env(k).is_some_and(|value| gives_a_key(k, &value))) {
         return Ok(Given::default());
@@ -120,18 +124,48 @@ pub fn decide(
         return Ok(Given { keys, plan: true });
     }
     bail!(
-        "my runner has no API key for {name}. Give it one in the Harbor app's Keys, or on its machine with `runner key set {name}`. A plan signed in there is used only on its owner's own computer"
+        "my runner has no API key for {name}. Give it one in the Harbor app's Keys, or on its machine with `runner key set {name}`. A plan signed in there is used only on its owner's own computer, which `runner config set signed_in on` says it is"
     )
 }
 
 /// `decide`, from this runner's environment and the keys kept on this machine.
+///
+/// A kept key that cannot be read is an error, not a missing key: a harness must not quietly run on something else
+/// than the key it was given.
 pub fn given(cmd: &[String], signed_in: bool) -> Result<Given> {
-    decide(cmd, signed_in, in_env, |name| {
+    let unread = std::cell::RefCell::new(None);
+    let given = decide(cmd, signed_in, in_env, |name| {
         load(name).unwrap_or_else(|e| {
-            eprintln!("runner: the key kept for {name} could not be read: {e:#}");
+            unread.borrow_mut().get_or_insert(e.context(format!("my runner could not read the key kept for {name}")));
             None
         })
+    });
+    match unread.into_inner() {
+        Some(e) => Err(e),
+        None => given,
+    }
+}
+
+/// The harness a command line is: one of the known ones exactly, or its package at another version, which takes
+/// the same keys. None is a command line of the runner's own.
+fn which(cmd: &[String]) -> Option<&'static str> {
+    // `@scope/name@1.2.3` and `name@1.2.3` without the version.
+    let package = |word: &str| word.rfind('@').filter(|at| *at > 0).map(|at| word[..at].to_owned());
+    harnesses().map(|(name, _)| name).find(|name| {
+        known(name).is_some_and(|line| {
+            let packages: Vec<String> = line.iter().filter_map(|word| package(word)).collect();
+            line == cmd || cmd.iter().any(|word| package(word).is_some_and(|p| packages.contains(&p)))
+        })
     })
+}
+
+/// When the kept keys last changed, for a runner to start its harnesses again with what is kept now.
+pub fn changed() -> Option<std::time::SystemTime> {
+    std::fs::metadata(marker()).and_then(|m| m.modified()).ok()
+}
+
+fn marker() -> std::path::PathBuf {
+    harbor_sdk::settings::dir().join("keys.changed")
 }
 
 fn in_env(name: &str) -> Option<String> {
@@ -215,14 +249,39 @@ pub fn describe(signed_in: bool, env: impl Fn(&str) -> Option<String>, kept: imp
 /// machine can see.
 fn read_key() -> Result<String> {
     if std::io::stdin().is_terminal() {
-        eprintln!("Paste the key and press Enter:");
+        eprintln!("Paste the key and press Enter (it is not shown):");
         let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
+        let read = unseen(|| std::io::stdin().read_line(&mut line));
+        eprintln!();
+        read?;
         return Ok(line.trim().to_owned());
     }
     let mut all = String::new();
     std::io::stdin().take(64 * 1024).read_to_string(&mut all).context("the key on standard input is not text")?;
     Ok(all.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned())
+}
+
+/// Run `read` with the terminal not showing what is typed, so a pasted key stays out of its scrollback.
+#[cfg(unix)]
+fn unseen<T>(read: impl FnOnce() -> T) -> T {
+    // SAFETY: termios is plain data, and both calls are given a valid file descriptor and a pointer to it.
+    unsafe {
+        let mut was: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut was) != 0 {
+            return read();
+        }
+        let mut quiet = was;
+        quiet.c_lflag &= !libc::ECHO;
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet);
+        let out = read();
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &was);
+        out
+    }
+}
+
+#[cfg(not(unix))]
+fn unseen<T>(read: impl FnOnce() -> T) -> T {
+    read()
 }
 
 /// `runner key [list [--json] | set NAME | remove NAME]`
@@ -261,13 +320,15 @@ pub fn command(words: &[String], json: bool, signed_in: bool) -> Result<()> {
             }
             let store = store(name);
             store.save(&key).with_context(|| format!("could not keep the key in {store}"))?;
-            println!("{name} is kept in {store}. Agents take it up at their next new session.");
+            let _ = std::fs::write(marker(), b"");
+            println!("{name} is kept in {store}. Agents take it up at their next task.");
         }
         ["remove", word] => {
             let name = named(word)?;
             let store = store(name);
             store.forget().with_context(|| format!("could not remove the key from {store}"))?;
-            println!("{name} is no longer kept on this machine.");
+            let _ = std::fs::write(marker(), b"");
+            println!("{name} is no longer kept on this machine. Agents go without it from their next task.");
         }
         _ => bail!("usage: runner key [list [--json] | set <harness or name> | remove <harness or name>]"),
     }
@@ -320,7 +381,28 @@ mod tests {
 
     #[test]
     fn a_command_line_of_the_runners_own_is_its_owners_to_set_up() {
-        assert_eq!(decide(&line("npx -y some-acp-agent"), false, |_| None, |_| None).unwrap(), Given::default());
+        let own = line("npx -y some-acp-agent@1.0.0");
+        assert_eq!(decide(&own, false, |_| None, held(&[("ANTHROPIC_API_KEY", "k")])).unwrap(), Given::default());
+        // On its owner's own computer it is left what is signed in there, as a known harness is.
+        assert_eq!(decide(&own, true, |_| None, |_| None).unwrap(), Given { keys: Vec::new(), plan: true });
+    }
+
+    /// A known harness at another version is still that harness: it takes the same keys, and is refused the same.
+    #[rstest]
+    #[case::claude("npx -y @agentclientprotocol/claude-agent-acp@0.114.0", "ANTHROPIC_API_KEY")]
+    #[case::with_no_version("npx -y @agentclientprotocol/claude-agent-acp@latest", "ANTHROPIC_API_KEY")]
+    #[case::gemini("npx @google/gemini-cli@1.0.0 --acp", "GEMINI_API_KEY")]
+    fn a_known_harness_at_another_version_takes_the_same_keys(#[case] cmd: &str, #[case] key: &str) {
+        assert!(decide(&line(cmd), false, |_| None, |_| None).is_err());
+        let kept = [(key, "kept")];
+        assert_eq!(decide(&line(cmd), false, |_| None, held(&kept)).unwrap(), Given { keys: keys(&kept), plan: false });
+    }
+
+    /// gemini takes GOOGLE_API_KEY for Vertex alone, which the runner does not sign it in to.
+    #[test]
+    fn a_google_key_is_not_geminis() {
+        let google = [("GOOGLE_API_KEY", "k")];
+        assert!(decide(&known("gemini").unwrap(), false, held(&google), held(&google)).is_err());
     }
 
     fn keys(set: &[(&str, &str)]) -> Vec<(String, String)> {

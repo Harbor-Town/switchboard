@@ -62,7 +62,22 @@ The one exception is a person's own computer. A Claude, ChatGPT or Google plan s
 person's, so a runner uses it only where its owner says the machine is theirs: with `signed_in` on in its settings
 (`runner config set signed_in on`, or `--signed-in` for a run), a harness with no key runs on what that person is
 signed in to there. The Harbor app turns it on for the runner it hosts. A server's runner leaves it off and runs on
-keys alone. `--model <name>` asks the harness for one of
+keys alone.
+
+Three things the runner does not check:
+
+- **opencode keeps its own sign-ins.** If someone ran `opencode auth login` as the runner's user, opencode uses that
+  with no key and whatever `signed_in` says. On a server, do not sign opencode in, or run `opencode auth logout`.
+- **A harness given as a command line of your own** (`--harness "npx -y my-agent"`) is yours to set up. The runner
+  hands it no key and does not refuse it. A known harness at another version is still that harness.
+- **A key replaces that harness's own sign-in on the machine.** `codex` and `gemini` are signed in with the key in
+  their own folders (`~/.codex`, `~/.gemini`), which the same programs use outside Harbor. Someone signed in to
+  Gemini with Google who then gives the runner a Gemini key will find the Gemini CLI on that key too, and may need to
+  sign in again after removing the key.
+
+A key kept or removed is taken up at an agent's next task: its harness starts again with the keys kept then.
+
+`--model <name>` asks the harness for one of
 the models it lists (`just runner gemini --model gemini-3.8-flash`); without it the harness picks. The runner allows
 a harness's tool permission requests; started with `--no-tools` it rejects them.
 

@@ -321,7 +321,8 @@ async fn probe(
 ) -> Result<()> {
     let cmd = acp::command(harness);
     // A session is what needs the key: the handshake says what the harness is without one.
-    let given = keys::given(&cmd, signed_in || handshake_only);
+    // Only a runner on its owner's own computer runs on their plan, and a handshake needs neither.
+    let given = keys::given(&cmd, signed_in || handshake_only).map(|g| acp::Given { plan: g.plan && signed_in, ..g });
     println!(
         "{harness}: {}{}",
         cmd.join(" "),
@@ -786,7 +787,16 @@ async fn turn(
     // So do a folder or a setting changed since: the session begins again with what holds now.
     let now = setup.conf.now()?;
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
-    let began_with = format!("{cwd:?} {} {} {} {:?} {}", now.sandbox, now.tools, now.harness, now.model, now.signed_in);
+    // And a key kept or removed since: a harness holds the keys it was started with.
+    let began_with = format!(
+        "{cwd:?} {} {} {} {:?} {} {:?}",
+        now.sandbox,
+        now.tools,
+        now.harness,
+        now.model,
+        now.signed_in,
+        keys::changed()
+    );
     if session.as_ref().is_some_and(|s| s.began_with != began_with) {
         *session = None;
     }
