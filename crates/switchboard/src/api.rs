@@ -740,7 +740,7 @@ async fn update_runner(
         return Err(gone());
     }
     let Some(owner) = it.owner_id else {
-        return Err(ApiError::new(422, NO_OWNER_TO_OPEN));
+        return Err(ApiError::new(422, NO_OWNER));
     };
     // Not an admin of the org either: what a person's own machine is asked to do is theirs alone to open.
     if p.who != Who::Person(owner) {
@@ -749,7 +749,8 @@ async fn update_runner(
     if b.open_to_org {
         return Err(ApiError::new(422, format!("{ONE_PERSONS}: it cannot be opened to the org")));
     }
-    if !db::open_runner(&app.pool, p.org, runner, b.open_to_org).await? {
+    // One that is closed already is left as it is, and nobody is told of a change that did not happen.
+    if it.open_to_org && !db::open_runner(&app.pool, p.org, runner, false).await? {
         return Err(gone());
     }
     let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
@@ -761,9 +762,9 @@ async fn update_runner(
 /// and the schema for the day one runner serves several people, and refused until then.
 const ONE_PERSONS: &str = "a runner is one person's, and takes asks from them alone";
 
-/// What asking to open a runner with no owner is told.
-const NO_OWNER_TO_OPEN: &str =
-    "a runner with no owner is the org's own, which everyone in the org asks already: `open_to_org` is for a person's";
+/// What asking who may ask a runner with no owner is told. One made before every runner had an owner is the org's.
+const NO_OWNER: &str =
+    "a runner with no owner is the org's own, which everyone in the org asks: it is not closed to anyone";
 
 /// Remove a runner for good. Its tokens stop working at once, on every instance, and its stream closes. The agents
 /// it hosted stay, and wait for their owner to move them to another runner.

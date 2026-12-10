@@ -311,7 +311,7 @@ Wants=network-online.target
 [Service]
 User=$RUN_AS
 Environment=PATH=$SERVICE_PATH
-# Keys for the models, if this machine keeps any: lines of NAME=value, readable by root alone.
+# Keys for the models, which each harness needs its provider's of: lines of NAME=value, readable by root alone.
 EnvironmentFile=-/etc/harbor/keys.env
 ExecStart=$PREFIX/bin/runner run
 Restart=always

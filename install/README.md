@@ -62,8 +62,11 @@ Each file begins by saying what it does, step by step, and is short enough to re
 | Runs as | the user `harbor`, agents in a sandbox | the system account; agents only with `-Unrestricted`, unsandboxed |
 | Starts with the machine | the systemd service `harbor-runner` | the scheduled task `HarborRunner` |
 
-It does not give the machine a key for any model: see the harness's own sign-in, or put `NAME=value` lines in
-`/etc/harbor/keys.env`, readable by root alone.
+It does not give the machine a key for any model, and a harness runs on nothing else: a Claude, ChatGPT or Google
+plan signed in on the machine is not used. On Linux put the key in `/etc/harbor/keys.env`, as a line such as
+`ANTHROPIC_API_KEY=...`, readable by root alone, and restart `harbor-runner`. On Windows set it as a system
+environment variable and restart the task. Until then the runner says which key is missing when it starts, and each
+turn fails saying so.
 
 ## Keeping it true
 

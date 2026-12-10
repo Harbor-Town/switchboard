@@ -112,6 +112,10 @@ async fn main() -> Result<()> {
         }
         Some("login") => {
             let (url, org, name) = (args.value("--url"), args.value("--org"), args.value("--name"));
+            // Said, since a flag this parser does not know is passed over, and the runner made would be closed.
+            if args.flag("--open-to-org") {
+                anyhow::bail!("--open-to-org is gone: a runner is one person's, and takes asks from them alone");
+            }
             let given = match (args.flag("--token-stdin"), args.flag("--code-stdin")) {
                 (true, true) => anyhow::bail!("give a token or a code, not both"),
                 (true, false) => login::Given::Token,
@@ -455,6 +459,13 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         eprintln!(
             "runner: this switchboard speaks protocol {theirs}, newer than this runner's {PROTOCOL}; update the runner"
         );
+    }
+    // Said once, here, where whoever started the runner reads it: without it they would hear of a missing key only
+    // from the conversation, one failed turn at a time. Not an error, since an agent may name a harness of its own.
+    if let Ok(now) = hosted.setup.conf.now()
+        && let Err(e) = acp::key(&acp::command(&now.harness), acp::in_env)
+    {
+        eprintln!("runner: {e:#}. Turns on this harness fail until it is set");
     }
     // The settings file is read again when it changes. Each agent takes what changed at its next turn.
     let conf = hosted.setup.conf.clone();

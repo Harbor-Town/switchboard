@@ -278,10 +278,10 @@ pub const HARNESSES: [(&str, &str); 5] = [
 ];
 
 /// What a harness's plan sign-in can be handed to it in. A harness never gets these from the runner.
-const PLAN_TOKENS: [&str; 1] = ["CLAUDE_CODE_OAUTH_TOKEN"];
+const PLAN_TOKENS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"];
 
-/// What each harness takes its API key from: any one of these is enough. The last two of Claude's say the key is a
-/// cloud provider's own. A harness not listed needs none (opencode's free models), or is a command line of the
+/// What each harness takes its API key from: any one of these is enough. The last two of Claude's are switches
+/// (`SWITCHES`), which say the key is a cloud provider's own. A harness not listed needs none (opencode's free models), or is a command line of the
 /// runner's own, which is its owner's to set up.
 const KEYS: [(&str, &[&str]); 3] = [
     ("claude", &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]),
@@ -289,14 +289,26 @@ const KEYS: [(&str, &[&str]); 3] = [
     ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
 ];
 
+/// The names in `KEYS` that turn something on, and hold no key. One set to `0` or `false` is off, which is how the
+/// harness itself reads it, and so is not a key.
+const SWITCHES: [&str; 2] = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"];
+
+/// Whether `value`, what an environment variable in `KEYS` holds, gives the harness a key.
+fn gives_a_key(name: &str, value: &str) -> bool {
+    if SWITCHES.contains(&name) {
+        return ["1", "true", "yes", "on"].contains(&value.trim().to_ascii_lowercase().as_str());
+    }
+    !value.trim().is_empty()
+}
+
 /// Refuses to start a harness that has no API key. Harnesses run on keys alone: a Claude, ChatGPT or Google plan
 /// signed in on the machine is one person's, and its terms do not let a program like this one run on it. `cmd` is
-/// the harness's command and `set` says whether an environment variable is set to something.
-pub fn key(cmd: &[String], set: impl Fn(&str) -> bool) -> Result<()> {
+/// the harness's command and `held` gives what an environment variable holds, if it is set.
+pub fn key(cmd: &[String], held: impl Fn(&str) -> Option<String>) -> Result<()> {
     let Some((name, keys)) = KEYS.iter().find(|(name, _)| known(name).is_some_and(|line| line == cmd)) else {
         return Ok(());
     };
-    if keys.iter().any(|k| set(k)) {
+    if keys.iter().any(|k| held(k).is_some_and(|value| gives_a_key(k, &value))) {
         return Ok(());
     }
     anyhow::bail!(
@@ -305,9 +317,9 @@ pub fn key(cmd: &[String], set: impl Fn(&str) -> bool) -> Result<()> {
     )
 }
 
-/// Whether the runner's environment has `name` set to something.
-pub fn in_env(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+/// What the runner's environment holds for `name`.
+pub fn in_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
 /// The command for a harness this runner knows by name. An agent may ask for one of these and nothing else: what an
@@ -347,7 +359,7 @@ mod tests {
     #[case::opencode_needs_none("opencode", &[], true)]
     #[case::the_mock_needs_none("mock", &[], true)]
     fn a_harness_starts_only_with_an_api_key(#[case] harness: &str, #[case] set: &[&str], #[case] starts: bool) {
-        let said = key(&known(harness).unwrap(), |name| set.contains(&name));
+        let said = key(&known(harness).unwrap(), |name| set.contains(&name).then(|| "1".to_owned()));
         assert_eq!(said.is_ok(), starts, "{said:?}");
         if let Err(e) = said {
             let e = e.to_string();
@@ -355,9 +367,21 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::a_key("ANTHROPIC_API_KEY", "sk-ant-1", true)]
+    #[case::a_key_set_to_nothing("ANTHROPIC_API_KEY", " ", false)]
+    #[case::a_switch_on("CLAUDE_CODE_USE_BEDROCK", "1", true)]
+    #[case::a_switch_said_on("CLAUDE_CODE_USE_VERTEX", "True", true)]
+    #[case::a_switch_off("CLAUDE_CODE_USE_BEDROCK", "0", false)]
+    #[case::a_switch_said_off("CLAUDE_CODE_USE_VERTEX", "false", false)]
+    fn a_switch_that_is_off_is_not_a_key(#[case] name: &str, #[case] value: &str, #[case] starts: bool) {
+        let said = key(&known("claude").unwrap(), |asked| (asked == name).then(|| value.to_owned()));
+        assert_eq!(said.is_ok(), starts, "{said:?}");
+    }
+
     #[test]
     fn a_command_line_of_the_runners_own_is_its_owners_to_set_up() {
-        assert!(key(&command("npx -y some-acp-agent"), |_| false).is_ok());
+        assert!(key(&command("npx -y some-acp-agent"), |_| None).is_ok());
     }
 
     fn options() -> Value {

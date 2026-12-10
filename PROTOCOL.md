@@ -57,7 +57,8 @@ came to. The token alone says which org a request is for.
 
 `GET /v1/version` needs no token and answers `{"version": "<the server's build>", "protocol": 1}`. `hello`, the first
 frame of every stream, carries the same two fields. `protocol` is a whole number, and this document describes 1. It
-goes up only when a client written for the number before would stop working: a new route, a new field or a new kind
+goes up only when a client written for the number before would stop working, not when a server stops taking one
+thing such a client could ask for, as with `open_to_org` (see Runners and their owners): a new route, a new field or a new kind
 of event does not raise it, and a client ignores what it does not know. A client that speaks a different number than
 the server says so to its person, with which of the two to update, and does not go on. `version` is for showing.
 
@@ -83,7 +84,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `actor.changed` | yes | | the actor as the directory now shows it, see The directory |
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
 | `delta` | no | the task | `{"text": "..."}`. It carries `conversation` and `actor` (the agent typing) as an event does. |
-| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives, leaves or is removed, see below |
+| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives, leaves, is removed, or is closed to the org's asks, see below |
 | `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N, "protocol": 1, "version": "..."}` (see Versions) |
 
 A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
@@ -304,7 +305,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `GET /v1/enrolments` | | `{"enrolments": [...]}`, newest first: the caller's codes that are still waiting, without the codes. |
 | `POST /v1/enrolments/{id}/withdraw` | `{}` | `{"id", "withdrawn": true}`. The code makes nothing from then on. 404 unless it is the caller's and still waiting. |
 | `POST /v1/enrol` | `code` | `{"id", "name", "owner", "open_to_org", "org_slug", "token", "expires_at"}`, as `POST /v1/runners` answers, with the org's slug. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
-| `POST /v1/runners/{id}` | `open_to_org` | The runner, as the listing shows it. For its owner alone, not an admin of the org: 403 for anyone else. Only `false` is taken, which closes a runner that was open: 422 for `true`. 404 for one that was removed. |
+| `POST /v1/runners/{id}` | `open_to_org` | The runner, as the listing shows it. For its owner alone, not an admin of the org: 403 for anyone else. Only `false` is taken, which closes a runner that was open: 422 for `true`, and for a runner with no owner, which is looked at first. 404 for one that was removed. |
 | `POST /v1/runners/{id}/remove` | `{}` | The runner, with `deleted_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
 
 A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's

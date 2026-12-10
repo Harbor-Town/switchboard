@@ -108,6 +108,10 @@ async fn main() -> Result<()> {
         let org = take(&mut args, "--org").unwrap_or("demo".into());
         let person = take(&mut args, "--person").unwrap_or("me".into());
         let email = take(&mut args, "--email");
+        // Said, since a flag this does not know is passed over, and the runner made would be closed.
+        if take_flag(&mut args, "--open-to-org") {
+            bail!("--open-to-org is gone: a runner is one person's, and takes asks from them alone");
+        }
         let days: Option<i64> =
             take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
         let admin = std::env::var("SB_ADMIN_TOKEN").unwrap_or("dev-admin".into());
