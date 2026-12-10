@@ -3,14 +3,13 @@
 //! the harness says. When someone asks for a task to stop, it cancels that turn, or drops it if it has not begun.
 //!
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
-//!                 [--no-keep-awake] [--signed-in] [--parent-pipe]
+//!                 [--no-keep-awake] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
 //!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser]
 //!                 [--token-stdin | --code-stdin] [--config FILE]
 //!   runner logout [--config FILE]
-//!   runner key    [list [--json] [--signed-in] | set NAME | remove NAME] [--config FILE]
+//!   runner key    [list [--json] | set NAME | remove NAME]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
-//!                 [--signed-in]
 //!   runner --version [--json]
 //!
 //! A runner goes by its settings file (`harbor_sdk::settings`): which switchboard, where its token is kept, how its
@@ -34,9 +33,8 @@
 //!
 //! A harness runs on an API key: one in the runner's environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 //! `GEMINI_API_KEY`), or one kept on the machine with `runner key set claude`, which reads it from standard input and
-//! keeps it where the runner's token is. A harness with no key is not started, except on its owner's own computer:
-//! with `signed_in` on in the settings, or `--signed-in` for a run, it runs on what that person is signed in to
-//! there (see `keys`).
+//! keeps it where the runner's token is. A harness with no key runs on what it is signed in to itself on the
+//! machine, such as its owner's Claude plan (see `keys`).
 //!
 //! A harness runs inside the machine's sandbox (see `sandbox`), where it writes only in its agent's folder and cannot
 //! read the places keys are kept. `--unrestricted`, or `sandbox` off in the settings, runs it as the person who
@@ -106,14 +104,14 @@ async fn main() -> Result<()> {
             let model = args.value("--model");
             let prompt = args.value("--prompt").unwrap_or("Reply with exactly: harbor probe ok".into());
             let timeout = Duration::from_secs(args.value("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120));
-            let (handshake_only, trace, sandboxed, signed_in) =
-                (args.flag("--handshake-only"), args.flag("--trace"), args.flag("--sandbox"), args.flag("--signed-in"));
+            let (handshake_only, trace, sandboxed) =
+                (args.flag("--handshake-only"), args.flag("--trace"), args.flag("--sandbox"));
             let harness = args
                 .0
                 .get(1)
                 .context("say which harness: mock, claude, codex, gemini, opencode, or a command line")?
                 .clone();
-            let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, sandboxed, signed_in, timeout).await;
+            let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, sandboxed, timeout).await;
             if let Err(e) = &ok {
                 println!("  FAILED     {e:#}");
             }
@@ -141,11 +139,7 @@ async fn main() -> Result<()> {
         }
         Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
-        Some("key") => {
-            // `--signed-in` asks how the keys would stand for a runner on its owner's own computer, before there is one.
-            let signed_in = args.flag("--signed-in") || conf::load_or_new(&conf::file(config))?.signed_in;
-            keys::command(&args.0[1..], json, signed_in)
-        }
+        Some("key") => keys::command(&args.0[1..], json),
         Some("run") => {
             let parent_pipe = args.flag("--parent-pipe");
             let (conf, api, renews) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
@@ -316,22 +310,20 @@ async fn probe(
     handshake_only: bool,
     trace: bool,
     sandboxed: bool,
-    signed_in: bool,
     timeout: Duration,
 ) -> Result<()> {
     let cmd = acp::command(harness);
-    // A session is what needs the key: the handshake says what the harness is without one.
-    // Only a runner on its owner's own computer runs on their plan, and a handshake needs neither.
-    let given = keys::given(&cmd, signed_in || handshake_only).map(|g| acp::Given { plan: g.plan && signed_in, ..g });
+    let given = keys::given(&cmd)?;
     println!(
         "{harness}: {}{}",
         cmd.join(" "),
         if sandboxed { format!("  (in the {} sandbox)", sandbox::kind().name()) } else { String::new() }
     );
-    let plan = given.as_ref().is_ok_and(|g| g.plan);
+    let plan = given.plan;
+    let asked = cmd.clone();
     let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, &[], plan)? } else { cmd };
     let t0 = Instant::now();
-    let mut h = Harness::spawn(&cmd, cwd, &given?)?;
+    let mut h = Harness::spawn(&cmd, cwd, &given)?;
     h.trace = trace;
     h.model = model.clone();
     let info = tokio::time::timeout(timeout, h.initialize()).await.context("initialize timed out")??;
@@ -348,10 +340,13 @@ async fn probe(
         return Ok(());
     }
     let t1 = Instant::now();
-    let session = tokio::time::timeout(timeout, h.new_session(cwd)).await.context("session/new timed out")??;
+    let session = tokio::time::timeout(timeout, h.new_session(cwd))
+        .await
+        .context("session/new timed out")?
+        .map_err(|e| signed_out(e, &asked))?;
     let auth = match &h.signed_in_with {
         Some(m) => format!("  (its key given with {m})"),
-        None if plan => "  (no key: on what is signed in on this computer)".to_owned(),
+        None if plan => "  (no key: on what it is signed in to on this machine)".to_owned(),
         None => String::new(),
     };
     let model = model.map(|m| format!("  (model {m})")).unwrap_or_default();
@@ -360,7 +355,8 @@ async fn probe(
     let t2 = Instant::now();
     let stop = tokio::time::timeout(timeout, h.prompt(&session, prompt, &tx, std::future::pending()))
         .await
-        .context("the prompt timed out")??;
+        .context("the prompt timed out")?
+        .map_err(|e| signed_out(e, &asked))?;
     drop(tx);
     let (mut text, mut chunks, mut steps) = (String::new(), 0, 0);
     while let Some(u) = rx.recv().await {
@@ -481,12 +477,11 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
             "runner: this switchboard speaks protocol {theirs}, newer than this runner's {PROTOCOL}; update the runner"
         );
     }
-    // Said once, here, where whoever started the runner reads it: without it they would hear of a missing key only
-    // from the conversation, one failed turn at a time. Not an error, since an agent may name a harness of its own.
+    // Said once, here, where whoever started the runner reads it: a kept key that cannot be read fails every turn.
     if let Ok(now) = hosted.setup.conf.now()
-        && let Err(e) = keys::given(&acp::command(&now.harness), now.signed_in)
+        && let Err(e) = keys::given(&acp::command(&now.harness))
     {
-        eprintln!("runner: {e:#}. Turns on this harness fail until it has one");
+        eprintln!("runner: {e:#}. Turns on this harness fail until it can");
     }
     // The settings file is read again when it changes. Each agent takes what changed at its next turn.
     let conf = hosted.setup.conf.clone();
@@ -742,6 +737,8 @@ struct Session {
     id: String,
     /// What it was started with: the folder and the settings that a harness takes only when it starts.
     began_with: String,
+    /// The harness's command line, before the sandbox was put around it.
+    cmd: Vec<String>,
 }
 
 /// Work one task. Returns the reply that closes it, and how it went, for the log.
@@ -788,15 +785,8 @@ async fn turn(
     let now = setup.conf.now()?;
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
     // And a key kept or removed since: a harness holds the keys it was started with.
-    let began_with = format!(
-        "{cwd:?} {} {} {} {:?} {} {:?}",
-        now.sandbox,
-        now.tools,
-        now.harness,
-        now.model,
-        now.signed_in,
-        keys::changed()
-    );
+    let began_with =
+        format!("{cwd:?} {} {} {} {:?} {:?}", now.sandbox, now.tools, now.harness, now.model, keys::changed());
     if session.as_ref().is_some_and(|s| s.began_with != began_with) {
         *session = None;
     }
@@ -805,12 +795,12 @@ async fn turn(
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
         let cmd = harness(&startup, &acp::command(&now.harness))?;
-        let given = keys::given(&cmd, now.signed_in)?;
+        let given = keys::given(&cmd)?;
         let mut h = Harness::spawn(
             &if now.sandbox {
                 sandbox::wrap(&cmd, cwd, &sandbox::own_files(setup.conf.file.as_deref(), &now.token), given.plan)?
             } else {
-                cmd
+                cmd.clone()
             },
             cwd,
             &given,
@@ -822,13 +812,14 @@ async fn turn(
             .context("the harness did not answer initialize")??;
         let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd))
             .await
-            .context("the harness did not open a session")??;
+            .context("the harness did not open a session")?
+            .map_err(|e| signed_out(e, &cmd))?;
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
             prompt = format!("{text}\n\n");
         }
-        *session = Some(Session { harness: h, id, began_with });
+        *session = Some(Session { harness: h, id, began_with, cmd });
     }
-    let Session { harness, id, .. } = session.as_mut().unwrap();
+    let Session { harness, id, cmd, .. } = session.as_mut().unwrap();
     prompt.push_str(&format!("@{} says: {}", job.from, job.text));
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
@@ -874,9 +865,18 @@ async fn turn(
             *session = None;
             true
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(signed_out(e, cmd)),
     };
     Ok((closing(agent, &job.task, full, stopped), if stopped { "was stopped answering" } else { "answered" }))
+}
+
+/// A harness's "authentication required" as what the agent says of it: how to give it a key or sign it in. Any
+/// other error is passed on as it is.
+fn signed_out(e: anyhow::Error, cmd: &[String]) -> anyhow::Error {
+    match e.downcast_ref::<acp::Refused>() {
+        Some(refused) if refused.not_signed_in() => anyhow::anyhow!(keys::not_signed_in(cmd)),
+        _ => e,
+    }
 }
 
 /// The command for an agent's session: the harness its startup names, looked up among the known ones, or the

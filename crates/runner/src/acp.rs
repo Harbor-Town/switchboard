@@ -44,7 +44,7 @@ pub struct Harness {
     /// The ways to give it a key that the harness offered at initialize, and the one used, if any.
     pub auth_methods: Vec<String>,
     pub signed_in_with: Option<String>,
-    /// It was started with no key, on its owner's own computer (`Given::plan`): it is asked to take none.
+    /// It was started with no key (`Given::plan`): it is asked to take none, and runs on what it is signed in to.
     plan: bool,
     /// The model to ask the harness for once a session is open. None leaves the harness's own default.
     pub model: Option<String>,
@@ -63,7 +63,7 @@ impl Harness {
         for secret in ["HARBOR_RUNNER_TOKEN", "SB_ADMIN_TOKEN"] {
             command.env_remove(secret);
         }
-        // A harness runs on an API key (`keys`), and on somebody's plan only on their own computer.
+        // A harness with a key runs on the key (`keys`), and is handed no plan's sign-in besides.
         if !given.plan {
             for plan in PLAN_TOKENS {
                 command.env_remove(plan);
@@ -150,7 +150,7 @@ impl Harness {
             match (msg.get("method").and_then(Value::as_str), msg.get("id")) {
                 (None, Some(got)) if got.as_u64() == Some(id) => {
                     if let Some(e) = msg.get("error") {
-                        bail!("{method} failed: {e}");
+                        return Err(Refused { method: method.to_owned(), error: e.clone() }.into());
                     }
                     return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
                 }
@@ -197,8 +197,8 @@ impl Harness {
     /// Open a session, giving the harness its API key first when it offers a method for one. The key itself comes
     /// from the harness's own environment variable. A harness that will not take its key does not go on to run on
     /// whatever else is signed in on the machine: some (Gemini CLI) open a session without a key and then hang on
-    /// the first prompt, so this cannot wait for session/new to fail. One started with no key on its owner's own
-    /// computer (`Given::plan`) is asked for none, and opens its session on what it is signed in to.
+    /// the first prompt, so this cannot wait for session/new to fail. One started with no key (`Given::plan`) is
+    /// asked for none, and opens its session on what it is signed in to.
     pub async fn new_session(&mut self, cwd: &Path) -> Result<String> {
         let method = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned();
         if let Some(method) = method.filter(|_| !self.plan) {
@@ -283,6 +283,28 @@ pub const HARNESSES: [(&str, &str); 5] = [
     ("opencode", "npx -y opencode-ai@1.19.6 acp"),
 ];
 
+/// An answer from the harness that is an error, as the harness gave it.
+#[derive(Debug)]
+pub struct Refused {
+    method: String,
+    error: Value,
+}
+
+impl Refused {
+    /// ACP's "authentication required": the harness has no key and is signed in to nothing.
+    pub fn not_signed_in(&self) -> bool {
+        self.error["code"] == -32000
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed: {}", self.method, self.error)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// What a harness's plan sign-in can be handed to it in. A harness gets these from the runner only where it runs on
 /// the plan (`Given::plan`).
 const PLAN_TOKENS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"];
@@ -292,7 +314,7 @@ const PLAN_TOKENS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TO
 pub struct Given {
     /// API keys kept on this machine, by the names the harness reads them from: added to its environment.
     pub keys: Vec<(String, String)>,
-    /// It has no key and this is its owner's own computer: it runs on what it is signed in to there.
+    /// It has no key: it runs on what it is signed in to itself on this machine.
     pub plan: bool,
 }
 

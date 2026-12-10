@@ -58,10 +58,6 @@ pub struct Settings {
     /// Where a new agent's folder is made. None is `~/Harbor/<org>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
-    /// This is the runner's owner's own computer: a harness with no API key runs on what they are signed in to
-    /// here, such as their Claude plan. Off, as on a server, a harness runs on an API key or not at all.
-    #[serde(default)]
-    pub signed_in: bool,
     /// By agent id, so that an agent keeps its folder when it is renamed.
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
@@ -90,7 +86,6 @@ impl Default for Settings {
             tools: true,
             keep_awake: true,
             folder: None,
-            signed_in: false,
             agents: BTreeMap::new(),
         }
     }
@@ -165,14 +160,6 @@ pub const OPTIONS: &[Opt] = &[
         choices: &[],
         title: "Keep this computer awake",
         help: "The computer does not go to sleep while an agent is working on a task.",
-    },
-    Opt {
-        key: "signed_in",
-        flag: Some("--signed-in"),
-        kind: "switch",
-        choices: &[],
-        title: "Use what I am signed in to here",
-        help: "An agent program with no API key runs on what you are signed in to on this computer, such as your Claude plan. For your own computer only: a server runs on API keys.",
     },
 ];
 
@@ -304,7 +291,6 @@ impl Settings {
             "sandbox" => self.sandbox = switch(value)?,
             "tools" => self.tools = switch(value)?,
             "keep_awake" => self.keep_awake = switch(value)?,
-            "signed_in" => self.signed_in = switch(value)?,
             "harness" => self.harness = text().ok_or_else(|| bad("name an agent program"))?,
             "model" => self.model = text(),
             "folder" => self.folder = text().map(PathBuf::from),
@@ -400,7 +386,6 @@ mod tests {
     #[case("sandbox", "off", |s: &Settings| !s.sandbox)]
     #[case("tools", "no", |s: &Settings| !s.tools)]
     #[case("keep_awake", "false", |s: &Settings| !s.keep_awake)]
-    #[case("signed_in", "on", |s: &Settings| s.signed_in)]
     #[case("harness", "codex", |s: &Settings| s.harness == "codex")]
     #[case("model", " opus ", |s: &Settings| s.model.as_deref() == Some("opus"))]
     #[case("folder", "/work", |s: &Settings| s.folder.as_deref() == Some(Path::new("/work")))]
@@ -430,7 +415,7 @@ mod tests {
         s.set("sandbox", "off").unwrap();
         let d = s.describe();
         let keys: Vec<&str> = d["options"].as_array().unwrap().iter().map(|o| o["key"].as_str().unwrap()).collect();
-        assert_eq!(keys, vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake", "signed_in"]);
+        assert_eq!(keys, vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake"]);
         assert_eq!(
             (&d["options"][1]["value"], &d["options"][1]["default"], &d["options"][1]["flag"]),
             (&json!(false), &json!(true), &json!("--unrestricted"))

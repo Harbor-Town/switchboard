@@ -62,9 +62,8 @@ Each file begins by saying what it does, step by step, and is short enough to re
 | Runs as | the user `harbor`, agents in a sandbox | the system account; agents only with `-Unrestricted`, unsandboxed |
 | Starts with the machine | the systemd service `harbor-runner` | the scheduled task `HarborRunner` |
 
-It does not give the machine a key for any model, and on a server a harness runs on nothing else: a Claude,
-ChatGPT or Google plan signed in on the machine is not used there (that is for a person's own computer, the
-`signed_in` setting, which an installed runner leaves off). On Linux give the runner its key with
+It does not give the machine a key for any model, and a new machine is signed in to nothing, so a harness there
+needs a key (or a sign-in of its own, made as the runner's user). On Linux give the runner its key with
 `sudo -H -u harbor runner key set claude`, which reads the key from standard input and keeps it in a file only
 `harbor` reads; the agents in the sandbox cannot. Or put it in `/etc/harbor/keys.env`, as a line such as
 `ANTHROPIC_API_KEY=...`, readable by root alone, and restart `harbor-runner`. On Windows set it as a system

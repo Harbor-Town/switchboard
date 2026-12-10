@@ -50,26 +50,25 @@ git-ignored `.env` here or in the folder above:
 | `gemini` | `GEMINI_API_KEY` |
 | `opencode` | none for its free models; `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` or another provider's for the rest |
 
-A harness runs on a key: the runner does not start `claude`, `codex` or `gemini` without one. Besides the
-environment, a key can be kept on the machine: `runner key set claude` reads it from standard input and keeps it
-where the runner's token is (the keychain on a Mac and on Windows, elsewhere a file only its owner reads), out of
-reach of the agents in the sandbox. `runner key list` says where each harness's key comes from, never the key, and
-`runner key remove claude` forgets it. The Harbor app's Keys screen does the same. opencode runs models of many
-providers, so it is handed every kept key it has a name for: `runner key set openrouter_api_key` keeps one by its
-name, and `runner key list --json` names them all.
+A harness with a key runs on the key. Besides the environment, a key can be kept on the machine: `runner key set
+claude` reads it from standard input and keeps it where the runner's token is (the keychain on a Mac and on
+Windows, elsewhere a file only its owner reads), out of reach of the agents in the sandbox. `runner key list` says
+where each harness's key comes from, never the key, and `runner key remove claude` forgets it. The Harbor app's
+Keys screen does the same. opencode runs models of many providers, so it is handed every kept key it has a name
+for: `runner key set openrouter_api_key` keeps one by its name, and `runner key list --json` names them all.
 
-The one exception is a person's own computer. A Claude, ChatGPT or Google plan signed in on a machine is one
-person's, so a runner uses it only where its owner says the machine is theirs: with `signed_in` on in its settings
-(`runner config set signed_in on`, or `--signed-in` for a run), a harness with no key runs on what that person is
-signed in to there. The Harbor app turns it on for the runner it hosts. A server's runner leaves it off and runs on
-keys alone.
+A harness with no key runs on what it is signed in to itself on the machine: a Claude, ChatGPT or Google plan,
+which is how a person's own computer mostly runs, with nothing to set up. The order is the same on every machine: a
+key in the environment, then a kept key, then the harness's own sign-in. Whose sign-in a machine holds is its
+owner's business, and a runner takes asks from its owner alone. A harness with neither a key nor a sign-in says so
+when it is asked for a session, and its agent answers with how to give it one.
 
 Three things the runner does not check:
 
-- **opencode keeps its own sign-ins.** If someone ran `opencode auth login` as the runner's user, opencode uses that
-  with no key and whatever `signed_in` says. On a server, do not sign opencode in, or run `opencode auth logout`.
+- **Whose sign-in it is.** Whatever a harness is signed in to as the runner's user is what it runs on with no key,
+  opencode's `opencode auth login` included. On a machine that should run on keys alone, sign the harnesses out.
 - **A harness given as a command line of your own** (`--harness "npx -y my-agent"`) is yours to set up. The runner
-  hands it no key and does not refuse it. A known harness at another version is still that harness.
+  hands it no key. A known harness at another version is still that harness.
 - **A key replaces that harness's own sign-in on the machine.** `codex` and `gemini` are signed in with the key in
   their own folders (`~/.codex`, `~/.gemini`), which the same programs use outside Harbor. Someone signed in to
   Gemini with Google who then gives the runner a Gemini key will find the Gemini CLI on that key too, and may need to

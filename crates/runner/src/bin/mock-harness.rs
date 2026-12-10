@@ -7,6 +7,8 @@
 //!                          go by making the file; nothing depends on how fast either side runs
 //!   MOCK_TOOL=0            skip the tool call and the permission request
 //!   MOCK_IGNORE_CANCEL=1   go quiet and never answer when cancelled, like a harness that has hung
+//!   MOCK_SIGNED_OUT=1      refuse a session with ACP's "authentication required", like a harness with no key that
+//!                          is signed in to nothing
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
 //! `!write PATH`, `!read PATH`, and `!spawn`, which starts a child that outlives the turn and gives its pid.
@@ -48,6 +50,7 @@ fn main() {
     let hold = std::env::var_os("MOCK_HOLD").map(std::path::PathBuf::from);
     let tool = std::env::var("MOCK_TOOL").map(|v| v != "0").unwrap_or(true);
     let ignore_cancel = std::env::var("MOCK_IGNORE_CANCEL").is_ok_and(|v| v == "1");
+    let signed_out = std::env::var("MOCK_SIGNED_OUT").is_ok_and(|v| v == "1");
     // Stdin is read on its own thread, so a cancel can be heard in the middle of a turn.
     let (tx, lines) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
@@ -71,6 +74,9 @@ fn main() {
                 "agentInfo": {"name": "mock-harness", "title": "Mock harness", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": [],
             })),
+            Some("session/new") if signed_out => send(
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Authentication required"}}),
+            ),
             Some("session/new") => reply(json!({"sessionId": "mock-session"})),
             Some("session/prompt") => {
                 turns += 1;
