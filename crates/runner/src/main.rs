@@ -8,7 +8,7 @@
 //!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser]
 //!                 [--token-stdin | --code-stdin] [--config FILE]
 //!   runner logout [--config FILE]
-//!   runner key    [list [--json] | set NAME | remove NAME] [--config FILE]
+//!   runner key    [list [--json] [--signed-in] | set NAME | remove NAME] [--config FILE]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
 //!                 [--signed-in]
 //!   runner --version [--json]
@@ -141,7 +141,11 @@ async fn main() -> Result<()> {
         }
         Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
-        Some("key") => keys::command(&args.0[1..], json, conf::load_or_new(&conf::file(config))?.signed_in),
+        Some("key") => {
+            // `--signed-in` asks how the keys would stand for a runner on its owner's own computer, before there is one.
+            let signed_in = args.flag("--signed-in") || conf::load_or_new(&conf::file(config))?.signed_in;
+            keys::command(&args.0[1..], json, signed_in)
+        }
         Some("run") => {
             let parent_pipe = args.flag("--parent-pipe");
             let (conf, api, renews) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;

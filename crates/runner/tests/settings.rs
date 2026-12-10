@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use pretty_assertions::assert_eq;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn folder(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("settings-{name}"));
@@ -147,6 +147,11 @@ fn a_key_is_kept_from_standard_input_listed_without_being_shown_and_removed() {
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
     assert_eq!(listed(&dir)[0], row("claude", Some("kept"), Some("key")));
+
+    // Asked how it would be on its owner's own computer, before any runner there says so.
+    let would: Value = serde_json::from_slice(&key(&dir, &["list", "--json", "--signed-in"], "").stdout).unwrap();
+    assert_eq!((&would["signed_in"], &would["harnesses"][2]["runs_on"]), (&json!(true), &json!("sign-in")));
+    assert_eq!(listed(&dir)[2], row("gemini", None, None));
 
     // On its owner's own computer, a harness with no key runs on what is signed in there.
     assert!(config(&dir, &["set", "signed_in", "on"]).status().unwrap().success());
