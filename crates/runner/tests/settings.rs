@@ -95,6 +95,9 @@ fn key(dir: &Path, words: &[&str], key: &str) -> std::process::Output {
     }
     cmd.env("OPENAI_API_KEY", "sk-from-the-environment").env_remove("CODEX_API_KEY");
     cmd.env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY");
+    for opencodes in ["OPENCODE", "OPENROUTER", "GROQ", "XAI", "DEEPSEEK", "MISTRAL"] {
+        cmd.env_remove(format!("{opencodes}_API_KEY"));
+    }
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(key.as_bytes()).unwrap();
     child.wait_with_output().unwrap()
@@ -124,7 +127,13 @@ fn a_key_is_kept_from_standard_input_listed_without_being_shown_and_removed() {
     let dir = folder("keys");
     assert_eq!(
         listed(&dir),
-        vec![row("claude", None, None), row("codex", Some("environment"), Some("key")), row("gemini", None, None)]
+        vec![
+            row("claude", None, None),
+            row("codex", Some("environment"), Some("key")),
+            row("gemini", None, None),
+            // opencode runs OpenAI's models too, on the same key.
+            row("opencode", Some("environment"), Some("key")),
+        ]
     );
 
     let out = key(&dir, &["set", "claude"], "sk-ant-kept\n");
@@ -146,6 +155,10 @@ fn a_key_is_kept_from_standard_input_listed_without_being_shown_and_removed() {
     assert!(key(&dir, &["remove", "ANTHROPIC_API_KEY"], "").status.success());
     assert!(!file.exists());
     assert_eq!(listed(&dir)[0], row("claude", None, Some("sign-in")));
+
+    // A key only opencode takes is kept by its own name, in either case.
+    assert!(key(&dir, &["set", "openrouter_api_key"], "sk-or-kept").status.success());
+    assert_eq!(std::fs::read_to_string(dir.join("key-OPENROUTER_API_KEY.token")).unwrap(), "sk-or-kept");
 }
 
 #[test]
@@ -154,7 +167,7 @@ fn a_key_that_is_empty_or_more_than_a_word_or_for_no_harness_is_not_kept() {
     for (words, given, why) in [
         (["set", "claude"], "\n", "no key was given"),
         (["set", "claude"], "two words\n", "not a key"),
-        (["set", "opencode"], "sk-1\n", "there is no key `opencode`"),
+        (["set", "mock"], "sk-1\n", "there is no key `mock`"),
         (["set", "CLAUDE_CODE_USE_BEDROCK"], "1\n", "there is no key"),
     ] {
         let out = key(&dir, &words, given);

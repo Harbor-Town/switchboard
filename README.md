@@ -48,13 +48,15 @@ git-ignored `.env` here or in the folder above:
 | `claude` | `ANTHROPIC_API_KEY` |
 | `codex` | `OPENAI_API_KEY` |
 | `gemini` | `GEMINI_API_KEY` |
-| `opencode` | none for its free models |
+| `opencode` | none for its free models; `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` or another provider's for the rest |
 
 A harness runs on a key: the runner does not start `claude`, `codex` or `gemini` without one. Besides the
 environment, a key can be kept on the machine: `runner key set claude` reads it from standard input and keeps it
 where the runner's token is (the keychain on a Mac and on Windows, elsewhere a file only its owner reads), out of
 reach of the agents in the sandbox. `runner key list` says where each harness's key comes from, never the key, and
-`runner key remove claude` forgets it. The Harbor app's Keys screen does the same.
+`runner key remove claude` forgets it. The Harbor app's Keys screen does the same. opencode runs models of many
+providers, so it is handed every kept key it has a name for: `runner key set openrouter_api_key` keeps one by its
+name, and `runner key list --json` names them all.
 
 The one exception is a person's own computer. A Claude, ChatGPT or Google plan signed in on a machine is one
 person's, so a runner uses it only where its owner says the machine is theirs: with `signed_in` on in its settings

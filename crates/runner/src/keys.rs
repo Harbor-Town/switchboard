@@ -6,7 +6,10 @@
 //! in Harbor's own folder that only its owner reads. An agent in the sandbox reads neither, and the harness is
 //! handed the key in its environment as it starts.
 //!
-//! A harness with no key is not started, with one exception. A Claude, ChatGPT or Google plan signed in on a
+//! opencode is the one harness that is started without a key, on its free models. It runs models of many
+//! providers, so it is handed every kept key it has a name for (`OPENCODE`), and uses the one its model is of.
+//!
+//! Any other harness with no key is not started, with one exception. A Claude, ChatGPT or Google plan signed in on a
 //! machine is one person's, so a runner uses it only where its owner has said the machine is their own computer
 //! (`signed_in` in the settings, which the Harbor app turns on for the runner it hosts). A server's runner is never
 //! told so, and runs on keys alone.
@@ -20,13 +23,51 @@ use serde_json::{Value, json};
 use crate::acp::{Given, known};
 
 /// What each harness takes its API key from: any one of these is enough. The last two of Claude's are switches
-/// (`SWITCHES`), which say the key is a cloud provider's own. A harness not listed needs none (opencode's free
-/// models), or is a command line of the runner's own, which is its owner's to set up.
+/// (`SWITCHES`), which say the key is a cloud provider's own. opencode has its own list (`OPENCODE`), and a harness
+/// in neither is a command line of the runner's own, which is its owner's to set up.
 const KEYS: [(&str, &[&str]); 3] = [
     ("claude", &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]),
     ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
     ("gemini", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
 ];
+
+/// The keys opencode reads, one for each provider whose models it can run: the names opencode itself takes them
+/// from (models.dev's `env` of each provider). The first is opencode's own, for OpenCode Zen. None is needed: with
+/// no key it runs its free models.
+const OPENCODE: [&str; 10] = [
+    "OPENCODE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GROQ_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MISTRAL_API_KEY",
+];
+
+/// What a person calls each key that can be kept, and whether a screen offers it: the others are second names for
+/// the same provider, kept only by whoever asks for one by name.
+const TITLES: [(&str, &str, bool); 12] = [
+    ("ANTHROPIC_API_KEY", "Anthropic", true),
+    ("ANTHROPIC_AUTH_TOKEN", "Anthropic auth token", false),
+    ("OPENAI_API_KEY", "OpenAI", true),
+    ("CODEX_API_KEY", "Codex", false),
+    ("GEMINI_API_KEY", "Google Gemini", true),
+    ("GOOGLE_API_KEY", "Google", false),
+    ("OPENCODE_API_KEY", "OpenCode Zen", true),
+    ("OPENROUTER_API_KEY", "OpenRouter", true),
+    ("GROQ_API_KEY", "Groq", true),
+    ("XAI_API_KEY", "xAI", true),
+    ("DEEPSEEK_API_KEY", "DeepSeek", true),
+    ("MISTRAL_API_KEY", "Mistral", true),
+];
+
+/// The harnesses that take keys, each with the names it takes them under.
+fn harnesses() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    KEYS.iter().copied().chain([("opencode", &OPENCODE[..])])
+}
 
 /// The names in `KEYS` that turn something on, and hold no key. One set to `0` or `false` is off, which is how the
 /// harness itself reads it, and so is not a key. They are read from the environment alone: there is nothing in one
@@ -45,13 +86,22 @@ fn gives_a_key(name: &str, value: &str) -> bool {
 /// and `kept` the key kept here under a name. `signed_in` is the setting: this is its owner's own computer.
 ///
 /// The environment comes first: with a key there, nothing kept is handed over. A harness with no key anywhere is
-/// refused, or where `signed_in` is left to what it is signed in to itself.
+/// refused, or where `signed_in` is left to what it is signed in to itself. opencode is never refused, and is handed
+/// each kept key whose name the environment does not already set, since each is another provider's.
 pub fn decide(
     cmd: &[String],
     signed_in: bool,
     env: impl Fn(&str) -> Option<String>,
     kept: impl Fn(&str) -> Option<String>,
 ) -> Result<Given> {
+    if known("opencode").is_some_and(|line| line == cmd) {
+        let keys = OPENCODE
+            .iter()
+            .filter(|k| !env(k).is_some_and(|value| gives_a_key(k, &value)))
+            .filter_map(|k| Some(((*k).to_owned(), kept(k).filter(|value| gives_a_key(k, value))?)))
+            .collect();
+        return Ok(Given { keys, plan: false });
+    }
     let Some((name, keys)) = KEYS.iter().find(|(name, _)| known(name).is_some_and(|line| line == cmd)) else {
         return Ok(Given::default());
     };
@@ -102,32 +152,42 @@ fn load(name: &str) -> Result<Option<String>> {
 /// name itself, in either case.
 fn named(word: &str) -> Result<&'static str> {
     let upper = word.to_ascii_uppercase();
-    KEYS.iter()
+    harnesses()
         .find(|(harness, _)| *harness == word.to_ascii_lowercase())
         .map(|(_, keys)| keys[0])
-        .or_else(|| {
-            KEYS.iter().flat_map(|(_, keys)| keys.iter()).find(|k| **k == upper && !SWITCHES.contains(k)).copied()
-        })
+        .or_else(|| TITLES.iter().map(|(name, _, _)| *name).find(|name| *name == upper))
         .with_context(|| {
             format!(
-                "there is no key `{word}`; there are {}",
-                KEYS.iter().map(|(harness, keys)| format!("{harness} ({})", keys[0])).collect::<Vec<_>>().join(", ")
+                "there is no key `{word}`; there are {}, and by name {}",
+                harnesses().map(|(harness, keys)| format!("{harness} ({})", keys[0])).collect::<Vec<_>>().join(", "),
+                TITLES.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", ")
             )
         })
 }
 
-/// Every harness that runs on a key, with where its key comes from, and never the key: what `runner key list` and
-/// the app's Keys screen show. `from` is `environment`, `kept`, or null for none.
+/// Every harness that runs on a key, with where its key comes from, and every key that can be kept, and never a
+/// key itself: what `runner key list` and the app's Keys screen show. `from` is `environment`, `kept`, or null for
+/// none. `runs_on` is `key`, `sign-in`, `free models` (opencode with no key), or null for a harness that is refused.
 pub fn describe(signed_in: bool, env: impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Option<String>) -> Value {
-    let harnesses: Vec<Value> = KEYS
+    let has = |k: &str| kept(k).is_some_and(|value| gives_a_key(k, &value));
+    let keys: Vec<Value> = TITLES
         .iter()
+        .map(|(name, title, offered)| {
+            let set = env(name).is_some_and(|value| gives_a_key(name, &value));
+            json!({
+                "name": name,
+                "title": title,
+                "offered": offered,
+                "for": harnesses().filter(|(_, keys)| keys.contains(name)).map(|(harness, _)| harness).collect::<Vec<_>>(),
+                "from": if set { Some("environment") } else if has(name) { Some("kept") } else { None },
+                "kept": has(name),
+            })
+        })
+        .collect();
+    let harnesses: Vec<Value> = harnesses()
         .map(|(harness, keys)| {
             let in_env = keys.iter().find(|k| env(k).is_some_and(|value| gives_a_key(k, &value)));
-            let is_kept: Vec<&str> = keys
-                .iter()
-                .filter(|k| !SWITCHES.contains(k) && kept(k).is_some_and(|value| gives_a_key(k, &value)))
-                .copied()
-                .collect();
+            let is_kept: Vec<&str> = keys.iter().filter(|k| !SWITCHES.contains(k) && has(k)).copied().collect();
             let from = match (in_env, is_kept.first()) {
                 (Some(_), _) => Some("environment"),
                 (None, Some(_)) => Some("kept"),
@@ -139,11 +199,16 @@ pub fn describe(signed_in: bool, env: impl Fn(&str) -> Option<String>, kept: imp
                 "from": from,
                 "name": in_env.or(is_kept.first()),
                 "kept": is_kept,
-                "runs_on": match from { Some(_) => Some("key"), None if signed_in => Some("sign-in"), None => None },
+                "runs_on": match from {
+                    Some(_) => Some("key"),
+                    None if harness == "opencode" => Some("free models"),
+                    None if signed_in => Some("sign-in"),
+                    None => None,
+                },
             })
         })
         .collect();
-    json!({"harnesses": harnesses, "signed_in": signed_in, "store": if harbor_sdk::secret::has_keychain() { "keychain" } else { "file" }})
+    json!({"harnesses": harnesses, "keys": keys, "signed_in": signed_in, "store": if harbor_sdk::secret::has_keychain() { "keychain" } else { "file" }})
 }
 
 /// The key on standard input: its first line that is not empty. A key is never an argument, which everyone on the
@@ -177,6 +242,7 @@ pub fn command(words: &[String], json: bool, signed_in: bool) -> Result<()> {
                     match (h["from"].as_str(), h["runs_on"].as_str()) {
                         (Some("environment"), _) => format!("{name}, from the runner's environment"),
                         (Some(_), _) => format!("{name}, kept on this machine"),
+                        (None, Some("free models")) => "no key: runs on its free models".to_owned(),
                         (None, Some(_)) => "no key: runs on what is signed in on this computer".to_owned(),
                         (None, None) =>
                             format!("no key: `runner key set {}`", h["harness"].as_str().unwrap_or_default()),
@@ -281,6 +347,28 @@ mod tests {
         assert_eq!(said.ok(), (!handed.is_empty()).then(|| Given { keys: keys(handed), plan: false }));
     }
 
+    /// opencode runs with no key, and is handed each provider's kept key that the environment does not already set.
+    #[test]
+    fn opencode_is_handed_every_kept_key_it_has_a_name_for() {
+        let said = decide(
+            &known("opencode").unwrap(),
+            false,
+            held(&[("OPENAI_API_KEY", "from-env")]),
+            held(&[("OPENROUTER_API_KEY", "or"), ("OPENAI_API_KEY", "kept"), ("CODEX_API_KEY", "not-its")]),
+        );
+        assert_eq!(said.unwrap(), Given { keys: keys(&[("OPENROUTER_API_KEY", "or")]), plan: false });
+    }
+
+    /// Every name a harness takes a key under can be kept, and has a title to be shown by.
+    #[test]
+    fn every_key_a_harness_takes_has_a_title() {
+        for (harness, keys) in harnesses() {
+            for key in keys.iter().filter(|k| !SWITCHES.contains(k)) {
+                assert!(TITLES.iter().any(|(name, _, _)| name == key), "{harness}'s {key}");
+            }
+        }
+    }
+
     #[test]
     fn a_key_in_the_environment_comes_before_one_kept() {
         let said = decide(
@@ -322,7 +410,9 @@ mod tests {
     #[case::a_name("GOOGLE_API_KEY", Some("GOOGLE_API_KEY"))]
     #[case::a_name_in_small_letters("anthropic_auth_token", Some("ANTHROPIC_AUTH_TOKEN"))]
     #[case::a_switch("CLAUDE_CODE_USE_BEDROCK", None)]
-    #[case::a_harness_that_needs_none("opencode", None)]
+    #[case::opencode("opencode", Some("OPENCODE_API_KEY"))]
+    #[case::a_name_only_opencode_takes("openrouter_api_key", Some("OPENROUTER_API_KEY"))]
+    #[case::a_harness_that_needs_none("mock", None)]
     #[case::anything_else("PATH", None)]
     fn a_key_is_kept_under_a_harnesss_own_name_for_it(#[case] word: &str, #[case] name: Option<&str>) {
         assert_eq!(named(word).ok(), name);
@@ -342,8 +432,18 @@ mod tests {
                 {"harness": "claude", "key": "ANTHROPIC_API_KEY", "from": "kept", "name": "ANTHROPIC_API_KEY", "kept": ["ANTHROPIC_API_KEY"], "runs_on": "key"},
                 {"harness": "codex", "key": "OPENAI_API_KEY", "from": "environment", "name": "OPENAI_API_KEY", "kept": ["OPENAI_API_KEY"], "runs_on": "key"},
                 {"harness": "gemini", "key": "GEMINI_API_KEY", "from": null, "name": null, "kept": [], "runs_on": null},
+                {"harness": "opencode", "key": "OPENCODE_API_KEY", "from": "environment", "name": "OPENAI_API_KEY", "kept": ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], "runs_on": "key"},
             ])
         );
+        assert_eq!(
+            (&d["keys"][0], &d["keys"][2], &d["keys"][7]),
+            (
+                &json!({"name": "ANTHROPIC_API_KEY", "title": "Anthropic", "offered": true, "for": ["claude", "opencode"], "from": "kept", "kept": true}),
+                &json!({"name": "OPENAI_API_KEY", "title": "OpenAI", "offered": true, "for": ["codex", "opencode"], "from": "environment", "kept": true}),
+                &json!({"name": "OPENROUTER_API_KEY", "title": "OpenRouter", "offered": true, "for": ["opencode"], "from": null, "kept": false}),
+            )
+        );
+        assert_eq!(describe(false, |_| None, |_| None)["harnesses"][3]["runs_on"], "free models");
         assert!(!d.to_string().contains("secret") && !d.to_string().contains("sk-"), "{d}");
         assert_eq!(describe(true, |_| None, |_| None)["harnesses"][2]["runs_on"], "sign-in");
     }
