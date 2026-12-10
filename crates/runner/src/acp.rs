@@ -55,7 +55,7 @@ pub struct Harness {
 
 impl Harness {
     pub fn spawn(cmd: &[String], cwd: &Path, given: &Given) -> Result<Self> {
-        let mut command = Command::new(&cmd[0]);
+        let mut command = Command::new(program(&cmd[0]));
         command
             .args(&cmd[1..])
             .current_dir(cwd)
@@ -349,6 +349,46 @@ pub fn known(harness: &str) -> Option<Vec<String>> {
     Some(line.split_whitespace().map(str::to_owned).collect())
 }
 
+/// The program a command line's first word names. On Windows a name with no ending is looked for as its own prompt
+/// looks: in each folder of `PATH`, with each ending of `PATHEXT` that a program can have. `npx` there is `npx.cmd`,
+/// which is not found by the bare name. Anywhere else, and for a word that says where it is or already ends as a
+/// program does, it is the word itself.
+pub fn program(word: &str) -> std::ffi::OsString {
+    if cfg!(windows) {
+        let folders = std::env::var_os("PATH").unwrap_or_default();
+        let endings = std::env::var("PATHEXT").unwrap_or_else(|_| STARTED.join(";"));
+        if let Some(found) = find(word, std::env::split_paths(&folders), &endings) {
+            return found.into();
+        }
+    }
+    word.into()
+}
+
+/// The endings of what Windows can start as a program. `PATHEXT` names others too (`.JS`, `.VBS`, `.PY`), which a
+/// prompt hands to whatever opens them, and which cannot be started.
+const STARTED: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+
+/// The first file named `word` with one of these endings (`.EXE;.CMD`) in one of these folders, folder by folder.
+/// Only an ending a program can have is tried, and only a folder named in full: one named from wherever the runner
+/// happens to be would be looked for here and then run from the agent's folder. None for a word that says where it
+/// is, or that already ends as a program does; `python3.12` does not, and is looked for.
+fn find(word: &str, folders: impl Iterator<Item = std::path::PathBuf>, endings: &str) -> Option<std::path::PathBuf> {
+    let started = |ending: &str| STARTED.iter().any(|s| s.eq_ignore_ascii_case(ending));
+    let ends = Path::new(word).extension().is_some_and(|e| started(&format!(".{}", e.to_string_lossy())));
+    if word.contains(['/', '\\']) || ends {
+        return None;
+    }
+    for folder in folders.filter(|f| f.is_absolute()) {
+        for ending in endings.split(';').filter(|e| started(e)) {
+            let file = folder.join(format!("{word}{ending}"));
+            if file.is_file() {
+                return Some(file);
+            }
+        }
+    }
+    None
+}
+
 /// The command for a harness named on this runner's own command line: a known name, or a command line.
 pub fn command(harness: &str) -> Vec<String> {
     known(harness).unwrap_or_else(|| harness.split_whitespace().map(str::to_owned).collect())
@@ -360,6 +400,33 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn a_program_named_without_its_ending_is_found_as_windows_finds_it() {
+        let dir = std::env::temp_dir().join(format!("harbor-program-{}", std::process::id()));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        for file in ["npx.cmd", "node.cmd", "node.exe", "python3.12.exe"] {
+            std::fs::write(second.join(file), "").unwrap();
+        }
+        // Something a prompt would open and nothing can start, in a folder that comes first.
+        std::fs::write(first.join("npx.js"), "").unwrap();
+        let folders = || ["relative".into(), first.clone(), second.clone()].into_iter();
+        let find = |word: &str| find(word, folders(), ".JS;.exe;.cmd");
+        assert_eq!(find("npx"), Some(second.join("npx.cmd")), "past what cannot be started");
+        assert_eq!(find("node"), Some(second.join("node.exe")), "the endings are tried in their order");
+        assert_eq!(find("python3.12"), Some(second.join("python3.12.exe")), "a dot is not always an ending");
+        assert_eq!(find("absent"), None);
+        assert_eq!(find("npx.cmd"), None, "a word with its ending is left as it is");
+        assert_eq!(find("./npx"), None, "and so is one that says where it is");
+        // A folder not named in full is passed over, even where the file is there from here.
+        let here = std::env::current_dir().unwrap();
+        let from_here = second.strip_prefix(&here).ok().map(std::path::Path::to_path_buf);
+        let relative = from_here.unwrap_or_else(|| "relative".into());
+        assert_eq!(super::find("npx", [relative].into_iter(), ".cmd"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A key kept on the machine reaches the harness in its environment, under the name the harness reads.
     #[cfg(unix)]

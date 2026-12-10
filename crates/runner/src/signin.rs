@@ -183,7 +183,7 @@ pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<
 /// program it is in a group of its own, so that it can be stopped with everything it started, and has nothing to
 /// read: one that asks a question ends there, and does not wait for an answer nobody can give.
 async fn run(line: &[String]) -> Result<()> {
-    let mut command = tokio::process::Command::new(&line[0]);
+    let mut command = tokio::process::Command::new(acp::program(&line[0]));
     command.args(&line[1..]);
     for secret in acp::SECRETS {
         command.env_remove(secret);
