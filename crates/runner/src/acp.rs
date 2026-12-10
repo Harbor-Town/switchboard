@@ -55,7 +55,7 @@ pub struct Harness {
 
 impl Harness {
     pub fn spawn(cmd: &[String], cwd: &Path, given: &Given) -> Result<Self> {
-        let mut command = Command::new(&cmd[0]);
+        let mut command = Command::new(program(&cmd[0]));
         command
             .args(&cmd[1..])
             .current_dir(cwd)
@@ -349,6 +349,37 @@ pub fn known(harness: &str) -> Option<Vec<String>> {
     Some(line.split_whitespace().map(str::to_owned).collect())
 }
 
+/// The program a command line's first word names. On Windows a name with no ending is looked for as its own prompt
+/// looks: in each folder of `PATH`, with each ending of `PATHEXT`. `npx` there is `npx.cmd`, which is not found by
+/// the bare name. Anywhere else, and for a word with a folder or an ending, it is the word itself.
+pub fn program(word: &str) -> std::ffi::OsString {
+    if cfg!(windows) {
+        let folders = std::env::var_os("PATH").unwrap_or_default();
+        let endings = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+        if let Some(found) = find(word, std::env::split_paths(&folders), &endings) {
+            return found.into();
+        }
+    }
+    word.into()
+}
+
+/// The first file named `word` with one of these endings (`.EXE;.CMD`) in one of these folders, folder by folder.
+/// None for a word that already says where it is or how it ends.
+fn find(word: &str, folders: impl Iterator<Item = std::path::PathBuf>, endings: &str) -> Option<std::path::PathBuf> {
+    if word.contains(['/', '\\']) || Path::new(word).extension().is_some() {
+        return None;
+    }
+    for folder in folders {
+        for ending in endings.split(';').filter(|e| !e.is_empty()) {
+            let file = folder.join(format!("{word}{ending}"));
+            if file.is_file() {
+                return Some(file);
+            }
+        }
+    }
+    None
+}
+
 /// The command for a harness named on this runner's own command line: a known name, or a command line.
 pub fn command(harness: &str) -> Vec<String> {
     known(harness).unwrap_or_else(|| harness.split_whitespace().map(str::to_owned).collect())
@@ -360,6 +391,24 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn a_program_named_without_its_ending_is_found_as_windows_finds_it() {
+        let dir = std::env::temp_dir().join(format!("harbor-program-{}", std::process::id()));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("npx.cmd"), "").unwrap();
+        std::fs::write(second.join("node.cmd"), "").unwrap();
+        std::fs::write(second.join("node.exe"), "").unwrap();
+        let find = |word: &str| find(word, [first.clone(), second.clone()].into_iter(), ".exe;.cmd");
+        assert_eq!(find("npx"), Some(second.join("npx.cmd")));
+        assert_eq!(find("node"), Some(second.join("node.exe")), "the endings are tried in their order");
+        assert_eq!(find("absent"), None);
+        assert_eq!(find("npx.cmd"), None, "a word with its ending is left as it is");
+        assert_eq!(find("./npx"), None, "and so is one that says where it is");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A key kept on the machine reaches the harness in its environment, under the name the harness reads.
     #[cfg(unix)]
