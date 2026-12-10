@@ -71,6 +71,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/me/delete", post(accounts::delete_me))
         .route("/v1/directory", get(directory))
         .route("/v1/runners", get(runners).post(post_runner))
+        .route("/v1/runners/{id}", post(update_runner))
         .route("/v1/runners/{id}/remove", post(remove_runner))
         .route("/v1/enrolments", get(enrolments).post(post_enrolment))
         .route("/v1/enrolments/{id}/withdraw", post(withdraw_enrolment))
@@ -362,6 +363,20 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
             to.push(app.actor(p.org, actor).await?.ok_or(no_one(actor))?);
         }
     }
+    let open: Vec<(Uuid, Uuid)> =
+        to.iter().filter(|a| a.kind == "agent" && a.id != from.id).map(|a| (Uuid::now_v7(), a.id)).collect();
+    let idempotency_key = key("an idempotency key", m.idempotency_key)?;
+    // Asked before the conversation is found, since finding a direct one makes it: a refused ask leaves nothing.
+    let asked = to.iter().filter(|a| open.iter().any(|&(_, assignee)| assignee == a.id));
+    if let Err(refused) = may_ask(&app, p.org, &from, m.task.or(m.closes), asked).await {
+        // A retry of an ask that was stored before the runner closed is given its first answer, as any retry is.
+        return match &idempotency_key {
+            Some(c) => {
+                db::event_by_idempotency_key(&app.pool, p.org, from.id, c).await?.map(|e| Json(json!(e))).ok_or(refused)
+            }
+            None => Err(refused),
+        };
+    }
     let (conversation, task, mv) = match (m.closes, m.conversation) {
         // A reply goes to its task's conversation; the write path looks that up.
         (Some(closes), _) => (None, Some(closes), Some("closed")),
@@ -374,8 +389,6 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
             ));
         }
     };
-    let open: Vec<(Uuid, Uuid)> =
-        to.iter().filter(|a| a.kind == "agent" && a.id != from.id).map(|a| (Uuid::now_v7(), a.id)).collect();
     let body = body::json(body::Message {
         text: m.text,
         to: to.iter().map(|a| a.id).collect(),
@@ -384,7 +397,6 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
         stopped: m.closes.is_some() && m.stopped,
         failed: m.closes.is_some() && m.failed,
     });
-    let idempotency_key = key("an idempotency key", m.idempotency_key)?;
     let a = db::Append {
         org: p.org,
         actor: from.id,
@@ -407,6 +419,68 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
             None => Err(e),
         },
     }
+}
+
+/// Refuse a message that would open a task for an agent whose runner takes asks from its owner alone, unless it is
+/// the owner who asks. A runner with an owner is a machine of theirs, with their files and logins on it, so what
+/// its agents are asked to do there is the owner's to say until they open it to the org.
+///
+/// The owner asks as themself, or through an agent on a runner of theirs that is closed too: nobody else can ask
+/// that agent, so whatever it asks, the owner had it ask. An agent on an open runner of theirs is not them, since
+/// anyone in the org can have it ask. Nor is an agent on a closed one while the turn it says it is in, `turn`, is
+/// one somebody else is waiting on: a task opened before the runner closed, or before the agent was moved there.
+///
+/// This is asked before the write and not inside it. A runner closed, or an agent moved, while a message is on its
+/// way can still get that one message.
+async fn may_ask(
+    app: &App,
+    org: Uuid,
+    from: &db::Actor,
+    turn: Option<Uuid>,
+    asked: impl Iterator<Item = &Arc<db::Actor>>,
+) -> Result<(), ApiError> {
+    let asked: Vec<(&db::Actor, Uuid)> = asked.filter_map(|a| Some((&**a, a.runner_id?))).collect();
+    if asked.is_empty() {
+        return Ok(());
+    }
+    // Who is waiting on the turn this is sent from, if it is a turn of the sender's.
+    let waiter = match turn.filter(|_| from.runner_id.is_some()) {
+        Some(turn) => match db::task_by_id(&app.pool, org, turn).await?.filter(|t| t.assignee_id == from.id) {
+            Some(task) => app.actor(org, task.waiter_id).await?,
+            None => None,
+        },
+        None => None,
+    };
+    let theirs = waiter.as_ref().and_then(|w| w.runner_id);
+    let mut ids: Vec<Uuid> = asked.iter().map(|&(_, runner)| runner).chain(from.runner_id).chain(theirs).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let runners = db::runner_asks(&app.pool, org, &ids).await?;
+    // The person whose own machine this runner is while it takes asks from them alone.
+    let kept_by = |runner: Uuid| {
+        runners.iter().find(|&&(id, ..)| id == runner).and_then(|&(_, owner, open)| owner.filter(|_| !open))
+    };
+    // The person an actor asks for, as far as a closed runner is concerned: themself, or whoever keeps its runner.
+    let behind = |actor: &db::Actor| match actor.runner_id {
+        Some(runner) => kept_by(runner),
+        None => Some(actor.id),
+    };
+    let asker = behind(from).filter(|&owner| waiter.as_ref().is_none_or(|w| behind(w) == Some(owner)));
+    for (agent, runner) in asked {
+        let Some(owner) = kept_by(runner) else { continue };
+        if asker != Some(owner) {
+            let owner = app.actor(org, owner).await?.map(|o| format!("@{}", o.handle));
+            return Err(ApiError::new(
+                403,
+                format!(
+                    "@{} runs on {}'s own computer, which takes asks only from them",
+                    agent.handle,
+                    owner.as_deref().unwrap_or("its owner")
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -566,7 +640,7 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
             let mut agents: Vec<_> = dir.by_id.values().filter(|a| a.runner_id == Some(id)).collect();
             agents.sort_by(|a, b| a.handle.cmp(&b.handle));
             let it = db::runner_by_id(&app.pool, p.org, id, app.limits.silent()).await?;
-            json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "agents": agents})
+            json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "open_to_org": it.as_ref().is_some_and(|r| r.open_to_org), "agents": agents})
         }
     };
     me["org_slug"] = json!(org_slug);
@@ -604,7 +678,9 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
     let expires_at = expiry(b.days)?;
     // The runner and its token are made even if the caller hangs up, so no runner is left without a token.
     tokio::spawn(async move {
-        let id = match db::create_runner(&app.pool, p.org, &runner_name, Some(owner), Some(RUNNERS_EACH)).await? {
+        let made =
+            db::create_runner(&app.pool, p.org, &runner_name, Some(owner), b.open_to_org, Some(RUNNERS_EACH)).await?;
+        let id = match made {
             db::RunnerMade::Made(id) => id,
             db::RunnerMade::TooMany => {
                 return Err(ApiError::new(
@@ -615,7 +691,14 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
             db::RunnerMade::NoSuchOwner => return Err(ApiError::new(403, "you were removed from the org")),
         };
         let (token, t) = issue(&app, p.org, Who::Runner(id), "", expires_at, None, Some(&p)).await?;
-        Ok(Json(json!({"id": id, "name": runner_name, "owner": owner, "token": token, "expires_at": t.expires_at})))
+        Ok(Json(json!({
+            "id": id,
+            "name": runner_name,
+            "owner": owner,
+            "open_to_org": b.open_to_org,
+            "token": token,
+            "expires_at": t.expires_at,
+        })))
     })
     .await
     .map_err(|e| ApiError::new(500, format!("making the runner stopped: {e}")))?
@@ -629,6 +712,43 @@ async fn runs(app: &App, p: Principal, runner: &db::Runner) -> Result<bool, ApiE
         None => is_org_admin(app, p).await?,
     })
 }
+
+#[derive(Deserialize)]
+struct RunnerChange {
+    /// Whether anyone in the org may ask the agents the runner hosts.
+    open_to_org: bool,
+}
+
+/// Open a runner of the caller's own to the org's asks, or close it again. Every open client is told.
+async fn update_runner(
+    State(app): Ctx,
+    p: Principal,
+    Path(runner): Path<String>,
+    Json(b): Json<RunnerChange>,
+) -> Reply {
+    let runner = id(&runner)?;
+    let gone = || ApiError::new(404, format!("no runner here has the id {runner}"));
+    let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
+    if it.deleted_at.is_some() {
+        return Err(gone());
+    }
+    let Some(owner) = it.owner_id else {
+        return Err(ApiError::new(422, NO_OWNER_TO_OPEN));
+    };
+    // Not an admin of the org either: what a person's own machine is asked to do is theirs alone to open.
+    if p.who != Who::Person(owner) {
+        return Err(ApiError::new(403, "only the runner's owner says who may ask its agents"));
+    }
+    if !db::open_runner(&app.pool, p.org, runner, b.open_to_org).await? {
+        return Err(gone());
+    }
+    let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
+    Ok(Json(json!(it)))
+}
+
+/// What asking to open a runner with no owner is told.
+const NO_OWNER_TO_OPEN: &str =
+    "a runner with no owner is the org's own, which everyone in the org asks already: `open_to_org` is for a person's";
 
 /// Remove a runner for good. Its tokens stop working at once, on every instance, and its stream closes. The agents
 /// it hosted stay, and wait for their owner to move them to another runner.
@@ -665,6 +785,9 @@ struct NewEnrolment {
     name: String,
     /// How many minutes the code works for.
     minutes: Option<i64>,
+    /// Whether the runner it makes takes asks from anyone in the org.
+    #[serde(default)]
+    open_to_org: bool,
 }
 
 /// Ask to add a machine of the caller's own without signing in on it. The code is in the answer, once: whoever
@@ -689,6 +812,7 @@ async fn post_enrolment(State(app): Ctx, p: Principal, Json(b): Json<NewEnrolmen
         p.org,
         owner,
         runner_name,
+        b.open_to_org,
         &hash_token(&code),
         minutes,
         ENROLMENTS_EACH,
@@ -768,7 +892,7 @@ async fn enrol(State(app): Ctx, From(from): From, Json(b): Json<Enrol>) -> Reply
                 // For the machine to keep beside the token, so it need ask nothing more to be signed in.
                 let (org_slug, _) = db::org_info(&app.pool, e.organization_id).await?;
                 Ok(Json(
-                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "org_slug": org_slug, "token": token, "expires_at": t.expires_at}),
+                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "open_to_org": e.open_to_org, "org_slug": org_slug, "token": token, "expires_at": t.expires_at}),
                 ))
             }
             Ok(db::Enrolled::NoSuchCode) => {
@@ -1101,6 +1225,9 @@ struct NewRunner {
     days: Option<i64>,
     /// For the admin: the person whose runner it is. Without it the runner is the org's own.
     owner: Option<String>,
+    /// Whether anyone in the org may ask the agents it hosts, and not its owner alone.
+    #[serde(default)]
+    open_to_org: bool,
 }
 
 async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewRunner>) -> Reply {
@@ -1108,7 +1235,10 @@ async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
     let expires_at = expiry(b.days)?;
     let owner = b.owner.as_deref().map(id).transpose()?;
     // The admin's runners are not capped: the cap is on what a person can make for themself.
-    let id = match db::create_runner(&app.pool, org, name("name", &b.name)?, owner, None)
+    if b.open_to_org && owner.is_none() {
+        return Err(ApiError::new(422, NO_OWNER_TO_OPEN));
+    }
+    let id = match db::create_runner(&app.pool, org, name("name", &b.name)?, owner, b.open_to_org, None)
         .await
         .map_err(|e| in_org(org, e))?
     {
@@ -1116,7 +1246,14 @@ async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
         _ => return Err(ApiError::new(404, "no person in that org has the owner's id")),
     };
     let (token, t) = issue(&app, org, Who::Runner(id), "", expires_at, None, None).await?;
-    Ok(Json(json!({"id": id, "name": b.name, "owner": owner, "token": token, "expires_at": t.expires_at})))
+    Ok(Json(json!({
+        "id": id,
+        "name": b.name,
+        "owner": owner,
+        "open_to_org": b.open_to_org,
+        "token": token,
+        "expires_at": t.expires_at,
+    })))
 }
 
 /// When a token made now for this many days expires. Every token expires.

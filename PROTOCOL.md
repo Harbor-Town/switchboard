@@ -83,7 +83,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `actor.changed` | yes | | the actor as the directory now shows it, see The directory |
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
 | `delta` | no | the task | `{"text": "..."}`. It carries `conversation` and `actor` (the agent typing) as an event does. |
-| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives, leaves or is removed, see below |
+| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives, leaves, is removed, or is opened to the org's asks or closed to them, see below |
 | `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N, "protocol": 1, "version": "..."}` (see Versions) |
 
 A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
@@ -239,12 +239,16 @@ Stopping a task does not stop the tasks its turn opened. Each of those is stoppe
 The sender must be in the conversation now, and so must everyone in `to` (403, 422). A reply that closes a task is
 the one exception: its assignee can send it after being removed.
 
+A message that would open a task for an agent on a person's own runner that is not `open_to_org` is a 403 unless
+that person is the one asking, and nothing of it is stored: no task opens for anyone else it names either. See
+Runners and their owners.
+
 | Route | Body | Does |
 | --- | --- | --- |
 | `POST /v1/tasks/{id}/start` | `as` | Marks the turn begun. Stores `task.started`. 409 if the task was asked to stop. |
 | `POST /v1/tasks/{id}/steps` | `as`, `step` | Stores one `step` event with `step`, a JSON object, as its body. |
 | `POST /v1/tasks/{id}/deltas` | `as`, `text` | Pushes a `delta`. Owner only. Stores nothing. |
-| `POST /v1/tasks/{id}/stop` | `as` for a runner, else `{}` | Asks the assignee to stop. Stores `task.stop`. Anyone in the org. |
+| `POST /v1/tasks/{id}/stop` | `as` for a runner, else `{}` | Asks the assignee to stop. Stores `task.stop`. Anyone in the org, whoever may ask the agent. |
 | `GET /v1/tasks?assignee=<id>` | | `{"tasks": [...]}`: that actor's tasks that are not closed, oldest first. Without `assignee`, those in the conversations the caller is in now, and those assigned to the caller's actors: what a client reads once after `hello` to know who is working and who is owed a reply. |
 | `GET /v1/tasks/{id}` | | One task. |
 
@@ -284,7 +288,7 @@ conversation listing again, as is an event in a conversation it does not know.
 
 | Route | Body | Returns |
 | --- | --- | --- |
-| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "name", "owner", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
+| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "name", "owner", "open_to_org", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
 | `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
 | `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. 403 unless the caller may put agents on that runner, see Runners and their owners. |
 | `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model`, `runner` | The agent, changed. For its owner. The id stays. `runner` moves it to another runner the caller may put agents on. |
@@ -294,12 +298,13 @@ conversation listing again, as is an event in a conversation it does not know.
 | `POST /v1/conversations/{id}/members` | `actor` (its id) | The `member.changed` event. For a person in the group. 409 if they are in it already. |
 | `DELETE /v1/conversations/{id}/members/{actor}` | | The `member.changed` event. For a person in the group. 404 if they are not in it. |
 | `PUT /v1/conversations/{id}/read` | `seq` | `{"last_read_seq": N}`. For a person in the conversation. It only moves forward, and never past the org's newest `seq`. |
-| `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
-| `POST /v1/runners` | `name`, optionally `days` | `{"id", "name", "owner", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. 409 when they have as many as the server allows, or the org has a runner of that name. |
-| `POST /v1/enrolments` | `name`, optionally `minutes` | `{"id", "name", "owner", "created_at", "expires_at", "code"}`: a code for adding a machine as a runner of the caller's, a person, shown this once. See Adding a machine. 409 when the org has a runner of that name, or the caller has as many codes waiting as the server allows. |
+| `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `open_to_org`, `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
+| `POST /v1/runners` | `name`, optionally `days`, `open_to_org` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. `open_to_org` is false unless given. 409 when they have as many as the server allows, or the org has a runner of that name. |
+| `POST /v1/enrolments` | `name`, optionally `minutes`, `open_to_org` | `{"id", "name", "owner", "open_to_org", "created_at", "expires_at", "code"}`: a code for adding a machine as a runner of the caller's, a person, shown this once. See Adding a machine. 409 when the org has a runner of that name, or the caller has as many codes waiting as the server allows. |
 | `GET /v1/enrolments` | | `{"enrolments": [...]}`, newest first: the caller's codes that are still waiting, without the codes. |
 | `POST /v1/enrolments/{id}/withdraw` | `{}` | `{"id", "withdrawn": true}`. The code makes nothing from then on. 404 unless it is the caller's and still waiting. |
-| `POST /v1/enrol` | `code` | `{"id", "name", "owner", "org_slug", "token", "expires_at"}`, as `POST /v1/runners` answers, with the org's slug. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
+| `POST /v1/enrol` | `code` | `{"id", "name", "owner", "open_to_org", "org_slug", "token", "expires_at"}`, as `POST /v1/runners` answers, with the org's slug. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
+| `POST /v1/runners/{id}` | `open_to_org` | The runner, as the listing shows it. For its owner alone, not an admin of the org: 403 for anyone else. 422 for a runner with no owner. 404 for one that was removed. |
 | `POST /v1/runners/{id}/remove` | `{}` | The runner, with `deleted_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
 
 A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's
@@ -313,11 +318,26 @@ that person's files and logins, so it belongs to one person:
 - A person makes a runner for a machine of theirs with `POST /v1/runners` and is its `owner`. A server caps how many
   one person has at once, at no fewer than 2 (this server: 10), and answers 409 past that.
 - Only a runner's owner puts an agent on a runner of theirs, by making one there or moving one there, so nobody else decides what
-  runs on their machine. Anyone else gets a 403. Who may *ask* an agent is not limited by this: everyone in the org
-  can ask any agent, wherever it runs.
+  runs on their machine. Anyone else gets a 403.
+- Only a runner's owner asks the agents on a runner of theirs, so nobody else decides what is done on their machine
+  either. A message asks an agent when it opens a task for it: when the agent is in `to`. From anyone else that
+  message is a 403 whose error names the agent and the owner, such as `@wren runs on @ann's own computer, which
+  takes asks only from them`, and none of it is stored. The owner asks as themself, or through an agent on a runner
+  of theirs that is closed too, which nobody else can have ask. An agent on any other runner is not the owner,
+  whoever owns the agent, and neither is an admin of the org. Nor is an agent whose message names, as `task` or
+  `closes`, a turn of its own that somebody else is waiting on, such as one asked while the runner was open.
+- The owner opens a runner of theirs to everyone in the org with `open_to_org`, given when the runner is made, or
+  the code for it asked for, or later with `POST /v1/runners/{id}`, and closes it again the same way. It is false
+  unless they say so. A `runner.changed` frame tells open clients of a change, so a client knows before anyone
+  types whether an agent will take an ask from them: its runner has no `owner`, or is `open_to_org`, or is theirs.
+- This limits who asks, and nothing else. Everyone who could read an agent's messages, steps and replies still
+  can; anyone in its conversation can post there without naming it; a reply that asks no one is not an ask; and
+  anyone in the org can still ask one of its tasks to stop.
+- A server may ask whether the runner is closed before it writes the message and not as part of the write, so a
+  message on its way while a runner is closed, or while an agent is moved onto one, may still open its task.
 - A runner the admin makes without an `owner` is the org's own, and stands for a machine the org runs, with nobody's
-  own files and logins on it. Everyone in the org puts agents on it, as many as they like. Only the org's admins
-  remove it.
+  own files and logins on it. Everyone in the org puts agents on it, as many as they like, and asks them. It is
+  never `open_to_org`, which says nothing here: asking to set it is a 422. Only the org's admins remove it.
 - A runner is in one org. A machine that serves two orgs has a runner in each, with a token for each.
 - Removing a runner is for good. Every token it holds is revoked, so its stream closes with `4001`; it is listed no
   more, no token can be made for it, and no agent can be put on it. A `runner.changed` frame with `deleted_at` tells
@@ -328,7 +348,7 @@ that person's files and logins, so it belongs to one person:
 #### Adding a machine
 
 A person who is signed in on one machine adds another without signing in on it. They ask for an enrolment with
-`POST /v1/enrolments`, naming the runner, and carry its `code` to the new machine, which gives it to
+`POST /v1/enrolments`, naming the runner and saying whether it is `open_to_org`, and carry its `code` to the new machine, which gives it to
 `POST /v1/enrol` and gets a runner that person owns and the runner's token (`runner login --code-stdin` does this).
 
 - A code is `harbor_e_` and 64 hex digits. A server stores only its hash.
@@ -412,7 +432,7 @@ These take the server's admin token.
 | `POST /v1/admin/orgs` | `slug`, `name` | `{"id", "slug"}` |
 | `GET /v1/admin/organizations?email=` | | `{"email", "organizations": [{"id", "slug", "name"}]}`: the organizations the email is known to, as `POST /v1/sign-in/organizations` answers its owner. Percent-encode the email: a bare `+` reads as a space. |
 | `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
-| `POST /v1/admin/orgs/{id}/runners` | `name`, optionally `days`, `owner` (a person's id) | `{"id", "name", "owner", "token", "expires_at"}`. Without `owner` the runner is the org's own. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
+| `POST /v1/admin/orgs/{id}/runners` | `name`, optionally `days`, `owner` (a person's id), `open_to_org` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`. Without `owner` the runner is the org's own, and `open_to_org` with it is a 422. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
 | `POST /v1/admin/orgs/{id}/tokens/{token}/revoke` | `{}` | Revokes anyone's token in the org. |

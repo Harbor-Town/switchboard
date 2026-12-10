@@ -113,6 +113,9 @@ cases! {
         a_runner_is_removed_by_its_owner_or_an_admin_of_the_org,
         an_owner_gives_their_runner_another_token,
         the_admin_makes_a_runner_for_a_person_or_for_the_org,
+        a_persons_runner_takes_asks_only_from_its_owner,
+        an_owner_opens_their_runner_to_the_org_and_closes_it_again,
+        an_agent_asks_a_closed_runner_only_for_its_owner,
     ],
     tokens: [
         a_token_lasts_ninety_days_unless_its_maker_says_otherwise,

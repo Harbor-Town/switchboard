@@ -55,6 +55,7 @@ diesel::table! {
         expires_at -> Timestamptz,
         used_at -> Nullable<Timestamptz>,
         runner_id -> Nullable<Uuid>,
+        open_to_org -> Bool,
     }
 }
 
@@ -111,6 +112,7 @@ diesel::table! {
         last_seen_at -> Nullable<Timestamptz>,
         deleted_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
+        open_to_org -> Bool,
     }
 }
 

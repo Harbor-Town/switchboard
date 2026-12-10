@@ -5,8 +5,8 @@
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
 //!                 [--no-keep-awake] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
-//!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser] [--token-stdin | --code-stdin]
-//!                 [--config FILE]
+//!   runner login  --url URL [--org SLUG] [--name NAME] [--open-to-org] [--no-browser]
+//!                 [--token-stdin | --code-stdin] [--config FILE]
 //!   runner logout [--config FILE]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
 //!   runner --version [--json]
@@ -118,12 +118,15 @@ async fn main() -> Result<()> {
                 (false, true) => login::Given::Code,
                 (false, false) => login::Given::Nothing,
             };
-            if given != login::Given::Nothing && (org.is_some() || name.is_some()) {
+            // Whether anyone in the org may ask this machine's agents, and not only whoever signs in. Off unless asked.
+            let open_to_org = args.flag("--open-to-org");
+            if given != login::Given::Nothing && (org.is_some() || name.is_some() || open_to_org) {
                 anyhow::bail!(
-                    "--org and --name are for signing in here: a token or a code is a runner's already, with its org and its name"
+                    "--org, --name and --open-to-org are for signing in here: a token or a code is a runner's already, with its org, its name and who may ask its agents"
                 );
             }
-            login::login(&conf::file(config), url, org, name, given, args.flag("--no-browser")).await
+            let no_browser = args.flag("--no-browser");
+            login::login(&conf::file(config), url, org, name, open_to_org, given, no_browser).await
         }
         Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),

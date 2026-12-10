@@ -1,8 +1,11 @@
 //! `harbor`, a small command-line client for a switchboard, for trying things by hand.
 //!
-//!   harbor init [--org demo] [--person me] [--email E] [--url http://127.0.0.1:4600] [--days N]
+//!   harbor init [--org demo] [--person me] [--email E] [--url http://127.0.0.1:4600] [--days N] [--open-to-org]
 //!                                                                          make an org, a person and a runner; save .harbor.json.
-//!                                                                          With an email, also say how that person signs in to the app
+//!                                                                          With an email, also say how that person signs in to the app.
+//!                                                                          The runner is the person's, and takes asks from them alone
+//!                                                                          unless --open-to-org lets everyone in the org ask its agents
+//!   harbor runner open|close                                               let everyone in the org ask that runner's agents, or only its owner again
 //!   harbor agent <handle> [--instructions TEXT] [--harness H] [--model M]  make an agent hosted on that runner
 //!   harbor set <handle> [--instructions TEXT] [--harness H] [--model M]    change an agent; an empty harness or model clears it
 //!   harbor rename <handle> <new handle>                                    give an agent a new handle; its id stays
@@ -107,6 +110,7 @@ async fn main() -> Result<()> {
         let org = take(&mut args, "--org").unwrap_or("demo".into());
         let person = take(&mut args, "--person").unwrap_or("me".into());
         let email = take(&mut args, "--email");
+        let open_to_org = take_flag(&mut args, "--open-to-org");
         let days: Option<i64> =
             take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
         let admin = std::env::var("SB_ADMIN_TOKEN").unwrap_or("dev-admin".into());
@@ -124,7 +128,7 @@ async fn main() -> Result<()> {
         let r = call(
             http.post(format!("{url}/v1/admin/orgs/{id}/runners"))
                 .bearer_auth(&admin)
-                .json(&json!({"name": "local", "days": days, "owner": p["id"]})),
+                .json(&json!({"name": "local", "days": days, "owner": p["id"], "open_to_org": open_to_org})),
         )
         .await?;
         let saved = json!({"url": url, "org": org, "person": person, "person_token": p["token"], "runner": "local", "runner_token": r["token"]});
@@ -277,6 +281,24 @@ async fn main() -> Result<()> {
                     }
                     _ => {}
                 }
+            }
+        }
+        "runner" => {
+            let open_to_org = match args.first().map(String::as_str) {
+                Some("open") => true,
+                Some("close") => false,
+                _ => bail!("harbor runner open|close"),
+            };
+            // The switchboard takes the runner's id, which the runner's own token can ask for.
+            let me = call(http.get(format!("{url}/v1/me")).bearer_auth(runner_token)).await?;
+            let id = me["runner"].as_str().context("the runner token in .harbor.json is not a runner's")?;
+            let change = http.post(format!("{url}/v1/runners/{id}")).bearer_auth(token);
+            call(change.json(&json!({"open_to_org": open_to_org}))).await?;
+            let name = saved["runner"].as_str().unwrap_or_default();
+            if open_to_org {
+                println!("runner `{name}` now takes asks from everyone in the org");
+            } else {
+                println!("runner `{name}` now takes asks only from its owner");
             }
         }
         "tokens" => {
@@ -451,7 +473,7 @@ async fn main() -> Result<()> {
             println!("@{handle} is removed from the org; their tokens no longer work");
         }
         _ => bail!(
-            "usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate"
+            "usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate | runner open|close"
         ),
     }
     Ok(())
