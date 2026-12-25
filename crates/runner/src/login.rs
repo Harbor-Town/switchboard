@@ -223,7 +223,8 @@ async fn enrol(url: &str, code: &str) -> Result<Value> {
 }
 
 /// `runner login`: make this machine a runner of the person who signs in, or the runner whose token or whose code
-/// is written to standard input. The runner is that one person's: its agents take asks from them alone.
+/// is written to standard input. A runner made here is that one person's, and its agents take asks from them alone,
+/// unless it is made `shared`: then it takes the org's asks and runs on API keys alone.
 pub async fn login(
     file: &Path,
     url: Option<String>,

@@ -516,7 +516,8 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
             "runner: this switchboard speaks protocol {theirs}, newer than this runner's {PROTOCOL}; update the runner"
         );
     }
-    // Said once, here, where whoever started the runner reads it: a kept key that cannot be read fails every turn.
+    // Said once, here, where whoever started the runner reads it: a kept key that cannot be read, or a harness a
+    // shared runner does not start, fails every turn.
     let shared = hosted.setup.shared.load(Ordering::Relaxed);
     if shared {
         say!("runner: shared with the org: its agents are started on API keys alone, never on what is signed in here");
@@ -525,7 +526,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         && let Err(e) =
             keys::given(&acp::command(&now.harness), keys::Shared { shared, stated: now.harness_key.as_deref() })
     {
-        say!("runner: {e:#}. Turns on this harness fail until it can");
+        say!("runner: turns on {} fail as things are: {e:#}", now.harness);
     }
     // The settings file is read again when it changes. Each agent takes what changed at its next turn.
     let conf = hosted.setup.conf.clone();
@@ -833,7 +834,8 @@ async fn turn(
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
     // And a key kept or removed since, or the key its owner says a command line runs on: a harness holds what it was
     // started with.
-    let whose = keys::Shared { shared: setup.shared.load(Ordering::Relaxed), stated: now.harness_key.as_deref() };
+    let shared = setup.shared.load(Ordering::Relaxed);
+    let whose = keys::Shared { shared, stated: now.harness_key.as_deref().filter(|_| shared) };
     let began_with = format!(
         "{cwd:?} {} {} {} {:?} {:?} {whose:?}",
         now.sandbox,

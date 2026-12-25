@@ -197,14 +197,27 @@ pub async fn a_runner_made_shared_takes_the_orgs_asks_once_it_keeps_to_api_keys(
     changed(&mut watching, true).await;
     let me = hers.get("/v1/me").await.ok();
     assert_eq!((&me["open_to_org"], &me["keys_only"]), (&json!(true), &json!(true)), "a runner is told it is shared");
-    ask(&org.me).await.ok();
-    // It is what the runner said when it last connected that holds.
+    let task = |sent: Value| sent["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
+    let start = async |task: &str| hers.post(&format!("/v1/tasks/{task}/start"), json!({"as": wren})).await;
+    let theirs = task(ask(&org.me).await.ok());
+    // It is what the runner said when it last connected that holds: for what was asked before it, too. An ask
+    // someone else made while it kept to API keys is not started once it no longer says it does.
     drop(stream);
     let _plain = hers.stream(None).await;
     changed(&mut watching, false).await;
     ask(&org.me).await.fails(403);
+    let why = start(&theirs).await.fails(403);
+    assert!(why.contains("starts turns only for its owner"), "{why}");
+    start(&task(ask(&ann).await.ok())).await.ok();
+    // Its agents ask one another there, which is still its owner asking, and no agent on a computer of hers alone.
+    let owl = agent_on(&ann, &id, "owl").await;
+    let (_, own) = runner_of(&org, &ann, "her laptop").await;
+    let kit = agent_on(&ann, &own, "kit").await;
+    hers.post("/v1/messages", json!({"as": wren, "to": [owl], "text": "help me"})).await.ok();
+    hers.post("/v1/messages", json!({"as": wren, "to": [kit], "text": "help me"})).await.fails(403);
     let _stream = hers.stream_keys_only(None).await;
     changed(&mut watching, true).await;
+    start(&theirs).await.ok();
     ask(&org.me).await.ok();
 
     // Who is asking is looked at first: every person the admin makes is an admin of the org, and it is not theirs.
@@ -215,7 +228,6 @@ pub async fn a_runner_made_shared_takes_the_orgs_asks_once_it_keeps_to_api_keys(
     assert_eq!(ann.post(&path, json!({"open_to_org": true})).await.ok()["open_to_org"], json!(true));
     ann.post(&path, json!({"open_to_org": false})).await.fails(422);
     ask(&org.me).await.ok();
-    let (_, own) = runner_of(&org, &ann, "her own").await;
     ann.post(&format!("/v1/runners/{own}"), json!({"open_to_org": true})).await.fails(422);
     assert_eq!(listed(&ann).await.iter().find(|r| r["id"] == json!(own)).unwrap()["open_to_org"], json!(false));
 

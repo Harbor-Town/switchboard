@@ -246,7 +246,7 @@ Runners and their owners.
 
 | Route | Body | Does |
 | --- | --- | --- |
-| `POST /v1/tasks/{id}/start` | `as` | Marks the turn begun. Stores `task.started`. 409 if the task was asked to stop. |
+| `POST /v1/tasks/{id}/start` | `as` | Marks the turn begun. Stores `task.started`. 409 if the task was asked to stop. 403 on a shared runner without `keys_only`, unless its owner waits on the task. |
 | `POST /v1/tasks/{id}/steps` | `as`, `step` | Stores one `step` event with `step`, a JSON object, as its body. |
 | `POST /v1/tasks/{id}/deltas` | `as`, `text` | Pushes a `delta`. Owner only. Stores nothing. |
 | `POST /v1/tasks/{id}/stop` | `as` for a runner, else `{}` | Asks the assignee to stop. Stores `task.stop`. Anyone in the org, whoever may ask the agent. |
@@ -339,7 +339,9 @@ that person's files and logins, so it belongs to one person:
   `keys_only` at each opening of the stream, and a runner that is `open_to_org` without `keys_only` (one from
   before this, or not yet connected) is still asked by its owner alone. The 403 then says so: `@wren runs on a
   runner @ann shares with the org, which has not yet said it runs on API keys alone: it takes asks only from them
-  until it is updated and connects`.
+  until it is updated and connects`. An ask someone else made while it said so is held to the same once it connects
+  without saying it: `POST /v1/tasks/{id}/start` is a 403 for that task, and the runner closes it as failed. Its
+  agents still ask one another, and not an agent on a personal runner of its owner's.
 - A runner reads whether it is shared from `GET /v1/me` as it starts. A runner with no `owner` is the org's and
   keeps to API keys as a shared one does.
 - A client reads both before anyone types to know whether an agent will take an ask from them: its runner is

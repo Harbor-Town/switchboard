@@ -432,7 +432,8 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
 ///
 /// The owner asks as themself, or through an agent on a runner of theirs that is closed too: nobody else can ask
 /// that agent, so whatever it asks, the owner had it ask. An agent on an open runner of theirs is not them, since
-/// anyone in the org can have it ask. Nor is an agent on a closed one while the turn it says it is in, `turn`, is
+/// anyone in the org can have it ask, or could when it last said it keeps to API keys: it asks only the agents
+/// beside it on that runner while the runner has not said so. Nor is an agent on a closed one while the turn it says it is in, `turn`, is
 /// one somebody else is waiting on: a task opened before the runner closed, or before the agent was moved there.
 ///
 /// This is asked before the write and not inside it. A runner closed, or an agent moved, while a message is on its
@@ -470,15 +471,19 @@ async fn may_ask(
             .and_then(|&(_, owner, open, keys_only)| owner.filter(|_| !(open && keys_only)))
     };
     let waits = |runner: Uuid| runners.iter().any(|&(id, _, open, _)| id == runner && open);
-    // The person an actor asks for, as far as a closed runner is concerned: themself, or whoever keeps its runner.
+    // The person an actor asks for, as far as a closed runner is concerned: themself, or the owner of the closed
+    // runner it is on.
     let behind = |actor: &db::Actor| match actor.runner_id {
-        Some(runner) => kept_by(runner),
+        Some(runner) => kept_by(runner).filter(|_| !waits(runner)),
         None => Some(actor.id),
     };
     let asker = behind(from).filter(|&owner| waiter.as_ref().is_none_or(|w| behind(w) == Some(owner)));
     for (agent, runner) in asked {
         let Some(owner) = kept_by(runner) else { continue };
-        if asker != Some(owner) {
+        // An open runner that has not said it keeps to API keys starts turns for its owner alone (`start_task`), so
+        // what one of its agents asks the one beside it is still theirs.
+        let beside = waits(runner) && from.runner_id == Some(runner);
+        if asker != Some(owner) && !beside {
             let owner = app.actor(org, owner).await?.map(|o| format!("@{}", o.handle));
             let owner = owner.as_deref().unwrap_or("its owner");
             return Err(ApiError::new(
@@ -503,8 +508,36 @@ struct As {
     as_: Option<String>,
 }
 
+/// Refuse to start a turn on an open runner that has not said it keeps to API keys, unless its owner is the one
+/// waiting on it. `may_ask` refuses such an ask as it is made, and this one was made while the runner had said so:
+/// it has connected since without saying it, as a runner older than the word does, and would run the turn on
+/// whatever its owner is signed in to there. The runner closes a task it may not start, which tells the one waiting.
+async fn may_start(app: &App, org: Uuid, from: &db::Actor, task: Uuid) -> Result<(), ApiError> {
+    let Some(runner) = from.runner_id else { return Ok(()) };
+    let on = db::runner_asks(&app.pool, org, &[runner]).await?;
+    let Some(&(_, Some(owner), true, false)) = on.first() else { return Ok(()) };
+    let Some(task) = db::task_by_id(&app.pool, org, task).await? else { return Ok(()) };
+    let Some(waiter) = app.actor(org, task.waiter_id).await? else { return Ok(()) };
+    // The owner waits as themself, or through an agent on a runner of theirs: one that takes asks from them alone.
+    let theirs = match waiter.runner_id {
+        None => waiter.id == owner,
+        Some(other) => db::runner_asks(&app.pool, org, &[other])
+            .await?
+            .first()
+            .is_some_and(|&(_, kept, open, keys_only)| kept == Some(owner) && !(open && keys_only)),
+    };
+    if theirs {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        403,
+        "this runner is shared with the org and has not said it runs on API keys alone: until it is updated it starts turns only for its owner",
+    ))
+}
+
 async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
     let from = sender(&app, p, b.as_.as_deref()).await?;
+    may_start(&app, p.org, &from, id).await?;
     let a = db::Append {
         org: p.org,
         actor: from.id,
