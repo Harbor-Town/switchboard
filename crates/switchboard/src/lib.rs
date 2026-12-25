@@ -408,6 +408,9 @@ impl App {
     }
 }
 
+/// How long `serve` waits to hear announcements before it gives up and serves nothing.
+const LISTEN_WITHIN: Duration = Duration::from_secs(30);
+
 pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Result<()> {
     db::migrate(&cfg.database_url, &cfg.database_tls).await?;
     let pool = db::pool(&cfg.database_url, &cfg.database_tls, cfg.pool)?;
@@ -481,7 +484,17 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
 
     // Nothing is served until this instance hears what is announced. A runner's arrival is pushed only when it is
     // heard, and never again: one that arrived before then would be here and no stream would have been told.
-    listening.await?;
+    //
+    // It is not waited for without end: a server that holds its port and answers nothing looks up and is not. One
+    // that cannot hear would serve tokens that were revoked elsewhere, so it stops and says why instead.
+    match tokio::time::timeout(LISTEN_WITHIN, listening).await {
+        Ok(heard) => heard.map_err(|_| anyhow::anyhow!("what listens for announcements stopped before it began"))?,
+        Err(_) => anyhow::bail!(
+            "no connection to the database for hearing announcements within {} seconds (is it out of connections?); nothing was served",
+            LISTEN_WITHIN.as_secs()
+        ),
+    }
+    tracing::info!("hearing announcements; serving");
     // The caller's address is kept with each request, for limiting wrong admin tokens.
     axum::serve(listener, api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
