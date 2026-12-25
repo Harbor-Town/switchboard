@@ -13,6 +13,7 @@
 //!   POST /v1/me/delete              delete your own account: removed, signed out everywhere, email forgotten
 //!   PUT  /v1/people/{id}/role        make a person an admin or a member
 //!   PUT  /v1/people/{id}/email       say what a person's email is: your own, with proof where there is an issuer
+//!   POST /v1/people/{id}/account/reset  forget which account at the issuer a person is (an org admin)
 //!
 //! This server sends no mail and shows no pages. Whoever makes an invite passes its code on.
 
@@ -250,7 +251,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         Ok(db::SignedIn::OtherAccount) => {
             return Err(ApiError::new(
                 403,
-                "that email is someone's in this org, and the issuer says you are a different account from theirs; an admin can invite the email again to say it is you",
+                "that email is someone's in this org, and the issuer says you are a different account from theirs; an admin can invite you, and you join as someone new",
             ));
         }
         Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
@@ -531,6 +532,29 @@ pub(super) async fn set_role(State(app): Ctx, p: Principal, Path(them): Path<Str
     change_person(app, p, &them, db::PersonChange::Role(role)).await
 }
 
+/// Forget which account at the issuer a person is, so that whoever next proves their email is them. A person is
+/// one account and is never made another by signing in, so this is how an admin says that a new account is the same
+/// person: theirs was made again at the issuer, or the org moved to another issuer. Their tokens and their runners'
+/// are revoked, so the old account keeps nothing.
+pub(super) async fn reset_account(State(app): Ctx, p: Principal, Path(them): Path<String>) -> Reply {
+    org_admin(&app, p).await?;
+    let them = id(&them)?;
+    let done = audit::spawn(async move {
+        let done = db::reset_account(&app.pool, p.org, them).await;
+        if let Ok(Some((_, revoked))) = &done {
+            revoked.iter().for_each(|t| app.forget_token(*t));
+            app.directory_changed(p.org);
+        }
+        done
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "the write was cut short"))??;
+    let (a, revoked) = done.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?;
+    let mut answer = person(&a, true);
+    answer["tokens_revoked"] = revoked.len().into();
+    Ok(Json(answer))
+}
+
 #[derive(Deserialize)]
 pub(super) struct NewEmail {
     /// Nothing takes the email away.
@@ -595,13 +619,26 @@ pub(super) async fn set_email(
         }
         e => e.into(),
     })?;
+    let a = match a {
+        db::EmailSet::Done(a) => a,
+        db::EmailSet::OtherAccount => {
+            return Err(ApiError::new(
+                409,
+                "the issuer says that email is a different account's from the one you are here, so it is not yours to take",
+            ));
+        }
+    };
     // They are that account from here, and the issuer has just vouched for it.
     if let (Some((subject, at)), Some(_)) = (&account, &a) {
         db::prove(&app.pool, subject, *at).await?;
         app.proved();
     }
+    // With no email they are no account, and a token of theirs kept as good here would go on being taken.
+    if address.is_none() {
+        app.forget_token(Uuid::nil());
+    }
     app.forget_directory(p.org);
-    Ok(Json(person(&a.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?, true)))
+    Ok(Json(person(&*a.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?, true)))
 }
 
 /// The email an admin gives a person they make.

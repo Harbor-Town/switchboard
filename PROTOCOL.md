@@ -522,13 +522,16 @@ Who signs in is decided by the email alone: the ID token's, or the invite's.
   an invite is open for it, the org allows it, or everyone may join the org.
 - 403 if no one has the email and nothing lets it in. 401 if the proof itself is bad.
 - With an ID token, a person is the account at the issuer (its `iss` and `sub` together) that they first signed in
-  as, and it is by the account that they are found from then on, whatever email it has later. The same email under another account is
-  not them: 403, and `sign_in.refused` with `why: "other_account"` in the audit log. An admin who knows it is the
-  same person (their account at the issuer was made again, or the org moved to another issuer) invites the email
-  again or allows it: whoever proves the email next is that person, as that account, and the log says
-  `person.account_changed`. Every token the person had, and every token of their runners, is revoked then: what the
-  old account holds stops working, and the runners are signed in again. Removing someone forgets which account
-  they were.
+  as, and it is by the account that they are found from then on, whatever email it has later. Signing in never
+  makes a person another account. The same email under another account is someone else: with nothing that lets the
+  email in it is a 403, and `sign_in.refused` with `why: "other_account"` in the audit log (`removed` if the one who
+  had the email was removed). With an invite or the email allowed it is a new person, who needs a `handle` and has
+  the role the invite gives: nothing of the one who had the email is theirs, not the role, the conversations or the
+  runners. The email goes to the new person, and the log says `person.email_changed` for the old one with
+  `by: "another_account"`. That everyone may join does not let such an email in. Someone removed keeps the account
+  they were, and comes back as themself only by it. When it is the same person after all (their account at the
+  issuer was made again, or the org moved to another issuer), an admin says so with
+  `POST /v1/people/{id}/account/reset`, under People.
 
 An ID token is believed when all of these hold. Any failure is a 401 that says which.
 
@@ -652,9 +655,9 @@ until they are allowed again.
 
 `everyone` is true for the one org, if any, that the server is set to let everyone join whom the issuer signs in
 (`SB_OIDC_JOIN`). They join as members, whether or not the org has an admin yet. Someone an admin removed stays out, until they are
-invited or allowed again. They are known by the email they had when they were removed: someone who has two accounts at
-the issuer, or was made here without an email, can come in as someone new by the other, so take them out at the issuer
-as well.
+invited or allowed again. They are known by the account they were and the email they had when they were removed:
+someone who has a second account at the issuer under another email can come in as someone new by it, so take them out
+at the issuer as well.
 
 ### People
 
@@ -664,7 +667,8 @@ as well.
 | `PUT /v1/people/{id}/role` | an admin | `role` | Makes them an `admin` or a `member`. |
 | `POST /v1/people/{id}/remove` | an admin | `{}` | Removes them. Every token of theirs is revoked, so their streams close with `4001`, and no new token can be made for them. Their runners are removed with them. What they said stays. |
 | `POST /v1/me/delete` | the person themself | `{}` | Deletes their own account in the org. They are removed as above, and their email is forgotten, with the invites sent to it (the audit log keeps the entries that name it): an invite to that email later makes someone new. What they said stays, under the name they had. 409 if they are the org's only admin and others are in it. |
-| `PUT /v1/people/{id}/email` | see below | `email` or `id_token`, or neither | Says what their email is, for someone made without one; with neither, takes it away. 409 if someone else in the org has it. |
+| `PUT /v1/people/{id}/email` | see below | `email` or `id_token`, or neither | Says what their email is, for someone made without one; with neither, takes it away. 409 if someone else in the org has it, or if the `id_token` is from another account at the issuer than the one they are. |
+| `POST /v1/people/{id}/account/reset` | an admin | `{}` | Forgets which account at the issuer they are, so that whoever next proves their email is them. Every token of theirs and of their runners is revoked. The person, with `tokens_revoked`. 404 for someone removed. |
 
 A change of role and a removal each write `actor.changed`. An org always has an admin: removing or demoting the only
 one is a 409. Coming back by an invite writes `actor.changed` too.
@@ -673,7 +677,15 @@ An email decides who signs in, so who may give one depends on the server. Where 
 gives their own, sending an `id_token` that proves it; an `email` is a 403, and so is an `id_token` from anyone else,
 an admin too. Otherwise an admin could give someone's account an address of their own and sign in as them. Where no
 issuer is trusted, an admin sends the `email`: they hand out the invites that sign people in anyway. Either way an
-admin may take an email away, which lets no one in.
+admin may take an email away, which lets no one in: the person is then no account at the issuer either, so the
+account they were does not sign in as them, and with sessions on the tokens they hold stop.
+
+A person is never moved to another account by anyone signing in. The reset is the one way, an admin does it for one
+person at a time, and it is for when the same person has a new account at the issuer: it was made again, or the org
+moved to another issuer. Until someone proves the person's email they are locked out, and whoever proves it first is
+them, with their role, their conversations and their runners. So before a reset, see that the email they have here is
+the one their new account has, and that it is theirs at the issuer. Someone new who was given a leaver's address is
+not reset: they are invited, and join as a new person.
 
 `GET /v1/me` has `email` for a person. An admin may also read every token of the org with `GET /v1/tokens?all=1` (403
 for anyone else) and revoke any of them with `POST /v1/tokens/{id}/revoke`.
@@ -745,8 +757,8 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `person.added` | the server's admin adds a person | `role`, `email` |
 | `person.joined`, `person.came_back` | someone signs in for the first time, or again after being removed | `role`, `invite` |
 | `person.role_changed` | a role changes | `from`, `to`; or `role`, `by: "allowed"` for an email allowed as an admin's |
-| `person.email_changed` | a person's email is set, changed or cleared | `from`, `to` |
-| `person.account_changed` | someone signs in as another account at the issuer than the one they were, after an admin let their email in again; their tokens and their runners' are revoked | `by` (`invite`, `allowed`), and `invite` |
+| `person.email_changed` | a person's email is set, changed or cleared, or goes to a new person who joined with it as another account | `from`, `to`, and `by: "another_account"` for the last |
+| `person.account_reset` | an admin has the account at the issuer that a person is forgotten; their tokens and their runners' are revoked | `had_account`, `tokens_revoked` |
 | `person.removed`, `person.deleted_account` | an admin removes someone, or they delete their account | `tokens_revoked`, `runners_removed`, `enrolments_withdrawn` |
 | `sign_in.refused` | a proved email is turned away, or an invite's code that no longer works is tried | `why` (`not_invited`, `removed`, `invite_not_open`, `other_account`), `by`, and `invite` for a code |
 | `invite.made`, `invite.revoked` | | `role`, `expires_at`, `replaced_one_waiting` |

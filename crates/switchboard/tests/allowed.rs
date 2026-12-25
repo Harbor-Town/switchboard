@@ -119,8 +119,15 @@ async fn a_member_who_proves_an_email_allowed_as_an_admin_becomes_one() {
     let bobs = Client::new(org.url(), bob["token"].as_str().unwrap());
     allow(&org.me, &["bob@new.test"], "admin").await;
     let mine = format!("/v1/people/{}/email", bob["person"]["id"].as_str().unwrap());
-    bobs.put(&mine, json!({"id_token": issuer.token("bob@new.test")})).await.ok();
-    assert_eq!(sign_in(&issuer, &org, "bob@new.test", "bob").await.ok()["person"]["role"], "admin");
+    // His account at the issuer is the one it was, with a new email.
+    let renamed = || {
+        let mut claims = issuer.claims("bob@new.test");
+        claims["sub"] = json!("bob@example.test");
+        issuer.sign(&claims)
+    };
+    bobs.put(&mine, json!({"id_token": renamed()})).await.ok();
+    let again = Client::new(org.url(), "").post("/v1/sign-in", json!({"id_token": renamed()})).await.ok();
+    assert_eq!(again["person"]["role"], "admin");
     assert_eq!(org.log().await.pop().unwrap()["body"]["role"], "admin");
     assert_eq!(listed(&org.me).await, []);
 }

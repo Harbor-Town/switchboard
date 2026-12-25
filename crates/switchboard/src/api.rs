@@ -125,6 +125,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/people/{id}/remove", post(accounts::remove_person))
         .route("/v1/people/{id}/role", put(accounts::set_role))
         .route("/v1/people/{id}/email", put(accounts::set_email))
+        .route("/v1/people/{id}/account/reset", post(accounts::reset_account))
         .layer(cors(&app.allowed_origins))
         .layer(axum::middleware::from_fn_with_state(app.clone(), crate::metrics::count))
         // Outermost, so that every answer carries its id: one the CORS layer gives on its own too.

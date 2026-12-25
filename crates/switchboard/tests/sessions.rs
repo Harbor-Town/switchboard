@@ -175,52 +175,135 @@ async fn who(org: &Org, signed_in: Value) -> String {
     me["person"]["id"].as_str().unwrap_or_else(|| panic!("{me}")).to_owned()
 }
 
-/// A person is the account at the issuer they first signed in as. Another account that says the same email is not
-/// them, until an admin invites the email again.
+/// The same, as someone new who says what to be called.
+async fn join(org: &Org, id_token: String, handle: &str) -> switchboard::testing::Reply {
+    Client::new(org.url(), "").post("/v1/sign-in", json!({"id_token": id_token, "handle": handle})).await
+}
+
+/// An ID token for this email from another account at the issuer than the one the email first signed in as.
+fn other_account(issuer: &Issuer, email: &str) -> String {
+    let mut claims = issuer.claims(email);
+    claims["sub"] = json!(format!("another account with {email}"));
+    issuer.sign(&claims)
+}
+
+async fn audited(as_admin: &Client, action: &str) -> Vec<Value> {
+    let audit = as_admin.get("/v1/audit?after=0&limit=1000").await.ok();
+    audit["entries"].as_array().unwrap().iter().filter(|e| e["action"] == action).cloned().collect()
+}
+
+/// A person is the account at the issuer they first signed in as, and nothing of theirs passes to another account
+/// that has their email: it is turned away, and with an invite it is someone new.
 #[tokio::test]
-async fn another_account_with_the_same_email_is_not_let_in_until_an_admin_says_it_is_them() {
+async fn another_account_with_someones_email_is_a_different_person() {
     let (issuer, org, ann, ann_id) = asking().await;
-    let mut other = issuer.claims(ANN);
-    other["sub"] = json!("anns-new-account");
-    let refused = sign_in(&org, issuer.sign(&other)).await;
+    let refused = sign_in(&org, other_account(&issuer, ANN)).await;
     assert_eq!(refused.status, 403, "{}", refused.body);
     assert!(refused.body["error"].as_str().unwrap().contains("different account"), "{}", refused.body);
-    let audit = ann.get("/v1/audit?after=0&limit=1000").await.ok();
-    let entries = audit["entries"].as_array().unwrap();
-    assert!(
-        entries.iter().any(|e| e["action"] == "sign_in.refused" && e["detail"]["why"] == "other_account"),
-        "{audit}"
-    );
+    assert!(audited(&ann, "sign_in.refused").await.iter().any(|e| e["detail"]["why"] == "other_account"));
 
     // The same account under a new email is still Ann, found by who the issuer says she is.
     let mut moved = issuer.claims("ann@new.example.test");
     moved["sub"] = json!(ANN);
     assert_eq!(who(&org, sign_in(&org, issuer.sign(&moved)).await.ok()).await, ann_id);
 
-    // An admin invites the email again, and the new account is Ann from then on.
+    // Invited, the other account joins as someone new, and has to say what to be called.
     ann.post("/v1/invites", json!({"email": ANN})).await.ok();
-    other["jti"] = json!(uuid::Uuid::now_v7());
-    let (_, anns_runner) = {
-        let runners = format!("/v1/admin/orgs/{}/runners", org.id);
-        let r = org.server.admin().post(&runners, json!({"name": "anns", "owner": ann_id})).await.ok();
-        (r["id"].clone(), Client::new(org.url(), r["token"].as_str().unwrap()))
-    };
-    anns_runner.get("/v1/directory").await.ok();
-    let joined = sign_in(&org, issuer.sign(&other)).await.ok();
-    let now = Client::new(org.url(), joined["token"].as_str().unwrap());
-    assert_eq!(who(&org, joined).await, ann_id);
-    let audit = now.get("/v1/audit?after=0&limit=1000").await.ok();
-    let entries = audit["entries"].as_array().unwrap();
-    let changed = entries.iter().find(|e| e["action"] == "person.account_changed").unwrap_or_else(|| panic!("{audit}"));
-    assert_eq!(changed["detail"]["by"], "invite", "{changed}");
-    assert!(changed["detail"]["invite"].is_string(), "{changed}");
-    // What the old account held is no good now: its tokens, and its runners'. They are revoked, not waiting.
-    for old in [&ann, &anns_runner] {
+    let asked = sign_in(&org, other_account(&issuer, ANN)).await;
+    assert_eq!((asked.status, &asked.body["needs"]), (422, &json!("handle")), "{}", asked.body);
+    let joined = join(&org, other_account(&issuer, ANN), "ann2").await.ok();
+    assert_eq!(joined["person"]["role"], "member", "not the admin Ann is: {joined}");
+    let newcomer = who(&org, joined).await;
+    assert_ne!(newcomer, ann_id);
+    // Ann is who she was, with the tokens she had. Only the email is the newcomer's now, as the issuer says.
+    assert_eq!(ann.get("/v1/me").await.ok()["person"]["id"], ann_id.as_str());
+    let passed = audited(&ann, "person.email_changed").await;
+    assert!(
+        passed.iter().any(|e| e["detail"]["by"] == "another_account" && e["target"]["id"] == ann_id.as_str()),
+        "{passed:?}"
+    );
+    // Each account signs in as its own person from here.
+    assert_eq!(who(&org, sign_in(&org, issuer.token(ANN)).await.ok()).await, ann_id);
+    assert_eq!(who(&org, sign_in(&org, other_account(&issuer, ANN)).await.ok()).await, newcomer);
+}
+
+/// Someone removed is brought back only as the account they were. Another account given their email, a new hire
+/// with an old address, is someone new and has nothing of theirs.
+#[tokio::test]
+async fn a_removed_person_comes_back_only_as_the_account_they_were() {
+    let (issuer, org, ann, _) = asking().await;
+    let bob = "bob@example.test";
+    ann.post("/v1/invites", json!({"email": bob, "role": "admin"})).await.ok();
+    let bob_id = who(&org, join(&org, issuer.token(bob), "bob").await.ok()).await;
+    ann.post(&format!("/v1/people/{bob_id}/remove"), json!({})).await.ok();
+
+    // Neither account gets in while nothing is open for the email.
+    sign_in(&org, issuer.token(bob)).await.fails(403);
+    sign_in(&org, other_account(&issuer, bob)).await.fails(403);
+
+    // Invited back, the account he was is Bob again.
+    ann.post("/v1/invites", json!({"email": bob})).await.ok();
+    assert_eq!(who(&org, sign_in(&org, issuer.token(bob)).await.ok()).await, bob_id);
+    ann.post(&format!("/v1/people/{bob_id}/remove"), json!({})).await.ok();
+
+    // The next invite to the email is taken by another account: a new person, not the admin Bob first came in as.
+    ann.post("/v1/invites", json!({"email": bob})).await.ok();
+    let joined = join(&org, other_account(&issuer, bob), "bob2").await.ok();
+    assert_eq!(joined["person"]["role"], "member", "{joined}");
+    assert_ne!(who(&org, joined).await, bob_id);
+}
+
+/// An admin who takes a person's email away locks them out: they are no account here, so the token they hold
+/// needs the issuer's word and nothing gives it, and the account they were does not sign in as them.
+#[tokio::test]
+async fn a_person_whose_email_an_admin_takes_away_is_locked_out() {
+    let (issuer, org, ann, _) = asking().await;
+    let bob = "bob@example.test";
+    ann.post("/v1/invites", json!({"email": bob})).await.ok();
+    let signed_in = join(&org, issuer.token(bob), "bob").await.ok();
+    let bobs = Client::new(org.url(), signed_in["token"].as_str().unwrap());
+    let bob_id = who(&org, signed_in).await;
+    bobs.get("/v1/directory").await.ok();
+
+    ann.put(&format!("/v1/people/{bob_id}/email"), json!({"email": null})).await.ok();
+    let refused = bobs.get("/v1/directory").await;
+    assert_eq!((refused.status, &refused.body["needs"]), (401, &json!("proof")), "{}", refused.body);
+    bobs.post("/v1/sign-in/proof", json!({"id_token": issuer.token(bob)})).await.fails(403);
+    let refused = bobs.get("/v1/directory").await;
+    assert_eq!((refused.status, &refused.body["needs"]), (401, &json!("proof")), "{}", refused.body);
+    sign_in(&org, issuer.token(bob)).await.fails(403);
+}
+
+/// The one way a person becomes another account: an admin resets theirs. Whoever proves their email next is them,
+/// and what the old account held is revoked.
+#[tokio::test]
+async fn an_admin_resets_a_persons_account_and_the_next_to_prove_their_email_is_them() {
+    let (issuer, org, ann, _) = asking().await;
+    let bob = "bob@example.test";
+    ann.post("/v1/invites", json!({"email": bob})).await.ok();
+    let signed_in = join(&org, issuer.token(bob), "bob").await.ok();
+    let bobs = Client::new(org.url(), signed_in["token"].as_str().unwrap());
+    let bob_id = who(&org, signed_in).await;
+    let runners = format!("/v1/admin/orgs/{}/runners", org.id);
+    let made = org.server.admin().post(&runners, json!({"name": "bobs", "owner": bob_id})).await.ok();
+    let bobs_runner = Client::new(org.url(), made["token"].as_str().unwrap());
+    bobs_runner.get("/v1/directory").await.ok();
+
+    let reset = format!("/v1/people/{bob_id}/account/reset");
+    bobs.post(&reset, json!({})).await.fails(403);
+    let done = ann.post(&reset, json!({})).await.ok();
+    assert_eq!((&done["id"], &done["tokens_revoked"]), (&json!(bob_id), &json!(2)), "{done}");
+    assert_eq!(audited(&ann, "person.account_reset").await.len(), 1);
+    // What the old account held is revoked, not waiting on a proof.
+    for old in [&bobs, &bobs_runner] {
         let refused = old.get("/v1/directory").await;
         assert_eq!((refused.status, &refused.body["needs"]), (401, &Value::Null), "{}", refused.body);
     }
-    // And the account she was before is the stranger now.
-    sign_in(&org, issuer.token(ANN)).await.fails(403);
+
+    // The new account is Bob, with no invite, and the old one is a stranger.
+    assert_eq!(who(&org, sign_in(&org, other_account(&issuer, bob)).await.ok()).await, bob_id);
+    sign_in(&org, issuer.token(bob)).await.fails(403);
+    ann.post(&format!("/v1/people/{}/account/reset", uuid::Uuid::now_v7()), json!({})).await.fails(404);
 }
 
 /// Someone who was here before accounts were kept, or who came in by an invite's code, has a token and an email and

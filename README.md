@@ -248,10 +248,13 @@ there should stop working when the account is disabled, which is what makes this
 someone made with the admin token and no email cannot get in; give them an email the issuer signs in. The admin
 token itself works whatever the issuer does. PROTOCOL.md has the rest under Sessions.
 
-A person here is their account at the issuer, not their email: the first sign-in ties the two, and after that the
-same email under a different account is turned away. If someone's account at the issuer is made again, or you move
-to another issuer, an admin invites their email again and the next sign-in is them. The tokens they had, and their
-runners', are revoked at that sign-in, so the runners are signed in again.
+A person here is their account at the issuer, not their email: the first sign-in ties the two. Someone whose email
+changes at the issuer is still themself, with nothing to do here. A different account with the same email, such as a
+new hire given a leaver's address, is someone else: they are turned away until an admin invites them, and then join as
+a new person with nothing of the old one's. When it is the same person with a new account (theirs was made again, or
+you moved to another issuer), an admin resets their account here and the next to sign in with their email is them;
+the tokens they had, and their runners', are revoked by the reset, so the runners are signed in again. PROTOCOL.md
+has this under People.
 
 A runner needs nothing set for any of this. While the issuer's word for its owner is out, it waits and tries again
 on its own, and carries on once the owner's app has renewed. An answer it had ready is kept and sent then.
