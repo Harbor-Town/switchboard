@@ -102,6 +102,8 @@ struct Accounts {
 
 /// One running switchboard: how to stop it, and the thread its runtime is on.
 struct Instance {
+    /// Where its metrics are served.
+    metrics: String,
     stop: tokio::sync::oneshot::Sender<()>,
     thread: std::thread::JoinHandle<()>,
 }
@@ -133,6 +135,8 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let metrics = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics_url = format!("http://{}/metrics", metrics.local_addr().unwrap());
     let cfg = crate::Config {
         database_url: database_url.into(),
         database_tls: Tls::system(),
@@ -141,6 +145,7 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
         limits,
         oidc: accounts.oidc,
         allowed_origins: accounts.origins,
+        metrics: Some(metrics),
     };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
@@ -154,7 +159,7 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
         });
         runtime.shutdown_timeout(Duration::from_secs(2));
     });
-    (url, Instance { stop, thread })
+    (url, Instance { metrics: metrics_url, stop, thread })
 }
 
 impl TestServer {
@@ -204,6 +209,12 @@ impl TestServer {
         let (url, another) = instance(&self.0.database_url, self.0.limits.clone(), self.0.accounts.clone());
         self.0.instances.lock().unwrap().push(another);
         url
+    }
+
+    /// What the first instance says at `/metrics`, as whoever runs it would read it.
+    pub async fn metrics(&self) -> String {
+        let url = self.0.instances.lock().unwrap()[0].metrics.clone();
+        reqwest::get(url).await.expect("metrics are served").text().await.expect("metrics are text")
     }
 
     pub fn admin(&self) -> Client {

@@ -206,6 +206,30 @@ refused, and name its authority's certificates in `SB_DATABASE_CA` when the syst
 is signed by Amazon's own, at https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem. See
 `crates/switchboard/src/postgres.rs`.
 
+## Watching a switchboard
+
+`SB_METRICS=127.0.0.1:4601` serves `GET /metrics` on that address, in the text format Prometheus reads and most
+monitoring tools take (the installer's `--metrics`). It is off until an address is given, is never served where people
+reach the switchboard, and needs no token: it names no person, org or message, and a request is counted under the
+route it matched (`/v1/tasks/{id}`), never the path that was sent. Each instance reports for itself.
+
+| Metric | What it says |
+| --- | --- |
+| `sb_http_requests_total{method,route,status}` | Requests. 5xx are the server's faults, 429 are callers past their limit, 401 on `/v1/admin/...` are wrong admin tokens, and 499 is a caller that went away before the answer. |
+| `sb_http_request_seconds{method,route}` | How long an answer took, as a histogram. |
+| `sb_streams_open{who}` | Streams open now, people's and runners'. `sb_streams_opened_total` counts every one opened. |
+| `sb_streams_behind_total` | Times a stream read too slowly and went back to the database for what it missed. |
+| `sb_orgs_live` | Orgs with a stream open on this instance now. |
+| `sb_listening`, `sb_listens_total` | Whether the connection that hears the other instances is up, and how often it was made. |
+| `sb_db_up`, `sb_db_ping_seconds` | Whether Postgres answered this scrape within two seconds, and how fast, on a connection kept for scrapes: one more than `SB_POOL`. A busy pool shows in `sb_db_waiting`, not here. |
+| `sb_db_connections{state}`, `sb_db_waiting` | The pool: `max`, `open` and `idle` connections, and requests waiting for one. |
+| `sb_build_info{version,protocol}`, `process_start_time_seconds` | What is running, and since when. |
+
+Worth an alert: `sb_db_up == 0`; `sb_listening == 0` for a minute (what other instances post is not reaching this
+one's streams); `sb_db_waiting > 0` for minutes (raise `SB_POOL`, or the database is slow); any steady rate of 5xx;
+and the 99th percentile of `sb_http_request_seconds` for `POST /v1/messages` above a second. `GET /healthz` says only
+that the process answers, and is what a load balancer asks.
+
 ## Harbor in an editor
 
 `harbor-acp` makes Harbor an agent in any editor that speaks ACP. The editor starts it and talks ACP on stdio; it

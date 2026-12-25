@@ -118,6 +118,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/people/{id}/role", put(accounts::set_role))
         .route("/v1/people/{id}/email", put(accounts::set_email))
         .layer(cors(&app.allowed_origins))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), crate::metrics::count))
         .with_state(app)
 }
 
@@ -1743,14 +1744,21 @@ async fn pump(
                         }
                         match live.try_recv() {
                             Ok(next) => f = next,
-                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => { behind = true; break }
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                app.metrics.streams_behind.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                behind = true;
+                                break;
+                            }
                             Err(_) => break,
                         }
                     }
                     out.flush().await?;
                 }
                 // This connection read too slowly and the channel moved on. Go back to the database from `last`.
-                Err(RecvError::Lagged(_)) => behind = true,
+                Err(RecvError::Lagged(_)) => {
+                    app.metrics.streams_behind.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    behind = true;
+                }
                 Err(RecvError::Closed) => return Ok(()),
             },
             msg = inp.next() => match msg {
