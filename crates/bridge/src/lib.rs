@@ -22,8 +22,8 @@ use std::time::Duration;
 use harbor_sdk::{Client, Error};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, watch};
 
 pub use state::State;
 
@@ -110,6 +110,8 @@ pub struct Bridge<A> {
     /// What `heard` has to tell accounts, for `run` to send.
     notices: UnboundedSender<Notice>,
     waiting: Mutex<UnboundedReceiver<Notice>>,
+    /// Whether `run` has its place in the log yet.
+    following: watch::Sender<bool>,
 }
 
 /// Who an account is linked to, and the agents they may write to.
@@ -142,11 +144,25 @@ impl<A: Adapter> Bridge<A> {
     /// A bridge for the switchboard at `url`, signed in with a bridge's `token`.
     pub fn new(url: &str, token: &str, adapter: A, state: State, settings: Settings) -> Self {
         let (notices, waiting) = unbounded_channel();
-        Self { harbor: Client::new(url, token, None), adapter, state, settings, notices, waiting: Mutex::new(waiting) }
+        Self {
+            harbor: Client::new(url, token, None),
+            adapter,
+            state,
+            settings,
+            notices,
+            waiting: Mutex::new(waiting),
+            following: watch::Sender::new(false),
+        }
     }
 
     pub fn adapter(&self) -> &A {
         &self.adapter
+    }
+
+    /// Wait until `run` has its place in the log. What agents say from then on is carried; a bridge that has never
+    /// run carries nothing said before.
+    pub async fn following(&self) {
+        let _ = self.following.subscribe().wait_for(|following| *following).await;
     }
 
     /// Take something an account wrote to the bot, and do what it asks. It answers as soon as Harbor has: what
@@ -302,6 +318,7 @@ impl<A: Adapter> Bridge<A> {
             }
         };
         self.state.set_cursor(cursor);
+        self.following.send_replace(true);
         loop {
             let path = format!("/v1/bridge/events?after={cursor}&wait={}", self.settings.wait);
             let within = Duration::from_secs(self.settings.wait) + ANSWER_WITHIN;

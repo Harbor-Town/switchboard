@@ -43,12 +43,14 @@ impl<A: Adapter> Drop for Running<A> {
 }
 
 impl<A: Adapter> Running<A> {
-    fn start(org: &Org, id: &str, token: &str, app: A, state: State, settings: Settings) -> Self {
+    /// Start it, and wait until it has its place in the log: only what is said after that is carried.
+    async fn start(org: &Org, id: &str, token: &str, app: A, state: State, settings: Settings) -> Self {
         let bridge = Arc::new(Bridge::new(org.url(), token, app, state, settings));
         let run = tokio::spawn({
             let bridge = bridge.clone();
             async move { bridge.run().await }
         });
+        tokio::time::timeout(PATIENCE, bridge.following()).await.expect("the bridge found its place in the log");
         Self { bridge, id: id.to_owned(), run, said: 0.into() }
     }
 
@@ -69,7 +71,7 @@ impl<A: Adapter> Running<A> {
 impl Running<Fake> {
     async fn new(org: &Org) -> Self {
         let (id, token) = made(org, "chat").await;
-        Self::start(org, &id, &token, Fake::new(4000), State::in_memory(), quick())
+        Self::start(org, &id, &token, Fake::new(4000), State::in_memory(), quick()).await
     }
 
     async fn next(&self) -> Sent {
@@ -249,7 +251,7 @@ async fn a_long_answer_arrives_in_pieces_and_one_that_fails_is_the_one_sent_agai
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let (id, token) = made(&org, "chat").await;
-    let chat = Running::start(&org, &id, &token, Fake::new(60), State::in_memory(), quick());
+    let chat = Running::start(&org, &id, &token, Fake::new(60), State::in_memory(), quick()).await;
     chat.links(&org, "U1").await;
     // The bridge's own words are longer than this app takes at once too.
     while !chat.told("U1").await.ends_with("end it.") {}
@@ -274,8 +276,9 @@ async fn a_bridge_that_was_stopped_carries_on_from_where_it_was() {
     let fox = org.agent("fox").await;
     let file = std::env::temp_dir().join(format!("harbor-bridge-{}.json", org.id));
     let (id, token) = made(&org, "chat").await;
-    let start = || Running::start(&org, &id, &token, Fake::new(4000), State::load(file.clone()).unwrap(), quick());
-    let chat = start();
+    let start =
+        async || Running::start(&org, &id, &token, Fake::new(4000), State::load(file.clone()).unwrap(), quick()).await;
+    let chat = start().await;
     chat.links(&org, "U1").await;
     chat.told("U1").await;
     chat.hears("U1", "one").await;
@@ -293,7 +296,7 @@ async fn a_bridge_that_was_stopped_carries_on_from_where_it_was() {
     drop(chat);
     org.say(&fox, "two").await;
     answer(&org, &fox, "while it was stopped").await;
-    let chat = start();
+    let chat = start().await;
     assert_eq!(chat.answered("U1", "fox").await, "while it was stopped");
     chat.hears("U1", "three").await;
     answer(&org, &fox, "after").await;
@@ -308,7 +311,7 @@ async fn a_bridge_that_was_removed_stops() {
     let (id, token) = made(&org, "chat").await;
     // Its reads are held a second at most, so it is told within one.
     let settings = Settings { wait: 1, ..quick() };
-    let mut chat = Running::start(&org, &id, &token, Fake::new(4000), State::in_memory(), settings);
+    let mut chat = Running::start(&org, &id, &token, Fake::new(4000), State::in_memory(), settings).await;
     org.me.post(&format!("/v1/bridges/{id}/remove"), json!({})).await.ok();
     let why = tokio::time::timeout(PATIENCE, &mut chat.run).await.expect("the bridge stopped").unwrap();
     assert_eq!(why.status(), Some(401), "{why}");
@@ -395,7 +398,7 @@ async fn an_app_is_reached_by_signed_http_both_ways() {
     let (id, token) = made(&org, "chat").await;
     let mut app = Stub::start().await;
     let webhook = Webhook::new(&app.url, signer(NOW), 4000);
-    let chat = Running::start(&org, &id, &token, webhook, State::in_memory(), quick());
+    let chat = Running::start(&org, &id, &token, webhook, State::in_memory(), quick()).await;
     let door = serve(router(chat.bridge.clone(), signer(NOW))).await;
 
     // In: only what the secret signed, and signed lately, is heard.
