@@ -1,11 +1,12 @@
-//! What a bridge keeps between runs: how far it has read the log, and which agent each account last wrote to.
+//! What a bridge keeps between runs: how far it has read the log, which agent each account last wrote to, and where
+//! to write to each, for an app that does not say when asked.
 //!
 //! One JSON file, written whole to a file beside it and moved into place, so a bridge that is stopped mid-write
 //! starts again from the last whole one. Nothing in it is a secret.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,18 +17,30 @@ struct Kept {
     /// For each account, by the app's id for it, the id of the agent it last wrote to.
     #[serde(default)]
     talking_to: BTreeMap<String, String>,
+    /// For each account, where to write to it.
+    #[serde(default)]
+    places: BTreeMap<String, Place>,
 }
 
+/// Where an account is written to: a conversation, and the address of the service it is at.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    pub service: String,
+    pub conversation: String,
+}
+
+/// One state, however often it is cloned: an adapter that keeps places shares its bridge's.
+#[derive(Clone)]
 pub struct State {
     /// None keeps it in memory alone.
     file: Option<PathBuf>,
-    kept: Mutex<Kept>,
+    kept: Arc<Mutex<Kept>>,
 }
 
 impl State {
     /// Kept nowhere: a bridge with this starts from where the log is each time it starts.
     pub fn in_memory() -> Self {
-        Self { file: None, kept: Mutex::default() }
+        Self { file: None, kept: Arc::default() }
     }
 
     /// What `file` holds, or a new state if there is no file yet. A file that is there and cannot be read is an
@@ -40,7 +53,7 @@ impl State {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Kept::default(),
             Err(e) => return Err(e),
         };
-        Ok(Self { file: Some(file), kept: Mutex::new(kept) })
+        Ok(Self { file: Some(file), kept: Arc::new(Mutex::new(kept)) })
     }
 
     pub fn cursor(&self) -> Option<i64> {
@@ -61,6 +74,18 @@ impl State {
             Some(agent) => drop(k.talking_to.insert(account.to_owned(), agent.to_owned())),
             None => drop(k.talking_to.remove(account)),
         });
+    }
+
+    /// Where `account` is written to, if it was ever noted.
+    pub fn place(&self, account: &str) -> Option<Place> {
+        self.kept.lock().unwrap().places.get(account).cloned()
+    }
+
+    /// Note where `account` is written to from now on. Nothing is saved when that is where it was.
+    pub fn set_place(&self, account: &str, place: Place) {
+        if self.place(account).as_ref() != Some(&place) {
+            self.change(|k| drop(k.places.insert(account.to_owned(), place)));
+        }
     }
 
     /// A state that could not be saved is still right in memory: the bridge goes on, and says so. If it then stops,
@@ -92,11 +117,14 @@ mod tests {
         state.talk_to("U1", Some("fox"));
         state.talk_to("U2", Some("hen"));
         state.talk_to("U2", None);
+        let place = Place { service: "https://a".into(), conversation: "c".into() };
+        state.clone().set_place("U1", place.clone());
         let again = State::load(file.clone()).unwrap();
         assert_eq!(
             (again.cursor(), again.talking_to("U1"), again.talking_to("U2")),
             (Some(7), Some("fox".into()), None)
         );
+        assert_eq!((again.place("U1"), again.place("U2")), (Some(place), None));
         std::fs::write(&file, "{").unwrap();
         assert!(State::load(file.clone()).is_err(), "a file that cannot be read is not started over");
         std::fs::remove_file(&file).unwrap();

@@ -18,6 +18,8 @@ tokio-tungstenite.workspace = true
 # The door the other app's messages come in by.
 axum.workspace = true
 harbor-sdk = { path = "../sdk" }
+# Teams proves what it sends with a signed token.
+jsonwebtoken.workspace = true
 # HMAC-SHA256 for what goes to and comes from the other app, checked in constant time.
 aws-lc-rs = "1"
 hex = "0.4"

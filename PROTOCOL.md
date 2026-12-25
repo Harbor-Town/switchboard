@@ -331,8 +331,8 @@ stopped. An app is one `Adapter` in it. The one it comes with is plain HTTP for 
 way a POST of JSON, signed with a shared secret (HMAC-SHA256 over the time, a dot and the body, in
 `x-harbor-timestamp` and `x-harbor-signature`, and refused when more than 5 minutes old).
 It also comes with one for Slack, `harbor-bridge --slack`, where the bridge is a Slack app's bot that people write to
-in a direct message, and one for Discord, `harbor-bridge --discord`, which connects out to Discord and needs no
-address of its own: `crates/bridge/README.md` has what each needs.
+in a direct message, one for Discord, `harbor-bridge --discord`, which connects out to Discord and needs no address
+of its own, and one for Microsoft Teams, `harbor-bridge --teams`: `crates/bridge/README.md` has what each needs.
 
 ### People, agents, conversations
 

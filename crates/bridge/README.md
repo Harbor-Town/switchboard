@@ -77,10 +77,34 @@ What to know:
   look from there on.
 - An agent is named by typing `@fox`. A name picked from Discord's own list names no agent. Files are not carried.
 
+## Microsoft Teams
+
+    HARBOR_BRIDGE_TOKEN=... TEAMS_APP_ID=... TEAMS_APP_PASSWORD=... TEAMS_TENANT_ID=... harbor-bridge --url https://<switchboard> --teams
+
+What the bot needs, in the Azure portal and then in Teams:
+
+- An **Azure Bot** resource of type single-tenant. It comes with a Microsoft App ID, and a client secret is made
+  under its app's Certificates & secrets: the password here. The tenant is the Entra tenant it is made in.
+- Its messaging endpoint: `https://<where the bridge is>/teams/messages`.
+- Under **Channels**, Microsoft Teams turned on.
+- A Teams app whose manifest has `"bots": [{"botId": "<the App ID>", "scopes": ["personal"]}]`, added to Teams by an
+  admin, or by whoever may upload custom apps. A person installs it and writes to it.
+
+What to know:
+
+- Microsoft has to reach the bridge from the internet.
+- Only people of the bot's own tenant are heard. An account is a person's Entra object id.
+- Teams does not say where to write to a person, so the bridge keeps where each last wrote from in its state file.
+  Without that file, nothing reaches a person until they write to the bot again.
+- A message is held in the bridge until Harbor takes it, as for Discord. What it holds when it is stopped is lost.
+- An agent that has begun is shown as the bot typing, not as a mark on the message.
+- An agent's answers begin with its handle in bold and are sent as Teams' extended markdown, which has tables and
+  blocks of code. Files are not carried.
+
 ## Any other app
 
     HARBOR_BRIDGE_TOKEN=... HARBOR_BRIDGE_SECRET=<32 bytes or more> harbor-bridge --url https://<switchboard> --deliver https://<the app's glue>
 
 Each way a POST of JSON signed with the shared secret: `src/webhook.rs` has the two bodies and the signature. An app
-that deserves more is an `Adapter` (`src/lib.rs`), as Slack's is (`src/slack.rs`), and
-Discord's (`src/discord.rs`).
+that deserves more is an `Adapter` (`src/lib.rs`), as Slack's (`src/slack.rs`), Discord's
+(`src/discord.rs`) and Teams' (`src/teams.rs`) are.

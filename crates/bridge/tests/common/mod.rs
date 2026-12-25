@@ -26,6 +26,7 @@ pub async fn made(org: &Org, name: &str) -> (String, String) {
 pub struct Running<A: Adapter = Fake> {
     pub bridge: Arc<Bridge<A>>,
     pub id: String,
+    pub token: String,
     pub run: JoinHandle<harbor_sdk::Error>,
     said: std::sync::atomic::AtomicU32,
 }
@@ -45,7 +46,7 @@ impl<A: Adapter> Running<A> {
             async move { bridge.run().await }
         });
         tokio::time::timeout(PATIENCE, bridge.following()).await.expect("the bridge found its place in the log");
-        Self { bridge, id: id.to_owned(), run, said: 0.into() }
+        Self { bridge, id: id.to_owned(), token: token.to_owned(), run, said: 0.into() }
     }
 
     /// The account `from` writes `text` to the bot, as a new message.

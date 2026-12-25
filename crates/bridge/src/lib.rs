@@ -16,6 +16,7 @@ pub mod discord;
 pub mod fake;
 pub mod slack;
 pub mod state;
+pub mod teams;
 pub mod webhook;
 
 use std::collections::{HashMap, VecDeque};
@@ -30,7 +31,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, watch};
 
-pub use state::State;
+pub use state::{Place, State};
 
 /// Something an account in the app wrote to the bot, in a conversation of the two alone.
 #[derive(Debug, Clone, Deserialize)]

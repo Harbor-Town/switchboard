@@ -1109,6 +1109,7 @@ dependencies = [
  "futures-util",
  "harbor-sdk",
  "hex",
+ "jsonwebtoken",
  "pretty_assertions",
  "reqwest",
  "serde",
