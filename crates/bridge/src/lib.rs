@@ -13,6 +13,7 @@
 //! one.
 
 pub mod fake;
+pub mod slack;
 pub mod state;
 pub mod webhook;
 

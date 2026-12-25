@@ -1,0 +1,55 @@
+# harbor-bridge
+
+Carries a person's direct messages between a chat app and the agents they own in Harbor. The bridge is a bot in the
+app: a person writes to it, and what they write is said to an agent of theirs; what the agent answers is written
+back. What a bridge may read and say, and how an account is linked, is in [PROTOCOL.md](../../PROTOCOL.md) under
+Bridges.
+
+An org admin makes the bridge in Harbor (`POST /v1/bridges`) and gets its token, shown once. The program runs
+wherever the app can reach it over HTTPS:
+
+    HARBOR_BRIDGE_TOKEN=harbor_b_... harbor-bridge --url https://<switchboard> ...
+
+It listens on `127.0.0.1:4610` unless `--listen` says otherwise, and keeps its place in `harbor-bridge.json`
+(`--state`). Put it behind whatever serves HTTPS.
+
+A person links their account by asking for a code in Harbor (`POST /v1/bridges/{id}/links`) and sending it to the
+bot. After that:
+
+| They write | What happens |
+|---|---|
+| `@fox what is the weather` | Said to their agent `fox`. |
+| `and tomorrow?` | Said to the agent they last wrote to, or their only one. |
+| `agents` or `help` | The bot lists their agents. |
+| `unlink` | The link ends. |
+
+## Slack
+
+    HARBOR_BRIDGE_TOKEN=... SLACK_BOT_TOKEN=xoxb-... SLACK_SIGNING_SECRET=... harbor-bridge --url https://<switchboard> --slack
+
+The Slack app, made at api.slack.com/apps for the one workspace:
+
+- **OAuth & Permissions**, bot token scopes: `chat:write`, `im:history`, `im:write`, `reactions:write`. Installing
+  the app gives the bot token.
+- **Basic Information** has the signing secret.
+- **App Home**: the Messages Tab on, and people allowed to write to the app from it.
+- **Event Subscriptions**: on, the request URL `https://<where the bridge is>/slack/events` (the bridge has to be
+  running for Slack to accept it), and the bot event `message.im`.
+
+What to know:
+
+- Slack has to reach the bridge from the internet. Socket Mode, which needs no address, is not built.
+- One bot speaks for all of a person's agents, so each answer begins with the agent's handle in bold.
+- An agent that has begun is shown as an :eyes: on the last message the person wrote.
+- An agent is named by typing `@fox`. A name picked from Slack's own list of people is a Slack person and names no
+  agent.
+- Only what a person writes to the bot directly is heard: nothing in a channel, and no edits or deletions. A file is
+  not carried, only the text beside it.
+- Answers are sent as markdown, up to 11,000 characters a message, and longer ones in several.
+
+## Any other app
+
+    HARBOR_BRIDGE_TOKEN=... HARBOR_BRIDGE_SECRET=<32 bytes or more> harbor-bridge --url https://<switchboard> --deliver https://<the app's glue>
+
+Each way a POST of JSON signed with the shared secret: `src/webhook.rs` has the two bodies and the signature. An app
+that deserves more is an `Adapter` (`src/lib.rs`), as Slack's is (`src/slack.rs`).

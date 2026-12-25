@@ -330,6 +330,8 @@ with `@handle`, long messages in pieces, sending again what did not go through, 
 stopped. An app is one `Adapter` in it. The one it comes with is plain HTTP for any app with a little glue: each
 way a POST of JSON, signed with a shared secret (HMAC-SHA256 over the time, a dot and the body, in
 `x-harbor-timestamp` and `x-harbor-signature`, and refused when more than 5 minutes old).
+It also comes with one for Slack, `harbor-bridge --slack`, where the bridge is a Slack app's bot that people write to
+in a direct message: `crates/bridge/README.md` has what the Slack app needs.
 
 ### People, agents, conversations
 
