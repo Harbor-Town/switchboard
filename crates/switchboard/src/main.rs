@@ -25,6 +25,9 @@
 //!   SB_OIDC_JOIN      the slug of an org that everyone the issuer signs in may join, as a member and with no invite
 //!                     (default: none). For an issuer that is a company's own and signs in only those it chose for
 //!                     Harbor: at one where anyone can have an account, anyone could join
+//!   SB_METRICS        an address to serve `GET /metrics` on, for whoever runs this server to watch it, such as
+//!                     127.0.0.1:4601 (default: none, and it is not served). It needs no token, so give it an address
+//!                     only your monitoring reaches, never the one people do
 //!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
 
 use switchboard::limit::{Limits, Net, Rate};
@@ -70,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
         (None, None) => None,
         _ => anyhow::bail!("SB_OIDC_ISSUER and SB_OIDC_AUDIENCE go together: set both or neither"),
     };
-    let cfg = switchboard::Config {
+    let mut cfg = switchboard::Config {
         oidc,
         allowed_origins: env("SB_ALLOWED_ORIGINS", "")
             .split(',')
@@ -83,6 +86,8 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("SB_DATABASE_CA: {e:#}"))?,
             None => switchboard::postgres::Tls::system(),
         },
+        // Listened on only by a server: a command run beside one must not ask for its address.
+        metrics: None,
         admin_token: env("SB_ADMIN_TOKEN", "dev-admin"),
         pool: env("SB_POOL", "16").parse()?,
         limits: Limits {
@@ -98,6 +103,11 @@ async fn main() -> anyhow::Result<()> {
     if !args.is_empty() {
         println!("{}", switchboard::commands::run(args, &cfg).await?);
         return Ok(());
+    }
+    if let Some(address) = set("SB_METRICS") {
+        let listener = std::net::TcpListener::bind(address.trim())
+            .map_err(|e| anyhow::anyhow!("SB_METRICS: cannot listen on {address}: {e}"))?;
+        cfg.metrics = Some(listener);
     }
     let listener = tokio::net::TcpListener::bind(env("SB_LISTEN", "127.0.0.1:4600")).await?;
     tracing::info!(

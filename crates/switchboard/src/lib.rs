@@ -8,6 +8,7 @@ pub mod hub;
 #[cfg(feature = "testing")]
 pub mod issuer;
 pub mod limit;
+pub mod metrics;
 pub mod oidc;
 pub mod postgres;
 pub mod schema;
@@ -42,6 +43,8 @@ pub struct Config {
     pub oidc: Option<OidcConfig>,
     /// The web origins whose pages may call this server from a browser. None by default.
     pub allowed_origins: Vec<String>,
+    /// Where `GET /metrics` is served, for whoever runs this server to watch it (src/metrics.rs). None by default.
+    pub metrics: Option<std::net::TcpListener>,
 }
 
 /// Who is calling. A token belongs to one org, and to either a person or a runner.
@@ -69,6 +72,8 @@ pub struct App {
     /// The issuer this server trusts, if it is set to trust one.
     pub oidc: Option<oidc::Oidc>,
     pub allowed_origins: Vec<String>,
+    /// What is counted for whoever runs this server (src/metrics.rs).
+    pub metrics: metrics::Metrics,
     tokens: Mutex<HashMap<[u8; 32], (Principal, Instant)>>,
     /// Counts the times a token was forgotten, so a read that raced a revoke is not kept. Changed only with
     /// `tokens` held.
@@ -253,7 +258,16 @@ impl App {
             return Err(too_many(format!("at most {} streams can be open at once", self.limits.streams)));
         }
         *n += 1;
+        self.metrics.streams_opened.fetch_add(1, Ordering::Relaxed);
         Ok(StreamGuard { app: self.clone(), who })
+    }
+
+    /// How many streams are open on this instance now: people's, and runners'.
+    pub fn streams_open(&self) -> (usize, usize) {
+        let open = self.streams.lock().unwrap();
+        let of =
+            |runner: bool| open.iter().filter(|(who, _)| matches!(who, Who::Runner(_)) == runner).map(|(_, n)| n).sum();
+        (of(false), of(true))
     }
 
     pub async fn directory(&self, org: Uuid) -> Result<Arc<Directory>, ApiError> {
@@ -390,6 +404,7 @@ impl App {
             admin_token,
             oidc: None,
             allowed_origins: Vec::new(),
+            metrics: metrics::Metrics::default(),
             tokens: Mutex::default(),
             forgotten: AtomicU64::new(0),
             dead: Mutex::default(),
@@ -438,11 +453,13 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     // in an org, which also drop the directory kept for it.
     let (heard_tx, mut heard_rx) = tokio::sync::mpsc::unbounded_channel();
     let (url, tls) = (cfg.database_url.clone(), cfg.database_tls.clone());
+    let listening_app = app.clone();
     tokio::spawn(async move {
         loop {
             if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone()).await {
                 tracing::warn!("listen: {e}; reconnecting");
             }
+            listening_app.metrics.listening.store(false, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
@@ -470,6 +487,8 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
                 Heard::Token(id) => app.forget_token(id),
                 // Anything may have been announced while the connection was down, so nothing kept is trusted.
                 Heard::Listening => {
+                    app.metrics.listening.store(true, Ordering::Relaxed);
+                    app.metrics.listens.fetch_add(1, Ordering::Relaxed);
                     app.forget_token(Uuid::nil());
                     let orgs: Vec<Uuid> = app.directories.lock().unwrap().keys().copied().collect();
                     orgs.into_iter().for_each(|org| app.forget_directory(org));
@@ -495,6 +514,17 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         ),
     }
     tracing::info!("hearing announcements; serving");
+    if let Some(listener) = cfg.metrics {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        tracing::info!("metrics are at http://{}/metrics", listener.local_addr()?);
+        let router = metrics::router(app.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router).await {
+                tracing::error!("metrics are no longer served: {e}");
+            }
+        });
+    }
     // The caller's address is kept with each request, for limiting wrong admin tokens.
     axum::serve(listener, api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())

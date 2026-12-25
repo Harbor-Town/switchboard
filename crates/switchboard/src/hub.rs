@@ -69,6 +69,11 @@ impl Hub {
         }
     }
 
+    /// How many orgs have a tail here: those that have had a stream since this instance started.
+    pub fn live(&self) -> usize {
+        self.orgs.lock().unwrap().len()
+    }
+
     /// Wake every tail. For when announcements may have been missed.
     pub fn poke_all(&self) {
         for h in self.orgs.lock().unwrap().values() {

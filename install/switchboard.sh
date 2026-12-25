@@ -32,6 +32,10 @@
 #                    VPN, so that nothing else can reach it (default: every address)
 #   --listen ADDRESS:PORT   where the switchboard itself listens, in plain HTTP (default 127.0.0.1:4600). Change it
 #                    only to put your own proxy or load balancer in front, and never to face the internet
+#   --metrics ADDRESS:PORT   serve what the switchboard counts, for your monitoring to read, as
+#                    http://ADDRESS:PORT/metrics in the text Prometheus reads: requests, streams, the database.
+#                    It needs no token and names no person or message. Give it an address only your monitoring
+#                    reaches, such as 127.0.0.1:4601, and never one open to the internet (--metrics none: not served)
 #   --url URL        with a proxy of your own in front: the https:// address people and runners reach it at, for the
 #                    links and the lines this prints (default: https://NAME of --domain)
 #   --issuer URL     the OpenID Connect issuer your people sign in at, as its tokens name it, and
@@ -87,14 +91,14 @@ die() {
 }
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
-domain='' cert='' key='' bind='' listen='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
+domain='' cert='' key='' bind='' listen='' metrics='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
 database_file='' database_ca='' database_here=0 org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain | --cert | --key | --bind | --listen | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
+    --domain | --cert | --key | --bind | --listen | --metrics | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
-        --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --url) url=$2 ;;
+        --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --metrics) metrics=$2 ;; --url) url=$2 ;;
         --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --email-verified) email_verified=$2 ;; --join) join=$2 ;; --ca-bundle) ca=$2 ;;
         --database-url-file) database_file=$2 ;; --database-ca) database_ca=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
       esac
@@ -129,7 +133,7 @@ if [ -n "$join" ] && [ "$join" != none ]; then
   org=$join join_given=1
 fi
 join=${join:-$(saved JOIN)}
-listen=${listen:-$(saved LISTEN)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
+listen=${listen:-$(saved LISTEN)} metrics=${metrics:-$(saved METRICS)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
 email_verified=${email_verified:-$(saved EMAIL_VERIFIED)}
 [ -z "$database_ca" ] || [ "$database_here" = 0 ] || die "--database-ca is for a database of your own, not for --database-here"
@@ -147,6 +151,7 @@ image=${image:-$SWITCHBOARD_IMAGE:$SWITCHBOARD_VERSION}
 if [ "$cert" = none ] || [ "$key" = none ]; then cert='' key=''; fi
 [ "$bind" != none ] || bind=''
 [ "$url" != none ] || url=''
+[ "$metrics" != none ] || metrics=''
 [ "$ca" != none ] || ca=''
 # Told none, Amazon's is not fetched either.
 database_ca_refused=0
@@ -173,6 +178,13 @@ plain --listen "$listen" '][0-9a-fA-F.:'
 port=${listen##*:}
 case $listen in ?*:"$port") ;; *) port='' ;; esac
 case $port in '' | *[!0-9]*) die "--listen is an address and a port, such as 127.0.0.1:4600" ;; esac
+[ -z "$metrics" ] || {
+  plain --metrics "$metrics" '][0-9a-fA-F.:'
+  metrics_port=${metrics##*:}
+  case $metrics in ?*:"$metrics_port") ;; *) metrics_port='' ;; esac
+  case $metrics_port in '' | *[!0-9]*) die "--metrics is an address and a port, such as 127.0.0.1:4601" ;; esac
+  [ "$metrics" != "$listen" ] || die "--metrics needs an address of its own, not the switchboard's ($listen)"
+}
 plain --image "$image" 'A-Za-z0-9._/:@-'
 [ -z "$url" ] || {
   case $url in https://?*) ;; *) die "--url is the https:// address people reach the switchboard at" ;; esac
@@ -249,6 +261,7 @@ step "The plan"
 say "machine      $(uname -m), $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
 say "switchboard  $image"
 say "  listens    $listen, in plain HTTP"
+[ -z "$metrics" ] || say "  metrics    http://$metrics/metrics, with no token: for your monitoring alone"
 if [ "$own_database" = 1 ]; then
   say "database     yours, named in ${database_file:-$DIR/secrets.env}, over TLS unless its address says otherwise"
   [ -z "$database_ca" ] || say "  trusting   the certificate authority in $database_ca"
@@ -361,6 +374,7 @@ CERT=$cert
 KEY=$key
 BIND=$bind
 LISTEN=$listen
+METRICS=$metrics
 URL=$url
 ISSUER=$issuer
 AUDIENCE=$audience
@@ -395,12 +409,17 @@ COMPOSE
     [ -z "$email_verified" ] || say "      SB_OIDC_EMAIL_VERIFIED: \"$email_verified\""
     [ -z "$join" ] || say "      SB_OIDC_JOIN: \"$join\""
   fi
+  [ -z "$metrics" ] || say "      SB_METRICS: \"0.0.0.0:4601\""
   [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
   [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"
   [ -z "$ca$database_ca" ] || say "    volumes:"
   [ -z "$ca" ] || say "      - $ca:/etc/ssl/certs/ca-certificates.crt:ro"
   [ -z "$database_ca" ] || say "      - $database_ca:/etc/harbor/database-ca.pem:ro"
-  say "    ports: [\"$listen:4600\"]"
+  if [ -n "$metrics" ]; then
+    say "    ports: [\"$listen:4600\", \"$metrics:4601\"]"
+  else
+    say "    ports: [\"$listen:4600\"]"
+  fi
   if [ "$own_database" = 0 ]; then
     cat <<COMPOSE
     depends_on: { db: { condition: service_healthy } }
@@ -493,6 +512,12 @@ until curl -fsS -m 5 "http://$local_address/healthz" >/dev/null 2>&1; do
   sleep 2
 done
 say "answering    http://$local_address/healthz"
+if [ -n "$metrics" ]; then
+  case $metrics in 0.0.0.0:* | '[::]':*) metrics_address=127.0.0.1:$metrics_port ;; *) metrics_address=$metrics ;; esac
+  curl -fsS -m 5 "http://$metrics_address/metrics" 2>/dev/null | grep -q '^sb_build_info' ||
+    die "this switchboard ($image) does not serve metrics on $metrics: it is from before them. Use a newer installer, or give --metrics none"
+  say "metrics      http://$metrics/metrics"
+fi
 say "sign-in      $(curl -fsS -m 5 "http://$local_address/v1/sign-in")"
 
 # The organization and its admin. The switchboard is asked what it has before anything is made, so a run that
@@ -617,4 +642,5 @@ else
 fi
 say "  files      $DIR (compose.yaml, and the secrets in secrets.env)"
 say "  logs       docker compose -p $PROJECT logs -f switchboard"
+[ -z "$metrics" ] || say "  metrics    http://$metrics/metrics"
 say "  a runner   on each machine agents run on:  curl -fsSL https://harbor.town/install | sh -s -- --url ${address:-https://its.address}"
