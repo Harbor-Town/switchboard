@@ -129,9 +129,9 @@ pub(super) async fn prove(State(app): Ctx, Json(b): Json<Proof>) -> Reply {
         return Err(ApiError::new(422, "send an `id_token`"));
     };
     let proved = oidc.prove(id_token).await?;
-    // Someone here by their email who has not signed in as an account yet is this one, as signing in would make them.
-    db::bind_by_email(&app.pool, &proved.subject, &proved.email).await?;
-    let at = db::prove(&app.pool, &proved.subject, proved.at).await?.ok_or_else(|| {
+    // Someone here by their email who has not signed in as an account yet is this one, as signing in would make
+    // them, and the email kept for the account is the one the issuer gives now.
+    let at = db::shown(&app.pool, &proved.subject, &proved.email, proved.at).await?.ok_or_else(|| {
         ApiError::new(403, "nobody on this server is that account at the issuer, or has its email: sign in first")
     })?;
     app.proved();
@@ -204,13 +204,14 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
     };
     let new_handle = new_handle.map(str::to_owned);
     let subject = proof.as_ref().map(|(_, _, _, subject)| subject.clone());
+    let at = proof.as_ref().map(|(_, _, at, _)| *at);
     let signed_in_as = subject.clone();
     let app2 = app.clone();
     // Run it to the end even if the caller hangs up: an invite is used once, and whoever used it must get in.
     let done = audit::spawn(async move {
         let everyone = app2.everyone_joins();
         let (handle, name) = (new_handle.as_deref(), new_name.as_deref());
-        let proven = db::Proven { email: &address, subject: subject.as_deref(), by_invite };
+        let proven = db::Proven { email: &address, subject: subject.as_deref(), at, by_invite };
         let done = db::sign_in(&app2.pool, org, proven, everyone, handle, name).await;
         if done.is_ok() {
             app2.directory_changed(org);

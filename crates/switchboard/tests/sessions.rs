@@ -315,7 +315,10 @@ async fn the_same_account_with_a_new_email_is_the_same_person_and_their_email_he
     let (issuer, org, ann, _) = asking().await;
     let (old, new) = ("bob@example.test", "robert@example.test");
     ann.post("/v1/invites", json!({"email": old, "role": "admin"})).await.ok();
-    let bob_id = who(&org, join(&org, issuer.token(old), "bob").await.ok()).await;
+    // He first signed in a minute ago: an ID token no newer than the last one shown moves no email.
+    let mut first = issuer.claims(old);
+    first["iat"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 60);
+    let bob_id = who(&org, join(&org, issuer.sign(&first), "bob").await.ok()).await;
     let renamed = || {
         let mut claims = issuer.claims(new);
         claims["sub"] = json!(old);
@@ -326,7 +329,7 @@ async fn the_same_account_with_a_new_email_is_the_same_person_and_their_email_he
     assert_eq!((&again["person"]["id"], &again["person"]["role"]), (&json!(bob_id), &json!("admin")), "{again}");
     assert_eq!(again["person"]["email"], new);
     let changed = audited(&ann, "person.email_changed").await;
-    assert_eq!(changed[0]["detail"], json!({"from": old, "to": new, "by": "sign_in"}), "{changed:?}");
+    assert_eq!(changed[0]["detail"], json!({"from": old, "to": new, "by": "issuer"}), "{changed:?}");
 
     // Someone new given the address he had is a stranger until invited, and then a person of their own.
     sign_in(&org, other_account(&issuer, old)).await.fails(403);
@@ -339,6 +342,34 @@ async fn the_same_account_with_a_new_email_is_the_same_person_and_their_email_he
     ann.post(&format!("/v1/people/{bob_id}/account/reset"), json!({})).await.ok();
     sign_in(&org, issuer.token(old)).await.fails(403);
     assert_eq!(who(&org, sign_in(&org, issuer.token(new)).await.ok()).await, bob_id);
+}
+
+/// An app that only ever shows fresh ID tokens keeps the email here current too, and an older ID token for the
+/// address they had moves it nowhere.
+#[tokio::test]
+async fn showing_a_fresh_id_token_moves_the_email_and_an_older_one_moves_nothing_back() {
+    let (issuer, org, ann, _) = asking().await;
+    let (old, new) = ("bob@example.test", "robert@example.test");
+    ann.post("/v1/invites", json!({"email": old})).await.ok();
+    let ago = |secs: u64| json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - secs);
+    let mut first = issuer.claims(old);
+    first["iat"] = ago(120);
+    let bob_id = who(&org, join(&org, issuer.sign(&first), "bob").await.ok()).await;
+    let email = async || {
+        let people = ann.get("/v1/people").await.ok();
+        people["people"].as_array().unwrap().iter().find(|p| p["id"] == bob_id.as_str()).unwrap()["email"].clone()
+    };
+
+    let mut renamed = issuer.claims(new);
+    renamed["sub"] = json!(old);
+    let anyone = Client::new(org.url(), "");
+    anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.sign(&renamed)})).await.ok();
+    assert_eq!(email().await, new);
+
+    let mut stale = issuer.claims(old);
+    stale["iat"] = ago(60);
+    anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.sign(&stale)})).await.ok();
+    assert_eq!(email().await, new);
 }
 
 /// Someone with no email is not reset: nobody could prove to be them after, and they would be locked out for good.

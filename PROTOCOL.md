@@ -523,8 +523,8 @@ Who signs in is decided by the email alone: the ID token's, or the invite's.
 - 403 if no one has the email and nothing lets it in. 401 if the proof itself is bad.
 - With an ID token, a person is the account at the issuer (its `iss` and `sub` together) that they first signed in
   as, and it is by the account that they are found from then on, whatever email it has later. The email kept for
-  them follows the issuer at each sign-in, unless someone else in the org has it (`person.email_changed` with
-  `by: "sign_in"`). Signing in never makes a person another account. The same email under another account is someone else: with nothing that lets the
+  them follows the issuer whenever a newer ID token is shown, at sign-in or at `POST /v1/sign-in/proof`, unless
+  someone else in the org has it (`person.email_changed` with `by: "issuer"`). Signing in never makes a person another account. The same email under another account is someone else: with nothing that lets the
   email in it is a 403, and `sign_in.refused` with `why: "other_account"` in the audit log (`removed` if the one who
   had the email was removed). With an invite or the email allowed it is a new person, who needs a `handle` and has
   the role the invite gives: nothing of the one who had the email is theirs, not the role, the conversations or the
@@ -759,7 +759,7 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `person.added` | the server's admin adds a person | `role`, `email` |
 | `person.joined`, `person.came_back` | someone signs in for the first time, or again after being removed | `role`, `invite` |
 | `person.role_changed` | a role changes | `from`, `to`; or `role`, `by: "allowed"` for an email allowed as an admin's |
-| `person.email_changed` | a person's email is set, changed or cleared; the issuer gives their account another at a sign-in; or it goes to a new person who joined with it as another account | `from`, `to`, and `by` for the last two (`sign_in`, `another_account`) |
+| `person.email_changed` | a person's email is set, changed or cleared; the issuer gives their account another; or it goes to a new person who joined with it as another account | `from`, `to`, and `by` for the last two (`issuer`, `another_account`) |
 | `person.account_reset` | an admin has the account at the issuer that a person is forgotten; their tokens and their runners' are revoked | `had_account`, `tokens_revoked`, `enrolments_withdrawn` |
 | `person.removed`, `person.deleted_account` | an admin removes someone, or they delete their account | `tokens_revoked`, `runners_removed`, `enrolments_withdrawn` |
 | `sign_in.refused` | a proved email is turned away, or an invite's code that no longer works is tried | `why` (`not_invited`, `removed`, `invite_not_open`, `other_account`), `by`, and `invite` for a code |
