@@ -435,6 +435,8 @@ These take the server's admin token.
 | --- | --- | --- |
 | `POST /v1/admin/orgs` | `slug`, `name` | `{"id", "slug"}` |
 | `GET /v1/admin/organizations?email=` | | `{"email", "organizations": [{"id", "slug", "name"}]}`: the organizations the email is known to, as `POST /v1/sign-in/organizations` answers its owner. Percent-encode the email: a bare `+` reads as a space. |
+| `GET /v1/admin/organizations?slug=` | | `{"slug", "organizations": [{"id", "slug", "name"}]}`: the organization of that name, or none. For whoever made one and did not hear its id. |
+| `GET /v1/admin/orgs/{id}/people?handle=` | | `{"handle", "people": [...]}`: the person of the org with that handle, as the directory shows them, or none. Never an agent. |
 | `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
 | `POST /v1/admin/orgs/{id}/runners` | `name`, `owner` (a person's id), optionally `days` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`: a runner that person owns. 422 without `owner`, or with `open_to_org`. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |

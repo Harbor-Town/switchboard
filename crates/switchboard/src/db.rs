@@ -942,6 +942,17 @@ pub async fn orgs_of(pool: &Pool, email: &str) -> Result<Vec<(Uuid, String, Stri
         .await
 }
 
+/// The org with this slug, if there is one.
+pub async fn org_named(pool: &Pool, slug: &str) -> Result<Option<(Uuid, String, String)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    organization::table
+        .filter(organization::slug.eq(slug))
+        .select((organization::id, organization::slug, organization::name))
+        .first(&mut c)
+        .await
+        .optional()
+}
+
 /// How signing in to an org as an email went.
 pub enum SignedIn {
     /// They are in: someone who already was, someone an invite brought back, or someone an invite just made.

@@ -2,18 +2,22 @@
 # Runs a Harbor switchboard on this Linux machine: the server a company's people, runners and agents all talk to.
 # Run it as root, on a machine that has Docker with its compose plugin:
 #
-#   sh switchboard.sh --domain switchboard.example.com --org acme --admin ann@example.com
+#   sh switchboard.sh --database-url-file /root/database-url --domain switchboard.example.com \
+#     --org acme --admin ann@example.com
 #
 # It does the same things in the same order every time, and a second run changes only what is not yet as it should be:
 #
 #   1. checks the machine: Linux, Docker, `docker compose`, curl;
-#   2. makes /opt/harbor-switchboard, which only root can read, and in it the two secrets a switchboard needs: its
-#      admin token and its database's password. They are made here, from the machine's own randomness, and are
-#      never printed;
-#   3. writes compose.yaml there: the switchboard, pinned below to one version; Postgres beside it, unless you name
-#      a database of your own; and Caddy in front, when you give a --domain;
+#   2. makes /opt/harbor-switchboard, which only root can read, and in it the secrets a switchboard needs: its admin
+#      token, made here from the machine's own randomness, and your database's address. Neither is ever printed;
+#   3. writes compose.yaml there: the switchboard, pinned below to one version, and Caddy in front, when you give a
+#      --domain;
 #   4. starts them, to start again with the machine, and waits until the switchboard answers;
 #   5. with --org and --admin, makes your organization and invites its first admin by email.
+#
+# The switchboard keeps everything in Postgres (18 or newer), and the database is yours: one your company runs and
+# backs up, such as Amazon RDS, reached over TLS. Make it first and say where it is with --database-url-file. Only
+# to try a switchboard out, --database-here runs a Postgres on this machine instead, which nothing backs up.
 #
 # The switchboard listens on this machine alone (127.0.0.1:4600) until you say otherwise: with --domain Caddy serves
 # it over HTTPS, and without one you put your own proxy in front. `--dry-run` prints the plan and changes nothing.
@@ -38,9 +42,15 @@
 #                    the public ones. For an issuer whose certificate is from your own CA: once this machine trusts
 #                    that CA, its bundle is /etc/ssl/certs/ca-certificates.crt (Debian, Ubuntu) or
 #                    /etc/pki/tls/certs/ca-bundle.crt (Fedora, Amazon Linux)
-#   --database-url-file FILE   use a Postgres of your own, such as RDS: FILE holds its address on one line, as
+#   --database-url-file FILE   where your Postgres is: FILE holds its address on one line, as
 #                    postgres://user:password@host:5432/database. It is read once and kept with the secrets, so
-#                    delete FILE after. No Postgres is then run here
+#                    delete FILE after. It is reached over TLS, with its certificate checked, unless the address
+#                    itself says otherwise (?sslmode=disable)
+#   --database-ca FILE   the certificate authority that signed your Postgres's certificate, as PEM, when it is not
+#                    a public one. For Amazon RDS it is not needed: Amazon's own is downloaded and used
+#                    (--database-ca none: the public ones only)
+#   --database-here  to try it out: run Postgres on this machine, in a container beside the switchboard, kept in a
+#                    Docker volume. Nothing backs it up, and it is lost with the machine
 #   --org SLUG       make an organization: lower-case letters, digits and hyphens, as in acme, and
 #   --admin EMAIL    invite its first admin. With an issuer they sign in with that email; without one this prints
 #                    an invite link once, which lets in whoever opens it first, so send it to them alone
@@ -69,18 +79,19 @@ die() {
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
 domain='' cert='' key='' bind='' listen='' url='' issuer='' audience='' amr='' ca='' image=''
-database_file='' org='' admin='' dry_run=0
+database_file='' database_ca='' database_here=0 org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain | --cert | --key | --bind | --listen | --url | --issuer | --audience | --amr | --ca-bundle | --database-url-file | --org | --admin | --image)
+    --domain | --cert | --key | --bind | --listen | --url | --issuer | --audience | --amr | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
         --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --url) url=$2 ;;
         --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --ca-bundle) ca=$2 ;;
-        --database-url-file) database_file=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
+        --database-url-file) database_file=$2 ;; --database-ca) database_ca=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
       esac
       shift 2
       ;;
+    --database-here) database_here=1 && shift ;;
     --dry-run) dry_run=1 && shift ;;
     -h | --help)
       # The options are this file's first lines. Piped into a shell there is no file to read them from.
@@ -100,6 +111,8 @@ saved() { sed -n "s/^$1=//p" "$DIR/settings.env" 2>/dev/null || :; }
 domain=${domain:-$(saved DOMAIN)} cert=${cert:-$(saved CERT)} key=${key:-$(saved KEY)} bind=${bind:-$(saved BIND)}
 listen=${listen:-$(saved LISTEN)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
+[ -z "$database_ca" ] || [ "$database_here" = 0 ] || die "--database-ca is for a database of your own, not for --database-here"
+database_ca=${database_ca:-$(saved DATABASE_CA)}
 listen=${listen:-127.0.0.1:4600}
 image=${image:-$SWITCHBOARD_IMAGE:$SWITCHBOARD_VERSION}
 [ "$issuer" != none ] || issuer='' audience='' amr=''
@@ -109,6 +122,9 @@ if [ "$cert" = none ] || [ "$key" = none ]; then cert='' key=''; fi
 [ "$bind" != none ] || bind=''
 [ "$url" != none ] || url=''
 [ "$ca" != none ] || ca=''
+# Told none, Amazon's is not fetched either.
+database_ca_refused=0
+[ "$database_ca" != none ] || database_ca='' database_ca_refused=1
 
 # Everything given is written into a file that Docker or Caddy reads, so each is refused unless it is plainly what
 # it should be and nothing in it could be read as anything else.
@@ -141,6 +157,7 @@ plain --image "$image" 'A-Za-z0-9._/:@-'
 [ -z "$key" ] || file --key "$key"
 [ -z "$ca" ] || file --ca-bundle "$ca"
 [ -z "$database_file" ] || file --database-url-file "$database_file"
+[ -z "$database_ca" ] || file --database-ca "$database_ca"
 if [ -n "$issuer" ]; then
   case $issuer in https://?*) ;; *) die "--issuer is an https:// address, as the issuer's tokens name it" ;; esac
   plain --issuer "$issuer" 'A-Za-z0-9._~:/-'
@@ -165,9 +182,21 @@ if [ -n "$org$admin" ]; then
   case $admin in *@*@*) die "--admin is one email address" ;; esac
 fi
 
-# Whether this machine keeps a database of the switchboard's own, or uses the one named in a file, now or before.
-own_database=0
-[ -z "$database_file" ] && ! grep -q '^DATABASE_URL=' "$DIR/secrets.env" 2>/dev/null || own_database=1
+# Where the database is: yours, named in a file now or on an earlier run, or one run here because that was asked
+# for, now or before. Nothing is assumed: a switchboard's database holds everything it knows.
+[ -z "$database_file" ] || [ "$database_here" = 0 ] || die "--database-url-file and --database-here: one or the other"
+if [ -n "$database_file" ]; then
+  own_database=1
+elif [ "$database_here" = 1 ]; then
+  own_database=0
+elif grep -q '^DATABASE_URL=' "$DIR/secrets.env" 2>/dev/null; then
+  own_database=1
+elif [ "$(saved DATABASE_HERE)" = 1 ] || grep -q '^  db:$' "$DIR/compose.yaml" 2>/dev/null; then
+  own_database=0
+else
+  die "say where the database is: --database-url-file FILE, for the Postgres your company runs (FILE holds postgres://user:password@host:5432/database), or --database-here to try it out with one on this machine that nothing backs up"
+fi
+[ "$own_database" = 1 ] || database_ca=''
 
 # Where people and runners reach it. With neither a name nor an address given, this script does not know.
 if [ -n "$url" ]; then address=$url; elif [ -n "$domain" ]; then address=https://$domain; else address=''; fi
@@ -182,9 +211,11 @@ say "machine      $(uname -m), $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\
 say "switchboard  $image"
 say "  listens    $listen, in plain HTTP"
 if [ "$own_database" = 1 ]; then
-  say "database     your own, named in ${database_file:-$DIR/secrets.env}"
+  say "database     yours, named in ${database_file:-$DIR/secrets.env}, over TLS unless its address says otherwise"
+  [ -z "$database_ca" ] || say "  trusting   the certificate authority in $database_ca"
 else
-  say "database     $POSTGRES_IMAGE, here, kept in the Docker volume ${PROJECT}_db"
+  say "database     $POSTGRES_IMAGE on this machine, to try it out: kept in the Docker volume ${PROJECT}_db, which"
+  say "             nothing backs up. --database-url-file moves to a Postgres of your own, which starts empty"
 fi
 if [ -n "$domain" ]; then
   say "proxy        $CADDY_IMAGE, as https://$domain on ${bind:-every address}, ports 443 and 80"
@@ -222,12 +253,11 @@ cd "$DIR"
 random() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 if [ ! -s secrets.env ]; then
   {
-    printf 'POSTGRES_PASSWORD=%s\n' "$(random 24)"
     printf 'SB_ADMIN_TOKEN=%s\n' "$(random 32)"
   } >secrets.env.new
   chmod 600 secrets.env.new
   mv secrets.env.new secrets.env
-  say "made         the admin token and the database's password, in $DIR/secrets.env"
+  say "made         the admin token, in $DIR/secrets.env"
 else
   say "kept         the secrets made before, in $DIR/secrets.env"
 fi
@@ -236,11 +266,40 @@ if [ -n "$database_file" ]; then
   case $database_url in postgres://?* | postgresql://?*) ;; *) die "--database-url-file: the first line of $database_file is not a postgres:// address" ;; esac
   # It is kept between single quotes, where Docker reads every character as itself.
   case $database_url in *"'"* | *' '*) die "--database-url-file: the address has a quote or a space in it. Write those as %27 and %20" ;; esac
+  # Over TLS, with the certificate checked, unless the address says how itself.
+  case $database_url in
+    *[?\&]sslmode=*) ;;
+    *\?*) database_url="$database_url&sslmode=require" ;;
+    *) database_url="$database_url?sslmode=require" ;;
+  esac
   { grep -v '^DATABASE_URL=' secrets.env || :; printf "DATABASE_URL='%s'\n" "$database_url"; } >secrets.env.new
   chmod 600 secrets.env.new
   mv secrets.env.new secrets.env
-  database_url=''
   say "kept         your database's address, in $DIR/secrets.env: delete $database_file now"
+  # Amazon signs RDS's certificates with an authority of its own, which no machine trusts until it is told to.
+  host=${database_url#*://} && host=${host%%[/?]*} && host=${host##*@} && host=${host%%:*}
+  database_url=''
+  case $host in
+    *.rds.amazonaws.com | *.rds.amazonaws.com.cn)
+      if [ -z "$database_ca" ] && [ "$database_ca_refused" = 0 ]; then
+        curl -fsS -m 60 -o rds-ca.pem.new https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem ||
+          die "could not download Amazon's certificate authorities for RDS. Download global-bundle.pem from https://truststore.pki.rds.amazonaws.com/global/ yourself and give it as --database-ca"
+        grep -q 'BEGIN CERTIFICATE' rds-ca.pem.new || die "what Amazon's address for RDS's certificate authorities sent is not a certificate"
+        mv rds-ca.pem.new rds-ca.pem
+        database_ca=$DIR/rds-ca.pem
+        say "downloaded   Amazon's certificate authorities for RDS, to $database_ca"
+      fi
+      ;;
+  esac
+  host=''
+elif [ "$own_database" = 0 ]; then
+  # The one here has a password of its own, and an address of yours from before is let go.
+  {
+    grep -v '^DATABASE_URL=' secrets.env || :
+    grep -q '^POSTGRES_PASSWORD=' secrets.env || printf 'POSTGRES_PASSWORD=%s\n' "$(random 24)"
+  } >secrets.env.new
+  chmod 600 secrets.env.new
+  mv secrets.env.new secrets.env
 fi
 
 # The network the containers share. The switchboard trusts what a proxy on it says of who is calling
@@ -260,6 +319,8 @@ ISSUER=$issuer
 AUDIENCE=$audience
 AMR=$amr
 CA=$ca
+DATABASE_CA=$database_ca
+DATABASE_HERE=$((1 - own_database))
 SETTINGS
 
 # compose.yaml is written whole each time, from the settings alone: no secret is in it. Docker reads the secrets
@@ -283,10 +344,11 @@ COMPOSE
     say "      SB_OIDC_AUDIENCE: \"$audience\""
     [ -z "$amr" ] || say "      SB_OIDC_AMR: \"$amr\""
   fi
-  if [ -n "$ca" ]; then
-    say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
-    say "    volumes: [\"$ca:/etc/ssl/certs/ca-certificates.crt:ro\"]"
-  fi
+  [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
+  [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"
+  [ -z "$ca$database_ca" ] || say "    volumes:"
+  [ -z "$ca" ] || say "      - $ca:/etc/ssl/certs/ca-certificates.crt:ro"
+  [ -z "$database_ca" ] || say "      - $database_ca:/etc/harbor/database-ca.pem:ro"
   say "    ports: [\"$listen:4600\"]"
   if [ "$own_database" = 0 ]; then
     cat <<COMPOSE
@@ -341,7 +403,7 @@ if [ -n "$domain" ]; then
   } >Caddyfile.new
 fi
 
-# .env is what Docker reads: the secrets, and the database's address when Postgres is the one here.
+# .env is what Docker reads: the secrets, and the database's address when Postgres is the one run here.
 {
   cat secrets.env
   [ "$own_database" = 1 ] || sed -n 's|^POSTGRES_PASSWORD=\(.*\)$|DATABASE_URL=postgres://postgres:\1@db:5432/switchboard|p' secrets.env
@@ -382,50 +444,72 @@ done
 say "answering    http://$local_address/healthz"
 say "sign-in      $(curl -fsS -m 5 "http://$local_address/v1/sign-in")"
 
-# The organization and its first admin. Each step keeps what it made in a file, so a run that stopped part way goes
-# on from there. Nothing here puts a token on a command line: curl reads each from a file.
+# The organization and its first admin. The switchboard is asked what it has before anything is made, so a run that
+# stopped part way goes on from there. Nothing here puts a token on a command line: curl reads each from a file.
 api=http://$local_address
 field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$2" | head -1; }
 call() { # call <header file> <path> <body>: the answer goes to ./answer; a refusal is shown and stops this
   status=$(curl -sS -m 20 -o answer -w '%{http_code}' -X POST "$api$2" -H @"$1" -H 'content-type: application/json' -d "$3") || die "could not reach the switchboard at $api"
   case $status in
     2??) ;;
-    409) die "the switchboard has that already ($2): $(head -c 300 answer). If an earlier run stopped before it kept what it made, this script cannot go on from there: use another --org, or make the invite with the admin token" ;;
+    409) die "the switchboard has that already ($2): $(head -c 300 answer). This switchboard is older than this installer and cannot say which it has: use another --org, or make the invite with the admin token" ;;
     *) die "the switchboard refused $2 ($status): $(head -c 300 answer)" ;;
   esac
+}
+ask() { # ask <path>: the admin's question; the answer goes to ./answer, and how it went to $status
+  status=$(curl -sS -m 20 -o answer -w '%{http_code}' "$api$1" -H @admin.header) || die "could not reach the switchboard at $api"
 }
 if [ -n "$org" ]; then
   step "The organization"
   sed -n 's/^SB_ADMIN_TOKEN=/authorization: Bearer /p' secrets.env >admin.header
   trap 'rm -f "$DIR/admin.header" "$DIR/setup.header" "$DIR/answer"' EXIT
-  # What each step made is kept by the organization's name, so going back to an earlier one finds it.
+  # What each step made is also kept in a file by the organization's name. A switchboard from before it could be
+  # asked is taken at those files' word; one that can be asked is believed over them, as they may be from another
+  # database.
+  ask "/v1/admin/organizations?slug=$org"
+  if [ "$status" = 200 ]; then
+    asked=1
+    id=$(field id answer)
+    [ "$id" = "$(cat "org.$org.id" 2>/dev/null || :)" ] || rm -f "org.$org.id" "setup.$org.id" "org.$org.invited"
+  else
+    asked=0
+    id=$(cat "org.$org.id" 2>/dev/null || :)
+  fi
   if [ -s "org.$org.invited" ] && [ "$(cat "org.$org.invited")" = "$admin" ]; then
     say "kept         $org, with $admin invited already"
   else
-    if [ ! -s "org.$org.id" ]; then
+    if [ -z "$id" ]; then
       call admin.header /v1/admin/orgs "{\"slug\":\"$org\",\"name\":\"$org\"}"
       id=$(field id answer)
       [ -n "$id" ] || die "the switchboard made the organization but did not say its id"
-      printf '%s\n' "$id" >"org.$org.id"
       say "made         the organization $org"
+    else
+      say "found        the organization $org"
     fi
-    id=$(cat "org.$org.id")
+    printf '%s\n' "$id" >"org.$org.id"
     # An invite is made by a person of the organization, so its first person is one this script makes and then
     # locks: "setup", whose every token is revoked as soon as the invite is made.
-    if [ ! -s "setup.$org.id" ]; then
+    if [ "$asked" = 1 ]; then
+      ask "/v1/admin/orgs/$id/people?handle=setup"
+      [ "$status" = 200 ] || die "the switchboard refused to say who setup is ($status): $(head -c 300 answer)"
+      setup=$(field id answer)
+    else
+      setup=$(cat "setup.$org.id" 2>/dev/null || :)
+    fi
+    if [ -z "$setup" ]; then
       call admin.header "/v1/admin/orgs/$id/people" '{"handle":"setup","name":"Setup","days":1}'
       setup=$(field id answer)
       [ -n "$setup" ] || die "the switchboard made the setup person but did not say its id"
-      printf '%s\n' "$setup" >"setup.$org.id"
       printf 'authorization: Bearer %s\n' "$(field token answer)" >setup.header
     else
-      call admin.header "/v1/admin/orgs/$id/tokens" "{\"person\":\"$(cat "setup.$org.id")\",\"label\":\"setup\",\"days\":1}"
+      call admin.header "/v1/admin/orgs/$id/tokens" "{\"person\":\"$setup\",\"label\":\"setup\",\"days\":1}"
       printf 'authorization: Bearer %s\n' "$(field secret answer)$(field token answer)" >setup.header
     fi
+    printf '%s\n' "$setup" >"setup.$org.id"
     call setup.header /v1/invites "{\"email\":\"$admin\",\"role\":\"admin\",\"days\":7}"
     code=$(field code answer)
     [ -n "$code" ] || die "the switchboard made the invite but gave no code"
-    call admin.header "/v1/admin/orgs/$id/tokens/revoke-all" "{\"person\":\"$(cat "setup.$org.id")\"}"
+    call admin.header "/v1/admin/orgs/$id/tokens/revoke-all" "{\"person\":\"$setup\"}"
     printf '%s\n' "$admin" >"org.$org.invited"
     say "invited      $admin, as an admin of $org, for 7 days"
     if [ -n "$issuer" ]; then

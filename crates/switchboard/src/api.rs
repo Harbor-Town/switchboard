@@ -95,7 +95,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs", post(admin_org))
         .route("/v1/admin/organizations", get(admin_organizations))
         .route("/v1/admin/orgs/{id}/asks", post(admin_asks))
-        .route("/v1/admin/orgs/{id}/people", post(admin_person))
+        .route("/v1/admin/orgs/{id}/people", get(admin_people).post(admin_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
         .route("/v1/tokens", get(my_tokens).post(new_my_token))
         .route("/v1/tokens/{id}/revoke", post(revoke_my_token))
@@ -1178,17 +1178,57 @@ async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
 #[derive(Deserialize)]
 struct Known {
     email: Option<String>,
+    slug: Option<String>,
 }
 
 /// The organizations an email is known to: where it is someone's who was not removed, or has an open invite. The
-/// same answer `POST /v1/sign-in/organizations` gives the email's owner, for whoever runs the server.
+/// same answer `POST /v1/sign-in/organizations` gives the email's owner, for whoever runs the server. Or, by `slug`,
+/// the organization of that name if there is one: `POST /v1/admin/orgs` says a name is taken but not by which id,
+/// and whoever made it may not have heard the answer.
 async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) -> Reply {
-    let Some(email) = accounts::given(q.email.as_deref())? else {
-        return Err(ApiError::new(422, "say whose: ?email="));
+    let found = |organizations: Vec<(Uuid, String, String)>| -> Vec<Value> {
+        organizations.into_iter().map(accounts::organization).collect()
     };
-    let organizations: Vec<Value> =
-        db::orgs_of(&app.pool, &email).await?.into_iter().map(accounts::organization).collect();
-    Ok(Json(json!({"email": email, "organizations": organizations})))
+    match (accounts::given(q.email.as_deref())?, q.slug.as_deref()) {
+        (Some(email), None) => {
+            let organizations = found(db::orgs_of(&app.pool, &email).await?);
+            Ok(Json(json!({"email": email, "organizations": organizations})))
+        }
+        (None, Some(named)) => {
+            let organizations = found(db::org_named(&app.pool, slug(named)?).await?.into_iter().collect());
+            Ok(Json(json!({"slug": named, "organizations": organizations})))
+        }
+        _ => Err(ApiError::new(
+            422,
+            "say which: ?email= for those an email is known to, or ?slug= for the one of that name",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct Called {
+    handle: Option<String>,
+}
+
+/// The person of an org with this handle, if there is one, removed or not: for whoever made one and did not hear
+/// its id. Never an agent, though agents and people share their handles.
+async fn admin_people(State(app): Ctx, _: Admin, Path(org): Path<String>, Query(q): Query<Called>) -> Reply {
+    let org = id(&org)?;
+    let Some(called) = q.handle.as_deref() else {
+        return Err(ApiError::new(422, "say who: ?handle="));
+    };
+    let called = handle(called)?;
+    // Read anew: the directory kept in memory may be from before the person was made.
+    app.forget_directory(org);
+    let people: Vec<Value> = app
+        .directory(org)
+        .await?
+        .by_id
+        .values()
+        .filter(|a| a.kind == "person" && a.handle == called)
+        .map(|a| json!(**a))
+        .collect();
+    Ok(Json(json!({"handle": called, "people": people})))
 }
 
 #[derive(Deserialize)]

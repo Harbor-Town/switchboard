@@ -177,6 +177,42 @@ async fn an_id_token_lists_the_organizations_its_email_is_known_to_and_is_not_sp
     assert!(why.contains("trusts no issuer"), "{why}");
 }
 
+/// Making an organization or a person says a name is taken, but not by which id. Whoever made one and did not hear the
+/// answer, as an installer that was stopped, finds it again by its name.
+#[tokio::test]
+async fn the_admin_finds_an_organization_by_its_slug_and_a_person_by_their_handle() {
+    let acme = Org::new().await;
+    let beta = acme.server.org("beta").await;
+    let admin = acme.server.admin();
+
+    assert_eq!(
+        admin.get("/v1/admin/organizations?slug=beta").await.ok(),
+        json!({"slug": "beta", "organizations": [{"id": beta.id, "slug": "beta", "name": "beta"}]})
+    );
+    assert_eq!(
+        admin.get("/v1/admin/organizations?slug=nobody").await.ok(),
+        json!({"slug": "nobody", "organizations": []})
+    );
+    admin.get("/v1/admin/organizations?slug=Not%20A%20Slug").await.fails(422);
+
+    let made = admin
+        .post(&format!("/v1/admin/orgs/{}/people", beta.id), json!({"handle": "setup", "name": "Setup"}))
+        .await
+        .ok();
+    let found = admin.get(&format!("/v1/admin/orgs/{}/people?handle=setup", beta.id)).await.ok();
+    assert_eq!(found["people"].as_array().map(Vec::len), Some(1), "{found}");
+    assert_eq!(found["people"][0]["id"], made["id"]);
+    assert_eq!(found["people"][0]["role"], "admin");
+    // The same handle in another organization is someone else, or no one.
+    let elsewhere = admin.get(&format!("/v1/admin/orgs/{}/people?handle=setup", acme.id)).await.ok();
+    assert_eq!(elsewhere, json!({"handle": "setup", "people": []}));
+    assert_eq!(admin.get(&format!("/v1/admin/orgs/{}/people", beta.id)).await.fails(422), "say who: ?handle=");
+
+    // Not for a person of an organization, admin of it or not.
+    acme.me.get("/v1/admin/organizations?slug=beta").await.fails(401);
+    beta.me.get(&format!("/v1/admin/orgs/{}/people?handle=setup", beta.id)).await.fails(401);
+}
+
 /// Whoever runs the server can ask the same of any email, with the admin token and nothing of the person's.
 #[tokio::test]
 async fn the_admin_lists_the_organizations_an_email_is_known_to() {
@@ -192,7 +228,12 @@ async fn the_admin_lists_the_organizations_an_email_is_known_to() {
         "however the email is written"
     );
 
-    assert_eq!(acme.server.admin().get("/v1/admin/organizations").await.fails(422), "say whose: ?email=");
+    let which = "say which: ?email= for those an email is known to, or ?slug= for the one of that name";
+    assert_eq!(acme.server.admin().get("/v1/admin/organizations").await.fails(422), which);
+    assert_eq!(
+        acme.server.admin().get("/v1/admin/organizations?email=bob@example.test&slug=beta").await.fails(422),
+        which
+    );
     acme.server.admin().get("/v1/admin/organizations?email=nobody").await.fails(422);
     // Not for a person of an organization, admin of it or not.
     acme.me.get("/v1/admin/organizations?email=bob@example.test").await.fails(401);
