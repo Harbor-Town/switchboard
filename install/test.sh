@@ -33,6 +33,11 @@ if [ -e /opt/harbor ] || id harbor >/dev/null 2>&1; then fail "a dry run changed
 grep -q "$(pin "RUNNER_SHA256_$(uname -m)")" "$out/dry" || fail "the plan does not name the runner's SHA-256" "$out/dry"
 ok "a dry run prints the plan and changes nothing"
 
+sh "$installer" --dry-run --from https://example.invalid/rc/ >"$out/from" 2>&1 || fail "a dry run with --from failed" "$out/from"
+grep -q "runner *https://example.invalid/rc/harbor-runner-$runner_version-linux-$(uname -m).tar.gz" "$out/from" ||
+  fail "the plan does not download the runner from the folder --from names" "$out/from"
+ok "--from names the folder the runner comes from, and the pinned file is still the one asked for"
+
 sh "$installer" --token-stdin >"$out/args" 2>&1 && fail "--token-stdin without --url was taken"
 sh "$installer" --code harbor_e_0 >"$out/args" 2>&1 && fail "--code without --url was taken"
 sh "$installer" --url http://127.0.0.1:9 --code '' >"$out/args" 2>&1 && fail "a code of nothing was taken"

@@ -36,6 +36,9 @@ The runner's name in its org (default: the machine's name). Not with a code, whi
 What an agent that names no harness runs on: claude, codex, gemini, opencode, or a command line.
 .PARAMETER TokenStdin
 With -Url: the runner is already made, and its token is on standard input.
+.PARAMETER From
+The folder the runner is downloaded from, such as a release candidate's on GitHub (default: its release's folder on
+dl.harbor.town). It is still kept only if it is the file pinned below.
 .PARAMETER Unrestricted
 Let agents run on this machine with no sandbox.
 .PARAMETER DryRun
@@ -49,6 +52,7 @@ param(
     [string]$Name = '',
     [string]$Harness = '',
     [switch]$TokenStdin,
+    [string]$From = '',
     [switch]$Unrestricted,
     [switch]$DryRun
 )
@@ -93,7 +97,7 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { Die "there is no runner for a $($
 if ([Environment]::OSVersion.Version.Build -lt 20348) { Die 'this Windows is too old to download the runner, which needs TLS 1.3: Windows 11 or Windows Server 2022, or later' }
 
 $RunnerFile = "harbor-runner-$RunnerVersion-windows-x86_64"
-$RunnerUrl = "$RunnerFrom/$RunnerVersion/$RunnerFile.zip"
+$RunnerUrl = if ($From) { "$($From.TrimEnd('/'))/$RunnerFile.zip" } else { "$RunnerFrom/$RunnerVersion/$RunnerFile.zip" }
 $NodeFile = "node-v$NodeVersion-win-x64"
 $NodeUrl = "$NodeFrom/v$NodeVersion/$NodeFile.zip"
 

@@ -35,6 +35,10 @@ if (Test-Path $prefix) { Fail 'a dry run changed the machine' }
 if (-not (Select-String -Quiet -SimpleMatch (Pin 'RunnerSha256') "$out\dry")) { Fail "the plan does not name the runner's SHA-256" "$out\dry" }
 Ok 'a dry run prints the plan and changes nothing'
 
+if (-not (Install $installer "$out\from" @('-DryRun', '-From', 'https://example.invalid/rc/'))) { Fail 'a dry run with -From failed' "$out\from" }
+if (-not (Select-String -Quiet -SimpleMatch "https://example.invalid/rc/harbor-runner-$(Pin 'RunnerVersion')-windows-x86_64.zip" "$out\from")) { Fail 'the plan does not download the runner from the folder -From names' "$out\from" }
+Ok '-From names the folder the runner comes from, and the pinned file is still the one asked for'
+
 if (Install $installer "$out\args" @('-TokenStdin')) { Fail '-TokenStdin without -Url was taken' }
 if (Install $installer "$out\args" @('-Code', 'harbor_e_0')) { Fail '-Code without -Url was taken' }
 if (Install $installer "$out\args" @('-Url', 'http://127.0.0.1:9', '-Code', '')) { Fail 'a code of nothing was taken' }
