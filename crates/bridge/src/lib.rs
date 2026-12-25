@@ -22,6 +22,8 @@ use std::time::Duration;
 use harbor_sdk::{Client, Error};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 pub use state::State;
 
@@ -76,7 +78,9 @@ pub struct Settings {
     /// How long to wait before sending again what did not go through, the first time. Each time after waits twice
     /// as long, up to a minute. An app that says how long to wait is waited for that long instead.
     pub again_after: Duration,
-    /// How many times one message is sent before the bridge gives up on it and goes on to the next.
+    /// How many times one message is sent before the bridge gives up on it and goes on to the next. While it is
+    /// sent again, those after it wait, so this is how long an app can be away and miss nothing: half an hour as
+    /// it comes.
     pub tries: u32,
     /// How many seconds a read of the log is held open by the switchboard while there is nothing to read.
     pub wait: u64,
@@ -84,18 +88,28 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { again_after: Duration::from_secs(2), tries: 8, wait: 25 }
+        Self { again_after: Duration::from_secs(2), tries: 32, wait: 25 }
     }
 }
 
 /// The longest wait between two tries, whatever the app asks for.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
+/// How long the switchboard has to answer, past any time it was asked to hold a read open. A connection that died
+/// without a word is given up on after this, and not waited on for good.
+const ANSWER_WITHIN: Duration = Duration::from_secs(20);
+
+/// Something the bridge itself has to tell an account: to whom, and what.
+type Notice = (String, String);
+
 pub struct Bridge<A> {
     harbor: Client,
     adapter: A,
     state: State,
     settings: Settings,
+    /// What `heard` has to tell accounts, for `run` to send.
+    notices: UnboundedSender<Notice>,
+    waiting: Mutex<UnboundedReceiver<Notice>>,
 }
 
 /// Who an account is linked to, and the agents they may write to.
@@ -127,27 +141,36 @@ const NOT_LINKED: &str = "This account is not linked to Harbor yet. In Harbor, a
 impl<A: Adapter> Bridge<A> {
     /// A bridge for the switchboard at `url`, signed in with a bridge's `token`.
     pub fn new(url: &str, token: &str, adapter: A, state: State, settings: Settings) -> Self {
-        Self { harbor: Client::new(url, token, None), adapter, state, settings }
+        let (notices, waiting) = unbounded_channel();
+        Self { harbor: Client::new(url, token, None), adapter, state, settings, notices, waiting: Mutex::new(waiting) }
     }
 
     pub fn adapter(&self) -> &A {
         &self.adapter
     }
 
-    /// Take something an account wrote to the bot: do what it asks, and answer in the app when there is something to
-    /// tell them. An error means Harbor could not take it now and nothing was told to the account: whoever heard it
-    /// from the app has the app send it again, and since a message keeps its id, one that did arrive is stored once.
+    /// Take something an account wrote to the bot, and do what it asks. It answers as soon as Harbor has: what
+    /// the bridge has to tell the account is left for `run` to send, so the app is not kept waiting on itself.
+    ///
+    /// An error means Harbor could not take it now and nothing is told to the account: whoever heard it from the
+    /// app has the app send it again, and since a message keeps its id, one that did arrive is stored once.
     pub async fn heard(&self, said: &Said) -> Result<(), Error> {
         let text = said.text.trim();
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let rest = rest.trim();
-        let answer = match first.to_ascii_lowercase().as_str() {
-            "link" if !rest.contains(char::is_whitespace) => self.link(&said.from, rest).await,
-            code if code.starts_with("harbor_l_") && rest.is_empty() => self.link(&said.from, code).await,
-            "unlink" if rest.is_empty() => self.unlink(&said.from).await,
-            "agents" | "help" if rest.is_empty() => self.agents(&said.from).await,
-            _ => self.say(said, text).await,
+        let asked = async {
+            match first.to_ascii_lowercase().as_str() {
+                // Only what is shaped as a code is one: "link the two files" is for an agent.
+                "link" if is_code(rest) => self.link(&said.from, rest).await,
+                code if is_code(code) && rest.is_empty() => self.link(&said.from, code).await,
+                "unlink" if rest.is_empty() => self.unlink(&said.from).await,
+                "agents" | "help" if rest.is_empty() => self.agents(&said.from).await,
+                _ => self.say(said, text).await,
+            }
         };
+        let answer = tokio::time::timeout(ANSWER_WITHIN, asked)
+            .await
+            .unwrap_or_else(|_| Err(Error::Status(504, "the switchboard did not answer in time".into())));
         let tell = match answer {
             Ok(tell) => tell,
             // Harbor said no, and why: that is for the person to read.
@@ -157,7 +180,8 @@ impl<A: Adapter> Bridge<A> {
             Err(e) => return Err(e),
         };
         if let Some(tell) = tell {
-            self.deliver(&said.from, None, &tell).await;
+            // Its other end is this bridge's own, so it is always there to take it.
+            let _ = self.notices.send((said.from.clone(), tell));
         }
         Ok(())
     }
@@ -210,6 +234,8 @@ impl<A: Adapter> Bridge<A> {
     async fn say(&self, said: &Said, text: &str) -> Result<Option<String>, Error> {
         let Some(account) = self.account(&said.from).await? else { return Ok(Some(NOT_LINKED.into())) };
         let named = text.strip_prefix('@').map(|rest| rest.split_once(char::is_whitespace).unwrap_or((rest, "")));
+        // As people write a name: "@fox, hello" and "@fox: hello".
+        let named = named.map(|(handle, rest)| (handle.trim_end_matches([',', ':']), rest));
         let (agent, text) = match named {
             Some((handle, rest)) => match account.agents.iter().find(|a| a.handle.eq_ignore_ascii_case(handle)) {
                 Some(agent) => (agent, rest.trim()),
@@ -241,8 +267,26 @@ impl<A: Adapter> Bridge<A> {
     /// change that.
     ///
     /// Each event is carried before the place in the log is moved past it and saved. A bridge that stops in between
-    /// carries that event again when it starts, so an account may see a message twice and never misses one.
+    /// carries that event again when it starts, so an account may see a message twice. It misses one only when the
+    /// app refuses it, or takes none of `Settings::tries` tries.
+    ///
+    /// What `heard` has to tell accounts is sent from here too, beside the log and not behind it.
     pub async fn run(&self) -> Error {
+        let tell = async {
+            let mut waiting = self.waiting.lock().await;
+            while let Some((to, text)) = waiting.recv().await {
+                self.deliver(&to, None, &text).await;
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            stopped = self.follow() => stopped,
+            stopped = tell => stopped,
+        }
+    }
+
+    /// Follow the log until the switchboard refuses the bridge's token.
+    async fn follow(&self) -> Error {
         let mut cursor = loop {
             // A bridge that has never run starts from where the log is now: what was said before it is not carried.
             let from = match self.state.cursor() {
@@ -260,7 +304,11 @@ impl<A: Adapter> Bridge<A> {
         self.state.set_cursor(cursor);
         loop {
             let path = format!("/v1/bridge/events?after={cursor}&wait={}", self.settings.wait);
-            let got = match self.harbor.get(&path).await {
+            let within = Duration::from_secs(self.settings.wait) + ANSWER_WITHIN;
+            let got = tokio::time::timeout(within, self.harbor.get(&path))
+                .await
+                .unwrap_or_else(|_| Err(Error::Status(504, "the switchboard did not answer a read in time".into())));
+            let got = match got {
                 Ok(got) => got,
                 Err(e @ Error::Refused(_)) => return e,
                 Err(e) => {
@@ -329,6 +377,11 @@ impl<A: Adapter> Bridge<A> {
         }
         true
     }
+}
+
+/// Whether `word` is shaped as a code for linking an account.
+fn is_code(word: &str) -> bool {
+    word.starts_with("harbor_l_") && !word.contains(char::is_whitespace)
 }
 
 /// An answer of the switchboard's, read as what this bridge expects of it.

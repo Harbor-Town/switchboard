@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{Event, Pool, Stop, Who, bridge, bridge_link, hold, pool_error};
+use super::{Event, Pool, Stop, Who, bridge, bridge_link, hold, organization, pool_error};
 
 /// A bridge as its org sees it. Its token is never stored, so it is never shown again.
 #[derive(Queryable, Selectable, Serialize, Clone, Debug)]
@@ -36,8 +36,8 @@ pub async fn create_bridge(
 ) -> Result<Option<Bridge>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
-        // The maker's row is held, so that the count holds for all they ask for at once.
-        hold(c, org, Who::Person(by)).await?;
+        // The org's row is held, so that the count holds for all that its admins ask for at once.
+        organization::table.find(org).select(organization::id).for_update().first::<Uuid>(c).await?;
         let there: i64 = bridge::table
             .filter(bridge::organization_id.eq(org))
             .filter(bridge::removed_at.is_null())
@@ -222,8 +222,15 @@ pub async fn link(
                 .filter(bridge_link::unlinked_at.is_null())
                 .filter(bridge_link::outside.eq(outside).or(bridge_link::person_id.eq(person)));
             diesel::update(before).set(bridge_link::unlinked_at.eq(diesel::dsl::now)).execute(c).await?;
+            // Where the log is, with the org's row held as an event's writer holds it: every event above this is
+            // stored after the link is, and every one up to it was stored before.
+            let seq: i64 = organization::table.find(org).select(organization::last_seq).for_update().first(c).await?;
             let made = diesel::update(bridge_link::table.filter(bridge_link::id.eq(id)))
-                .set((bridge_link::outside.eq(outside), bridge_link::linked_at.eq(diesel::dsl::now)))
+                .set((
+                    bridge_link::outside.eq(outside),
+                    bridge_link::linked_at.eq(diesel::dsl::now),
+                    bridge_link::linked_seq.eq(seq),
+                ))
                 .returning(Link::as_returning())
                 .get_result(c)
                 .await?;
@@ -378,7 +385,7 @@ pub async fn bridge_events(
          FROM event e
          JOIN conversation c ON c.id = e.conversation_id AND c.kind = 'dm'
          JOIN bridge_link l ON l.bridge_id = $2 AND l.linked_at IS NOT NULL AND l.unlinked_at IS NULL
-              AND l.person_id IN (c.dm_low_id, c.dm_high_id) AND l.linked_at <= e.created_at
+              AND l.person_id IN (c.dm_low_id, c.dm_high_id) AND l.linked_seq < e.seq
          JOIN actor p ON p.id = l.person_id AND p.removed_at IS NULL
          JOIN actor a ON a.id = CASE WHEN c.dm_low_id = l.person_id THEN c.dm_high_id ELSE c.dm_low_id END
               AND a.kind = 'agent' AND a.owner_id = l.person_id

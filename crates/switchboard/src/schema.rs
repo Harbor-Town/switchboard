@@ -43,6 +43,7 @@ diesel::table! {
         outside -> Nullable<Text>,
         linked_at -> Nullable<Timestamptz>,
         unlinked_at -> Nullable<Timestamptz>,
+        linked_seq -> Nullable<Int8>,
     }
 }
 

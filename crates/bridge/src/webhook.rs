@@ -147,7 +147,8 @@ async fn said<A: Adapter>(
         return StatusCode::UNAUTHORIZED;
     }
     let Ok(said) = serde_json::from_slice::<Said>(&body) else { return StatusCode::UNPROCESSABLE_ENTITY };
-    if said.from.is_empty() || said.from.len() > 200 {
+    // A message with no id of its own would be taken for the one before it, and never said.
+    if said.from.is_empty() || said.from.len() > 200 || said.id.is_empty() {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
     match bridge.heard(&said).await {

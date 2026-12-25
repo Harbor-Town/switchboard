@@ -170,9 +170,13 @@ async fn a_message_goes_to_the_agent_it_names_or_the_one_last_written_to() {
     chat.hears("U1", "@FOX").await;
     assert!(chat.told("U1").await.contains("goes to @fox"));
     chat.hears("U1", "dig\na hole").await;
+    // A name as people write one, and a word that is a command only with a code after it.
+    chat.hears("U1", "@hen, cluck").await;
+    chat.hears("U1", "link the two").await;
     chat.hears("U1", "agents").await;
     assert!(chat.told("U1").await.contains("@fox, @hen"));
-    let want = [(&hen, "lay an egg"), (&hen, "and another"), (&fox, "dig\na hole")];
+    let want =
+        [(&hen, "lay an egg"), (&hen, "and another"), (&fox, "dig\na hole"), (&hen, "cluck"), (&hen, "link the two")];
     assert_eq!(asked(&org).await, want.map(|(to, text)| (to.clone(), text.to_owned())));
     // Another account is no one, whatever the first one did.
     chat.hears("U2", "@fox hello").await;
@@ -400,6 +404,7 @@ async fn an_app_is_reached_by_signed_http_both_ways() {
     assert_eq!(knock(&door, &signer(NOW - 301), &said("hello")).await, 401, "signed too long ago");
     assert_eq!(knock(&door, &signer(NOW), "not json").await, 422);
     assert_eq!(knock(&door, &signer(NOW), &json!({"from": "", "id": "1", "text": "x"}).to_string()).await, 422);
+    assert_eq!(knock(&door, &signer(NOW), &json!({"from": "U1", "id": "", "text": "x"}).to_string()).await, 422);
     let code = org.me.post(&format!("/v1/bridges/{id}/links"), json!({})).await.ok()["code"].clone();
     // Out: the app is busy, then broken, then takes it. Each try is signed, and it is the same message.
     app.answers.lock().unwrap().extend([(429, Some("0")), (500, None)]);
