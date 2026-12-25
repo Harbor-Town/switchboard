@@ -96,7 +96,7 @@ sudo sh switchboard.sh --database-url-file /root/database-url --domain switchboa
 ```
 
 It ends with the switchboard answering at `https://switchboard.example.com`, an organization `acme`, and an invite
-for its first admin. Every release from 0.2.5 on has its own among its files, naming that release's image:
+for its first admin. Every release from 0.3.0 on has its own among its files, naming that release's image:
 `harbor-install-switchboard-<version>-linux.sh`. `curl -fsSL https://harbor.town/install/switchboard | sh` downloads
 the one the site offers and runs it, passing on whatever it is given.
 
