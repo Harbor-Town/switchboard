@@ -244,6 +244,32 @@ async fn someone_here_by_their_email_shows_a_fresh_id_token_and_is_that_account(
     anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.sign(&other)})).await.fails(403);
 }
 
+/// Two people with the same name are two people: a name says nothing about who someone is. Each is their own
+/// account at the issuer, no admin has to say so, and the issuer's word for one is not its word for the other.
+#[tokio::test]
+async fn two_people_with_the_same_name_are_each_their_own_account() {
+    let (issuer, org, ann, _) = asking().await;
+    let mut johns = Vec::new();
+    for (email, handle) in [("john.smith@example.test", "john"), ("john.smith2@example.test", "john2")] {
+        ann.post("/v1/invites", json!({"email": email})).await.ok();
+        let body = json!({"id_token": issuer.token(email), "handle": handle, "name": "John Smith"});
+        let signed_in = Client::new(org.url(), "").post("/v1/sign-in", body).await.ok();
+        assert_eq!(signed_in["person"]["name"], "John Smith", "{signed_in}");
+        johns.push((email, Client::new(org.url(), signed_in["token"].as_str().unwrap()), who(&org, signed_in).await));
+    }
+    assert_ne!(johns[0].2, johns[1].2);
+    // Each signs in again as himself, with nothing more from an admin.
+    for (email, _, id) in &johns {
+        assert_eq!(&who(&org, sign_in(&org, issuer.token(email)).await.ok()).await, id);
+    }
+    // The word runs out for both, and is given again for the first only.
+    vouched(&org, "61 minutes").await;
+    Client::new(org.url(), "").post("/v1/sign-in/proof", json!({"id_token": issuer.token(johns[0].0)})).await.ok();
+    johns[0].1.get("/v1/directory").await.ok();
+    let refused = johns[1].1.get("/v1/directory").await;
+    assert_eq!((refused.status, &refused.body["needs"]), (401, &json!("proof")), "{}", refused.body);
+}
+
 /// Someone who deletes their account has the account they were at the issuer forgotten here too.
 #[tokio::test]
 async fn deleting_an_account_forgets_when_it_was_proved() {
