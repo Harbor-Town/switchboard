@@ -32,6 +32,9 @@
 #                    release's folder on dl.harbor.town). It is still kept only if it is the file pinned below
 #   --dry-run        print the plan and stop
 set -eu
+# What is installed is for the user harbor to run, not for root alone: a shell with a tight umask would otherwise
+# leave a runner nobody but root can start. What is secret is kept by `runner login` itself, with its own rights.
+umask 022
 
 # What is installed. Only install/pins.sh changes these lines, and `pins.sh --check` compares them with the lists
 # their publishers serve.
