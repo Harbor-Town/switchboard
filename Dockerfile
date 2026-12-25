@@ -67,7 +67,7 @@ ENV HARBOR_SANDBOX=container HARBOR_HOME=/data HARBOR_AGENTS=/work HARBOR_AGENT_
 VOLUME ["/data", "/work"]
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/runner"]
-CMD ["run", "--config", "/data/runner.json"]
+CMD ["run", "--config", "/data/runner.toml"]
 
 FROM debian:bookworm-slim
 # The certificates the switchboard trusts when it calls out (the issuer's keys): reqwest uses the system's.
