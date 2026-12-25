@@ -301,7 +301,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `PUT /v1/conversations/{id}/read` | `seq` | `{"last_read_seq": N}`. For a person in the conversation. It only moves forward, and never past the org's newest `seq`. |
 | `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `open_to_org`, `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
 | `POST /v1/runners` | `name`, optionally `days` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. `open_to_org` is false, and 422 if asked for. 409 when they have as many as the server allows, or the org has a runner of that name. |
-| `POST /v1/enrolments` | `name`, optionally `minutes` | `{"id", "name", "owner", "open_to_org", "created_at", "expires_at", "code"}`: a code for adding a machine as a runner of the caller's, a person, shown this once. See Adding a machine. `open_to_org` is false, and 422 if asked for. 409 when the org has a runner of that name, or the caller has as many codes waiting as the server allows. |
+| `POST /v1/enrolments` | `name`, optionally `minutes` | `{"id", "name", "owner", "open_to_org", "created_at", "expires_at", "code"}`: a code for adding a machine as a runner of the caller's, a person, shown this once. See Adding a machine. `open_to_org` is false, and 422 if asked for. 409 when the org has a runner of that name, or the caller has as many codes waiting as the server allows. A code of the caller's still waiting for that name is withdrawn, and not counted: the new one takes its place. |
 | `GET /v1/enrolments` | | `{"enrolments": [...]}`, newest first: the caller's codes that are still waiting, without the codes. |
 | `POST /v1/enrolments/{id}/withdraw` | `{}` | `{"id", "withdrawn": true}`. The code makes nothing from then on. 404 unless it is the caller's and still waiting. |
 | `POST /v1/enrol` | `code` | `{"id", "name", "owner", "open_to_org", "org_slug", "token", "expires_at"}`, as `POST /v1/runners` answers, with the org's slug. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
@@ -356,6 +356,8 @@ A person who is signed in on one machine adds another without signing in on it. 
 - A code is `harbor_e_` and 64 hex digits. A server stores only its hash.
 - It works once. Of several requests with one code, at once or one after another, exactly one gets the runner.
 - It works for `minutes`, 15 unless asked otherwise and 60 at most.
+- Of one person's codes for one name, only the newest works: asking again withdraws the one before. Another
+  person's code for that name is theirs; of the two, the first used makes the runner, and the other gets a 409.
 - It is as good as a token of its owner's until it is used, so it ends when theirs do: revoking all of a person's
   tokens withdraws the codes they have waiting, and so does removing them from the org.
 - A server may count the codes one address sends that are not waiting, and answer 429 past a limit.
