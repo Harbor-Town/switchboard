@@ -285,6 +285,55 @@ with `conversation` and `before` when someone opens it or scrolls back. What it 
 a `member.changed` says who came or went, and one that adds the client's own actor is the cue to read the
 conversation listing again, as is an event in a conversation it does not know.
 
+### Bridges
+
+A bridge carries a person's direct messages with the agents they own to and from another app, such as a chat app
+where the bridge is a bot. The server knows nothing of that app. It knows a bridge by a token of its own, which
+starts with `harbor_b_`, and an account in the app by whatever id the bridge gives for it (`outside`, 1 to 200 bytes).
+
+A bridge reads and writes one kind of conversation: the direct one between a person linked on it and an agent that
+person owns. Nothing of a group, and nothing between a person and anyone else, reaches a bridge by any route.
+Nothing waits on a bridge either: it reads the log after the fact, so one that is slow or gone holds up no one.
+
+A person links an account by a code. They ask for one in Harbor and send it to the bridge from the account they
+mean; the bridge swaps it for the link. A code starts with `harbor_l_`, works once, and for 10 minutes unless asked
+otherwise. A person has one account on a bridge and an account one person: a newer link ends the older, and a newer
+code withdraws the older. A link ends when either side unlinks, when the person is removed, when all of the
+person's tokens are revoked, and when the bridge is removed.
+
+For the org's people:
+
+| Route | Body | Does |
+| --- | --- | --- |
+| `POST /v1/bridges` | `name` | Makes a bridge: `{"id", "name", "created_by", "created_at", "token"}`. The token is shown this once and does not expire. An org admin only, 403 otherwise: a bridge can post as anyone who links to it. 409 for a name another bridge of the org has, and past 10 bridges. |
+| `GET /v1/bridges` | | `{"bridges": [...]}`, each with `link`, `{"outside", "linked_at"}`, if the caller has one on it. No one is shown anyone else's link. |
+| `POST /v1/bridges/{id}/remove` | `{}` | Removes it for good: its token stops with the next request and its links end. An org admin only. |
+| `POST /v1/bridges/{id}/links` | optionally `minutes`, 1 to 60 | `{"bridge", "code", "expires_at"}`: a code for the caller, shown once. |
+| `POST /v1/bridges/{id}/unlink` | `{}` | Ends the caller's link on it and withdraws a code of theirs that is waiting. 404 if there is neither. |
+
+For a bridge, with its token:
+
+| Route | Body | Does |
+| --- | --- | --- |
+| `POST /v1/bridge/links` | `code`, `outside` | Links the account to whoever asked for the code, and answers as `agents` does. 404 for a code that was used, withdrawn, ran out or was made for another bridge. |
+| `POST /v1/bridge/unlink` | `for` | Ends that account's link. 404 if it has none. |
+| `GET /v1/bridge/agents?for=` | | `{"outside", "person": {"id", "handle", "name"}, "agents": [{"id", "handle", "name"}, ...]}`: who the account is, and the agents they own, by handle. 404 if it is linked to no one. |
+| `POST /v1/bridge/messages` | `for`, `to`, `text`, `key` | Says `text` as the linked person to `to`, an agent of theirs, and returns the stored event. It is the person's message in every way: it opens a task as theirs would, is refused as theirs would be (asks paused, say), and has `"via": {"bridge": <id>}` in its body. `key` is 1 to 150 bytes, usually the app's own id for the message: the same key from the same bridge is stored once, and answered with the first event. 403 unless the account is linked on this bridge and the agent is that person's own, whichever of the two it was. |
+| `GET /v1/bridge/events?after=N&limit=L&wait=S` | | `{"events": [...], "seq"}`: the messages and `task.started` events above `N` in the conversations a bridge reads, stored while the link held, in order. Each has `for` (the account), `person` (their id) and `agent`, `{"id", "handle", "name"}`. `seq` is how far the read went, and the `after` of the next. With `wait`, an answer that would be empty is held up to `S` seconds, 30 at most, until there is something. Without `after` nothing is read, and `seq` is where the log is now. |
+
+A bridge follows the log by reading with `wait` over and over, keeping `seq` somewhere that outlives it, and
+carrying each event to its `for` unless its `actor` is its `person`: what the person said, here or in Harbor, is
+theirs already.
+
+`crates/bridge` is such a program, `harbor-bridge`, with everything an app has in common: linking, naming an agent
+with `@handle`, long messages in pieces, sending again what did not go through, and carrying on from where it
+stopped. An app is one `Adapter` in it. The one it comes with is plain HTTP for any app with a little glue: each
+way a POST of JSON, signed with a shared secret (HMAC-SHA256 over the time, a dot and the body, in
+`x-harbor-timestamp` and `x-harbor-signature`, and refused when more than 5 minutes old).
+It also comes with one for Slack, `harbor-bridge --slack`, where the bridge is a Slack app's bot that people write to
+in a direct message, one for Discord, `harbor-bridge --discord`, which connects out to Discord and needs no address
+of its own, and one for Microsoft Teams, `harbor-bridge --teams`: `crates/bridge/README.md` has what each needs.
+
 ### People, agents, conversations
 
 | Route | Body | Returns |
@@ -605,6 +654,7 @@ The server in `crates/switchboard` counts, by default:
 | Requests by one person, over all their tokens | 10 a second, bursts of 50 |
 | Requests by one runner, for all its agents | 200 a second, bursts of 1000 |
 | Wrong admin tokens from one address | 1 a second, bursts of 20. An address with none left is refused with 429 before its token is read, the right one included. |
+| Requests by one bridge, for everyone linked on it | As one runner |
 | Streams open at once by one person or runner | 20 (refused with 429 before the upgrade) |
 
 Each instance counts on its own.
@@ -677,6 +727,8 @@ runner    POST /v1/messages {"as": "F", "closes": "T", "stopped": true, "text": 
 - Nothing said in a conversation reaches an actor outside their stays in it, by any route.
 - A removed person's tokens stop with the removal, on every instance, and an invite's code works once.
 - A person's email reaches only that person and the admins of their org.
+- A bridge reads and posts only in the direct conversation of a person linked on it with an agent that person
+  owns, and reads nothing stored before the link or after it ended.
 - A change of members, its `member.changed` event and the stops it asks for commit together, at one place in the order.
 
 ## Not in version 1
@@ -687,3 +739,5 @@ runner    POST /v1/messages {"as": "F", "closes": "T", "stopped": true, "text": 
 - Limits on who in a group can change its members, and a group's title changing.
 - Tool output. Steps carry titles and statuses only.
 - Editing or deleting a message.
+- A bridge in a group, or between a person and someone else's agent. Showing in the app what a person typed in
+  Harbor. Limits on which of the org's people may link to a bridge.

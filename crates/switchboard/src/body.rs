@@ -35,6 +35,14 @@ pub struct Message {
     /// With `closes`: the turn failed, and the text says how.
     #[serde(skip_serializing_if = "no")]
     pub failed: bool,
+    /// How it got here, when the person did not post it themself: a bridge carried it in from another app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Via {
+    pub bridge: Uuid,
 }
 
 #[derive(Serialize, Debug)]
@@ -67,8 +75,15 @@ mod tests {
     #[test]
     fn a_body_carries_only_what_applies() {
         let (a, t) = (Uuid::nil(), Uuid::max());
-        let plain =
-            Message { text: "hi".into(), to: vec![], opens: vec![], closes: None, stopped: false, failed: false };
+        let plain = Message {
+            text: "hi".into(),
+            to: vec![],
+            opens: vec![],
+            closes: None,
+            stopped: false,
+            failed: false,
+            via: None,
+        };
         assert_eq!(json(plain), j!({"text": "hi"}));
         let full = Message {
             text: "hi".into(),
@@ -77,10 +92,11 @@ mod tests {
             closes: Some(t),
             stopped: true,
             failed: true,
+            via: Some(Via { bridge: a }),
         };
         assert_eq!(
             json(full),
-            j!({"text": "hi", "to": [a], "opens": [{"task": t, "assignee": a}], "closes": t, "stopped": true, "failed": true})
+            j!({"text": "hi", "to": [a], "opens": [{"task": t, "assignee": a}], "closes": t, "stopped": true, "failed": true, "via": {"bridge": a}})
         );
         assert_eq!(json(MemberChanged::Added(a)), j!({"added": a}));
         assert_eq!(json(MemberChanged::Removed(a)), j!({"removed": a}));

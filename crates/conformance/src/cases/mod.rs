@@ -130,4 +130,18 @@ cases! {
         a_bad_token_asked_of_the_admin_is_not_made,
         a_person_or_runner_asked_for_with_a_bad_lifetime_is_not_made,
     ],
+    bridges: [
+        an_admin_makes_a_bridge_and_its_token_is_shown_once,
+        a_bad_bridge_is_not_made,
+        a_removed_bridge_is_gone_for_good,
+        a_code_links_the_account_that_sends_it_once,
+        of_a_persons_codes_and_links_the_newest_wins,
+        a_link_ends_when_either_side_says_so_or_the_persons_tokens_do,
+        a_bridge_says_what_a_linked_person_said_to_an_agent_they_own,
+        a_bridge_says_nothing_but_for_a_linked_person_to_their_own_agent,
+        a_message_a_bridge_sends_twice_is_stored_once,
+        a_bridge_reads_only_what_linked_people_and_their_own_agents_say_to_each_other,
+        a_bridge_reads_on_from_where_it_was_a_page_at_a_time,
+        a_read_that_waits_answers_as_soon_as_there_is_something,
+    ],
 }

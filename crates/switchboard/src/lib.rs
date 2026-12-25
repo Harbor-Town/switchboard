@@ -79,6 +79,8 @@ pub struct App {
     /// Requests left, per caller, and wrong admin tokens left, per address.
     people: Buckets<Uuid>,
     runners: Buckets<Uuid>,
+    /// Requests left, per bridge: a bridge is a program that calls for many people, as a runner does for its agents.
+    bridges: Buckets<Uuid>,
     failures: Buckets<IpAddr>,
     /// Codes for adding a machine that were not waiting, left per address. Its own count, so that a mistyped code
     /// never keeps the admin out.
@@ -147,6 +149,30 @@ impl App {
             return Err(too_many("too many requests"));
         }
         Ok(p)
+    }
+
+    /// The bridge that holds this token. Each request takes one from the bridge's allowance.
+    ///
+    /// A bridge's token is not one of the tokens above: it is no person and no runner, reads no stream and posts
+    /// only for the people linked on it, so it is checked on its own, against the bridge's row. It is read on every
+    /// request, which a bridge makes few of, and so stops working with the request after the bridge is removed. A
+    /// lookup is taken for it, as for any token not known to be good, so wrong ones hold no more of the pool.
+    pub async fn bridge(&self, token: &str) -> Result<db::Bridge, ApiError> {
+        let shaped = token.strip_prefix("harbor_b_").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        if !shaped {
+            return Err(ApiError::new(401, "send a bridge's token: Authorization: Bearer harbor_b_..."));
+        }
+        let found = {
+            let _lookup = self.lookups.acquire().await.map_err(|_| ApiError::new(500, "the server is stopping"))?;
+            db::bridge_by_hash(&self.pool, &hash_token(token)).await?
+        };
+        let bridge = found.ok_or(ApiError::new(401, "no bridge has this token: it was removed, or never made"))?;
+        if !self.bridges.take(bridge.id, Instant::now()) {
+            return Err(too_many("too many requests"));
+        }
+        Ok(bridge)
     }
 
     /// The admin token is a secret someone chose, so it can be guessed, and wrong ones are counted per address: an
@@ -388,6 +414,7 @@ impl App {
             revoked: tokio::sync::broadcast::channel(64).0,
             people: Buckets::new(limits.person),
             runners: Buckets::new(limits.runner),
+            bridges: Buckets::new(limits.runner),
             failures: Buckets::new(limits.wrong_admin),
             wrong_codes: Buckets::new(limits.wrong_admin),
             streams: Mutex::default(),

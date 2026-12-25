@@ -1100,6 +1100,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "harbor-bridge"
+version = "0.2.5"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "axum",
+ "futures-util",
+ "harbor-sdk",
+ "hex",
+ "jsonwebtoken",
+ "pretty_assertions",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+]
+
+[[package]]
 name = "harbor-sdk"
 version = "0.2.5"
 dependencies = [

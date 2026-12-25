@@ -18,6 +18,7 @@
 //!   GET  /v1/enrolments            my codes that are still waiting
 //!   POST /v1/enrolments/{id}/withdraw   withdraw one, so it makes nothing
 //!   POST /v1/enrol                 swap such a code for the machine's runner and its token (no token: the code)
+//!   Bridges (see api/bridges.rs): /v1/bridges for an org's people, /v1/bridge for a bridge with its own token
 //!   GET  /v1/conversations         the conversations I am or was in, who is in each, and what I have not read
 //!   POST /v1/conversations, /v1/agents   make a group conversation; make an agent I own
 //!   POST /v1/conversations/{id}/members           add someone to a group I am in
@@ -59,6 +60,7 @@ use uuid::Uuid;
 use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, body, db, hash_token, new_token};
 
 mod accounts;
+mod bridges;
 
 type Ctx = State<Arc<App>>;
 type Reply = Result<Json<Value>, ApiError>;
@@ -76,6 +78,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/enrolments", get(enrolments).post(post_enrolment))
         .route("/v1/enrolments/{id}/withdraw", post(withdraw_enrolment))
         .route("/v1/enrol", post(enrol))
+        .route("/v1/bridges", get(bridges::list).post(bridges::make))
+        .route("/v1/bridges/{id}/remove", post(bridges::remove))
+        .route("/v1/bridges/{id}/links", post(bridges::new_code))
+        .route("/v1/bridges/{id}/unlink", post(bridges::unlink))
+        .route("/v1/bridge/links", post(bridges::link))
+        .route("/v1/bridge/unlink", post(bridges::unlink_account))
+        .route("/v1/bridge/agents", get(bridges::agents))
+        .route("/v1/bridge/messages", post(bridges::post))
+        .route("/v1/bridge/events", get(bridges::events))
         .route("/v1/messages", post(post_message))
         .route("/v1/conversations", get(conversations).post(post_conversation))
         .route("/v1/conversations/{id}/members", post(add_member))
@@ -396,6 +407,7 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
         closes: m.closes,
         stopped: m.closes.is_some() && m.stopped,
         failed: m.closes.is_some() && m.failed,
+        via: None,
     });
     let a = db::Append {
         org: p.org,
