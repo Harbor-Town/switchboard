@@ -40,6 +40,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(10);
 pub enum Error {
     /// The switchboard refused the token: it is unknown, was revoked, or expired. Holds the switchboard's reason.
     Refused(String),
+    /// The token is good, and the switchboard is waiting on its issuer's word for whoever holds it (`"needs":
+    /// "proof"`, or close code 4002). Nothing is wrong with the token: it works again when that person's app next
+    /// shows the issuer's word, so this is waited out and never a reason to throw the token away.
+    Waiting(String),
     /// Any other answer that is not a success: the status, and the switchboard's one line of why.
     Status(u16, String),
     /// The request did not reach the switchboard, or its answer did not come back.
@@ -52,6 +56,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Refused(why) => write!(f, "the switchboard refused the token: {why}"),
+            Error::Waiting(why) => write!(f, "the switchboard is waiting on the issuer: {why}"),
             Error::Status(status, why) => write!(f, "{status} {why}"),
             Error::Transport(e) => write!(f, "could not reach the switchboard (is it running?): {e}"),
             Error::Stream(e) => write!(f, "could not open the stream: {e}"),
@@ -64,7 +69,7 @@ impl std::error::Error for Error {}
 impl Error {
     pub fn status(&self) -> Option<u16> {
         match self {
-            Error::Refused(_) => Some(401),
+            Error::Refused(_) | Error::Waiting(_) => Some(401),
             Error::Status(s, _) => Some(*s),
             _ => None,
         }
@@ -101,7 +106,7 @@ async fn send_up_to(r: reqwest::RequestBuilder, tries: u32) -> Result<Value, Err
         let why = body["error"].as_str().unwrap_or_default().to_owned();
         match status {
             200..=299 => return Ok(body),
-            401 => return Err(Error::Refused(why)),
+            401 => return Err(refusal(&body)),
             429 if sent < tries && next.is_some() => {
                 let spread = Duration::from_millis(
                     u64::from(
@@ -237,17 +242,26 @@ impl Client {
             Err(tungstenite::Error::Http(r)) if r.status() == 401 => {
                 let body: Value =
                     r.body().as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
-                Err(Error::Refused(body["error"].as_str().unwrap_or_default().to_owned()))
+                Err(refusal(&body))
             }
             Err(e) => Err(stream(e)),
         }
     }
 }
 
-/// If this frame closes the stream because its token was revoked or expired (code 4001), the refusal it carries.
+/// What a 401's body says: the token is turned down, or it is good and the issuer's word is what is missing.
+fn refusal(body: &Value) -> Error {
+    let why = body["error"].as_str().unwrap_or_default().to_owned();
+    if body["needs"] == "proof" { Error::Waiting(why) } else { Error::Refused(why) }
+}
+
+/// If this frame closes the stream over its token, what it says: `Refused` when the token was revoked or expired
+/// (code 4001), `Waiting` when the token is good and the issuer's word for its holder ran out (code 4002).
 pub fn refused(frame: &Message) -> Option<Error> {
-    match frame {
-        Message::Close(Some(close)) if u16::from(close.code) == 4001 => Some(Error::Refused(close.reason.to_string())),
+    let Message::Close(Some(close)) = frame else { return None };
+    match u16::from(close.code) {
+        4001 => Some(Error::Refused(close.reason.to_string())),
+        4002 => Some(Error::Waiting(close.reason.to_string())),
         _ => None,
     }
 }
@@ -293,6 +307,7 @@ mod tests {
     const OK: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}";
     const SLOW_DOWN: &str = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-type: application/json\r\ncontent-length: 29\r\nconnection: close\r\n\r\n{\"error\":\"too many requests\"}";
     const NO: &str = "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 19\r\nconnection: close\r\n\r\n{\"error\":\"revoked\"}";
+    const WAIT: &str = "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 38\r\nconnection: close\r\n\r\n{\"error\":\"not lately\",\"needs\":\"proof\"}";
     const CONFLICT: &str = "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: 18\r\nconnection: close\r\n\r\n{\"error\":\"closed\"}";
 
     #[tokio::test]
@@ -378,5 +393,29 @@ mod tests {
         let e = Client::new(&url, "old", None).get("/v1/me").await.unwrap_err();
         assert!(matches!(e, Error::Refused(ref why) if why == "revoked"), "{e}");
         assert_eq!(*got.lock().unwrap(), 1);
+    }
+
+    /// A token the issuer has not vouched for lately is good: no new one is looked for, and the caller is told to wait.
+    #[tokio::test]
+    async fn a_token_waiting_on_the_issuer_is_not_taken_for_a_refused_one() {
+        let file = saved_file("waiting");
+        std::fs::write(&file, r#"{"person_token": "new"}"#).unwrap();
+        let (url, got) = server(vec![WAIT, OK]).await;
+        let c = Client::new(&url, "old", Some((file.clone(), "person_token")));
+        let e = c.get("/v1/me").await.unwrap_err();
+        assert!(matches!(e, Error::Waiting(ref why) if why == "not lately"), "{e}");
+        assert_eq!((c.token().as_str(), e.status(), *got.lock().unwrap()), ("old", Some(401), 1));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[rstest]
+    #[case::revoked(4001, true)]
+    #[case::waiting(4002, false)]
+    fn a_close_over_the_token_says_which(#[case] code: u16, #[case] turned_down: bool) {
+        let frame = Message::Close(Some(tungstenite::protocol::CloseFrame { code: code.into(), reason: "why".into() }));
+        let e = refused(&frame).unwrap();
+        assert_eq!((matches!(e, Error::Refused(_)), matches!(e, Error::Waiting(_))), (turned_down, !turned_down));
+        let other = Message::Close(Some(tungstenite::protocol::CloseFrame { code: 1013.into(), reason: "".into() }));
+        assert!(refused(&other).is_none());
     }
 }

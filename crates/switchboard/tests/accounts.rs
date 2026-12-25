@@ -275,6 +275,7 @@ async fn an_issuer_that_leaves_the_word_out_is_believed_only_where_the_server_is
         amr: None,
         email_assumed: true,
         everyone_joins: None,
+        sessions: None,
     };
     let org = TestServer::trusting(oidc, &[ORIGIN]).await.org("acme").await;
     invite(&org.me, "bob@example.test", "member").await;
@@ -730,6 +731,7 @@ async fn an_admin_cannot_give_someone_elses_account_an_address() {
     sign_in(&org, json!({"id_token": issuer.token("mallory@example.test")})).await.fails(403);
     assert_eq!(org.me.get("/v1/people").await.ok().to_string().matches("mallory").count(), 0);
 
+    // Taken away, he is no account here either, so the account he was does not sign in as him.
     assert_eq!(org.me.put(&bobs, json!({"email": null})).await.ok()["email"], Value::Null);
     sign_in(&org, json!({"id_token": issuer.token("bob@example.test")})).await.fails(403);
 }

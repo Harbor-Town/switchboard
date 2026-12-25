@@ -22,6 +22,13 @@
 //!   SB_OIDC_EMAIL_VERIFIED  `assumed`: an ID token that does not say whether its email is verified is believed, as
 //!                     one that says it is. For a company's own directory that leaves the word out, as Okta does.
 //!                     One that says the email is not verified is refused all the same (default: it must say so)
+//!   SB_OIDC_SESSION   how long the issuer's word for someone is good for: `30m`, `1h`, `7d` (default: off). When it is
+//!                     up their tokens stop until their app shows a fresh ID token, so someone the issuer no longer
+//!                     signs in is out within this long, and so is everyone while the issuer cannot be reached.
+//!                     `off`, or unset: the issuer is asked at sign-in and never again. Set it once the apps in
+//!                     use can show a fresh ID token; one that cannot is signed out each time.
+//!   SB_OIDC_RUNNER_SESSION  the same for a person's runners, which work while they are away (default: 24h, or
+//!                     SB_OIDC_SESSION if that is longer)
 //!   SB_OIDC_JOIN      the slug of an org that everyone the issuer signs in may join, as a member and with no invite
 //!                     (default: none). For an issuer that is a company's own and signs in only those it chose for
 //!                     Harbor: at one where anyone can have an account, anyone could join
@@ -63,9 +70,19 @@ async fn main() -> anyhow::Result<()> {
             amr: set("SB_OIDC_AMR"),
             email_assumed,
             everyone_joins: set("SB_OIDC_JOIN").map(|s| s.trim().to_owned()),
+            sessions: switchboard::oidc::Sessions::parse(
+                set("SB_OIDC_SESSION").as_deref(),
+                set("SB_OIDC_RUNNER_SESSION").as_deref(),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?,
         }),
         (None, None) if email_assumed => {
             anyhow::bail!("SB_OIDC_EMAIL_VERIFIED is about an issuer's tokens: set SB_OIDC_ISSUER too, or unset it")
+        }
+        (None, None) if set("SB_OIDC_SESSION").is_some() || set("SB_OIDC_RUNNER_SESSION").is_some() => {
+            anyhow::bail!(
+                "SB_OIDC_SESSION is about how long an issuer's word is good for: set SB_OIDC_ISSUER too, or unset it"
+            )
         }
         (None, None) if set("SB_OIDC_JOIN").is_some() => {
             anyhow::bail!("SB_OIDC_JOIN is about who an issuer signs in: set SB_OIDC_ISSUER too, or unset it")

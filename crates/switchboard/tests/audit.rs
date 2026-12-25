@@ -192,6 +192,7 @@ async fn a_sign_in_that_is_turned_away_is_written() {
         amr: None,
         email_assumed: false,
         everyone_joins: None,
+        sessions: None,
     };
     let org = TestServer::trusting(oidc, &[]).await.org("acme").await;
     let anyone = Client::new(org.url(), "");

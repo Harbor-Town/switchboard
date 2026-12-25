@@ -180,6 +180,7 @@ impl TestServer {
             amr: amr.map(Into::into),
             email_assumed: false,
             everyone_joins: None,
+            sessions: None,
         };
         Self::trusting(oidc, origins).await
     }
@@ -229,6 +230,18 @@ impl TestServer {
     /// This server's database, for tools that connect to it themselves.
     pub fn database_url(&self) -> &str {
         &self.0.database_url
+    }
+
+    /// Make it as if the issuer last vouched for everyone this long ago (`2 hours`), and have every open stream
+    /// look at its token again, as it does when another instance says a token may have changed.
+    pub async fn vouched(&self, ago: &str) {
+        let mut c = self.pool().get().await.unwrap();
+        c.batch_execute(&format!(
+            "UPDATE proof SET at = now() - interval '{ago}'; SELECT pg_notify('sb_token', '{}')",
+            Uuid::nil()
+        ))
+        .await
+        .unwrap();
     }
 
     /// A pool on this server's database, for looking at what was stored.

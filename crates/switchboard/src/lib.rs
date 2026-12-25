@@ -57,6 +57,9 @@ pub struct Principal {
     pub token: Uuid,
     pub hash: [u8; 32],
     pub expires_at: DateTime<Utc>,
+    /// When the token stops working unless something changes: when it expires, or sooner, when the issuer's word
+    /// for its holder runs out (see `oidc::Sessions`). That time moves on each time the issuer vouches again.
+    pub good_until: DateTime<Utc>,
 }
 
 /// An org's people and agents, by id. Small, read on every post, so it is kept in memory. It is kept until an actor
@@ -82,6 +85,11 @@ pub struct App {
     /// Tokens known to be revoked or expired, and what their holder is told. Neither is ever undone, so these are
     /// refused from here for good, without a read.
     dead: Mutex<HashMap<[u8; 32], String>>,
+    /// Tokens found waiting on the issuer's word, what their holder is told, and when. Unlike the dead these work
+    /// again, so each is refused from here only for `LAPSED`, or until this instance hears the issuer vouch.
+    lapsed: Mutex<HashMap<[u8; 32], (&'static str, Instant)>>,
+    /// How many times the issuer's word has been taken here. A token read from before one is not kept as lapsed.
+    proofs: AtomicU64,
     /// How many tokens can be looked up in the database at once. See `check`.
     lookups: tokio::sync::Semaphore,
     /// Tells open streams a token was revoked, so one signed in with it closes. Nil means "some may have been".
@@ -104,6 +112,16 @@ pub struct App {
 /// How long a token is trusted before it is read again. Revoking one is announced, so this only matters if the
 /// announcement is lost.
 const KEEP: Duration = Duration::from_secs(10);
+
+/// How long a token found waiting on the issuer's word is refused without a read. A client that keeps asking with
+/// one then costs a read this often, and a word given on another instance takes this long to count here.
+const LAPSED: Duration = Duration::from_secs(2);
+
+/// What the holder of a token is told when the issuer's word for them has run out, and for a runner's token, its
+/// owner's. Short enough to be the reason a stream closes with.
+const NO_PROOF: &str = "the issuer has not vouched for you lately: send a fresh ID token to POST /v1/sign-in/proof";
+const NO_OWNERS_PROOF: &str =
+    "the issuer has not vouched for this runner's owner lately: it works again when their app renews it";
 
 /// The most dead tokens remembered. Only tokens that were once issued get in, so this is far more than there are.
 const DEAD_MAX: usize = 100_000;
@@ -198,7 +216,7 @@ impl App {
     ///   * A caller whose token is due to be read again does not queue behind those lookups: a token this instance
     ///     has seen good is read without one. It is never trusted past `KEEP` without that read.
     pub async fn check(&self, hash: &[u8; 32]) -> Result<Principal, ApiError> {
-        let kept = self.tokens.lock().unwrap().get(hash).copied().filter(|(p, _)| p.expires_at > Utc::now());
+        let kept = self.tokens.lock().unwrap().get(hash).copied().filter(|(p, _)| p.good_until > Utc::now());
         if let Some((p, at)) = kept
             && at.elapsed() < KEEP
         {
@@ -207,12 +225,18 @@ impl App {
         if let Some(why) = self.dead.lock().unwrap().get(hash) {
             return Err(ApiError::new(401, why.clone()));
         }
+        if let Some((why, at)) = self.lapsed.lock().unwrap().get(hash)
+            && at.elapsed() < LAPSED
+        {
+            return Err(ApiError::needing(401, *why, "proof"));
+        }
         // Only a token this instance has never seen good takes a lookup. One it has is read again at once.
         let _lookup = match kept {
             Some(_) => None,
             None => Some(self.lookups.acquire().await.map_err(|_| ApiError::new(500, "the server is stopping"))?),
         };
         let before = self.forgotten.load(Ordering::SeqCst);
+        let proofs = self.proofs.load(Ordering::SeqCst);
         let t = db::token_by_hash(&self.pool, hash).await?.ok_or(ApiError::new(401, "unknown token"))?;
         let why = match t.revoked_at {
             Some(at) => Some(format!("this token was revoked at {}", at.format("%Y-%m-%d %H:%M UTC"))),
@@ -231,7 +255,35 @@ impl App {
             return Err(ApiError::new(401, why));
         }
         let who = t.holder().ok_or(ApiError::new(401, "unknown token"))?;
-        let p = Principal { org: t.organization_id, who, token: t.id, hash: *hash, expires_at: t.expires_at };
+        let mut good_until = t.expires_at;
+        if let Some(sessions) = self.oidc.as_ref().and_then(|o| o.cfg.sessions) {
+            let length = match who {
+                Who::Person(_) => sessions.people,
+                Who::Runner(_) => sessions.runners,
+            };
+            match db::proved_at(&self.pool, who).await?.map(|at| at + length) {
+                Some(until) if until > Utc::now() => good_until = good_until.min(until),
+                // Not remembered as dead: it works again as soon as the issuer vouches again. It is remembered
+                // for a moment, so that a client that keeps asking meanwhile reads the database once in that time.
+                _ => {
+                    self.tokens.lock().unwrap().remove(hash);
+                    let why = match who {
+                        Who::Person(_) => NO_PROOF,
+                        Who::Runner(_) => NO_OWNERS_PROOF,
+                    };
+                    let mut lapsed = self.lapsed.lock().unwrap();
+                    if lapsed.len() >= DEAD_MAX {
+                        lapsed.clear();
+                    }
+                    if self.proofs.load(Ordering::SeqCst) == proofs {
+                        lapsed.insert(*hash, (why, Instant::now()));
+                    }
+                    return Err(ApiError::needing(401, why, "proof"));
+                }
+            }
+        }
+        let p =
+            Principal { org: t.organization_id, who, token: t.id, hash: *hash, expires_at: t.expires_at, good_until };
         // A token revoked while it was being read is not kept as good: the read may be from before the revoke, and
         // the stream that hears of the revoke asks here whether its token still holds. This request alone is let by.
         let mut tokens = self.tokens.lock().unwrap();
@@ -239,6 +291,13 @@ impl App {
             tokens.insert(*hash, (p, Instant::now()));
         }
         Ok(p)
+    }
+
+    /// The issuer vouched for someone here. Whichever tokens were waiting on that are read again when next shown.
+    pub fn proved(&self) {
+        let mut lapsed = self.lapsed.lock().unwrap();
+        self.proofs.fetch_add(1, Ordering::SeqCst);
+        lapsed.clear();
     }
 
     /// A token was revoked, here or on another instance. Nil means any may have been.
@@ -349,19 +408,28 @@ fn too_many(why: impl Into<String>) -> ApiError {
     ApiError::new(429, why)
 }
 
-/// An error as the caller sees it: a status and one line of why.
+/// An error as the caller sees it: a status and one line of why, and for one a program can put right, what it
+/// `needs` to send.
 #[derive(Debug)]
-pub struct ApiError(pub StatusCode, pub String);
+pub struct ApiError(pub StatusCode, pub String, pub Option<&'static str>);
 
 impl ApiError {
     pub fn new(status: u16, why: impl Into<String>) -> Self {
-        Self(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), why.into())
+        Self(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), why.into(), None)
+    }
+
+    pub fn needing(status: u16, why: impl Into<String>, needs: &'static str) -> Self {
+        Self(Self::new(status, "").0, why.into(), Some(needs))
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut r = (self.0, axum::Json(serde_json::json!({"error": self.1}))).into_response();
+        let mut body = serde_json::json!({"error": self.1});
+        if let Some(needs) = self.2 {
+            body["needs"] = needs.into();
+        }
+        let mut r = (self.0, axum::Json(body)).into_response();
         if self.0 == StatusCode::TOO_MANY_REQUESTS {
             r.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static("1"));
         }
@@ -409,6 +477,8 @@ impl App {
             tokens: Mutex::default(),
             forgotten: AtomicU64::new(0),
             dead: Mutex::default(),
+            lapsed: Mutex::default(),
+            proofs: AtomicU64::new(0),
             lookups: tokio::sync::Semaphore::new((pool_size / 4).max(1)),
             revoked: tokio::sync::broadcast::channel(64).0,
             people: Buckets::new(limits.person),
@@ -636,6 +706,7 @@ mod tests {
             token: Uuid::nil(),
             hash,
             expires_at: Utc::now() + chrono::Duration::days(1),
+            good_until: Utc::now() + chrono::Duration::days(1),
         }
     }
 

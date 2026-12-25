@@ -230,6 +230,36 @@ one's streams); `sb_db_waiting > 0` for minutes (raise `SB_POOL`, or the databas
 and the 99th percentile of `sb_http_request_seconds` for `POST /v1/messages` above a second. `GET /healthz` says only
 that the process answers, and is what a load balancer asks.
 
+## Asking the identity provider again
+
+With an issuer set (`SB_OIDC_ISSUER`), signing in is the issuer's to allow, and with `SB_OIDC_SESSION` set the
+server goes on asking it. At `1h` a person's tokens work for an hour after the issuer last gave them an ID token, and
+their app shows a fresh one in the background before the hour is up. Someone taken out at the issuer is out of Harbor
+within the hour, with nothing to do here. If the issuer is down, nobody can get a fresh ID token, and within the hour
+nobody gets in: the server does not fall back on what it was told before. It is off unless set, because an app that
+cannot show a fresh ID token is signed out each time: set it once the apps in use can.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `SB_OIDC_SESSION` | `off` | How long the issuer's word for a person lasts: `30m`, `1h`, `7d`, from `15m` to `366d`. `off` asks only at sign-in. Set it once the apps in use can show a fresh ID token: one that cannot is signed out each time. |
+| `SB_OIDC_RUNNER_SESSION` | `24h` | The same for a person's runners, which work while their owner's app is closed. At least `SB_OIDC_SESSION`, and only with it: set alone, the server says so and does not start. |
+
+The issuer has to give the apps a refresh token (the `offline_access` scope, at most issuers), and a refresh token
+there should stop working when the account is disabled, which is what makes this a gate. On a server set this way,
+someone made with the admin token and no email cannot get in; give them an email the issuer signs in. The admin
+token itself works whatever the issuer does. PROTOCOL.md has the rest under Sessions.
+
+A person here is their account at the issuer, not their email: the first sign-in ties the two. Someone whose email
+changes at the issuer is still themself, with nothing to do here. A different account with the same email, such as a
+new hire given a leaver's address, is someone else: they are turned away until an admin invites them, and then join as
+a new person with nothing of the old one's. When it is the same person with a new account (theirs was made again, or
+you moved to another issuer), an admin resets their account here and the next to sign in with their email is them;
+the tokens they had, and their runners', are revoked by the reset, so the runners are signed in again. PROTOCOL.md
+has this under People.
+
+A runner needs nothing set for any of this. While the issuer's word for its owner is out, it waits and tries again
+on its own, and carries on once the owner's app has renewed. An answer it had ready is kept and sent then.
+
 ## The audit log
 
 Whatever changes who can get in, or what they may do, is written to an audit log with the change itself: people

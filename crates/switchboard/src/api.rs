@@ -113,6 +113,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/audit", get(admin_org_audit))
         .route("/v1/sign-in", get(accounts::accepts).post(accounts::sign_in))
         .route("/v1/sign-in/organizations", post(accounts::sign_in_organizations))
+        .route("/v1/sign-in/proof", post(accounts::prove))
         .route("/v1/allowed", get(accounts::allowed).post(accounts::allow))
         .route("/v1/allowed/remove", post(accounts::disallow))
         .route("/v1/admin/orgs/{id}/allowed", get(accounts::admin_allowed).post(accounts::admin_allow))
@@ -124,6 +125,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/people/{id}/remove", post(accounts::remove_person))
         .route("/v1/people/{id}/role", put(accounts::set_role))
         .route("/v1/people/{id}/email", put(accounts::set_email))
+        .route("/v1/people/{id}/account/reset", post(accounts::reset_account))
         .layer(cors(&app.allowed_origins))
         .layer(axum::middleware::from_fn_with_state(app.clone(), crate::metrics::count))
         // Outermost, so that every answer carries its id: one the CORS layer gives on its own too.
@@ -1284,7 +1286,7 @@ async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) 
     };
     match (accounts::given(q.email.as_deref())?, q.slug.as_deref()) {
         (Some(email), None) => {
-            let organizations = found(db::orgs_of(&app.pool, &email, app.everyone_joins()).await?);
+            let organizations = found(db::orgs_of(&app.pool, &email, None, app.everyone_joins()).await?);
             Ok(Json(json!({"email": email, "organizations": organizations})))
         }
         (None, Some(named)) => {
@@ -1782,12 +1784,13 @@ async fn pump(
     // Whether anything has come in since the last ping: only then is the runner seen again.
     let mut answered = false;
     let mut revoked = app.revoked.subscribe();
-    let expires = tokio::time::sleep((p.expires_at - Utc::now()).to_std().unwrap_or_default());
+    let left = |p: &Principal| (p.good_until - Utc::now()).to_std().unwrap_or_default();
+    let expires = tokio::time::sleep(left(&p));
     tokio::pin!(expires);
     let mut behind = true;
     loop {
         if behind {
-            let readers = readers(&app, p).await.map_err(|ApiError(_, why)| anyhow::anyhow!(why))?;
+            let readers = readers(&app, p).await.map_err(|ApiError(_, why, _)| anyhow::anyhow!(why))?;
             // Everything up to here is read from the database. The channel has whatever comes after.
             let upto = db::org_seq(&app.pool, p.org).await?;
             loop {
@@ -1821,7 +1824,7 @@ async fn pump(
                             let moved = f.about.is_some_and(|a| scope.actors.contains(&a) || (f.conversation.is_none() && matches!(p.who, Who::Runner(_))));
                             let stranger = f.conversation.is_some_and(|c| !scope.knows(c) && !strangers.contains(&c));
                             if moved || stranger {
-                                let readers = readers(&app, p).await.map_err(|ApiError(_, why)| anyhow::anyhow!(why))?;
+                                let readers = readers(&app, p).await.map_err(|ApiError(_, why, _)| anyhow::anyhow!(why))?;
                                 scope = db::scope(&app.pool, p.org, readers).await?;
                                 if moved {
                                     strangers.clear();
@@ -1877,18 +1880,40 @@ async fn pump(
                     Err(RecvError::Lagged(_)) => true,
                     Err(RecvError::Closed) => return Ok(()),
                 };
-                if maybe && let Err(ApiError(_, why)) = app.check(&p.hash).await {
-                    return close(out, &why).await;
+                if maybe {
+                    match app.check(&p.hash).await {
+                        // It holds, for as long as it is now said to: that may be sooner than when this stream opened.
+                        Ok(now) => expires.as_mut().reset(tokio::time::Instant::now() + left(&now)),
+                        Err(e) => return close(out, &e).await,
+                    }
                 }
             }
-            () = &mut expires => return close(out, "this token expired; ask for a new one").await,
+            // The token has run out, or the issuer's word for its holder has. That word may have been given again
+            // since this stream opened, and then the stream stays for as long as the new one holds.
+            () = &mut expires => match app.check(&p.hash).await {
+                _ if p.expires_at <= Utc::now() => {
+                    return close(out, &ApiError::new(401, "this token expired; ask for a new one")).await;
+                }
+                Ok(now) => expires.as_mut().reset(tokio::time::Instant::now() + left(&now)),
+                Err(e) => return close(out, &e).await,
+            },
         }
     }
 }
 
-/// Close a stream, saying why. 4001 is "sign in again".
-async fn close(mut out: futures_util::stream::SplitSink<WebSocket, Message>, why: &str) -> anyhow::Result<()> {
-    let frame = axum::extract::ws::CloseFrame { code: 4001, reason: why.chars().take(120).collect::<String>().into() };
+/// Close a stream whose token could not be checked again, saying why. 4001 is "sign in again": the token was
+/// revoked or has expired. 4002 is "show the issuer's word again": the token is good, and works once a fresh ID
+/// token has been shown (`POST /v1/sign-in/proof`). Anything else that kept it from being checked, such as a
+/// database that did not answer, is 1013, "try again later": the stream is closed all the same, since a token
+/// that cannot be checked is not taken, but the client has nothing to put right.
+async fn close(mut out: futures_util::stream::SplitSink<WebSocket, Message>, e: &ApiError) -> anyhow::Result<()> {
+    let ApiError(status, why, needs) = e;
+    let code = match (*status, *needs) {
+        (StatusCode::UNAUTHORIZED, Some("proof")) => 4002,
+        (StatusCode::UNAUTHORIZED, _) => 4001,
+        _ => 1013,
+    };
+    let frame = axum::extract::ws::CloseFrame { code, reason: why.chars().take(120).collect::<String>().into() };
     out.send(Message::Close(Some(frame))).await?;
     Ok(())
 }

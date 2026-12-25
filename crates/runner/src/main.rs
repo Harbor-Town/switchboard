@@ -427,26 +427,52 @@ const CLOSE_FOR: Duration = Duration::from_secs(600);
 /// removed, and starting it again changes nothing. The app knows this number (`REFUSED` in its hosting).
 const REFUSED: i32 = 77;
 
+/// How long the runner waits before it asks again, when the switchboard is waiting on the issuer's word for the
+/// runner's owner: 15 seconds, or the milliseconds in HARBOR_PROOF_WAIT_MS, which the tests shorten. The owner's app
+/// gives that word on its own, so there is nothing for the runner to do but come back.
+fn proof_wait() -> Duration {
+    std::env::var("HARBOR_PROOF_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(15), Duration::from_millis)
+}
+
+/// Why the switchboard is waiting, if this error is it waiting on the issuer's word and not turning the token down.
+fn waiting(e: &anyhow::Error) -> Option<&str> {
+    match e.downcast_ref::<harbor_sdk::Error>() {
+        Some(harbor_sdk::Error::Waiting(why)) => Some(why),
+        _ => None,
+    }
+}
+
 /// The refusal in this error, if it is the switchboard turning the runner's token down.
 fn refusal(e: &anyhow::Error) -> Option<&harbor_sdk::Error> {
     e.downcast_ref::<harbor_sdk::Error>().filter(|e| matches!(e, harbor_sdk::Error::Refused(_)))
 }
 
-/// Post the reply that closes a task, and keep trying for `CLOSE_FOR` while it may yet be taken. The one who asked is
-/// waiting on it, and the turn's work is lost if it is dropped.
+/// Post the reply that closes a task, and keep trying for `CLOSE_FOR` while it may yet be taken, and for as long as
+/// it takes where the switchboard is only waiting on the issuer's word. The one who asked is waiting on it, and the
+/// turn's work is lost if it is dropped.
 ///
 /// Sending it again is safe: it carries a `idempotency_key`, and the switchboard stores one event for it however many times
 /// it arrives, including a time whose answer never came back.
 async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(), harbor_sdk::Error> {
-    use harbor_sdk::Error::{Refused, Status, Transport};
+    use harbor_sdk::Error::{Refused, Status, Transport, Waiting};
     reply["idempotency_key"] = json!(format!("closes-{}", reply["closes"].as_str().unwrap_or_default()));
-    let until = Instant::now() + patience;
+    let mut until = Instant::now() + patience;
     let mut pause = Duration::from_secs(1);
     loop {
         let e = match api.post("/v1/messages", &reply).await {
             Ok(_) => return Ok(()),
             Err(e) => e,
         };
+        // The token is good, and the reply goes once the owner's app has shown the issuer's word again. That may be
+        // hours from now, when they open it, so this wait is not counted. The asks behind this one wait with it.
+        if matches!(e, Waiting(_)) {
+            tokio::time::sleep(proof_wait()).await;
+            (until, pause) = (Instant::now() + patience, Duration::from_secs(1));
+            continue;
+        }
         let worth_another_try = match &e {
             // Busy, restarting, or out of reach.
             Status(429 | 500..=599, _) | Transport(_) => true,
@@ -505,9 +531,25 @@ impl Setup {
 async fn run(api: Client, setup: Setup) -> Result<()> {
     // The tasks someone has asked to stop. Every worker watches it.
     let stops: Stops = watch::channel(HashSet::new()).0;
-    let mut hosted =
-        Hosted { api: api.clone(), setup, stops, runner: String::new(), queues: HashMap::new(), warned: String::new() };
-    hosted.learn().await.context("could not sign in to the switchboard")?;
+    let mut hosted = Hosted {
+        api: api.clone(),
+        setup,
+        stops,
+        runner: String::new(),
+        queues: HashMap::new(),
+        warned: String::new(),
+        waiting: false,
+    };
+    // A runner started while the issuer's word for its owner has run out waits for it: its token is good.
+    let mut told = false;
+    loop {
+        let Err(e) = hosted.learn().await else { break };
+        let Some(why) = waiting(&e) else { return Err(e.context("could not sign in to the switchboard")) };
+        if !std::mem::replace(&mut told, true) {
+            say!("runner: waiting to sign in: {why}");
+        }
+        tokio::time::sleep(proof_wait()).await;
+    }
     let _only = procs::only_copy(&hosted.runner)?;
     if let Ok(v) = api.get("/v1/version").await
         && let Some(theirs) = v["protocol"].as_u64().filter(|p| *p > u64::from(PROTOCOL))
@@ -563,6 +605,14 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     loop {
         let token = api.token();
         let Err(e) = follow(&api, &mut hosted, &mut seen, &mut last).await else { continue };
+        if let Some(why) = waiting(&e) {
+            // Said once for each time it happens, however long the wait.
+            if !std::mem::replace(&mut hosted.waiting, true) {
+                say!("runner: {why}. Its token is good; trying again until then");
+            }
+            tokio::time::sleep(proof_wait()).await;
+            continue;
+        }
         let Some(refused) = refusal(&e) else {
             say!("runner: stream dropped ({e:#}); reconnecting");
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -600,6 +650,8 @@ struct Hosted {
     queues: HashMap<String, mpsc::UnboundedSender<Job>>,
     /// The token last checked for its expiry, so that each is warned about once.
     warned: String,
+    /// The switchboard is waiting on the issuer's word for this runner's owner, and that has been said.
+    waiting: bool,
 }
 
 impl Hosted {
@@ -670,6 +722,9 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
     let mut ws = api.stream_keys_only(*last).await?;
     // The stream is open, so nothing from here on is missed. Now read what changed while this runner was away.
     hosted.learn().await?;
+    if std::mem::take(&mut hosted.waiting) {
+        say!("runner: signed in again");
+    }
     let stops = hosted.stops.clone();
 
     // The inbox: tasks opened while this runner was away, and ones an earlier run of it was working when it ended.
@@ -813,7 +868,14 @@ async fn turn(
             "closed an interrupted turn for",
         ));
     }
-    if let Err(e) = api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await {
+    let started = loop {
+        match api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await {
+            // The switchboard is waiting on the issuer's word for the runner's owner. The ask is kept until it has it.
+            Err(harbor_sdk::Error::Waiting(_)) => tokio::time::sleep(proof_wait()).await,
+            done => break done,
+        }
+    };
+    if let Err(e) = started {
         // The stop came after the check above but before the start: the switchboard refuses to start a task asked to
         // stop, and it is closed as though the stop had come first.
         if e.status() == Some(409) && !api.get(&format!("/v1/tasks/{}", job.task)).await?["stop_seq"].is_null() {
@@ -1165,6 +1227,7 @@ mod tests {
             runner: "r1".into(),
             queues: HashMap::new(),
             warned: String::new(),
+            waiting: false,
         }
     }
 
