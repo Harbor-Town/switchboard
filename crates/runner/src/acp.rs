@@ -72,6 +72,11 @@ impl Harness {
                 command.env_remove(plan);
             }
         }
+        if given.shared {
+            for sign_in in SIGN_INS {
+                command.env_remove(sign_in);
+            }
+        }
         command.envs(given.keys.iter().map(|(name, key)| (name, key)));
         // In the runner's image, a harness is another user than the runner.
         crate::sandbox::run_apart(&mut command)?;
@@ -326,6 +331,10 @@ impl std::error::Error for Refused {}
 /// the plan (`Given::plan`).
 const PLAN_TOKENS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"];
 
+/// What a harness on a runner shared with the org is not handed besides: a bearer token is somebody's sign-in to
+/// whatever stands behind it, and is not on the list of what a shared runner runs on (`settings::SHARED_KEYS`).
+const SIGN_INS: [&str; 1] = ["ANTHROPIC_AUTH_TOKEN"];
+
 /// What a harness is started with, as `keys::decide` settled it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Given {
@@ -333,6 +342,9 @@ pub struct Given {
     pub keys: Vec<(String, String)>,
     /// It has no key: it runs on what it is signed in to itself on this machine.
     pub plan: bool,
+    /// It is started on a runner shared with the org (`keys::decide_shared`): it is handed nothing that stands for
+    /// one person's sign-in (`SIGN_INS`), whatever the runner's environment holds.
+    pub shared: bool,
 }
 
 /// The command for a harness this runner knows by name. An agent may ask for one of these and nothing else: what an
@@ -433,7 +445,7 @@ mod tests {
     #[tokio::test]
     async fn a_harness_is_started_with_the_keys_it_is_given() {
         let cmd = ["/bin/sh", "-c", "echo \"$HARBOR_TEST_KEPT_KEY\""].map(str::to_owned);
-        let given = Given { keys: vec![("HARBOR_TEST_KEPT_KEY".into(), "sk-kept".into())], plan: false };
+        let given = Given { keys: vec![("HARBOR_TEST_KEPT_KEY".into(), "sk-kept".into())], plan: false, shared: false };
         let mut with = Harness::spawn(&cmd, &std::env::temp_dir(), &given).unwrap();
         assert_eq!(with.lines.next_line().await.unwrap().as_deref(), Some("sk-kept"));
         let mut without = Harness::spawn(&cmd, &std::env::temp_dir(), &Given::default()).unwrap();

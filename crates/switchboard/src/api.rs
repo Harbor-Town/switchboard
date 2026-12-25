@@ -423,14 +423,17 @@ async fn post_message(State(app): Ctx, p: Principal, Json(m): Json<PostMessage>)
 
 /// Refuse a message that would open a task for an agent whose runner takes asks from its owner alone, unless it is
 /// the owner who asks. A runner with an owner is a machine of theirs, with their files and logins on it, so what
-/// its agents are asked to do there is the owner's to say.
+/// its agents are asked to do there is the owner's to say until they open it to the org.
 ///
-/// No runner is open to the org now, and none is made without an owner (see `ONE_PERSONS`); what is said of open
-/// ones below is for a runner made before that, and for the day one runner serves several people.
+/// An open runner takes asks from everyone only once it has said it starts a harness on an API key alone
+/// (`keys_only`): what its owner is signed in to there, such as a plan of their own, is not for anyone else's asks.
+/// Until it says so it is as a closed one, and the refusal says why. A runner with no owner, which a server made
+/// before every runner had one, is the org's and takes asks from everyone.
 ///
 /// The owner asks as themself, or through an agent on a runner of theirs that is closed too: nobody else can ask
 /// that agent, so whatever it asks, the owner had it ask. An agent on an open runner of theirs is not them, since
-/// anyone in the org can have it ask. Nor is an agent on a closed one while the turn it says it is in, `turn`, is
+/// anyone in the org can have it ask, or could when it last said it keeps to API keys: it asks only the agents
+/// beside it on that runner while the runner has not said so. Nor is an agent on a closed one while the turn it says it is in, `turn`, is
 /// one somebody else is waiting on: a task opened before the runner closed, or before the agent was moved there.
 ///
 /// This is asked before the write and not inside it. A runner closed, or an agent moved, while a message is on its
@@ -459,27 +462,40 @@ async fn may_ask(
     ids.sort_unstable();
     ids.dedup();
     let runners = db::runner_asks(&app.pool, org, &ids).await?;
-    // The person whose own machine this runner is while it takes asks from them alone.
+    // The person whose own machine this runner is while it takes asks from them alone: it is closed, or open and
+    // has not said it keeps to API keys.
     let kept_by = |runner: Uuid| {
-        runners.iter().find(|&&(id, ..)| id == runner).and_then(|&(_, owner, open)| owner.filter(|_| !open))
+        runners
+            .iter()
+            .find(|&&(id, ..)| id == runner)
+            .and_then(|&(_, owner, open, keys_only)| owner.filter(|_| !(open && keys_only)))
     };
-    // The person an actor asks for, as far as a closed runner is concerned: themself, or whoever keeps its runner.
+    let waits = |runner: Uuid| runners.iter().any(|&(id, _, open, _)| id == runner && open);
+    // The person an actor asks for, as far as a closed runner is concerned: themself, or the owner of the closed
+    // runner it is on.
     let behind = |actor: &db::Actor| match actor.runner_id {
-        Some(runner) => kept_by(runner),
+        Some(runner) => kept_by(runner).filter(|_| !waits(runner)),
         None => Some(actor.id),
     };
     let asker = behind(from).filter(|&owner| waiter.as_ref().is_none_or(|w| behind(w) == Some(owner)));
     for (agent, runner) in asked {
         let Some(owner) = kept_by(runner) else { continue };
-        if asker != Some(owner) {
+        // An open runner that has not said it keeps to API keys starts turns for its owner alone (`start_task`), so
+        // what one of its agents asks the one beside it is still theirs.
+        let beside = waits(runner) && from.runner_id == Some(runner);
+        if asker != Some(owner) && !beside {
             let owner = app.actor(org, owner).await?.map(|o| format!("@{}", o.handle));
+            let owner = owner.as_deref().unwrap_or("its owner");
             return Err(ApiError::new(
                 403,
-                format!(
-                    "@{} runs on {}'s own computer, which takes asks only from them",
-                    agent.handle,
-                    owner.as_deref().unwrap_or("its owner")
-                ),
+                if waits(runner) {
+                    format!(
+                        "@{} runs on a runner {owner} shares with the org, which has not yet said it runs on API keys alone: it takes asks only from them until it is updated and connects",
+                        agent.handle
+                    )
+                } else {
+                    format!("@{} runs on {owner}'s own computer, which takes asks only from them", agent.handle)
+                },
             ));
         }
     }
@@ -492,8 +508,36 @@ struct As {
     as_: Option<String>,
 }
 
+/// Refuse to start a turn on an open runner that has not said it keeps to API keys, unless its owner is the one
+/// waiting on it. `may_ask` refuses such an ask as it is made, and this one was made while the runner had said so:
+/// it has connected since without saying it, as a runner older than the word does, and would run the turn on
+/// whatever its owner is signed in to there. The runner closes a task it may not start, which tells the one waiting.
+async fn may_start(app: &App, org: Uuid, from: &db::Actor, task: Uuid) -> Result<(), ApiError> {
+    let Some(runner) = from.runner_id else { return Ok(()) };
+    let on = db::runner_asks(&app.pool, org, &[runner]).await?;
+    let Some(&(_, Some(owner), true, false)) = on.first() else { return Ok(()) };
+    let Some(task) = db::task_by_id(&app.pool, org, task).await? else { return Ok(()) };
+    let Some(waiter) = app.actor(org, task.waiter_id).await? else { return Ok(()) };
+    // The owner waits as themself, or through an agent on a runner of theirs: one that takes asks from them alone.
+    let theirs = match waiter.runner_id {
+        None => waiter.id == owner,
+        Some(other) => db::runner_asks(&app.pool, org, &[other])
+            .await?
+            .first()
+            .is_some_and(|&(_, kept, open, keys_only)| kept == Some(owner) && !(open && keys_only)),
+    };
+    if theirs {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        403,
+        "this runner is shared with the org and has not said it runs on API keys alone: until it is updated it starts turns only for its owner",
+    ))
+}
+
 async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<As>) -> Reply {
     let from = sender(&app, p, b.as_.as_deref()).await?;
+    may_start(&app, p.org, &from, id).await?;
     let a = db::Append {
         org: p.org,
         actor: from.id,
@@ -597,8 +641,11 @@ async fn task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>) -> Reply {
 }
 
 #[derive(Deserialize)]
-struct After {
+struct StreamQuery {
     after: Option<i64>,
+    /// A runner's word that, while it is open to the org, it starts a harness on an API key alone. See `may_ask`.
+    #[serde(default)]
+    keys_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -643,7 +690,7 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
             let mut agents: Vec<_> = dir.by_id.values().filter(|a| a.runner_id == Some(id)).collect();
             agents.sort_by(|a, b| a.handle.cmp(&b.handle));
             let it = db::runner_by_id(&app.pool, p.org, id, app.limits.silent()).await?;
-            json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "open_to_org": it.as_ref().is_some_and(|r| r.open_to_org), "agents": agents})
+            json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "open_to_org": it.as_ref().is_some_and(|r| r.open_to_org), "keys_only": it.as_ref().is_some_and(|r| r.keys_only), "agents": agents})
         }
     };
     me["org_slug"] = json!(org_slug);
@@ -676,9 +723,6 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
     };
     if b.owner.is_some() {
         return Err(ApiError::new(422, "a runner you make is yours: `owner` is for the server's admin"));
-    }
-    if b.open_to_org {
-        return Err(ApiError::new(422, format!("{ONE_PERSONS}: `open_to_org` is not taken")));
     }
     let runner_name = name("name", &b.name)?.to_owned();
     let expires_at = expiry(b.days)?;
@@ -721,12 +765,16 @@ async fn runs(app: &App, p: Principal, runner: &db::Runner) -> Result<bool, ApiE
 
 #[derive(Deserialize)]
 struct RunnerChange {
-    /// Whether anyone in the org may ask the agents the runner hosts. Only false is taken: see `ONE_PERSONS`.
+    /// Whether anyone in the org may ask the agents the runner hosts: only what it is already is taken.
     open_to_org: bool,
 }
 
-/// Close a runner of the caller's own that was open to the org's asks. Opening one is refused: see `ONE_PERSONS`.
-/// Every open client is told.
+/// What changing who may ask a runner is told. Its owner says it once, as the runner is made: what a runner starts
+/// its harnesses on goes by it, so one never passes from its owner's sign-in to the org's asks or back.
+const AS_MADE: &str = "a runner is personal or shared from when it is made: remove it and add another to change that";
+
+/// Say again who may ask a runner of the caller's own. That is settled as the runner is made (`AS_MADE`), so the
+/// runner is given as it is, and a change is refused.
 async fn update_runner(
     State(app): Ctx,
     p: Principal,
@@ -746,25 +794,19 @@ async fn update_runner(
     if p.who != Who::Person(owner) {
         return Err(ApiError::new(403, "only the runner's owner says who may ask its agents"));
     }
-    if b.open_to_org {
-        return Err(ApiError::new(422, format!("{ONE_PERSONS}: it cannot be opened to the org")));
+    if it.open_to_org != b.open_to_org {
+        return Err(ApiError::new(422, AS_MADE));
     }
-    // One that is closed already is left as it is, and nobody is told of a change that did not happen.
-    if it.open_to_org && !db::open_runner(&app.pool, p.org, runner, false).await? {
-        return Err(gone());
-    }
-    let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
     Ok(Json(json!(it)))
 }
 
-/// What asking for a runner that more than one person asks is told. A runner is one person's, on one machine: its
-/// agents run with that person's files and keys. `open_to_org` and a runner with no owner are kept in the protocol
-/// and the schema for the day one runner serves several people, and refused until then.
-const ONE_PERSONS: &str = "a runner is one person's, and takes asks from them alone";
+/// What asking for a runner with no owner is told. A runner is on one person's machine, and its agents run with
+/// that person's files and keys, so it is always somebody's: they open it to the org if everyone is to ask it.
+const SOMEBODYS: &str = "a runner is one person's";
 
 /// What asking who may ask a runner with no owner is told. One made before every runner had an owner is the org's.
 const NO_OWNER: &str =
-    "a runner with no owner is the org's own, which everyone in the org asks: it is not closed to anyone";
+    "a runner with no owner is the org's own, which everyone in the org asks already: `open_to_org` is for a person's";
 
 /// Remove a runner for good. Its tokens stop working at once, on every instance, and its stream closes. The agents
 /// it hosted stay, and wait for their owner to move them to another runner.
@@ -812,9 +854,6 @@ async fn post_enrolment(State(app): Ctx, p: Principal, Json(b): Json<NewEnrolmen
     let Who::Person(owner) = p.who else {
         return Err(ApiError::new(403, "a machine is added by the person whose machine it is"));
     };
-    if b.open_to_org {
-        return Err(ApiError::new(422, format!("{ONE_PERSONS}: `open_to_org` is not taken")));
-    }
     let runner_name = name("name", &b.name)?;
     let minutes = match b.minutes.unwrap_or(ENROL_MINUTES) {
         m @ 1..=ENROL_MINUTES_MAX => m as i32,
@@ -1244,7 +1283,7 @@ struct NewRunner {
     days: Option<i64>,
     /// For the admin, who must give it: the person whose runner it is.
     owner: Option<String>,
-    /// Whether anyone in the org may ask the agents it hosts, and not its owner alone. Refused: see `ONE_PERSONS`.
+    /// Whether anyone in the org may ask the agents it hosts, and not its owner alone.
     #[serde(default)]
     open_to_org: bool,
 }
@@ -1255,10 +1294,7 @@ async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
     let owner = b.owner.as_deref().map(id).transpose()?;
     // The admin's runners are not capped: the cap is on what a person can make for themself.
     if owner.is_none() {
-        return Err(ApiError::new(422, format!("{ONE_PERSONS}: say whose it is with `owner`")));
-    }
-    if b.open_to_org {
-        return Err(ApiError::new(422, format!("{ONE_PERSONS}: `open_to_org` is not taken")));
+        return Err(ApiError::new(422, format!("{SOMEBODYS}: say whose it is with `owner`")));
     }
     let id = match db::create_runner(&app.pool, org, name("name", &b.name)?, owner, b.open_to_org, None)
         .await
@@ -1548,13 +1584,13 @@ async fn admin_revoke_token(State(app): Ctx, _: Admin, Path((org, token)): Path<
 async fn stream(
     State(app): Ctx,
     p: Principal,
-    Query(q): Query<After>,
+    Query(q): Query<StreamQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let open = app.open_stream(p.who)?;
     Ok(ws.on_upgrade(move |socket| async move {
         let stream = Uuid::now_v7();
-        if let Err(e) = pump(socket, app.clone(), p, q.after, stream).await {
+        if let Err(e) = pump(socket, app.clone(), p, q.after, q.keys_only, stream).await {
             tracing::debug!("stream ended: {e}");
         }
         // However it ended, a runner whose stream this was is gone, unless it has opened another since.
@@ -1569,13 +1605,20 @@ async fn stream(
 
 /// One connection: say hello, send everything stored after `after` that the caller may read, then send what the
 /// org's channel carries that they may read. Without `after` the connection starts from now. A runner's stream,
-/// named `stream`, says the runner is here.
+/// named `stream`, says the runner is here, and `keys_only` is what it said of itself as it opened it.
 ///
 /// What is stored is filtered by the database, with the reading rule. What passes live is filtered here, against the
 /// caller's stays, which are read again whenever they may have changed: after catching up, when an event says one of
 /// the caller's actors was added or removed, and the first time a conversation it has not heard of goes by (a new
 /// conversation is made with its members and no event).
-async fn pump(socket: WebSocket, app: Arc<App>, p: Principal, after: Option<i64>, stream: Uuid) -> anyhow::Result<()> {
+async fn pump(
+    socket: WebSocket,
+    app: Arc<App>,
+    p: Principal,
+    after: Option<i64>,
+    keys_only: bool,
+    stream: Uuid,
+) -> anyhow::Result<()> {
     let (mut out, mut inp) = socket.split();
     // Subscribe before reading the backlog, so nothing falls between the two.
     let hub = app.hub.org(p.org).await?;
@@ -1584,7 +1627,7 @@ async fn pump(socket: WebSocket, app: Arc<App>, p: Principal, after: Option<i64>
     let mut last = after.unwrap_or(now);
     // Before hello, so that a runner that has heard hello is already here to anyone who asks.
     if let Who::Runner(id) = p.who {
-        db::runner_opened(&app.pool, id, stream).await?;
+        db::runner_opened(&app.pool, id, stream, keys_only).await?;
     }
     out.send(Message::Text(
         json!({"kind": "hello", "seq": now, "protocol": harbor_sdk::PROTOCOL, "version": harbor_sdk::VERSION})
