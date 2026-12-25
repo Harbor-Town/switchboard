@@ -125,10 +125,70 @@ the one the site offers and runs it, passing on whatever it is given.
   with the same emails, as a deploy does. From elsewhere, `POST /v1/admin/orgs/{id}/allowed` with the server's admin
   token does the same (PROTOCOL.md, Admin).
   The switchboard is asked what it has first, so a run that stopped part way goes on where it stopped.
+- `--metrics 127.0.0.1:4601` serves what the switchboard counts at `http://127.0.0.1:4601/metrics`, for your
+  monitoring to read (the README's Watching a switchboard lists it). It needs no token, so give it an address only
+  your monitoring reaches.
 - `--dry-run` prints the plan and changes nothing. A second run keeps every setting and secret, changes only what
   is said, and says `changed      nothing` when that is nothing. A newer installer run on the same machine starts
   the newer switchboard, which applies its own changes to the database.
 - `--help` lists every option.
+
+## Backing it up, and getting it back
+
+Everything a switchboard knows is in its Postgres: the organizations, the people and their roles, every message and
+task, and the tokens people and runners are signed in with (as hashes). The machine it runs on holds nothing that
+cannot be made again. So backing up a switchboard is backing up that database, and getting one back is pointing a new
+switchboard at the database restored.
+
+**What to back up**
+
+- **The database.** With one of your own, use what it offers: on Amazon RDS, automated backups with point-in-time
+  recovery, and a snapshot before each upgrade. Anywhere, `pg_dump` works while the switchboard runs:
+
+  ```sh
+  pg_dump --format=custom --file=switchboard.dump "$(cat /root/database-url)"
+  ```
+
+  A dump holds every message and every token's hash: keep it as you keep the database.
+- **`--database-here`** keeps its Postgres in the Docker volume `harbor-switchboard_db`, which nothing backs up and
+  which is lost with the machine. It is for trying a switchboard out. To keep what is in one:
+
+  ```sh
+  docker compose -p harbor-switchboard exec -T db pg_dump -U postgres --format=custom switchboard > switchboard.dump
+  ```
+
+- **The options you ran the installer with**, which are in `/opt/harbor-switchboard/settings.env` and hold no
+  secret, and your own certificate and key if you gave `--cert`. `secrets.env` beside it holds the admin token and
+  the database's address. The token need not be kept: a new machine makes its own, and the old one stops working.
+
+**Getting it back on a new machine**
+
+1. Restore the database: from a snapshot or to a point in time, as your database does it, or from a dump into an
+   empty database on Postgres of the same version or newer:
+
+   ```sh
+   pg_restore --no-owner --dbname "$(cat /root/database-url)" switchboard.dump
+   ```
+
+2. Write the restored database's address in a file, and run the installer of **the same release as before or a newer
+   one**, with the options you ran it with before:
+
+   ```sh
+   sudo sh switchboard.sh --database-url-file /root/database-url --domain switchboard.example.com
+   ```
+
+   A switchboard older than the one that last used the database refuses to start on it.
+3. Point the name (`switchboard.example.com`) at the new machine. Everyone who was signed in when the backup was
+   taken still is, and every runner too: their tokens came back with the database. Nothing is made again, so no
+   `--org` or `--admin` is needed.
+
+**What a restore takes back.** A database restored to an earlier time has nothing from after it: messages, people
+who joined, and tokens made since, so whoever signed in since signs in again. Someone removed since is back, and is
+removed again. An app that stayed open across such a restore has not been tested yet: have people quit and open it
+again, and restore to the latest point you can.
+
+**Try it before you need it.** Restore a backup into a spare database, start a switchboard on it with
+`--listen 127.0.0.1:4700` on a spare machine, and read a conversation. A backup nobody has restored is a hope.
 
 `sh install/test-switchboard.sh` tests it on the machine it runs on, which it changes: a dry run changes nothing,
 bad settings are refused, the switchboard answers, the secrets are root's alone and unprinted, Caddy serves it with
