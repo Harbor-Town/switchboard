@@ -2303,12 +2303,12 @@ pub async fn listen(
     url: String,
     tls: Tls,
     heard: tokio::sync::mpsc::UnboundedSender<Heard>,
-    up: &std::sync::atomic::AtomicBool,
+    up: &tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     use futures_util::StreamExt;
     let mut c = postgres::connect(&url, &tls).await?;
     c.batch_execute("LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner").await?;
-    up.store(true, std::sync::atomic::Ordering::Relaxed);
+    up.send_replace(true);
     let _ = heard.send(Heard::Listening);
     let mut notes = std::pin::pin!(c.notifications_stream());
     while let Some(note) = notes.next().await {

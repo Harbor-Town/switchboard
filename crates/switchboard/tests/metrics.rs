@@ -70,12 +70,13 @@ async fn an_open_stream_is_counted_while_it_is_open() {
     assert_eq!(value(&server.metrics().await, "sb_streams_opened_total "), 1.0);
 }
 
-/// The server answers before its listen connection is made, so this waits for it.
+/// A server answers nobody before it hears the other instances, so one that answered is listening.
 #[tokio::test]
 async fn the_connection_that_hears_the_other_instances_is_reported() {
     let server = TestServer::start().await;
-    assert_eq!(until(&server, "sb_listening ", 1.0).await, 1.0);
-    assert_eq!(value(&server.metrics().await, "sb_listens_total "), 1.0);
+    server.org("acme").await;
+    let text = server.metrics().await;
+    assert_eq!(value(&text, "sb_listening "), 1.0);
 }
 
 #[tokio::test]

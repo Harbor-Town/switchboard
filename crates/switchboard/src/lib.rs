@@ -461,7 +461,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
             if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone(), listening).await {
                 tracing::warn!("listen: {e}; reconnecting");
             }
-            listening.store(false, Ordering::Relaxed);
+            listening.send_replace(false);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
@@ -526,6 +526,9 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
             }
         });
     }
+    // Nobody is answered until this instance hears the others: what one announced before then would be lost to it,
+    // such as a runner that arrived. Metrics are served already, and say it is not listening yet.
+    let _ = app.metrics.listening.subscribe().wait_for(|up| *up).await;
     // The caller's address is kept with each request, for limiting wrong admin tokens.
     axum::serve(listener, api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())

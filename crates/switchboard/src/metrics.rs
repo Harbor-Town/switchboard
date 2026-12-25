@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,7 +52,7 @@ pub struct Metrics {
     /// Times a stream read too slowly to keep up and went back to the database for what it missed.
     pub streams_behind: AtomicU64,
     /// Whether the connection that hears the other instances is up, and how many times it has been made.
-    pub listening: AtomicBool,
+    pub listening: tokio::sync::watch::Sender<bool>,
     pub listens: AtomicU64,
     /// Where Postgres is, and the one connection a scrape asks it on. It is not one of the pool's: with every one of
     /// those busy the database is slow to reach, not gone, and `sb_db_waiting` is what says so.
@@ -67,7 +67,7 @@ impl Default for Metrics {
             requests: Mutex::default(),
             streams_opened: AtomicU64::new(0),
             streams_behind: AtomicU64::new(0),
-            listening: AtomicBool::new(false),
+            listening: tokio::sync::watch::Sender::new(false),
             listens: AtomicU64::new(0),
             database: None,
             ping: tokio::sync::Mutex::default(),
@@ -237,7 +237,7 @@ pub async fn render(app: &App) -> String {
         "sb_listening",
         "gauge",
         "1 while the connection that hears the other instances is up. At 0, what they post arrives late or not at all.",
-        u8::from(app.metrics.listening.load(Ordering::Relaxed)),
+        u8::from(*app.metrics.listening.borrow()),
     );
     one(
         &mut out,
