@@ -273,16 +273,23 @@ impl Settings {
     /// Read the file. A missing file is an error of kind `NotFound`.
     pub fn load(file: &Path) -> io::Result<Self> {
         let text = std::fs::read_to_string(file)?;
-        let s: Self =
-            toml::from_str(&text).map_err(|e| bad(format!("{} is not a settings file: {e}", file.display())))?;
-        if s.version > VERSION {
+        let not_settings = |e: toml::de::Error| bad(format!("{} is not a settings file: {e}", file.display()));
+        // The version is read on its own first: a later format may not read as this one's settings at all.
+        #[derive(Deserialize)]
+        struct Versioned {
+            #[serde(default = "this_version")]
+            version: u32,
+        }
+        let Versioned { version } = toml::from_str(&text).map_err(not_settings)?;
+        if version > VERSION {
             return Err(bad(format!(
-                "{} was written by a newer Harbor (its settings are version {}, and this one reads up to {VERSION}): update this one",
-                file.display(),
-                s.version
+                "{} was written by a newer Harbor (its settings are version {version}, and this one reads up to {VERSION}): update this one",
+                file.display()
             )));
         }
-        Ok(s)
+        let s: Self = toml::from_str(&text).map_err(not_settings)?;
+        // What is written back is in this program's format, whichever earlier one the file was in.
+        Ok(Self { version: VERSION, ..s })
     }
 
     /// Change the file: read it as it is now, under its lock, let `change` change it, and write it back. A file that
@@ -450,12 +457,16 @@ folder = "/work/fox"
     fn a_file_from_a_newer_harbor_is_refused_and_left_as_it_is() {
         let file = std::env::temp_dir().join(format!("harbor-settings-{}-newer/runner.toml", std::process::id()));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let newer = format!("version = {}\nurl = \"http://here\"\n", VERSION + 1);
+        // Its `token` is no longer what this program reads: it is still told to update, not that the file is broken.
+        let newer = format!("version = {}\nurl = \"http://here\"\ntoken = \"keychain\"\n", VERSION + 1);
         std::fs::write(&file, &newer).unwrap();
         let e = Settings::load(&file).unwrap_err().to_string();
         assert!(e.contains("written by a newer Harbor"), "{e}");
         assert!(Settings::change(&file, true, |s| s.set("sandbox", "off")).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+        std::fs::write(&file, "version = 0\nurl = \"http://here\"\n").unwrap();
+        Settings::change(&file, false, |s| s.set("sandbox", "off")).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().starts_with(&format!("version = {VERSION}\n")));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 

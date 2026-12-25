@@ -533,7 +533,7 @@ mod tests {
         let (dir, tokens) = (real(&dir), real(&tokens));
         let conf = dir.join("runner.toml");
         let token = tokens.join("runner-r1");
-        std::fs::write(&conf, "{}").unwrap();
+        std::fs::write(&conf, "").unwrap();
         std::fs::write(&token, "secret").unwrap();
         let args = bubblewrap(Path::new("/elsewhere"), &[conf.clone(), token.clone()]).join(" ");
         assert!(args.contains(&format!("--tmpfs {} ", tokens.display())), "{args}");

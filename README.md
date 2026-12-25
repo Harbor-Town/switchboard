@@ -135,7 +135,8 @@ runner logout                                    # revoke the token and forget i
   one does.
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
   kept (never the token), the harness and model, the switches below, and each agent's folder. It is TOML, with the
-  `version` of its format first: a runner refuses a file written by a newer one instead of guessing at it. It is
+  `version` of its format first: a runner refuses a file written by a newer one instead of guessing at it. It is written whole at every change, so
+  a comment typed into it is not kept. It is
   `runner.toml` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
   on a Mac, `~/.config/harbor` on Linux and `%LOCALAPPDATA%\Harbor\config` on Windows (`HARBOR_HOME` moves it).
   Every change to it is made under a lock, so the runner, `runner config` and the app never lose each other's, and a
