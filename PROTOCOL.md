@@ -564,8 +564,8 @@ trusted. A front door asks this to show someone their organizations before they 
 
 ### Sessions: asking the issuer again
 
-A server that trusts an issuer can be set to go on asking it (`SB_OIDC_SESSION`, one hour unless set otherwise;
-`off` asks only at sign-in). `GET /v1/sign-in` then says so:
+A server that trusts an issuer can be set to go on asking it (`SB_OIDC_SESSION`, such as `1h`; unset or
+`off` it asks only at sign-in). `GET /v1/sign-in` then says so:
 
 ```json
 {"oidc": {"issuer": "https://id.example", "client_id": "...", "session_seconds": 3600}}

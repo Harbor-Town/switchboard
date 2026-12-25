@@ -46,24 +46,25 @@ pub struct Sessions {
 }
 
 impl Sessions {
-    /// A person's, unless set.
-    pub const PEOPLE: &str = "1h";
     /// A runner's, unless set, or a person's if that is longer.
     pub const RUNNERS: &str = "24h";
     /// The shortest either can be. An ID token is believed for up to `FRESH` and `LEEWAY` after it was made, and a
     /// session is counted from when it was made: any shorter, and one could be over as it began.
     const LEAST: Duration = Duration::from_secs(900);
 
-    /// From `SB_OIDC_SESSION` and `SB_OIDC_RUNNER_SESSION` as they were set. `off` for the first means the issuer
-    /// is asked only at sign-in.
+    /// From `SB_OIDC_SESSION` and `SB_OIDC_RUNNER_SESSION` as they were set. The first unset or `off` means the
+    /// issuer is asked only at sign-in: a server that is upgraded goes on as it was, since an app that cannot show a
+    /// fresh ID token would be signed out each time a session ended.
     pub fn parse(people: Option<&str>, runners: Option<&str>) -> Result<Option<Self>, String> {
-        if people.map(str::trim) == Some("off") {
+        let Some(people) = people.filter(|p| p.trim() != "off") else {
             return match runners {
                 None => Ok(None),
-                Some(_) => Err("SB_OIDC_RUNNER_SESSION is set and SB_OIDC_SESSION is `off`: unset one".into()),
+                Some(_) => Err("SB_OIDC_RUNNER_SESSION is set and SB_OIDC_SESSION is not, or is `off`: set the \
+                                first to a length of time, or unset the second"
+                    .into()),
             };
-        }
-        let people = span("SB_OIDC_SESSION", people.unwrap_or(Self::PEOPLE))?;
+        };
+        let people = span("SB_OIDC_SESSION", people)?;
         let runners = match runners {
             Some(r) => span("SB_OIDC_RUNNER_SESSION", r)?,
             None => span("SB_OIDC_RUNNER_SESSION", Self::RUNNERS)?.max(people),
@@ -292,7 +293,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unset(None, None, secs(3600, 86_400))]
+    #[case::unset(None, None, Ok(None))]
+    #[case::unset_with_a_runner(None, Some("1h"), Err(()))]
+    #[case::an_hour(Some("1h"), None, secs(3600, 86_400))]
     #[case::off(Some("off"), None, Ok(None))]
     #[case::minutes(Some("30m"), Some("2h"), secs(1800, 7200))]
     #[case::a_runner_lasts_as_long_as_a_person(Some("7d"), None, secs(604_800, 604_800))]

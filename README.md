@@ -232,16 +232,17 @@ that the process answers, and is what a load balancer asks.
 
 ## Asking the identity provider again
 
-With an issuer set (`SB_OIDC_ISSUER`), signing in is the issuer's to allow, and the server goes on asking it: a
-person's tokens work for an hour after the issuer last gave them an ID token, and their app shows a fresh one in the
-background before the hour is up. Someone taken out at the issuer is out of Harbor within the hour, with nothing to
-do here. If the issuer is down, nobody can get a fresh ID token, and within the hour nobody gets in: the server does
-not fall back on what it was told before.
+With an issuer set (`SB_OIDC_ISSUER`), signing in is the issuer's to allow, and with `SB_OIDC_SESSION` set the
+server goes on asking it. At `1h` a person's tokens work for an hour after the issuer last gave them an ID token, and
+their app shows a fresh one in the background before the hour is up. Someone taken out at the issuer is out of Harbor
+within the hour, with nothing to do here. If the issuer is down, nobody can get a fresh ID token, and within the hour
+nobody gets in: the server does not fall back on what it was told before. It is off unless set, because an app that
+cannot show a fresh ID token is signed out each time: set it once the apps in use can.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `SB_OIDC_SESSION` | `1h` | How long the issuer's word for a person lasts: `30m`, `8h`, `7d`, from `15m` to `366d`. `off` asks only at sign-in. |
-| `SB_OIDC_RUNNER_SESSION` | `24h` | The same for a person's runners, which work while their owner's app is closed. At least `SB_OIDC_SESSION`. |
+| `SB_OIDC_SESSION` | `off` | How long the issuer's word for a person lasts: `30m`, `1h`, `7d`, from `15m` to `366d`. `off` asks only at sign-in. Set it once the apps in use can show a fresh ID token: one that cannot is signed out each time. |
+| `SB_OIDC_RUNNER_SESSION` | `24h` | The same for a person's runners, which work while their owner's app is closed. At least `SB_OIDC_SESSION`, and only with it. |
 
 The issuer has to give the apps a refresh token (the `offline_access` scope, at most issuers), and a refresh token
 there should stop working when the account is disabled, which is what makes this a gate. On a server set this way,
