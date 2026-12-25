@@ -113,6 +113,7 @@ diesel::table! {
         deleted_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         open_to_org -> Bool,
+        keys_only -> Bool,
     }
 }
 

@@ -121,6 +121,49 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
     );
 }
 
+/// `runner login --shared` makes the runner shared with the org, and is for the sign-in that makes a runner: with a
+/// token, the runner is made already and is what it was made as.
+#[tokio::test]
+async fn a_runner_is_signed_in_as_shared_with_the_org() {
+    let server = TestServer::with_oidc().await;
+    let (issuer, org) = (server.issuer(), server.org("acme").await);
+    let dir = folder("shared", &org);
+    org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
+    Client::new(org.url(), "")
+        .post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test").await, "handle": "bob"}))
+        .await
+        .ok();
+
+    let (ok, said) =
+        ran(runner(&dir, &["login", "--url", org.url(), "--shared", "--token-stdin"]), Some("hbr_none\n")).await;
+    assert!(!ok && said.contains("--shared"), "{said}");
+    let (ok, said) = ran(runner(&dir, &["login", "--url", org.url(), "--open-to-org"]), None).await;
+    assert!(!ok && said.contains("is now --shared"), "{said}");
+
+    let mut login = runner(&dir, &["login", "--url", org.url(), "--name", "rack", "--shared", "--no-browser"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(login.stdout.take().unwrap()).lines();
+    let code = loop {
+        let line = lines.next_line().await.unwrap().expect("the code is shown before it ends");
+        if line.trim().starts_with("TEST-") {
+            break line.trim().to_owned();
+        }
+    };
+    issuer.approve(&code, "bob@example.test").await;
+    let mut said = String::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        said.push_str(&line);
+    }
+    assert!(login.wait().await.unwrap().success());
+    assert!(said.contains("shared with the org"), "{said}");
+
+    let listed = org.me.get("/v1/runners").await.ok();
+    let it = listed["runners"].as_array().unwrap().iter().find(|r| r["name"] == "rack").unwrap();
+    assert_eq!((&it["open_to_org"], &it["keys_only"]), (&json!(true), &json!(false)), "shared, and yet to connect");
+}
+
 #[tokio::test]
 async fn someone_in_two_orgs_says_which_the_runner_is_for() {
     let server = TestServer::with_oidc().await;

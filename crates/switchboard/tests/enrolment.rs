@@ -46,15 +46,16 @@ async fn a_code_makes_one_runner_of_whoever_asked_for_it() {
     assert_eq!(bob.get("/v1/enrolments").await.ok(), json!({"enrolments": []}));
 }
 
-/// A code makes a runner that is its owner's alone. Neither whoever asks for the code nor the machine it is typed
-/// on can have it take asks from the whole org.
+/// A code makes a runner that is its owner's alone, unless whoever asked for the code said it is shared with the
+/// org. The machine the code is typed on has no say in it.
 #[tokio::test]
-async fn a_code_makes_a_runner_that_only_its_owner_asks() {
+async fn a_code_carries_whether_its_runner_is_shared_with_the_org() {
     let org = Org::new().await;
     let (bob, _) = org.person("bob").await;
-    let why = bob.post("/v1/enrolments", json!({"name": "open", "open_to_org": true})).await.fails(422);
-    assert!(why.contains("a runner is one person's"), "{why}");
-    assert_eq!(bob.get("/v1/enrolments").await.ok(), json!({"enrolments": []}), "no code is made of a refused ask");
+    let shared = bob.post("/v1/enrolments", json!({"name": "shared", "open_to_org": true})).await.ok();
+    assert_eq!(shared["open_to_org"], json!(true));
+    let made = machine(&org).post("/v1/enrol", json!({"code": shared["code"], "open_to_org": false})).await.ok();
+    assert_eq!(made["open_to_org"], json!(true), "what the machine says of it is not read");
     let asked = bob.post("/v1/enrolments", json!({"name": "desk"})).await.ok();
     assert_eq!(asked["open_to_org"], json!(false));
     let made = machine(&org).post("/v1/enrol", json!({"code": asked["code"], "open_to_org": true})).await.ok();

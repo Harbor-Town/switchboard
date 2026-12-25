@@ -229,6 +229,7 @@ pub async fn login(
     url: Option<String>,
     org: Option<String>,
     name: Option<String>,
+    shared: bool,
     given: Given,
     no_browser: bool,
 ) -> Result<()> {
@@ -280,7 +281,7 @@ pub async fn login(
         let id_token = who(&http, &url, no_browser).await?;
         let (me, person_token, slug) = person(&http, &url, &id_token, org.as_deref()).await?;
         let name = name.unwrap_or_else(machine);
-        let made = me.post("/v1/runners", &json!({"name": name})).await;
+        let made = me.post("/v1/runners", &json!({"name": name, "open_to_org": shared})).await;
         // The person's token was for making the runner. Made or not, it is not kept.
         let _ = me.post(&format!("/v1/tokens/{person_token}/revoke"), &json!({})).await;
         let made = made.context("could not make the runner")?;
@@ -315,6 +316,11 @@ pub async fn login(
         settings.org.as_deref().unwrap_or("?"),
         file.display()
     );
+    if shared {
+        println!(
+            "It is shared with the org: anyone in it may ask its agents, and they are started on API keys alone. Give it one with `runner key set <harness>`."
+        );
+    }
     Ok(())
 }
 

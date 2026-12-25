@@ -80,6 +80,42 @@ async fn rotate_saves_new_tokens_and_revokes_the_old_ones() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `harbor runner shared` lets everyone in the org ask the agents of the runner in `.harbor.json`, once that runner
+/// has said it runs on API keys alone, and `personal` keeps them to its owner again.
+#[tokio::test]
+async fn runner_shared_and_personal_say_who_may_ask_its_agents() {
+    let org = Org::new().await;
+    let (bob, _) = org.person("bob").await;
+    let mine = org.me.post("/v1/runners", json!({"name": "mine"})).await.ok();
+    let token = mine["token"].as_str().unwrap();
+    let dir = folder(&org, "runner-shared", &org.me.token, token);
+    let agent = json!({"handle": "wren", "name": "wren", "runner": mine["id"]});
+    let wren = org.me.post("/v1/agents", agent).await.ok()["id"].clone();
+    let ask = async || bob.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await.status;
+    assert_eq!(ask().await, 403, "a person's runner starts as theirs alone");
+    let mut watching = org.me.stream(None).await;
+    let mut changed = async |open: bool, keys_only: bool| {
+        watching
+            .until(|e| {
+                e["kind"] == "runner.changed" && e["body"]["open_to_org"] == open && e["body"]["keys_only"] == keys_only
+            })
+            .await
+    };
+    assert!(ran(&dir, &["runner", "shared"]).await.contains("once it connects and says it runs on API keys alone"));
+    changed(true, false).await;
+    assert_eq!(ask().await, 403, "the runner has not said what it runs on");
+    let _stream = Client::new(org.url(), token).stream_keys_only(None).await;
+    changed(true, true).await;
+    assert_eq!(ask().await, 200);
+    assert!(ran(&dir, &["runner", "shared"]).await.contains("and runs on API keys alone"));
+    assert!(ran(&dir, &["runner", "personal"]).await.contains("takes asks only from its owner"));
+    changed(false, true).await;
+    assert_eq!(ask().await, 403);
+    let (ok, printed) = harbor(&dir, &["runner", "ajar"]).await;
+    assert!(!ok && printed.contains("harbor runner shared|personal"), "{printed}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The runner's token in the file is dead, which rotate finds only after it has made the person a new one. That one
 /// is taken back, so no token is left active that no one holds.
 #[tokio::test]

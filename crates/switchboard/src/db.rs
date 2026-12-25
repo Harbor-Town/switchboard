@@ -49,6 +49,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0004_enrolment", include_str!("../../../migrations/0004_enrolment.sql")),
     ("0005_runner_open_to_org", include_str!("../../../migrations/0005_runner_open_to_org.sql")),
     ("0006_one_persons_runner", include_str!("../../../migrations/0006_one_persons_runner.sql")),
+    ("0007_runner_keys_only", include_str!("../../../migrations/0007_runner_keys_only.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -1307,6 +1308,9 @@ pub struct Runner {
     /// Whether anyone in the org may ask the agents it hosts. False keeps that to its owner. It is never true for a
     /// runner with no owner, which everyone may ask whatever this says.
     pub open_to_org: bool,
+    /// Whether the runner said, when it last opened its stream, that while it is open to the org it starts a harness
+    /// on an API key alone. An open runner that has not said so still takes asks from its owner alone.
+    pub keys_only: bool,
     pub here: bool,
 }
 
@@ -1318,6 +1322,7 @@ type RunnerColumns = (
     runner::last_seen_at,
     runner::deleted_at,
     runner::open_to_org,
+    runner::keys_only,
     diesel::expression::SqlLiteral<st::Bool>,
 );
 
@@ -1336,6 +1341,7 @@ fn runner_columns(silent: std::time::Duration) -> RunnerColumns {
         runner::last_seen_at,
         runner::deleted_at,
         runner::open_to_org,
+        runner::keys_only,
         here,
     )
 }
@@ -1564,11 +1570,12 @@ pub async fn enrol(
             if waiting.select(enrolment::id).for_update().first::<Uuid>(c).await.optional()?.is_none() {
                 return Err(Stop::With(Enrolled::NoSuchCode));
             }
-            // A runner is one person's, whatever a code from before that says.
             let runner =
-                make_runner(c, org, &e.name, Some(e.owner_id), false, Some(cap)).await.map_err(|stop| match stop {
-                    Stop::With(why) => Stop::With(Enrolled::Not(why)),
-                    Stop::Db(e) => Stop::Db(e),
+                make_runner(c, org, &e.name, Some(e.owner_id), e.open_to_org, Some(cap)).await.map_err(|stop| {
+                    match stop {
+                        Stop::With(why) => Stop::With(Enrolled::Not(why)),
+                        Stop::Db(e) => Stop::Db(e),
+                    }
                 })?;
             let used = diesel::update(enrolment::table.filter(enrolment::id.eq(e.id)))
                 .set((enrolment::used_at.eq(diesel::dsl::now), enrolment::runner_id.eq(runner)))
@@ -1687,18 +1694,18 @@ pub async fn open_runner(pool: &Pool, org: Uuid, id: Uuid, open_to_org: bool) ->
     .await
 }
 
-/// Who may ask the agents each of these runners hosts: the runner, its owner if it has one, and whether it is open
-/// to the org. A runner that was removed is given as it was left.
+/// Who may ask the agents each of these runners hosts: the runner, its owner if it has one, whether it is open
+/// to the org, and whether it said it keeps to API keys. A runner that was removed is given as it was left.
 pub async fn runner_asks(
     pool: &Pool,
     org: Uuid,
     ids: &[Uuid],
-) -> Result<Vec<(Uuid, Option<Uuid>, bool)>, diesel::result::Error> {
+) -> Result<Vec<(Uuid, Option<Uuid>, bool, bool)>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     runner::table
         .filter(runner::organization_id.eq(org))
         .filter(runner::id.eq_any(ids))
-        .select((runner::id, runner::owner_id, runner::open_to_org))
+        .select((runner::id, runner::owner_id, runner::open_to_org, runner::keys_only))
         .load(&mut c)
         .await
 }
@@ -1811,11 +1818,12 @@ async fn announce_runner(c: &mut AsyncPgConnection, id: Uuid) -> Result<(), dies
     Ok(())
 }
 
-/// The runner opened `stream`, which is now the one that says it is here.
-pub async fn runner_opened(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), diesel::result::Error> {
+/// The runner opened `stream`, which is now the one that says it is here. `keys_only` is what it said of itself as
+/// it did: that open to the org it starts a harness on an API key alone. It holds until the runner next connects.
+pub async fn runner_opened(pool: &Pool, id: Uuid, stream: Uuid, keys_only: bool) -> Result<(), diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     diesel::update(runner::table.find(id).filter(runner::deleted_at.is_null()))
-        .set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now)))
+        .set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now), runner::keys_only.eq(keys_only)))
         .execute(&mut c)
         .await?;
     announce_runner(&mut c, id).await

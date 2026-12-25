@@ -109,11 +109,20 @@ impl Client {
         self.try_stream(after).await.unwrap_or_else(|status| panic!("the stream did not open: {status}"))
     }
 
+    /// The stream, opened as a runner that says it starts its harnesses on API keys alone (`keys_only`).
+    pub async fn stream_keys_only(&self, after: Option<i64>) -> Stream {
+        let query = format!("?keys_only=true{}", after.map(|n| format!("&after={n}")).unwrap_or_default());
+        self.open(&query).await.unwrap_or_else(|status| panic!("the stream did not open: {status}"))
+    }
+
     /// The stream, or the status it was refused with.
     pub async fn try_stream(&self, after: Option<i64>) -> Result<Stream, u16> {
-        let after = after.map(|n| format!("?after={n}")).unwrap_or_default();
+        self.open(&after.map(|n| format!("?after={n}")).unwrap_or_default()).await
+    }
+
+    async fn open(&self, query: &str) -> Result<Stream, u16> {
         // http becomes ws, and https becomes wss.
-        let mut req = format!("{}/v1/stream{after}", self.url.replacen("http", "ws", 1)).into_client_request().unwrap();
+        let mut req = format!("{}/v1/stream{query}", self.url.replacen("http", "ws", 1)).into_client_request().unwrap();
         req.headers_mut().insert("authorization", format!("Bearer {}", self.token).parse().unwrap());
         let mut ws = match harbor_sdk::tls::connect(req).await {
             Ok((ws, _)) => ws,

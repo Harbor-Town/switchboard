@@ -1,9 +1,11 @@
 //! `harbor`, a small command-line client for a switchboard, for trying things by hand.
 //!
-//!   harbor init [--org demo] [--person me] [--email E] [--url http://127.0.0.1:4600] [--days N]
+//!   harbor init [--org demo] [--person me] [--email E] [--url http://127.0.0.1:4600] [--days N] [--shared]
 //!                                                                          make an org, a person and a runner; save .harbor.json.
 //!                                                                          With an email, also say how that person signs in to the app.
 //!                                                                          The runner is the person's, and takes asks from them alone
+//!                                                                          unless --shared lets everyone in the org ask its agents
+//!   harbor runner shared|personal                                          share that runner with the org, where it runs on API keys alone, or keep it to its owner again
 //!   harbor agent <handle> [--instructions TEXT] [--harness H] [--model M]  make an agent hosted on that runner
 //!   harbor set <handle> [--instructions TEXT] [--harness H] [--model M]    change an agent; an empty harness or model clears it
 //!   harbor rename <handle> <new handle>                                    give an agent a new handle; its id stays
@@ -108,9 +110,10 @@ async fn main() -> Result<()> {
         let org = take(&mut args, "--org").unwrap_or("demo".into());
         let person = take(&mut args, "--person").unwrap_or("me".into());
         let email = take(&mut args, "--email");
+        let shared = take_flag(&mut args, "--shared");
         // Said, since a flag this does not know is passed over, and the runner made would be closed.
         if take_flag(&mut args, "--open-to-org") {
-            bail!("--open-to-org is gone: a runner is one person's, and takes asks from them alone");
+            bail!("--open-to-org is now --shared: a runner the whole org asks, which runs on API keys alone");
         }
         let days: Option<i64> =
             take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
@@ -129,7 +132,7 @@ async fn main() -> Result<()> {
         let r = call(
             http.post(format!("{url}/v1/admin/orgs/{id}/runners"))
                 .bearer_auth(&admin)
-                .json(&json!({"name": "local", "days": days, "owner": p["id"]})),
+                .json(&json!({"name": "local", "days": days, "owner": p["id"], "open_to_org": shared})),
         )
         .await?;
         let saved = json!({"url": url, "org": org, "person": person, "person_token": p["token"], "runner": "local", "runner_token": r["token"]});
@@ -282,6 +285,28 @@ async fn main() -> Result<()> {
                     }
                     _ => {}
                 }
+            }
+        }
+        "runner" => {
+            let shared = match args.first().map(String::as_str) {
+                Some("shared") => true,
+                Some("personal") => false,
+                _ => bail!("harbor runner shared|personal"),
+            };
+            // The switchboard takes the runner's id, which the runner's own token can ask for.
+            let me = call(http.get(format!("{url}/v1/me")).bearer_auth(runner_token)).await?;
+            let id = me["runner"].as_str().context("the runner token in .harbor.json is not a runner's")?;
+            let change = http.post(format!("{url}/v1/runners/{id}")).bearer_auth(token);
+            let now = call(change.json(&json!({"open_to_org": shared}))).await?;
+            let name = saved["runner"].as_str().unwrap_or_default();
+            match (shared, now["keys_only"] == true) {
+                (true, true) => println!(
+                    "runner `{name}` is shared: it takes asks from everyone in the org, and runs on API keys alone"
+                ),
+                (true, false) => println!(
+                    "runner `{name}` is shared, and takes asks from everyone in the org once it connects and says it runs on API keys alone: start it, or update it if it is running"
+                ),
+                (false, _) => println!("runner `{name}` now takes asks only from its owner"),
             }
         }
         "tokens" => {
@@ -456,7 +481,7 @@ async fn main() -> Result<()> {
             println!("@{handle} is removed from the org; their tokens no longer work");
         }
         _ => bail!(
-            "usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate | runner open|close"
+            "usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate | runner shared|personal"
         ),
     }
     Ok(())

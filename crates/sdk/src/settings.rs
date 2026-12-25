@@ -58,6 +58,10 @@ pub struct Settings {
     /// Where a new agent's folder is made. None is `~/Harbor/<org>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// The API key a command line of the owner's own runs on, by its name (one of `SHARED_KEYS`). A runner shared
+    /// with the org starts such a command line only once this is said; one that is a person's own does not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_key: Option<String>,
     /// By agent id, so that an agent keeps its folder when it is renamed.
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
@@ -86,6 +90,7 @@ impl Default for Settings {
             tools: true,
             keep_awake: true,
             folder: None,
+            harness_key: None,
             agents: BTreeMap::new(),
         }
     }
@@ -161,6 +166,26 @@ pub const OPTIONS: &[Opt] = &[
         title: "Keep this computer awake",
         help: "The computer does not go to sleep while an agent is working on a task.",
     },
+    Opt {
+        key: "harness_key",
+        flag: None,
+        kind: "choice",
+        choices: SHARED_KEYS,
+        title: "Key for your own agent program",
+        help: "For a runner shared with the org whose agent program is a command line of your own: the API key that program runs on. A shared runner does not start it until you say which. Empty says none.",
+    },
+];
+
+/// What a runner shared with the org may start a harness on, by the names the harnesses read them from: API keys,
+/// and the switches that say the key is a cloud provider's own. Never what a harness is signed in to itself on the
+/// machine, which is one person's plan, and never a token that stands for a sign-in (`ANTHROPIC_AUTH_TOKEN`).
+pub const SHARED_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "GEMINI_API_KEY",
 ];
 
 fn home() -> PathBuf {
@@ -294,6 +319,16 @@ impl Settings {
             "harness" => self.harness = text().ok_or_else(|| bad("name an agent program"))?,
             "model" => self.model = text(),
             "folder" => self.folder = text().map(PathBuf::from),
+            "harness_key" => {
+                let name = text().map(|name| name.to_ascii_uppercase());
+                if let Some(name) = name.as_deref().filter(|name| !SHARED_KEYS.contains(name)) {
+                    return Err(bad(format!(
+                        "`{name}` is not a key a shared runner runs on; those are {}",
+                        SHARED_KEYS.join(", ")
+                    )));
+                }
+                self.harness_key = name;
+            }
             _ => {
                 return Err(bad(format!(
                     "there is no setting `{key}`; there are {}",
@@ -390,6 +425,7 @@ mod tests {
     #[case("model", " opus ", |s: &Settings| s.model.as_deref() == Some("opus"))]
     #[case("folder", "/work", |s: &Settings| s.folder.as_deref() == Some(Path::new("/work")))]
     #[case("url", "http://here/", |s: &Settings| s.url == "http://here")]
+    #[case("harness_key", "openai_api_key", |s: &Settings| s.harness_key.as_deref() == Some("OPENAI_API_KEY"))]
     fn a_setting_is_changed_from_its_written_form(
         #[case] key: &str,
         #[case] value: &str,
@@ -404,6 +440,7 @@ mod tests {
     #[case("sandbox", "maybe", "neither on nor off")]
     #[case("token", "harbor_r_x", "there is no setting `token`")]
     #[case("url", " ", "cannot be empty")]
+    #[case("harness_key", "ANTHROPIC_AUTH_TOKEN", "is not a key a shared runner runs on")]
     fn a_bad_change_is_refused(#[case] key: &str, #[case] value: &str, #[case] why: &str) {
         let e = Settings::default().set(key, value).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
@@ -415,7 +452,7 @@ mod tests {
         s.set("sandbox", "off").unwrap();
         let d = s.describe();
         let keys: Vec<&str> = d["options"].as_array().unwrap().iter().map(|o| o["key"].as_str().unwrap()).collect();
-        assert_eq!(keys, vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake"]);
+        assert_eq!(keys, vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake", "harness_key"]);
         assert_eq!(
             (&d["options"][1]["value"], &d["options"][1]["default"], &d["options"][1]["flag"]),
             (&json!(false), &json!(true), &json!("--unrestricted"))

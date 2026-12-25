@@ -5,11 +5,12 @@
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
 //!                 [--no-keep-awake] [--parent-pipe]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
-//!   runner login  --url URL [--org SLUG] [--name NAME] [--no-browser]
+//!   runner login  --url URL [--org SLUG] [--name NAME] [--shared] [--no-browser]
 //!                 [--token-stdin | --code-stdin] [--config FILE]
 //!   runner logout [--config FILE]
 //!   runner key    [list [--json] | set NAME | remove NAME]
 //!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
+//!                 [--shared]
 //!   runner --version [--json]
 //!
 //! A runner goes by its settings file (`harbor_sdk::settings`): which switchboard, where its token is kept, how its
@@ -35,6 +36,11 @@
 //! `GEMINI_API_KEY`), or one kept on the machine with `runner key set claude`, which reads it from standard input and
 //! keeps it where the runner's token is. A harness with no key runs on what it is signed in to itself on the
 //! machine, such as its owner's Claude plan (see `keys`).
+//!
+//! That is a runner of one person's, whose agents only they ask. One shared with the org (`runner login --shared`,
+//! or the app's switch) is asked by everyone in it, and starts a harness on an API key alone: an agent whose harness
+//! has none says so and runs nothing, and so does one on opencode, or on a command line of the owner's own until
+//! the owner says which key it runs on (`runner config set harness_key`). `probe --shared` tries a harness that way.
 //!
 //! A harness runs inside the machine's sandbox (see `sandbox`), where it writes only in its agent's folder and cannot
 //! read the places keys are kept. `--unrestricted`, or `sandbox` off in the settings, runs it as the person who
@@ -70,6 +76,7 @@ mod signin;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -115,12 +122,15 @@ async fn main() -> Result<()> {
             let timeout = Duration::from_secs(args.value("--timeout").and_then(|s| s.parse().ok()).unwrap_or(120));
             let (handshake_only, trace, sandboxed) =
                 (args.flag("--handshake-only"), args.flag("--trace"), args.flag("--sandbox"));
+            // As a runner shared with the org would start it: on an API key or not at all.
+            let stated = conf::load_or_new(&conf::file(config)).ok().and_then(|s| s.harness_key);
+            let whose = keys::Shared { shared: args.flag("--shared"), stated: stated.as_deref() };
             let harness = args
                 .0
                 .get(1)
                 .context("say which harness: mock, claude, codex, gemini, opencode, or a command line")?
                 .clone();
-            let ok = probe(&harness, model, &cwd, &prompt, handshake_only, trace, sandboxed, timeout).await;
+            let ok = probe(&harness, whose, model, &cwd, &prompt, handshake_only, trace, sandboxed, timeout).await;
             if let Err(e) = &ok {
                 println!("  FAILED     {e:#}");
             }
@@ -132,9 +142,13 @@ async fn main() -> Result<()> {
         }
         Some("login") => {
             let (url, org, name) = (args.value("--url"), args.value("--org"), args.value("--name"));
+            // A runner for everyone in the org to ask, which starts its harnesses on API keys alone (`keys`).
+            let shared = args.flag("--shared");
             // Said, since a flag this parser does not know is passed over, and the runner made would be closed.
             if args.flag("--open-to-org") {
-                anyhow::bail!("--open-to-org is gone: a runner is one person's, and takes asks from them alone");
+                anyhow::bail!(
+                    "--open-to-org is now --shared: a runner the whole org asks, which runs on API keys alone"
+                );
             }
             let given = match (args.flag("--token-stdin"), args.flag("--code-stdin")) {
                 (true, true) => anyhow::bail!("give a token or a code, not both"),
@@ -147,8 +161,13 @@ async fn main() -> Result<()> {
                     "--org and --name are for signing in here: a token or a code is a runner's already, with its org and its name"
                 );
             }
+            if given != login::Given::Nothing && shared {
+                anyhow::bail!(
+                    "--shared is for signing in here: a token or a code is a runner's already, shared or not as it was made"
+                );
+            }
             let no_browser = args.flag("--no-browser");
-            login::login(&conf::file(config), url, org, name, given, no_browser).await
+            login::login(&conf::file(config), url, org, name, shared, given, no_browser).await
         }
         Some("logout") => login::logout(&conf::file(config)).await,
         Some("config") => conf::command(&conf::file(config), &args.0[1..], json),
@@ -160,6 +179,7 @@ async fn main() -> Result<()> {
                 renews,
                 conf: Arc::new(conf),
                 changed: Arc::default(),
+                shared: Arc::default(),
                 names: Arc::default(),
                 running: Arc::default(),
             };
@@ -317,6 +337,7 @@ fn expiring(me: &Value) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 async fn probe(
     harness: &str,
+    whose: keys::Shared<'_>,
     model: Option<String>,
     cwd: &Path,
     prompt: &str,
@@ -326,7 +347,7 @@ async fn probe(
     timeout: Duration,
 ) -> Result<()> {
     let cmd = acp::command(harness);
-    let given = keys::given(&cmd)?;
+    let given = keys::given(&cmd, whose)?;
     println!(
         "{harness}: {}{}",
         cmd.join(" "),
@@ -464,6 +485,9 @@ struct Setup {
     /// The ids of hosted agents that changed since their session began. Each begins its next turn in a new session,
     /// so new instructions, a new harness or a new model take effect then.
     changed: Arc<Mutex<HashSet<String>>>,
+    /// Whether this runner is shared with the org, as the switchboard last said: it then starts a harness on an API
+    /// key alone (`keys::decide_shared`). A runner with no owner is everyone's, and so is shared.
+    shared: Arc<AtomicBool>,
     /// The turns under way, task to agent, for closing them if the runner is stopped.
     running: Arc<Mutex<HashMap<String, String>>>,
     /// Everyone in the org, id to handle, as the stream last gave them. For telling an agent who wrote to it.
@@ -491,8 +515,13 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         );
     }
     // Said once, here, where whoever started the runner reads it: a kept key that cannot be read fails every turn.
+    let shared = hosted.setup.shared.load(Ordering::Relaxed);
+    if shared {
+        say!("runner: shared with the org: its agents are started on API keys alone, never on what is signed in here");
+    }
     if let Ok(now) = hosted.setup.conf.now()
-        && let Err(e) = keys::given(&acp::command(&now.harness))
+        && let Err(e) =
+            keys::given(&acp::command(&now.harness), keys::Shared { shared, stated: now.harness_key.as_deref() })
     {
         say!("runner: {e:#}. Turns on this harness fail until it can");
     }
@@ -576,6 +605,7 @@ impl Hosted {
     async fn learn(&mut self) -> Result<()> {
         let me = self.api.get("/v1/me").await?;
         self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
+        self.shares(me["owner"].is_null() || me["open_to_org"] == true);
         let renewed = self.setup.renews
             && login::renew(&self.api, &self.setup.conf, &me).await.unwrap_or_else(|e| {
                 say!("runner: its token is close to running out and could not be replaced: {e:#}");
@@ -596,6 +626,20 @@ impl Hosted {
             self.actor(a, false);
         }
         Ok(())
+    }
+
+    /// Take up whether the runner is shared with the org. Each agent begins its next turn in a new session if that
+    /// changed, since a harness holds what it was started on.
+    fn shares(&self, shared: bool) {
+        if self.setup.shared.swap(shared, Ordering::Relaxed) != shared && !self.runner.is_empty() {
+            say!(
+                "runner: {}",
+                match shared {
+                    true => "now shared with the org: its agents are started on API keys alone from their next turn",
+                    false => "now its owner's alone: its agents may run on what is signed in here from their next turn",
+                }
+            );
+        }
     }
 
     /// An actor as the directory or an `actor.changed` event gives it. A new agent this runner hosts gets a worker.
@@ -633,7 +677,8 @@ impl Hosted {
 
 /// Hold the stream open. On connect, pick up what was already waiting; after that, take tasks as they open.
 async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, last: &mut Option<i64>) -> Result<()> {
-    let mut ws = api.stream(*last).await?;
+    // Said with the stream: the switchboard lets others ask a shared runner's agents only while it has said this.
+    let mut ws = api.stream_keys_only(*last).await?;
     // The stream is open, so nothing from here on is missed. Now read what changed while this runner was away.
     hosted.learn().await?;
     let stops = hosted.stops.clone();
@@ -681,6 +726,10 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {
             hosted.actor(&e["body"], true);
+        }
+        // This runner was shared with the org, or taken back.
+        if e["kind"] == "runner.changed" && e["body"]["id"] == hosted.runner.as_str() {
+            hosted.shares(e["body"]["owner"].is_null() || e["body"]["open_to_org"] == true);
         }
         if e["kind"] != "message" {
             continue;
@@ -798,9 +847,16 @@ async fn turn(
     // So do a folder or a setting changed since: the session begins again with what holds now.
     let now = setup.conf.now()?;
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
-    // And a key kept or removed since: a harness holds the keys it was started with.
-    let began_with =
-        format!("{cwd:?} {} {} {} {:?} {:?}", now.sandbox, now.tools, now.harness, now.model, keys::changed());
+    // And a key kept or removed since, or the runner shared or taken back: a harness holds what it was started with.
+    let whose = keys::Shared { shared: setup.shared.load(Ordering::Relaxed), stated: now.harness_key.as_deref() };
+    let began_with = format!(
+        "{cwd:?} {} {} {} {:?} {:?} {whose:?}",
+        now.sandbox,
+        now.tools,
+        now.harness,
+        now.model,
+        keys::changed()
+    );
     if session.as_ref().is_some_and(|s| s.began_with != began_with) {
         *session = None;
     }
@@ -809,7 +865,7 @@ async fn turn(
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
         let cmd = harness(&startup, &acp::command(&now.harness))?;
-        let given = keys::given(&cmd)?;
+        let given = keys::given(&cmd, whose)?;
         let mut h = Harness::spawn(
             &if now.sandbox {
                 sandbox::wrap(&cmd, cwd, &sandbox::own_files(setup.conf.file.as_deref(), &now.token), given.plan)?
@@ -1111,6 +1167,7 @@ mod tests {
             renews: false,
             conf: Arc::new(conf),
             changed: Arc::default(),
+            shared: Arc::default(),
             names: Arc::default(),
             running: Arc::default(),
         };
