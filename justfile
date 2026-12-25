@@ -98,7 +98,7 @@ clippy:
 # What CI runs on a pull request (.github/workflows/check.yml). Needs Docker, for `just test-db`.
 check: lint test
 
-# The installers (install/): lint the shell, and compare the pinned SHA-256s with what their publishers serve.
+# The installers (install/), the runner's and the switchboard's: lint the shell, and compare the pins with what their publishers serve.
 install-check:
     shellcheck install/*.sh
     sh install/pins.sh --check

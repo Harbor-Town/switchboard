@@ -61,6 +61,22 @@ jobs:
           persist-credentials: false
       - run: sudo sh install/test.sh
 
+  # The installer that runs a switchboard (install/switchboard.sh), with the released image it pins: Postgres beside
+  # it, Caddy in front with a certificate of the test's own, an organization and its first admin's invite.
+  switchboard:
+    name: switchboard on ${{ matrix.machine }}
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo sh install/test-switchboard.sh
+
   containers:
     name: ${{ matrix.image }}
     strategy:

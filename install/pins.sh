@@ -1,6 +1,8 @@
 #!/bin/sh
 # The installers name every file they download with its SHA-256. This keeps those lines true.
 #
+# switchboard.sh, which runs the server, names the same release's image, by its version alone.
+#
 #   sh install/pins.sh --check                      compare them with the lists the publishers serve; changes nothing
 #   sh install/pins.sh <runner version> [<node version>]   pin another release, in install.sh and install.ps1 alike
 #   sh install/pins.sh --from <SHA256SUMS> <runner version>   the same, with the runner's list read from a file: a
@@ -15,7 +17,8 @@ die() {
   printf 'pins.sh: %s\n' "$*" >&2
   exit 1
 }
-now() { sed -n "s/^$1=//p" install.sh; }
+# now <name> [<file>]: a pin as a shell script has it now.
+now() { sed -n "s/^$1=//p" "${2:-install.sh}"; }
 now_ps1() { sed -n "s/^\\\$$1 = '\\(.*\\)'\$/\\1/p" install.ps1; }
 
 from=''
@@ -66,18 +69,19 @@ install.sh NODE_SHA256_arm64 $n_arm
 install.ps1 RunnerVersion $runner
 install.ps1 RunnerSha256 $r_win
 install.ps1 NodeVersion $node
-install.ps1 NodeSha256 $n_win"
+install.ps1 NodeSha256 $n_win
+switchboard.sh SWITCHBOARD_VERSION $runner"
 
 wrong=0
 while read -r file name want; do
-  if [ "$file" = install.sh ]; then has=$(now "$name"); else has=$(now_ps1 "$name"); fi
+  case $file in *.sh) has=$(now "$name" "$file") ;; *) has=$(now_ps1 "$name") ;; esac
   [ -n "$has" ] || die "$file has no pin called $name"
   [ -n "$want" ] || die "there is nothing to pin $name of $file to"
   [ "$has" = "$want" ] && continue
   if [ "$check" = 1 ]; then
     printf '%s: %s is %s, and its publisher says %s\n' "$file" "$name" "$has" "$want" >&2
     wrong=1
-  elif [ "$file" = install.sh ]; then
+  elif [ "$file" != install.ps1 ]; then
     sed "s|^$name=.*|$name=$want|" "$file" >"$file.new" && cat "$file.new" >"$file" && rm "$file.new"
     printf '%s: %s=%s\n' "$file" "$name" "$want"
   else
