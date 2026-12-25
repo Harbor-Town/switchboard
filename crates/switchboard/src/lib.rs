@@ -444,6 +444,8 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         }
     });
     let listener_app = app.clone();
+    let (listening_tx, listening) = tokio::sync::oneshot::channel();
+    let mut listening_tx = Some(listening_tx);
     tokio::spawn(async move {
         let app = listener_app;
         while let Some(heard) = heard_rx.recv().await {
@@ -469,11 +471,17 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
                     let orgs: Vec<Uuid> = app.directories.lock().unwrap().keys().copied().collect();
                     orgs.into_iter().for_each(|org| app.forget_directory(org));
                     app.hub.poke_all();
+                    if let Some(first) = listening_tx.take() {
+                        let _ = first.send(());
+                    }
                 }
             }
         }
     });
 
+    // Nothing is served until this instance hears what is announced. A runner's arrival is pushed only when it is
+    // heard, and never again: one that arrived before then would be here and no stream would have been told.
+    listening.await?;
     // The caller's address is kept with each request, for limiting wrong admin tokens.
     axum::serve(listener, api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
