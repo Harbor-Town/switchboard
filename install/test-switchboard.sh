@@ -49,6 +49,10 @@ ok "the database is named, or asked for here: none is assumed"
 refused "an issuer with no audience" --issuer https://id.example.com
 refused "an audience with no issuer" --audience abc
 refused "an issuer that is not https" --issuer http://id.example.com --audience abc
+refused "emails taken as verified with no issuer to say them" --email-verified assumed
+refused "a word for --email-verified that it does not know" --issuer https://id.example.com --audience abc --email-verified yes
+sh "$installer" --dry-run --database-here --issuer https://id.example.com --audience abc --email-verified assumed >"$out/assumed" 2>&1 || fail "a dry run with --email-verified assumed failed" "$out/assumed"
+grep -q 'taken as verified' "$out/assumed" || fail "the plan does not say emails are taken as verified" "$out/assumed"
 refused "a domain with a space in it" --domain 'sb.example.com evil'
 refused "an organization with no admin" --org acme
 refused "an admin that is no email" --org acme --admin ann

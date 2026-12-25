@@ -19,6 +19,9 @@
 //!                     sign in by an invite's code)
 //!   SB_OIDC_AUDIENCE  what an ID token's `aud` must contain: the client id the issuer gave the apps. Needed with an issuer.
 //!   SB_OIDC_AMR       if set, an ID token's `amr` must contain it, such as `otp`
+//!   SB_OIDC_EMAIL_VERIFIED  `assumed`: an ID token that does not say whether its email is verified is believed, as
+//!                     one that says it is. For a company's own directory that leaves the word out, as Okta does.
+//!                     One that says the email is not verified is refused all the same (default: it must say so)
 //!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
 
 use switchboard::limit::{Limits, Net, Rate};
@@ -38,7 +41,16 @@ async fn main() -> anyhow::Result<()> {
     };
     let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let oidc = match (set("SB_OIDC_ISSUER"), set("SB_OIDC_AUDIENCE")) {
-        (Some(issuer), Some(audience)) => Some(switchboard::OidcConfig { issuer, audience, amr: set("SB_OIDC_AMR") }),
+        (Some(issuer), Some(audience)) => {
+            let email_assumed = match set("SB_OIDC_EMAIL_VERIFIED").as_deref() {
+                None => false,
+                Some("assumed") => true,
+                Some(other) => {
+                    anyhow::bail!("SB_OIDC_EMAIL_VERIFIED: `{other}` is not `assumed`, the one thing it can say")
+                }
+            };
+            Some(switchboard::OidcConfig { issuer, audience, amr: set("SB_OIDC_AMR"), email_assumed })
+        }
         (None, None) => None,
         _ => anyhow::bail!("SB_OIDC_ISSUER and SB_OIDC_AUDIENCE go together: set both or neither"),
     };

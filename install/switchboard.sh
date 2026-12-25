@@ -38,6 +38,9 @@
 #   --audience ID    the client id that issuer gave the Harbor apps. Both or neither: with neither, people join by
 #                    an invite link (--issuer none goes back to that)
 #   --amr NAME       a way of signing in the issuer's token must name, such as otp or mfa (--amr none: any)
+#   --email-verified assumed
+#                    take an email as verified when the issuer's token does not say. For a directory of your own
+#                    that leaves it out, as Okta does (--email-verified none: the token must say so)
 #   --ca-bundle FILE the certificate authorities the switchboard trusts when it reads the issuer's keys, in place of
 #                    the public ones. For an issuer whose certificate is from your own CA: once this machine trusts
 #                    that CA, its bundle is /etc/ssl/certs/ca-certificates.crt (Debian, Ubuntu) or
@@ -80,15 +83,15 @@ die() {
 }
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
-domain='' cert='' key='' bind='' listen='' url='' issuer='' audience='' amr='' ca='' image=''
+domain='' cert='' key='' bind='' listen='' url='' issuer='' audience='' amr='' email_verified='' ca='' image=''
 database_file='' database_ca='' database_here=0 org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain | --cert | --key | --bind | --listen | --url | --issuer | --audience | --amr | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
+    --domain | --cert | --key | --bind | --listen | --url | --issuer | --audience | --amr | --email-verified | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
         --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --url) url=$2 ;;
-        --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --ca-bundle) ca=$2 ;;
+        --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --email-verified) email_verified=$2 ;; --ca-bundle) ca=$2 ;;
         --database-url-file) database_file=$2 ;; --database-ca) database_ca=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
       esac
       shift 2
@@ -113,6 +116,7 @@ saved() { sed -n "s/^$1=//p" "$DIR/settings.env" 2>/dev/null || :; }
 domain=${domain:-$(saved DOMAIN)} cert=${cert:-$(saved CERT)} key=${key:-$(saved KEY)} bind=${bind:-$(saved BIND)}
 listen=${listen:-$(saved LISTEN)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
+email_verified=${email_verified:-$(saved EMAIL_VERIFIED)}
 [ -z "$database_ca" ] || [ "$database_here" = 0 ] || die "--database-ca is for a database of your own, not for --database-here"
 # What this run was given is told from what an earlier one kept: a new address at RDS takes Amazon's unless this
 # run names another.
@@ -120,8 +124,9 @@ database_ca_given=$database_ca
 database_ca=${database_ca:-$(saved DATABASE_CA)}
 listen=${listen:-127.0.0.1:4600}
 image=${image:-$SWITCHBOARD_IMAGE:$SWITCHBOARD_VERSION}
-[ "$issuer" != none ] || issuer='' audience='' amr=''
+[ "$issuer" != none ] || issuer='' audience='' amr='' email_verified=''
 [ "$amr" != none ] || amr=''
+[ "$email_verified" != none ] || email_verified=''
 [ "$domain" != none ] || domain='' cert='' key='' bind=''
 if [ "$cert" = none ] || [ "$key" = none ]; then cert='' key=''; fi
 [ "$bind" != none ] || bind=''
@@ -173,9 +178,11 @@ if [ -n "$issuer" ]; then
   [ -n "$audience" ] || die "--issuer needs --audience: the client id the issuer gave the Harbor apps"
   plain --audience "$audience" 'A-Za-z0-9._~@:/-'
   [ -z "$amr" ] || plain --amr "$amr" 'A-Za-z0-9._:-'
+  case $email_verified in '' | assumed) ;; *) die "--email-verified takes assumed, or none" ;; esac
 else
   [ -z "$audience" ] || die "--audience needs --issuer: both, or neither"
   [ -z "$amr" ] || die "--amr needs --issuer"
+  [ -z "$email_verified" ] || die "--email-verified needs --issuer"
 fi
 if [ -n "$cert$key" ]; then
   { [ -n "$cert" ] && [ -n "$key" ]; } || die "--cert and --key go together"
@@ -237,6 +244,7 @@ else
 fi
 if [ -n "$issuer" ]; then
   say "sign-in      at $issuer, as the client $audience${amr:+, by $amr}"
+  [ -z "$email_verified" ] || say "  emails     taken as verified when the issuer's token does not say"
   [ -z "$ca" ] || say "  trusting   the certificate authorities in $ca"
 else
   say "sign-in      by invite link: no issuer"
@@ -335,6 +343,7 @@ URL=$url
 ISSUER=$issuer
 AUDIENCE=$audience
 AMR=$amr
+EMAIL_VERIFIED=$email_verified
 CA=$ca
 DATABASE_CA=$database_ca
 DATABASE_HERE=$((1 - own_database))
@@ -360,6 +369,7 @@ COMPOSE
     say "      SB_OIDC_ISSUER: \"$issuer\""
     say "      SB_OIDC_AUDIENCE: \"$audience\""
     [ -z "$amr" ] || say "      SB_OIDC_AMR: \"$amr\""
+    [ -z "$email_verified" ] || say "      SB_OIDC_EMAIL_VERIFIED: \"$email_verified\""
   fi
   [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
   [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"

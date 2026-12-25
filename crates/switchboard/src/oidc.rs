@@ -2,7 +2,9 @@
 //!
 //! This is plain OIDC and nothing about any one provider: the issuer's keys are found through its discovery document,
 //! and a token is believed if one of them signed it, it was made for this server's audience, it is in date, and it
-//! says the email was verified. What is taken from it is the email, and nothing else decides who someone is.
+//! says the email was verified. An issuer that leaves that word out of its ID tokens, as Okta does when it gives an
+//! access token as well, can be believed without it, if this server is told to (`OidcConfig::email_assumed`): that
+//! is for a company's own directory, where the company gives each person their email. What is taken from it is the email, and nothing else decides who someone is.
 
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,8 @@ pub struct OidcConfig {
     pub audience: String,
     /// If set, a token's `amr` must contain it. It names how the person proved themself, such as `otp`.
     pub amr: Option<String>,
+    /// Whether an email the token says nothing about is taken as verified. One it says is not verified never is.
+    pub email_assumed: bool,
 }
 
 /// The issuer's keys are read again no more often than this, however many tokens name a key that is not among them.
@@ -163,12 +167,16 @@ impl Oidc {
         let verified = match &claims.email_verified {
             Some(Value::Bool(v)) => *v,
             Some(Value::String(v)) => v == "true",
-            _ => false,
+            Some(_) => false,
+            None => self.cfg.email_assumed,
         };
         match claims.email {
             Some(email) if verified => {
                 Ok(Proved { email: email.trim().to_lowercase(), name: claims.name, hash, good_until })
             }
+            Some(_) if claims.email_verified.is_none() => Err(refused(
+                "it does not say its email is verified. If this issuer is a company's own directory that leaves that out, as Okta does, the server can be told to take its emails as verified (SB_OIDC_EMAIL_VERIFIED=assumed)",
+            )),
             Some(_) => Err(refused("its email is not verified")),
             None => Err(refused("it carries no email")),
         }

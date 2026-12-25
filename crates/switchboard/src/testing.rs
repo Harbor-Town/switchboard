@@ -169,7 +169,17 @@ impl TestServer {
 
     /// A server that trusts this issuer's ID tokens for this audience and lets pages at `origins` call it.
     pub async fn with_oidc(issuer: &str, audience: &str, amr: Option<&str>, origins: &[&str]) -> Self {
-        let oidc = crate::OidcConfig { issuer: issuer.into(), audience: audience.into(), amr: amr.map(Into::into) };
+        let oidc = crate::OidcConfig {
+            issuer: issuer.into(),
+            audience: audience.into(),
+            amr: amr.map(Into::into),
+            email_assumed: false,
+        };
+        Self::trusting(oidc, origins).await
+    }
+
+    /// A server that trusts an issuer as these settings say.
+    pub async fn trusting(oidc: crate::OidcConfig, origins: &[&str]) -> Self {
         Self::with(
             crate::limit::Limits::off(),
             Accounts { oidc: Some(oidc), origins: origins.iter().map(|o| (*o).into()).collect() },
