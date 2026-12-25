@@ -60,8 +60,16 @@ for: `runner key set openrouter_api_key` keeps one by its name, and `runner key 
 A harness with no key runs on what it is signed in to itself on the machine: a Claude, ChatGPT or Google plan,
 which is how a person's own computer mostly runs, with nothing to set up. The order is the same on every machine: a
 key in the environment, then a kept key, then the harness's own sign-in. Whose sign-in a machine holds is its
-owner's business, and a runner takes asks from its owner alone. A harness with neither a key nor a sign-in says so
-when it is asked for a session, and its agent answers with how to give it one.
+owner's business, and a personal runner takes asks from its owner alone. A harness with neither a key nor a sign-in
+says so when it is asked for a session, and its agent answers with how to give it one.
+
+A runner shared with the org (`runner login --shared`) never uses a sign-in: a plan is one person's, not for an org
+to spend. It starts a harness on an API key alone, from the environment or kept with `runner key set`:
+`ANTHROPIC_API_KEY` (or Bedrock or Vertex) for claude, `OPENAI_API_KEY` or `CODEX_API_KEY` for codex,
+`GEMINI_API_KEY` for gemini. opencode on a shared runner is coming soon. A command line of your own runs there once
+you say which of those keys it runs on, with `runner config set harness_key <name>`. An agent whose harness has no
+such key answers with why, and nothing is started. `runner key list --json` says, per harness, whether a shared
+runner would start it.
 
 `runner sign-in` signs a harness in, by the ways the harness itself offers, as an editor does:
 
@@ -119,12 +127,17 @@ runner logout                                    # revoke the token and forget i
   another address in the settings file, `--url` or `HARBOR_URL`, it stops and says so. To move a runner to another
   switchboard, `runner logout` and `runner login` again. If you are in several orgs, `--org <slug>` says which; a runner belongs to one. A program that has
   already made the runner hands over its token with `runner login --token-stdin`.
-- **Who may ask.** A runner you sign in is your own machine, so its agents take asks from you alone: a message
-  from anyone else that addresses one is refused, though everyone still reads what the agents do. A runner is
-  one person's, on one machine, and is not shared with the rest of the org.
+- **Who may ask.** A runner you sign in is personal: your own machine, so its agents take asks from you alone. A
+  message from anyone else that addresses one is refused, though everyone still reads what the agents do.
+  `runner login --shared` makes one shared with the org instead, which takes asks from everyone in it and runs on
+  API keys alone, as said under Try it, and `harbor init --shared` makes its runner so. A runner stays as it was made: to change
+  one, remove it and sign in another. A runner from before runners had owners is the org's, and runs as a shared
+  one does.
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
-  kept (never the token), the harness and model, the switches below, and each agent's folder. It is
-  `runner.json` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
+  kept (never the token), the harness and model, the switches below, and each agent's folder. It is TOML, with the
+  `version` of its format first: a runner refuses a file written by a newer one instead of guessing at it. It is written whole at every change, so
+  a comment typed into it is not kept. It is
+  `runner.toml` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
   on a Mac, `~/.config/harbor` on Linux and `%LOCALAPPDATA%\Harbor\config` on Windows (`HARBOR_HOME` moves it).
   Every change to it is made under a lock, so the runner, `runner config` and the app never lose each other's, and a
   file that cannot be read is never written over. `--config <file>` names another, which is how one machine runs a second runner. `runner config show --json`
@@ -296,8 +309,9 @@ just load --orgs 1 --posters 32 --subs 100 --secs 5
   with 423 and the admin's reason. Replies owed still close their tasks, and nothing about an agent changes.
 - **A person's machine takes asks from that person.** A runner with an owner refuses, with 403, a message from
   anyone else that would open a task for one of its agents. Reading is not limited by this. Every runner a
-  switchboard makes now has an owner and is not opened to the org: `open_to_org` and a runner with no owner are
-  refused with 422, and kept in the schema for the day one runner serves several people.
+  switchboard makes has an owner, who may make it shared with the org (`open_to_org`), which is said once as it is made. A shared runner takes everyone's
+  asks once it has connected saying it runs on API keys alone (`keys_only`), so a runner from before that, which
+  would run on its owner's sign-in, is never asked by anyone else.
 
 ## Not in this pass
 

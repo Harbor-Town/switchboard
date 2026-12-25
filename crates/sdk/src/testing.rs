@@ -345,7 +345,17 @@ impl Caller {
     /// The org's stream from after `after`, or from now, open as this caller for as long as it is held, with its
     /// hello read.
     pub async fn stream(&self, after: Option<i64>) -> Stream {
-        let mut ws = crate::Client::new(&self.url, &self.token, None).stream(after).await.expect("the stream opens");
+        let it = crate::Client::new(&self.url, &self.token, None);
+        Self::reading(it.stream(after).await.expect("the stream opens")).await
+    }
+
+    /// `stream`, opened as a runner that says it starts its harnesses on API keys alone while it is open to the org.
+    pub async fn stream_keys_only(&self, after: Option<i64>) -> Stream {
+        let it = crate::Client::new(&self.url, &self.token, None);
+        Self::reading(it.stream_keys_only(after).await.expect("the stream opens")).await
+    }
+
+    async fn reading(mut ws: crate::Stream) -> Stream {
         let (tx, frames) = tokio::sync::mpsc::unbounded_channel();
         // Read all the while, not only when the test asks for a frame: the socket answers a ping when it is read, and
         // a test busy elsewhere for longer than the server waits would have its stream closed under it.

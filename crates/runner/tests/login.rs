@@ -22,7 +22,7 @@ fn folder(name: &str, org: &Org) -> PathBuf {
 /// The runner, keeping its tokens in files beside its settings so that no test touches a real keychain.
 fn runner(dir: &Path, words: &[&str]) -> Command {
     let mut cmd = Command::new(exe());
-    cmd.args(words).arg("--config").arg(dir.join("runner.json"));
+    cmd.args(words).arg("--config").arg(dir.join("runner.toml"));
     cmd.env("HARBOR_TOKEN_STORE", "file")
         .env("HARBOR_HOME", dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
@@ -40,7 +40,7 @@ fn kept_for(file: &Path, url: &str) -> String {
 }
 
 fn settings(dir: &Path) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(dir.join("runner.json")).unwrap()).unwrap()
+    toml::from_str(&std::fs::read_to_string(dir.join("runner.toml")).unwrap()).unwrap()
 }
 
 /// Run to the end, giving whether it succeeded and everything it printed.
@@ -119,6 +119,49 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
         (None, &json!({"in": "env"}), &json!(org.url()), false),
         "signed out, with its other settings kept"
     );
+}
+
+/// `runner login --shared` makes the runner shared with the org, and is for the sign-in that makes a runner: with a
+/// token, the runner is made already and is what it was made as.
+#[tokio::test]
+async fn a_runner_is_signed_in_as_shared_with_the_org() {
+    let server = TestServer::with_oidc().await;
+    let (issuer, org) = (server.issuer(), server.org("acme").await);
+    let dir = folder("shared", &org);
+    org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
+    Client::new(org.url(), "")
+        .post("/v1/sign-in", json!({"id_token": issuer.token("bob@example.test").await, "handle": "bob"}))
+        .await
+        .ok();
+
+    let (ok, said) =
+        ran(runner(&dir, &["login", "--url", org.url(), "--shared", "--token-stdin"]), Some("hbr_none\n")).await;
+    assert!(!ok && said.contains("--shared"), "{said}");
+    let (ok, said) = ran(runner(&dir, &["login", "--url", org.url(), "--open-to-org"]), None).await;
+    assert!(!ok && said.contains("is now --shared"), "{said}");
+
+    let mut login = runner(&dir, &["login", "--url", org.url(), "--name", "rack", "--shared", "--no-browser"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(login.stdout.take().unwrap()).lines();
+    let code = loop {
+        let line = lines.next_line().await.unwrap().expect("the code is shown before it ends");
+        if line.trim().starts_with("TEST-") {
+            break line.trim().to_owned();
+        }
+    };
+    issuer.approve(&code, "bob@example.test").await;
+    let mut said = String::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        said.push_str(&line);
+    }
+    assert!(login.wait().await.unwrap().success());
+    assert!(said.contains("shared with the org"), "{said}");
+
+    let listed = org.me.get("/v1/runners").await.ok();
+    let it = listed["runners"].as_array().unwrap().iter().find(|r| r["name"] == "rack").unwrap();
+    assert_eq!((&it["open_to_org"], &it["keys_only"]), (&json!(true), &json!(false)), "shared, and yet to connect");
 }
 
 #[tokio::test]
@@ -211,7 +254,7 @@ async fn a_code_on_stdin_makes_the_machine_a_runner_of_whoever_asked() {
     let again = folder("code-again", &org);
     let (ok, said) = ran(runner(&again, &["login", "--url", org.url(), "--code-stdin"]), Some(code)).await;
     assert!(!ok && said.contains("would not add this machine: 404") && said.contains("ask for a new one"), "{said}");
-    assert!(!again.join("runner.json").exists(), "nothing is saved");
+    assert!(!again.join("runner.toml").exists(), "nothing is saved");
     let (ok, said) = ran(runner(&again, &["login", "--url", org.url(), "--code-stdin"]), Some("")).await;
     assert!(!ok && said.contains("no code came on standard input"), "{said}");
     // The runner's name was said when the code was asked for, so it is not said again here.
@@ -253,7 +296,7 @@ async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(
         std::fs::remove_dir(&tokens).unwrap();
         let mut saved = settings(&dir);
         saved["token"] = json!({"in": "file", "path": loose_file});
-        std::fs::write(dir.join("runner.json"), saved.to_string()).unwrap();
+        std::fs::write(dir.join("runner.toml"), toml::to_string(&saved).unwrap()).unwrap();
     }
 
     let mut run = runner(&dir, &["run", "--harness", "mock"]);
@@ -320,8 +363,11 @@ async fn a_kept_token_is_sent_to_no_switchboard_but_its_own() {
 
     let made_up = folder("bound-made-up", &org);
     std::fs::write(
-        made_up.join("runner.json"),
-        json!({"url": elsewhere, "runner": org.runner_id, "token": {"in": "file", "path": token_file}}).to_string(),
+        made_up.join("runner.toml"),
+        toml::to_string(
+            &json!({"url": elsewhere, "runner": org.runner_id, "token": {"in": "file", "path": token_file}}),
+        )
+        .unwrap(),
     )
     .unwrap();
     let (ok, said) = ran(runner(&made_up, &["run", "--harness", "mock"]), None).await;

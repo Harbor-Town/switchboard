@@ -214,11 +214,20 @@ impl Client {
 
     /// Open the org's stream, from after this seq, or from now.
     pub async fn stream(&self, after: Option<i64>) -> Result<Stream, Error> {
-        let after = after.map(|n| format!("?after={n}")).unwrap_or_default();
+        self.open(after.map(|n| format!("?after={n}")).unwrap_or_default()).await
+    }
+
+    /// Open the org's stream as a runner that, while it is open to the org, starts a harness on an API key alone
+    /// (`keys_only` in PROTOCOL.md). Only a runner that does may say so: the switchboard takes its word.
+    pub async fn stream_keys_only(&self, after: Option<i64>) -> Result<Stream, Error> {
+        self.open(format!("?keys_only=true{}", after.map(|n| format!("&after={n}")).unwrap_or_default())).await
+    }
+
+    async fn open(&self, query: String) -> Result<Stream, Error> {
         let stream = |e| Error::Stream(Box::new(e));
         // The token goes in a header. In the address it would be written to the access logs on the way.
         let mut req =
-            format!("{}/v1/stream{after}", self.url.replacen("http", "ws", 1)).into_client_request().map_err(stream)?;
+            format!("{}/v1/stream{query}", self.url.replacen("http", "ws", 1)).into_client_request().map_err(stream)?;
         let bearer = format!("Bearer {}", self.token()).parse().map_err(
             |e: tungstenite::http::header::InvalidHeaderValue| stream(tungstenite::Error::HttpFormat(e.into())),
         )?;

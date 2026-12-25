@@ -223,12 +223,14 @@ async fn enrol(url: &str, code: &str) -> Result<Value> {
 }
 
 /// `runner login`: make this machine a runner of the person who signs in, or the runner whose token or whose code
-/// is written to standard input. The runner is that one person's: its agents take asks from them alone.
+/// is written to standard input. A runner made here is that one person's, and its agents take asks from them alone,
+/// unless it is made `shared`: then it takes the org's asks and runs on API keys alone.
 pub async fn login(
     file: &Path,
     url: Option<String>,
     org: Option<String>,
     name: Option<String>,
+    shared: bool,
     given: Given,
     no_browser: bool,
 ) -> Result<()> {
@@ -280,7 +282,7 @@ pub async fn login(
         let id_token = who(&http, &url, no_browser).await?;
         let (me, person_token, slug) = person(&http, &url, &id_token, org.as_deref()).await?;
         let name = name.unwrap_or_else(machine);
-        let made = me.post("/v1/runners", &json!({"name": name})).await;
+        let made = me.post("/v1/runners", &json!({"name": name, "open_to_org": shared})).await;
         // The person's token was for making the runner. Made or not, it is not kept.
         let _ = me.post(&format!("/v1/tokens/{person_token}/revoke"), &json!({})).await;
         let made = made.context("could not make the runner")?;
@@ -315,6 +317,11 @@ pub async fn login(
         settings.org.as_deref().unwrap_or("?"),
         file.display()
     );
+    if shared {
+        println!(
+            "It is shared with the org: anyone in it may ask its agents, and they are started on API keys alone. Give it one with `runner key set <harness>`."
+        );
+    }
     Ok(())
 }
 

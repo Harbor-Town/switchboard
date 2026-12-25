@@ -123,10 +123,11 @@ pub async fn the_admin_makes_a_runner_for_a_person(t: Target) {
     assert_eq!(made["owner"], json!(ann_id));
     assert_eq!(org.client(made["token"].as_str().unwrap()).get("/v1/me").await.ok()["owner"], json!(ann_id));
     ann.post(&format!("/v1/runners/{}/remove", made["id"].as_str().unwrap()), json!({})).await.ok();
-    // A runner is one person's: the admin says whose, and cannot open it to the rest of the org.
-    let why = org.admin().post(&path, json!({"name": "shared"})).await.fails(422);
+    // A runner is somebody's: the admin says whose, and may make it one that person shares with the org.
+    let why = org.admin().post(&path, json!({"name": "nobody's"})).await.fails(422);
     assert!(why.contains("say whose it is with `owner`"), "{why}");
-    org.admin().post(&path, json!({"name": "shared", "owner": ann_id, "open_to_org": true})).await.fails(422);
+    let shared = org.admin().post(&path, json!({"name": "shared", "owner": ann_id, "open_to_org": true})).await.ok();
+    assert_eq!((&shared["owner"], &shared["open_to_org"]), (&json!(ann_id), &json!(true)));
     org.admin().post(&path, json!({"name": "nobody's", "owner": uuid::Uuid::new_v4()})).await.fails(404);
     org.admin().post(&path, json!({"name": "an agent's", "owner": fox})).await.fails(404);
 }
@@ -166,35 +167,76 @@ pub async fn a_persons_runner_takes_asks_only_from_its_owner(t: Target) {
     assert!(read.iter().any(|e| e["body"]["closes"] == json!(task)), "{read:?}");
 }
 
-/// A runner is one person's. `open_to_org` is still read and still shown, false, for the day one runner serves
-/// several people; until then asking for an open one is refused wherever it is asked, and nothing is made.
-pub async fn a_runner_is_not_opened_to_the_org(t: Target) {
+/// A runner is shared with the org or its owner's alone from when it is made, and that is never changed. Everyone
+/// asks a shared one's agents, but only once the runner itself has said, opening its stream, that it keeps to API
+/// keys (`keys_only`): until it does, and after it connects again without saying so, it takes asks from its owner
+/// alone.
+pub async fn a_runner_made_shared_takes_the_orgs_asks_once_it_keeps_to_api_keys(t: Target) {
     let org = Org::new(&t).await;
     let (ann, _) = org.person("ann").await;
-    let (hers, id) = runner_of(&org, &ann, "hers").await;
+    let made = ann.post("/v1/runners", json!({"name": "hers", "open_to_org": true})).await.ok();
+    assert_eq!((&made["open_to_org"], &made["owner"].is_null()), (&json!(true), &false));
+    let (hers, id) = (org.client(made["token"].as_str().unwrap()), made["id"].as_str().unwrap().to_owned());
     let wren = agent_on(&ann, &id, "wren").await;
     let path = format!("/v1/runners/{id}");
-    // Who is asking is looked at first: every person the admin makes is an admin of the org, and it is not theirs.
-    org.me.post(&path, json!({"open_to_org": true})).await.fails(403);
-    hers.post(&path, json!({"open_to_org": true})).await.fails(403);
-    org.me.post(&format!("/v1/runners/{}", uuid::Uuid::new_v4()), json!({"open_to_org": true})).await.fails(404);
-    let why = ann.post(&path, json!({"open_to_org": true})).await.fails(422);
-    assert!(why.contains("a runner is one person's"), "{why}");
-    org.me.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await.fails(403);
-    // Saying it is closed, which it is, changes nothing and is taken.
-    let closed = ann.post(&path, json!({"open_to_org": false})).await.ok();
-    assert_eq!((&closed["id"], &closed["open_to_org"]), (&json!(id), &json!(false)));
-    assert_eq!(hers.get("/v1/me").await.ok()["open_to_org"], json!(false), "a runner is told it is not open");
+    let ask = async |who: &Client| who.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await;
+    // Shared, but the runner has not said what it runs on: an older one would run on its owner's sign-in.
+    ask(&org.me).await.fails(403);
+    ask(&ann).await.ok();
 
-    let before = listed(&org.me).await.len();
-    org.me.post("/v1/runners", json!({"name": "mine", "open_to_org": true})).await.fails(422);
-    org.me.post("/v1/enrolments", json!({"name": "mine", "open_to_org": true})).await.fails(422);
-    assert_eq!(listed(&org.me).await.len(), before, "nothing is made of a refused ask");
-    assert_eq!(org.me.get("/v1/enrolments").await.ok(), json!({"enrolments": []}));
-    assert_eq!(org.me.post("/v1/runners", json!({"name": "mine"})).await.ok()["open_to_org"], json!(false));
+    let mut watching = org.me.stream(None).await;
+    let changed = async |watching: &mut crate::Stream, keys_only: bool| {
+        watching
+            .until(|e| {
+                let it = &e["body"];
+                e["kind"] == "runner.changed" && it["id"] == json!(id) && it["open_to_org"] == true && it["keys_only"] == keys_only
+            })
+            .await
+    };
+    let stream = hers.stream_keys_only(None).await;
+    changed(&mut watching, true).await;
+    let me = hers.get("/v1/me").await.ok();
+    assert_eq!((&me["open_to_org"], &me["keys_only"]), (&json!(true), &json!(true)), "a runner is told it is shared");
+    let task = |sent: Value| sent["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
+    let start = async |task: &str| hers.post(&format!("/v1/tasks/{task}/start"), json!({"as": wren})).await;
+    let theirs = task(ask(&org.me).await.ok());
+    // It is what the runner said when it last connected that holds: for what was asked before it, too. An ask
+    // someone else made while it kept to API keys is not started once it no longer says it does.
+    drop(stream);
+    let _plain = hers.stream(None).await;
+    changed(&mut watching, false).await;
+    ask(&org.me).await.fails(403);
+    let why = start(&theirs).await.fails(403);
+    assert!(why.contains("starts turns only for its owner"), "{why}");
+    start(&task(ask(&ann).await.ok())).await.ok();
+    // Its agents ask one another there, which is still its owner asking, and no agent on a computer of hers alone.
+    let owl = agent_on(&ann, &id, "owl").await;
+    let (_, own) = runner_of(&org, &ann, "her laptop").await;
+    let kit = agent_on(&ann, &own, "kit").await;
+    hers.post("/v1/messages", json!({"as": wren, "to": [owl], "text": "help me"})).await.ok();
+    hers.post("/v1/messages", json!({"as": wren, "to": [kit], "text": "help me"})).await.fails(403);
+    let _stream = hers.stream_keys_only(None).await;
+    changed(&mut watching, true).await;
+    start(&theirs).await.ok();
+    ask(&org.me).await.ok();
+
+    // Who is asking is looked at first: every person the admin makes is an admin of the org, and it is not theirs.
+    org.me.post(&path, json!({"open_to_org": false})).await.fails(403);
+    hers.post(&path, json!({"open_to_org": false})).await.fails(403);
+    org.me.post(&format!("/v1/runners/{}", uuid::Uuid::new_v4()), json!({"open_to_org": true})).await.fails(404);
+    // Its owner is given it as it is, and cannot take it back: nor share one that was made their own.
+    assert_eq!(ann.post(&path, json!({"open_to_org": true})).await.ok()["open_to_org"], json!(true));
+    ann.post(&path, json!({"open_to_org": false})).await.fails(422);
+    ask(&org.me).await.ok();
+    ann.post(&format!("/v1/runners/{own}"), json!({"open_to_org": true})).await.fails(422);
+    assert_eq!(listed(&ann).await.iter().find(|r| r["id"] == json!(own)).unwrap()["open_to_org"], json!(false));
+
+    // A code makes one shared too, and a runner is its owner's alone unless that was asked for.
+    assert_eq!(org.me.post("/v1/enrolments", json!({"name": "desk", "open_to_org": true})).await.ok()["open_to_org"], json!(true));
+    assert_eq!(org.me.post("/v1/runners", json!({"name": "my own"})).await.ok()["open_to_org"], json!(false));
 
     ann.post(&format!("/v1/runners/{id}/remove"), json!({})).await.ok();
-    ann.post(&path, json!({"open_to_org": false})).await.fails(404);
+    ann.post(&path, json!({"open_to_org": true})).await.fails(404);
 }
 
 pub async fn an_agent_asks_a_closed_runner_only_for_its_owner(t: Target) {

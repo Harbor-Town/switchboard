@@ -52,11 +52,11 @@ fn folder(name: &str, org: &Org) -> std::path::PathBuf {
 fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags: &[&str]) -> Child {
     let mut all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock", "folder": dir.join("agents")});
     all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
-    std::fs::write(dir.join("runner.json"), all.to_string()).unwrap();
+    std::fs::write(dir.join("runner.toml"), toml::to_string(&all).unwrap()).unwrap();
     std::fs::write(dir.join("runner.token"), format!("{} {}", org.runner.token, org.url())).unwrap();
     Command::new(exe())
         .args(["run", "--config"])
-        .arg(dir.join("runner.json"))
+        .arg(dir.join("runner.toml"))
         .args(flags)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
@@ -69,7 +69,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
 fn config(dir: &std::path::Path, words: &[&str]) -> std::process::Output {
     std::process::Command::new(exe())
         .args(["config", "--config"])
-        .arg(dir.join("runner.json"))
+        .arg(dir.join("runner.toml"))
         .args(words)
         .output()
         .unwrap()
@@ -204,6 +204,52 @@ async fn an_agent_whose_harness_is_not_signed_in_says_how_to_mend_it() {
     let text = reply(&events)["text"].as_str().unwrap();
     assert!(text.contains("not signed in on my runner's machine") && !text.contains("-32000"), "{text}");
     assert_eq!((&reply(&events)["failed"], org.task(&task).await["state"].as_str()), (&json!(true), Some("closed")));
+}
+
+/// A runner shared with the org tells the switchboard it keeps to API keys, which is when others may ask its agents,
+/// and starts a harness on a key alone: an agent whose harness has none, or is opencode, answers whoever asked with
+/// why, and nothing is run.
+#[tokio::test]
+async fn a_shared_runner_takes_the_orgs_asks_and_starts_nothing_without_an_api_key() {
+    let mut org = Org::new().await;
+    let (bob, _) = org.person("bob").await;
+    // Shared from when it is made, which is the only time that is said.
+    let it = org.me.post("/v1/runners", json!({"name": "shared", "open_to_org": true})).await.ok();
+    org.runner = Caller::new(org.url(), it["token"].as_str().unwrap());
+    org.runner_id = it["id"].as_str().unwrap().to_owned();
+    let made = async |handle: &str, harness: &str| {
+        org.agent_with(json!({"handle": handle, "harness": harness})).await.ok()["id"].as_str().unwrap().to_owned()
+    };
+    let (owl, fox, kit) = (made("owl", "mock").await, made("fox", "claude").await, made("kit", "opencode").await);
+    assert_eq!(bob.post("/v1/messages", json!({"to": [owl], "text": "hi"})).await.status, 403);
+
+    let mut stream = org.me.stream(None).await;
+    // No key of Claude's anywhere, whatever the one running the tests keeps for real.
+    let none = [("HARBOR_TOKEN_STORE", "file"), ("CLAUDE_CODE_USE_BEDROCK", "0"), ("CLAUDE_CODE_USE_VERTEX", "0")];
+    let _runner = runner(&org, &[], &none);
+    stream.until(|e| e["kind"] == "runner.changed" && e["body"]["keys_only"] == true).await;
+    // Bob's conversations with the agents are his: he reads them on a stream of his own.
+    let mut bobs = bob.stream(None).await;
+
+    let asked = async |who: &Caller, stream: &mut Stream, agent: &str| {
+        let sent = who.post("/v1/messages", json!({"to": [agent], "text": "hello"})).await.ok();
+        let task = sent["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
+        (turn(stream, &task).await, task)
+    };
+    let (events, _) = asked(&bob, &mut bobs, &owl).await;
+    assert!(reply(&events)["text"].as_str().unwrap().starts_with("Mock turn 1 "), "{events:?}");
+    for (agent, says) in
+        [(&fox, "starts claude on an API key alone"), (&kit, "opencode on a shared runner is coming soon")]
+    {
+        let (events, task) = asked(&bob, &mut bobs, agent).await;
+        assert_eq!(kinds(&events), vec!["task.started", "message"], "no step, no delta: no harness ran");
+        let text = reply(&events)["text"].as_str().unwrap();
+        assert!(text.contains("my runner is shared with the org") && text.contains(says), "{text}");
+        assert_eq!(
+            (&reply(&events)["failed"], org.task(&task).await["state"].as_str()),
+            (&json!(true), Some("closed"))
+        );
+    }
 }
 
 /// `runner sign-in mock ...` with the mock harness signed in once `file` exists. Gives whether it succeeded and what
@@ -371,7 +417,7 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
         ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
         format!("cwd {}", dir.join("agents").join("owl").display())
     );
-    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
+    let saved: Value = toml::from_str(&std::fs::read_to_string(dir.join("runner.toml")).unwrap()).unwrap();
     assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents").join("fox")}));
 
     let elsewhere = dir.join("elsewhere");
@@ -406,7 +452,7 @@ async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(
         ask_and_wait(&org, &mut stream, &fox, "hello").await["text"],
         format!("Mock turn 1 (tool {tool}). You said: @me says: hello")
     );
-    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
+    let saved: Value = toml::from_str(&std::fs::read_to_string(dir.join("runner.toml")).unwrap()).unwrap();
     assert_eq!(
         saved["tools"],
         settings.get("tools").cloned().unwrap_or(json!(true)),

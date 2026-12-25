@@ -26,8 +26,23 @@ fn in_env() -> Kept {
     Kept::Env
 }
 
+/// The settings file's format, written in every file as `version`. It goes up when a file written by this program
+/// could be misread by an older one, and a file that says a later one is refused instead of being guessed at.
+pub const VERSION: u32 = 1;
+
+fn this_version() -> u32 {
+    VERSION
+}
+
+fn no(yes: &bool) -> bool {
+    !yes
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
+    /// The format of this file: see `VERSION`.
+    #[serde(default = "this_version")]
+    pub version: u32,
     /// The switchboard.
     #[serde(default)]
     pub url: String,
@@ -58,6 +73,14 @@ pub struct Settings {
     /// Where a new agent's folder is made. None is `~/Harbor/<org>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// The API key a command line of the owner's own runs on, by its name (one of `SHARED_KEYS`). A runner shared
+    /// with the org starts such a command line only once this is said; one that is a person's own does not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_key: Option<String>,
+    /// The person stopped this runner, so whatever starts it for them (the Harbor app, when it opens) leaves it
+    /// stopped until they start it again. `runner run` is the person starting it, and does not read this.
+    #[serde(default, skip_serializing_if = "no")]
+    pub stopped: bool,
     /// By agent id, so that an agent keeps its folder when it is renamed.
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
@@ -75,6 +98,7 @@ pub struct Agent {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            version: VERSION,
             url: String::new(),
             runner: None,
             name: None,
@@ -86,6 +110,8 @@ impl Default for Settings {
             tools: true,
             keep_awake: true,
             folder: None,
+            harness_key: None,
+            stopped: false,
             agents: BTreeMap::new(),
         }
     }
@@ -161,6 +187,26 @@ pub const OPTIONS: &[Opt] = &[
         title: "Keep this computer awake",
         help: "The computer does not go to sleep while an agent is working on a task.",
     },
+    Opt {
+        key: "harness_key",
+        flag: None,
+        kind: "choice",
+        choices: SHARED_KEYS,
+        title: "Key for your own agent program",
+        help: "For a runner shared with the org whose agent program is a command line of your own: the API key that program runs on. A shared runner does not start it until you say which. Empty says none.",
+    },
+];
+
+/// What a runner shared with the org may start a harness on, by the names the harnesses read them from: API keys,
+/// and the switches that say the key is a cloud provider's own. Never what a harness is signed in to itself on the
+/// machine, which is one person's plan, and never a token that stands for a sign-in (`ANTHROPIC_AUTH_TOKEN`).
+pub const SHARED_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "GEMINI_API_KEY",
 ];
 
 fn home() -> PathBuf {
@@ -208,7 +254,7 @@ fn lock(file: &Path) -> io::Result<std::fs::File> {
 
 /// The settings file of the runner a person starts without naming one.
 pub fn default_file() -> PathBuf {
-    dir().join("runner.json")
+    dir().join("runner.toml")
 }
 
 fn bad(why: impl Into<String>) -> io::Error {
@@ -227,7 +273,23 @@ impl Settings {
     /// Read the file. A missing file is an error of kind `NotFound`.
     pub fn load(file: &Path) -> io::Result<Self> {
         let text = std::fs::read_to_string(file)?;
-        serde_json::from_str(&text).map_err(|e| bad(format!("{} is not a settings file: {e}", file.display())))
+        let not_settings = |e: toml::de::Error| bad(format!("{} is not a settings file: {e}", file.display()));
+        // The version is read on its own first: a later format may not read as this one's settings at all.
+        #[derive(Deserialize)]
+        struct Versioned {
+            #[serde(default = "this_version")]
+            version: u32,
+        }
+        let Versioned { version } = toml::from_str(&text).map_err(not_settings)?;
+        if version > VERSION {
+            return Err(bad(format!(
+                "{} was written by a newer Harbor (its settings are version {version}, and this one reads up to {VERSION}): update this one",
+                file.display()
+            )));
+        }
+        let s: Self = toml::from_str(&text).map_err(not_settings)?;
+        // What is written back is in this program's format, whichever earlier one the file was in.
+        Ok(Self { version: VERSION, ..s })
     }
 
     /// Change the file: read it as it is now, under its lock, let `change` change it, and write it back. A file that
@@ -246,7 +308,7 @@ impl Settings {
 
     /// Write the file whole, readable by its owner alone. Anything that may run beside another writer uses `change`.
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        write_private(file, &format!("{}\n", serde_json::to_string_pretty(self).expect("settings are JSON")))
+        write_private(file, &toml::to_string(self).map_err(|e| bad(format!("these settings cannot be written: {e}")))?)
     }
 
     /// Where new agents' folders are made.
@@ -294,6 +356,16 @@ impl Settings {
             "harness" => self.harness = text().ok_or_else(|| bad("name an agent program"))?,
             "model" => self.model = text(),
             "folder" => self.folder = text().map(PathBuf::from),
+            "harness_key" => {
+                let name = text().map(|name| name.to_ascii_uppercase());
+                if let Some(name) = name.as_deref().filter(|name| !SHARED_KEYS.contains(name)) {
+                    return Err(bad(format!(
+                        "`{name}` is not a key a shared runner runs on; those are {}",
+                        SHARED_KEYS.join(", ")
+                    )));
+                }
+                self.harness_key = name;
+            }
             _ => {
                 return Err(bad(format!(
                     "there is no setting `{key}`; there are {}",
@@ -324,7 +396,7 @@ mod tests {
 
     #[test]
     fn a_file_with_only_an_address_is_sandboxed_with_tools_allowed() {
-        let s: Settings = serde_json::from_str(r#"{"url": "https://switchboard.example"}"#).unwrap();
+        let s: Settings = toml::from_str(r#"url = "https://switchboard.example""#).unwrap();
         assert_eq!(s, Settings { url: "https://switchboard.example".into(), ..Settings::default() });
         assert_eq!(
             (s.sandbox, s.tools, s.keep_awake, s.harness.as_str(), s.token),
@@ -334,7 +406,7 @@ mod tests {
 
     #[test]
     fn settings_are_written_and_read_back() {
-        let file = std::env::temp_dir().join(format!("harbor-settings-{}/runner.json", std::process::id()));
+        let file = std::env::temp_dir().join(format!("harbor-settings-{}/runner.toml", std::process::id()));
         let mut s = Settings {
             url: "http://here".into(),
             runner: Some("r1".into()),
@@ -345,26 +417,76 @@ mod tests {
         s.folder_of("a1", "fox");
         s.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), s);
-        assert_eq!(Settings::load(&file.with_file_name("none.json")).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(Settings::load(&file.with_file_name("none.toml")).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_is_written_as_toml_with_its_version_first() {
+        let mut s = Settings {
+            url: "http://here".into(),
+            runner: Some("r1".into()),
+            token: Kept::Keychain { item: "runner-r1".into() },
+            stopped: true,
+            ..Settings::default()
+        };
+        s.agents.insert("a1".into(), Agent { handle: Some("fox".into()), folder: "/work/fox".into() });
+        assert_eq!(
+            toml::to_string(&s).unwrap(),
+            r#"version = 1
+url = "http://here"
+runner = "r1"
+harness = "claude"
+sandbox = true
+tools = true
+keep_awake = true
+stopped = true
+
+[token]
+in = "keychain"
+item = "runner-r1"
+
+[agents.a1]
+handle = "fox"
+folder = "/work/fox"
+"#
+        );
+    }
+
+    #[test]
+    fn a_file_from_a_newer_harbor_is_refused_and_left_as_it_is() {
+        let file = std::env::temp_dir().join(format!("harbor-settings-{}-newer/runner.toml", std::process::id()));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Its `token` is no longer what this program reads: it is still told to update, not that the file is broken.
+        let newer = format!("version = {}\nurl = \"http://here\"\ntoken = \"keychain\"\n", VERSION + 1);
+        std::fs::write(&file, &newer).unwrap();
+        let e = Settings::load(&file).unwrap_err().to_string();
+        assert!(e.contains("written by a newer Harbor"), "{e}");
+        assert!(Settings::change(&file, true, |s| s.set("sandbox", "off")).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+        std::fs::write(&file, "version = 0\nurl = \"http://here\"\n").unwrap();
+        Settings::change(&file, false, |s| s.set("sandbox", "off")).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().starts_with(&format!("version = {VERSION}\n")));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]
     fn a_file_that_cannot_be_read_is_not_written_over() {
-        let file = std::env::temp_dir().join(format!("harbor-settings-{}-broken/runner.json", std::process::id()));
+        let file = std::env::temp_dir().join(format!("harbor-settings-{}-broken/runner.toml", std::process::id()));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "{\"url\": \"http://half-typed").unwrap();
+        std::fs::write(&file, "url = \"http://half-typed").unwrap();
         assert!(Settings::change(&file, true, |s| s.set("sandbox", "off")).is_err());
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "{\"url\": \"http://half-typed",
+            "url = \"http://half-typed",
             "what someone is typing stays"
         );
         assert_eq!(
-            Settings::change(&file.with_file_name("none.json"), false, |_| Ok(())).unwrap_err().kind(),
+            Settings::change(&file.with_file_name("none.toml"), false, |_| Ok(())).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        Settings::change(&file.with_file_name("new.json"), true, |s| s.set("sandbox", "off")).unwrap();
-        assert!(!Settings::load(&file.with_file_name("new.json")).unwrap().sandbox);
+        Settings::change(&file.with_file_name("new.toml"), true, |s| s.set("sandbox", "off")).unwrap();
+        assert!(!Settings::load(&file.with_file_name("new.toml")).unwrap().sandbox);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
@@ -390,6 +512,7 @@ mod tests {
     #[case("model", " opus ", |s: &Settings| s.model.as_deref() == Some("opus"))]
     #[case("folder", "/work", |s: &Settings| s.folder.as_deref() == Some(Path::new("/work")))]
     #[case("url", "http://here/", |s: &Settings| s.url == "http://here")]
+    #[case("harness_key", "openai_api_key", |s: &Settings| s.harness_key.as_deref() == Some("OPENAI_API_KEY"))]
     fn a_setting_is_changed_from_its_written_form(
         #[case] key: &str,
         #[case] value: &str,
@@ -404,6 +527,7 @@ mod tests {
     #[case("sandbox", "maybe", "neither on nor off")]
     #[case("token", "harbor_r_x", "there is no setting `token`")]
     #[case("url", " ", "cannot be empty")]
+    #[case("harness_key", "ANTHROPIC_AUTH_TOKEN", "is not a key a shared runner runs on")]
     fn a_bad_change_is_refused(#[case] key: &str, #[case] value: &str, #[case] why: &str) {
         let e = Settings::default().set(key, value).unwrap_err().to_string();
         assert!(e.contains(why), "{e}");
@@ -415,7 +539,7 @@ mod tests {
         s.set("sandbox", "off").unwrap();
         let d = s.describe();
         let keys: Vec<&str> = d["options"].as_array().unwrap().iter().map(|o| o["key"].as_str().unwrap()).collect();
-        assert_eq!(keys, vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake"]);
+        assert_eq!(keys, vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake", "harness_key"]);
         assert_eq!(
             (&d["options"][1]["value"], &d["options"][1]["default"], &d["options"][1]["flag"]),
             (&json!(false), &json!(true), &json!("--unrestricted"))

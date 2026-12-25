@@ -14,10 +14,10 @@ fn folder(name: &str) -> PathBuf {
     dir
 }
 
-/// `runner config ...` against `dir/runner.json`, as its own program.
+/// `runner config ...` against `dir/runner.toml`, as its own program.
 fn config(dir: &Path, words: &[&str]) -> Command {
     let mut cmd = Command::new(exe());
-    cmd.arg("config").args(words).arg("--config").arg(dir.join("runner.json"));
+    cmd.arg("config").args(words).arg("--config").arg(dir.join("runner.toml"));
     cmd.env("HARBOR_HOME", dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .current_dir(std::env::temp_dir())
@@ -26,7 +26,7 @@ fn config(dir: &Path, words: &[&str]) -> Command {
 }
 
 fn settings(dir: &Path) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(dir.join("runner.json")).unwrap()).unwrap()
+    toml::from_str(&std::fs::read_to_string(dir.join("runner.toml")).unwrap()).unwrap()
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn with_nothing_said_the_settings_are_in_the_one_folder_the_system_gives_harbor(
     } else {
         home.join(".config/harbor")
     };
-    assert_eq!(path, want.join("runner.json"));
+    assert_eq!(path, want.join("runner.toml"));
 }
 
 /// The runner under test: the one cargo built, or a released one that HARBOR_RUNNER names.
@@ -88,7 +88,7 @@ fn with_nothing_said_the_settings_are_in_the_one_folder_the_system_gives_harbor(
 fn key(dir: &Path, words: &[&str], key: &str) -> std::process::Output {
     use std::io::Write;
     let mut cmd = Command::new(exe());
-    cmd.arg("key").args(words).arg("--config").arg(dir.join("runner.json"));
+    cmd.arg("key").args(words).arg("--config").arg(dir.join("runner.toml"));
     cmd.env("HARBOR_HOME", dir).env("HARBOR_TOKEN_STORE", "file").current_dir(std::env::temp_dir());
     for set in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"] {
         cmd.env_remove(set);

@@ -883,10 +883,10 @@ async fn a_removed_persons_runners_go_with_them() {
     );
 }
 
-/// No runner is made with no owner or opened to the org any more, but a database from before holds both, and the
-/// columns stay for the day one runner serves several people. Such a runner is made here as that database has it.
+/// No runner is made with no owner any more, but a database from before holds some, and may hold one opened to the
+/// org by a runner that never said what it runs on. Each is made here as that database has it.
 #[tokio::test]
-async fn a_runner_from_before_that_is_the_orgs_or_open_still_takes_everyones_asks() {
+async fn a_runner_from_before_that_is_the_orgs_takes_everyones_asks_and_an_open_one_its_owners() {
     let org = Org::new().await;
     let (bob, _) = member(&org, "bob").await;
     let (_, bobs) = runner_of(&org, &bob, "bob's laptop").await;
@@ -894,15 +894,15 @@ async fn a_runner_from_before_that_is_the_orgs_or_open_still_takes_everyones_ask
     let ask = async |who: &Client, agent: &Value| who.post("/v1/messages", json!({"to": [agent], "text": "hi"})).await;
     ask(&org.me, &wren["id"]).await.fails(403);
 
-    // Open to the org: everyone asks its agents, until its owner closes it, which is all that is left to say of it.
+    // Open to the org, by a runner that has not said it keeps to API keys: still its owner's alone, and the one
+    // refused is told that it is the runner that is waited for.
     sql(&org, &format!("UPDATE runner SET open_to_org = true WHERE id = '{bobs}'")).await;
-    ask(&org.me, &wren["id"]).await.ok();
-    let path = format!("/v1/runners/{bobs}");
-    bob.post(&path, json!({"open_to_org": true})).await.fails(422);
-    let mut watching = org.me.stream(None).await;
-    assert_eq!(bob.post(&path, json!({"open_to_org": false})).await.ok()["open_to_org"], json!(false));
-    watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(bobs)).await;
-    ask(&org.me, &wren["id"]).await.fails(403);
+    let why = ask(&org.me, &wren["id"]).await.fails(403);
+    assert!(why.contains("has not yet said it runs on API keys alone"), "{why}");
+    ask(&bob, &wren["id"]).await.ok();
+    // Nor does its owner take it back: a runner is as it was made.
+    let why = bob.post(&format!("/v1/runners/{bobs}"), json!({"open_to_org": false})).await.fails(422);
+    assert!(why.contains("from when it is made"), "{why}");
 
     // The org's own: a member fills it and asks what is on it, only an admin removes it, and it is nobody's to close.
     sql(&org, &format!("UPDATE runner SET owner_id = NULL WHERE id = '{}'", org.runner_id)).await;
