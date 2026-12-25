@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 mod common;
-use common::{Running, answer, asked, last_task, made, quick, serve};
+use common::{Running, answer, asked, gone, last_task, made, quick, serve};
 
 /// What the stub answers a call with: a status, `Retry-After` if any, and the body.
 type Answers = Arc<Mutex<VecDeque<(u16, Option<&'static str>, Value)>>>;
@@ -39,6 +39,7 @@ impl Api {
                 assert_eq!(headers["content-type"], "application/json");
                 let done = match method.as_str() {
                     "conversations.open" => json!({"ok": true, "channel": {"id": "D9"}}),
+                    "auth.test" => json!({"ok": true, "team_id": "T1", "user_id": "U0"}),
                     _ => json!({"ok": true}),
                 };
                 let _ = sent.send((method, by, serde_json::from_str(&body).unwrap()));
@@ -61,12 +62,20 @@ impl Api {
         (method, body)
     }
 
-    /// The next call, which posts a message: the channel and the text.
+    /// The next call, which posts what an agent said, as markdown: the channel and the text.
     async fn posted(&mut self) -> (String, String) {
         let (method, body) = self.next().await;
         assert_eq!(method, "chat.postMessage", "{body}");
         assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
         (body["channel"].as_str().unwrap().to_owned(), body["markdown_text"].as_str().unwrap().to_owned())
+    }
+
+    /// The next call, which posts the bridge's own words, as plain text: the channel and the text.
+    async fn told(&mut self) -> (String, String) {
+        let (method, body) = self.next().await;
+        assert_eq!(method, "chat.postMessage", "{body}");
+        assert_eq!((body.as_object().unwrap().len(), &body["mrkdwn"]), (3, &json!(false)), "{body}");
+        (body["channel"].as_str().unwrap().to_owned(), body["text"].as_str().unwrap().to_owned())
     }
 
     fn answers(&self, with: impl IntoIterator<Item = (u16, Option<&'static str>, Value)>) {
@@ -148,11 +157,24 @@ async fn a_person_writes_to_their_agent_from_slack_and_reads_what_it_says() {
     let mut api = Api::start().await;
     let (chat, door) = slack(&org, &api).await;
 
+    // The bot's token says which workspace it is of. What comes from another is let go by, though the app's
+    // secret signed it: a user id is one person only inside a workspace.
+    assert_eq!(chat.bridge.adapter().sign_in().await.unwrap(), "T1");
+    assert_eq!(api.next().await, ("auth.test".to_owned(), json!({})));
+    let mut elsewhere = wrote("U1", "D1", "99.1", "hello from another workspace");
+    elsewhere["team_id"] = json!("T2");
+    assert_eq!(delivers(&door, &elsewhere).await, 200);
+    // An account no one linked is told how to, in plain text that Slack shows as it is written.
+    assert_eq!(delivers(&door, &wrote("U1", "D1", "99.2", "hello")).await, 200);
+    let (channel, text) = api.told().await;
+    assert_eq!(channel, "D1");
+    assert!(text.ends_with("link &lt;code&gt;"), "{text}");
+
     // The code sent from Slack links the account, and the bot says so where it was written to.
     let code = org.me.post(&format!("/v1/bridges/{}/links", chat.id), json!({})).await.ok()["code"].clone();
     let link = wrote("U1", "D1", "100.1", &format!("link {}", code.as_str().unwrap()));
     assert_eq!(delivers(&door, &link).await, 200);
-    let (channel, text) = api.posted().await;
+    let (channel, text) = api.told().await;
     assert_eq!(channel, "D1");
     assert!(text.contains("@fox"), "{text}");
 
@@ -160,7 +182,7 @@ async fn a_person_writes_to_their_agent_from_slack_and_reads_what_it_says() {
     let asks =
         wrote("U1", "D1", "100.2", "is 1 &lt; 2 &amp; why, says <https://harbor.town/a?b=1&amp;c=2|harbor.town>?");
     assert_eq!(delivers(&door, &asks).await, 200);
-    let typed = "is 1 < 2 & why, says https://harbor.town/a?b=1&c=2?";
+    let typed = "is 1 < 2 & why, says harbor.town (https://harbor.town/a?b=1&c=2)?";
     assert_eq!(asked(&org).await, [(fox.clone(), typed.to_owned())]);
 
     // Slack sends it again, and nothing more is said. Nor by what is not a person writing to the bot.
@@ -180,8 +202,11 @@ async fn a_person_writes_to_their_agent_from_slack_and_reads_what_it_says() {
     }
     assert_eq!(asked(&org).await.len(), 1);
 
-    // The agent begins, which marks the message it was asked in, and answers under its name.
+    // The agent begins, which marks the message it was asked in, though it is not the last they wrote, and answers
+    // under its name.
     let task = last_task(&org).await;
+    assert_eq!(delivers(&door, &wrote("U1", "D1", "100.9", "agents")).await, 200);
+    assert!(api.told().await.1.contains("@fox"));
     org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
     assert_eq!(
         api.next().await,
@@ -190,11 +215,22 @@ async fn a_person_writes_to_their_agent_from_slack_and_reads_what_it_says() {
     answer(&org, &fox, "It is, since `1 < 2`.").await;
     assert_eq!(api.posted().await, ("D1".to_owned(), "**@fox**\n\nIt is, since `1 < 2`.".to_owned()));
 
-    // A message with a file is heard for its text.
-    let mut file = wrote("U1", "D1", "100.8", "and this?");
+    // A message with a file is heard for its text, and so is an answer in a thread sent to the conversation too.
+    let mut file = wrote("U1", "D1", "101.1", "and this?");
     file["event"]["subtype"] = json!("file_share");
-    assert_eq!(delivers(&door, &file).await, 200);
-    assert_eq!(asked(&org).await.len(), 2);
+    let mut thread = wrote("U1", "D1", "101.2", "and that?");
+    thread["event"]["subtype"] = json!("thread_broadcast");
+    for heard in [file, thread] {
+        assert_eq!(delivers(&door, &heard).await, 200);
+    }
+    assert_eq!(asked(&org).await.len(), 3);
+
+    // Asked in Harbor, the agent begins and answers: nothing they wrote in Slack is marked for it.
+    org.say(&fox, "from Harbor").await;
+    let task = last_task(&org).await;
+    org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
+    answer(&org, &fox, "to Slack too").await;
+    assert_eq!(api.posted().await, ("D1".to_owned(), "**@fox**\n\nto Slack too".to_owned()));
 }
 
 #[tokio::test]
@@ -206,7 +242,7 @@ async fn what_slack_puts_off_is_sent_again_and_what_it_refuses_is_not() {
     // Linked without a word from Slack, as after a restart: the bot has to ask Slack where to write.
     chat.links(&org, "U1").await;
     assert_eq!(api.next().await, ("conversations.open".to_owned(), json!({"users": "U1"})));
-    assert_eq!(api.posted().await.0, "D9");
+    assert_eq!(api.told().await.0, "D9");
 
     // Busy by its status, busy by its body, then there: one message, three times, and never opened again.
     chat.hears("U1", "dig a hole").await;
@@ -221,14 +257,12 @@ async fn what_slack_puts_off_is_sent_again_and_what_it_refuses_is_not() {
     org.say(&fox, "again").await;
     answer(&org, &fox, "refused").await;
     assert_eq!(api.posted().await.1, "**@fox**\n\nrefused");
-    // An agent begins on what was written in Harbor: there is no message in Slack to mark, and nothing is.
+    // Slack is broken, with an answer that is not its own, and then does not take the bot's token: both may be
+    // put right, so the message waits.
+    api.answers([(502, None, json!("bad gateway")), (200, None, json!({"ok": false, "error": "invalid_auth"}))]);
     org.say(&fox, "once more").await;
-    let task = last_task(&org).await;
-    org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
-    // And Slack is broken, with an answer that is not its own, the once.
-    api.answers([(502, None, json!("bad gateway"))]);
     answer(&org, &fox, "done").await;
-    for _ in 0..2 {
+    for _ in 0..3 {
         assert_eq!(api.posted().await.1, "**@fox**\n\ndone");
     }
 }
@@ -241,7 +275,7 @@ async fn a_mark_slack_already_has_or_will_not_take_holds_nothing_up() {
     let (chat, door) = slack(&org, &api).await;
     chat.links(&org, "U1").await;
     api.next().await;
-    api.posted().await;
+    api.told().await;
     assert_eq!(delivers(&door, &wrote("U1", "D1", "200.1", "dig")).await, 200);
     api.answers([(200, None, json!({"ok": false, "error": "missing_scope"}))]);
     let task = last_task(&org).await;
@@ -255,11 +289,7 @@ async fn a_mark_slack_already_has_or_will_not_take_holds_nothing_up() {
 #[tokio::test]
 async fn slack_is_told_to_send_again_what_harbor_could_not_take() {
     let api = Api::start().await;
-    // A switchboard that is not there: a port that was open a moment ago and is closed now.
-    let gone = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    let gone = gone().await;
     let app = Slack::at(&api.url, "xoxb-test");
     let bridge = Arc::new(Bridge::new(&gone, "harbor_b_none", app, State::in_memory(), quick()));
     let door = serve(router(bridge, signing(NOW))).await;

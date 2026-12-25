@@ -17,6 +17,7 @@ pub mod slack;
 pub mod state;
 pub mod webhook;
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::time::Duration;
 
@@ -66,9 +67,16 @@ pub trait Adapter: Send + Sync + 'static {
     fn send(&self, to: &str, agent: Option<&Agent>, text: &str) -> impl Future<Output = Result<(), Failed>> + Send;
 
     /// Show `to` that `agent` has begun on what they asked, in whatever way the app has. Nothing, unless an app has
-    /// one. It is sent once and never again: a sign that is lost is not missed.
-    fn working(&self, to: &str, agent: &Agent) -> impl Future<Output = Result<(), Failed>> + Send {
-        let _ = (to, agent);
+    /// one. It is sent once and never again: a sign that is lost is not missed. `asked_in` is the app's id for the
+    /// message they asked in (`Said::id`), when they asked from the app and the bridge has run since; None when they
+    /// asked in Harbor.
+    fn working(
+        &self,
+        to: &str,
+        agent: &Agent,
+        asked_in: Option<&str>,
+    ) -> impl Future<Output = Result<(), Failed>> + Send {
+        let _ = (to, agent, asked_in);
         async { Ok(()) }
     }
 }
@@ -113,7 +121,13 @@ pub struct Bridge<A> {
     waiting: Mutex<UnboundedReceiver<Notice>>,
     /// Whether `run` has its place in the log yet.
     following: watch::Sender<bool>,
+    /// The tasks opened lately by what was written in the app, oldest first: the task, and the app's id for the
+    /// message.
+    asked: std::sync::Mutex<VecDeque<(String, String)>>,
 }
+
+/// How many tasks are remembered with the message that opened them.
+const ASKED: usize = 1024;
 
 /// Who an account is linked to, and the agents they may write to.
 #[derive(Deserialize)]
@@ -136,6 +150,8 @@ struct Event {
     #[serde(rename = "for")]
     account: String,
     agent: Agent,
+    #[serde(default)]
+    task: Option<String>,
     body: Value,
 }
 
@@ -153,6 +169,7 @@ impl<A: Adapter> Bridge<A> {
             notices,
             waiting: Mutex::new(waiting),
             following: watch::Sender::new(false),
+            asked: std::sync::Mutex::default(),
         }
     }
 
@@ -275,7 +292,16 @@ impl<A: Adapter> Bridge<A> {
             return Ok(Some(format!("What you write here now goes to @{}.", agent.handle)));
         }
         let body = json!({"for": said.from, "to": agent.id, "text": text, "key": key(&said.id)});
-        self.harbor.post("/v1/bridge/messages", &body).await?;
+        let stored = self.harbor.post("/v1/bridge/messages", &body).await?;
+        if let Some(task) = stored["body"]["opens"][0]["task"].as_str() {
+            let mut asked = self.asked.lock().unwrap();
+            if !asked.iter().any(|(known, _)| known == task) {
+                if asked.len() == ASKED {
+                    asked.pop_front();
+                }
+                asked.push_back((task.to_owned(), said.id.clone()));
+            }
+        }
         Ok(None)
     }
 
@@ -357,7 +383,11 @@ impl<A: Adapter> Bridge<A> {
     async fn carry(&self, event: &Event) {
         match event.kind.as_str() {
             "task.started" => {
-                let _ = self.adapter.working(&event.account, &event.agent).await;
+                let asked_in = event.task.as_ref().and_then(|task| {
+                    let asked = self.asked.lock().unwrap();
+                    asked.iter().find(|(known, _)| known == task).map(|(_, id)| id.clone())
+                });
+                let _ = self.adapter.working(&event.account, &event.agent, asked_in.as_deref()).await;
             }
             // What the agent said. What the person said is theirs already, here or in Harbor.
             "message" if event.actor == event.agent.id => {

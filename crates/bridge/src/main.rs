@@ -22,7 +22,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use harbor_bridge::slack::{self, Signing, Slack};
 use harbor_bridge::webhook::{self, Signer, Webhook, system_clock};
-use harbor_bridge::{Adapter, Bridge, Settings, State};
+use harbor_bridge::{Adapter, Bridge, Failed, Settings, State};
 
 /// The value after `flag`, taken out of `args`.
 fn take(args: &mut Vec<String>, flag: &str) -> anyhow::Result<Option<String>> {
@@ -69,10 +69,14 @@ async fn main() -> anyhow::Result<()> {
             bail!("--slack is the whole of where the app is: leave out --deliver and --limit");
         }
         let app = Slack::new(&secret("SLACK_BOT_TOKEN")?);
+        let team = match app.sign_in().await {
+            Ok(team) => team,
+            Err(Failed::Later { why, .. } | Failed::Never(why)) => bail!("SLACK_BOT_TOKEN was not taken: {why}"),
+        };
         let signing = Signing::new(secret("SLACK_SIGNING_SECRET")?.as_bytes(), system_clock());
         let bridge = Arc::new(Bridge::new(&url, &token, app, state, Settings::default()));
         let door = slack::router(bridge.clone(), signing);
-        return carry(bridge, door, &listen, &format!("{url} to Slack")).await;
+        return carry(bridge, door, &listen, &format!("{url} to the Slack workspace {team}")).await;
     }
     let deliver = deliver.context("say where the app takes messages: --deliver, or --slack")?;
     let limit: usize = match limit {

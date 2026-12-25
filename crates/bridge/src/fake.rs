@@ -14,8 +14,8 @@ use crate::{Adapter, Agent, Failed};
 pub enum Sent {
     /// A message to the account `to`, from the agent with this handle, or from the bridge itself.
     Said { to: String, agent: Option<String>, text: String },
-    /// The agent with this handle has begun on what `to` asked.
-    Working { to: String, agent: String },
+    /// The agent with this handle has begun on what `to` asked, in the message of the app's with this id.
+    Working { to: String, agent: String, asked_in: Option<String> },
 }
 
 pub struct Fake {
@@ -64,8 +64,9 @@ impl Adapter for Fake {
         Ok(())
     }
 
-    async fn working(&self, to: &str, agent: &Agent) -> Result<(), Failed> {
-        let _ = self.sent.send(Sent::Working { to: to.into(), agent: agent.handle.clone() });
+    async fn working(&self, to: &str, agent: &Agent, asked_in: Option<&str>) -> Result<(), Failed> {
+        let working = Sent::Working { to: to.into(), agent: agent.handle.clone(), asked_in: asked_in.map(Into::into) };
+        let _ = self.sent.send(working);
         Ok(())
     }
 }

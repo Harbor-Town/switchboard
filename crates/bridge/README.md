@@ -40,12 +40,16 @@ What to know:
 
 - Slack has to reach the bridge from the internet. Socket Mode, which needs no address, is not built.
 - One bot speaks for all of a person's agents, so each answer begins with the agent's handle in bold.
-- An agent that has begun is shown as an :eyes: on the last message the person wrote.
+- An agent that has begun is shown as an :eyes: on the message it was asked in. Nothing is marked for what was
+  asked in Harbor.
+- The bot's token is checked as the bridge starts, and what comes from any workspace but the token's is let go by.
 - An agent is named by typing `@fox`. A name picked from Slack's own list of people is a Slack person and names no
   agent.
 - Only what a person writes to the bot directly is heard: nothing in a channel, and no edits or deletions. A file is
-  not carried, only the text beside it.
-- Answers are sent as markdown, up to 11,000 characters a message, and longer ones in several.
+  not carried, only the text beside it. What is written in a thread is heard, and answered in the conversation, not
+  in the thread.
+- A link typed with words of its own reaches the agent as the words and then the address.
+- An agent's answers are sent as markdown, up to 11,000 characters a message, and longer ones in several.
 
 ## Any other app
 

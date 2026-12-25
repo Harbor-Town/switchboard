@@ -7,14 +7,15 @@
 //!
 //! One kind of event is heard: a message a person wrote to the bot in a direct message (`message.im`). The account
 //! is the person's Slack user id, and the message's id is its channel and `ts`, so one Slack delivers again is said
-//! once. The bot's own messages, edits, deletions and anything in a channel are let go by. Slack waits three seconds
-//! for an answer and then sends the event again: one that is still on its way to Harbor is answered 503 and not
-//! said twice, and one Harbor has is answered 200.
+//! once. The bot's own messages, edits, deletions, anything in a channel and anything from a workspace other than
+//! the bot token's are let go by. Slack waits three seconds for an answer and then sends the event again: a message
+//! goes on to Harbor whether or not Slack is still waiting, one still on its way is answered 503 and not said twice,
+//! and one Harbor has is answered 200.
 //!
 //! Out, the bot writes with `chat.postMessage` to the direct message the person wrote in, or the one
-//! `conversations.open` gives. The text is sent as markdown, and what an agent said begins with its handle in bold,
-//! since one bot speaks for all of a person's agents. An agent that has begun is shown as an :eyes: on the last
-//! message the person wrote.
+//! `conversations.open` gives. What an agent said is sent as markdown and begins with its handle in bold, since one
+//! bot speaks for all of a person's agents; the bridge's own words are sent as plain text. An agent that has begun
+//! is shown as an :eyes: on the message it was asked in.
 //!
 //! The Slack app needs the bot scopes `chat:write`, `im:history`, `im:write` and `reactions:write`, the bot event
 //! `message.im`, and its "Messages Tab" on. One bot token is one workspace.
@@ -44,9 +45,21 @@ const LIMIT: usize = 11_000;
 /// How many messages are remembered as heard, to tell one Slack sends again from a new one.
 const REMEMBERED: usize = 1024;
 
-/// What Slack says when asking again may work.
-const PASSING: [&str; 6] =
-    ["ratelimited", "rate_limited", "internal_error", "service_unavailable", "fatal_error", "request_timeout"];
+/// What Slack says when asking again may work: it is busy or broken, or the bot's token is not one it takes, which
+/// whoever runs the bridge can put right while the message waits.
+const PASSING: [&str; 11] = [
+    "ratelimited",
+    "rate_limited",
+    "internal_error",
+    "service_unavailable",
+    "fatal_error",
+    "request_timeout",
+    "invalid_auth",
+    "not_authed",
+    "token_revoked",
+    "token_expired",
+    "account_inactive",
+];
 
 /// Where a message heard from Slack has got to.
 #[derive(Clone, Copy, PartialEq)]
@@ -61,8 +74,8 @@ enum Heard {
 struct Known {
     /// The direct message with each person: user id to channel id.
     channels: HashMap<String, String>,
-    /// The last message each person wrote: user id to its `ts`.
-    last: HashMap<String, String>,
+    /// The workspace the bot is in, once `sign_in` has asked.
+    team: Option<String>,
     /// The messages heard lately, oldest first, and where each has got to.
     heard: VecDeque<(String, Heard)>,
 }
@@ -120,6 +133,23 @@ impl Slack {
         Err(Failed::Never(format!("Slack refused {method}: {error}")))
     }
 
+    /// Ask Slack whose token this is, and keep the workspace: events from any other are then let go by. Gives the
+    /// workspace's id. A program does this once as it starts, so a token Slack does not take is found out then.
+    pub async fn sign_in(&self) -> Result<String, Failed> {
+        let who = self.call("auth.test", json!({})).await?;
+        let Some(team) = who["team_id"].as_str() else {
+            return Err(Failed::Never("Slack did not say which workspace the token is of".into()));
+        };
+        self.known.lock().unwrap().team = Some(team.to_owned());
+        Ok(team.to_owned())
+    }
+
+    /// Whether an event of the workspace `team` is one for this bot. Any is, until `sign_in` has said which.
+    fn ours(&self, team: Option<&str>) -> bool {
+        let known = self.known.lock().unwrap();
+        known.team.is_none() || known.team.as_deref() == team
+    }
+
     /// The direct message with `user`: the one they wrote in, or the one Slack opens.
     async fn channel(&self, user: &str) -> Result<String, Failed> {
         if let Some(channel) = self.known.lock().unwrap().channels.get(user) {
@@ -134,7 +164,7 @@ impl Slack {
     }
 
     /// Take note of a message `user` wrote. If it was heard before, where that one has got to, and nothing is noted.
-    fn hear(&self, user: &str, channel: &str, ts: &str, id: &str) -> Option<Heard> {
+    fn hear(&self, user: &str, channel: &str, id: &str) -> Option<Heard> {
         let mut known = self.known.lock().unwrap();
         if let Some((_, how)) = known.heard.iter().find(|(heard, _)| heard == id) {
             return Some(*how);
@@ -144,7 +174,6 @@ impl Slack {
         }
         known.heard.push_back((id.to_owned(), Heard::Going));
         known.channels.insert(user.to_owned(), channel.to_owned());
-        known.last.insert(user.to_owned(), ts.to_owned());
         None
     }
 
@@ -168,20 +197,17 @@ impl Adapter for Slack {
 
     async fn send(&self, to: &str, agent: Option<&Agent>, text: &str) -> Result<(), Failed> {
         let channel = self.channel(to).await?;
-        let text = match agent {
-            Some(agent) => format!("**@{}**\n\n{text}", agent.handle),
-            None => text.to_owned(),
+        let message = match agent {
+            Some(agent) => json!({"channel": channel, "markdown_text": format!("**@{}**\n\n{text}", agent.handle)}),
+            // The bridge's own words are plain, and are sent as that: nothing in them is markup.
+            None => json!({"channel": channel, "text": escaped(text), "mrkdwn": false}),
         };
-        self.call("chat.postMessage", json!({"channel": channel, "markdown_text": text})).await.map(|_| ())
+        self.call("chat.postMessage", message).await.map(|_| ())
     }
 
-    async fn working(&self, to: &str, _agent: &Agent) -> Result<(), Failed> {
-        let at = {
-            let known = self.known.lock().unwrap();
-            known.channels.get(to).cloned().zip(known.last.get(to).cloned())
-        };
-        // Nothing they wrote is remembered after a restart, and there is nothing to mark.
-        let Some((channel, ts)) = at else { return Ok(()) };
+    async fn working(&self, _to: &str, _agent: &Agent, asked_in: Option<&str>) -> Result<(), Failed> {
+        // Asked in Harbor, or before the bridge last started: there is no message here to mark.
+        let Some((channel, ts)) = asked_in.and_then(|id| id.rsplit_once(':')) else { return Ok(()) };
         match self.call("reactions.add", json!({"channel": channel, "timestamp": ts, "name": "eyes"})).await {
             Err(Failed::Never(why)) if why.ends_with("already_reacted") => Ok(()),
             other => other.map(|_| ()),
@@ -189,8 +215,15 @@ impl Adapter for Slack {
     }
 }
 
-/// What a person typed, from what Slack sends of it: links as their addresses, and `&`, `<` and `>` as themselves.
-/// A person, channel or group Slack named (`<@U…>`, `<#C…>`, `<!here>`) is left as Slack wrote it.
+/// Plain text as Slack takes it in `text`: the three characters it reads as its own are written as it asks.
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// What a person typed, from what Slack sends of it: `&`, `<` and `>` as themselves, and a link as the words it was
+/// typed as. Slack makes a link of anything shaped like an address, so `fox.io` comes as `<http://fox.io|fox.io>`
+/// and is `fox.io` again; a link with words of its own is the words and then the address. A person, channel or
+/// group Slack named (`<@U…>`, `<#C…>`, `<!here>`) is left as Slack wrote it.
 pub fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -208,7 +241,18 @@ pub fn plain(text: &str) -> String {
         } else if let Some(address) = target.strip_prefix("mailto:") {
             out.push_str(label.unwrap_or(address));
         } else {
-            out.push_str(target);
+            match label {
+                None => out.push_str(target),
+                Some(label) if target == label || target.split_once("://").is_some_and(|(_, to)| to == label) => {
+                    out.push_str(label);
+                }
+                Some(label) => {
+                    out.push_str(label);
+                    out.push_str(" (");
+                    out.push_str(target);
+                    out.push(')');
+                }
+            }
         }
         rest = &rest[open + close + 1..];
     }
@@ -260,7 +304,9 @@ pub fn router(bridge: Arc<Bridge<Slack>>, signing: Signing) -> Router {
 /// the text. None for anything else.
 fn written(event: &Value) -> Option<(&str, &str, &str, &str)> {
     let field = |name: &str| event[name].as_str().filter(|v| !v.is_empty());
-    let by_a_person = event["bot_id"].is_null() && matches!(event["subtype"].as_str(), None | Some("file_share"));
+    // With a file, or in a thread and to the conversation as well: still a person writing to the bot.
+    let written = matches!(event["subtype"].as_str(), None | Some("file_share" | "thread_broadcast"));
+    let by_a_person = event["bot_id"].is_null() && written;
     if event["type"] != "message" || event["channel_type"] != "im" || !by_a_person {
         return None;
     }
@@ -283,43 +329,39 @@ async fn events(
     if sent["type"] == "url_verification" {
         return axum::Json(json!({"challenge": sent["challenge"]})).into_response();
     }
-    let Some((user, channel, ts, text)) = written(&sent["event"]).filter(|_| sent["type"] == "event_callback") else {
-        return StatusCode::OK.into_response();
-    };
-    let id = format!("{channel}:{ts}");
     let slack = bridge.adapter();
-    match slack.hear(user, channel, ts, &id) {
+    if sent["type"] != "event_callback" || !slack.ours(sent["team_id"].as_str()) {
+        return StatusCode::OK.into_response();
+    }
+    let Some((user, channel, ts, text)) = written(&sent["event"]) else { return StatusCode::OK.into_response() };
+    let id = format!("{channel}:{ts}");
+    match slack.hear(user, channel, &id) {
         Some(Heard::Done) => return StatusCode::OK.into_response(),
         // Slack gave up waiting and sent it again. It is told to ask once more, by when the first is through.
         Some(Heard::Going) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         None => {}
     }
-    // Slack hangs up after three seconds, and this stops where it is: the message is then forgotten, as one that
-    // did not reach Harbor is, for the next delivery to say.
-    let mut hearing = Hearing { slack, id: &id, reached: false };
+    // Slack hangs up after three seconds, and what was asked of Harbor by then is not to be asked twice: a code
+    // links once. So the message goes on its way whether or not anyone still waits here for the answer.
     let said = Said { from: user.to_owned(), id: id.clone(), text: plain(text) };
-    match bridge.heard(&said).await {
-        Ok(()) => {
-            hearing.reached = true;
-            StatusCode::OK.into_response()
+    let going = tokio::spawn({
+        let bridge = bridge.clone();
+        async move {
+            let reached = bridge.heard(&said).await;
+            bridge.adapter().heard(&id, reached.is_ok());
+            reached
         }
-        Err(e) => {
+    });
+    match going.await {
+        Ok(Ok(())) => StatusCode::OK.into_response(),
+        Ok(Err(e)) => {
             eprintln!("harbor-bridge: {e}");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-    }
-}
-
-/// A message on its way to Harbor. When this is dropped, the message is noted as there, or forgotten.
-struct Hearing<'a> {
-    slack: &'a Slack,
-    id: &'a str,
-    reached: bool,
-}
-
-impl Drop for Hearing<'_> {
-    fn drop(&mut self) {
-        self.slack.heard(self.id, self.reached);
+        Err(e) => {
+            eprintln!("harbor-bridge: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
@@ -334,7 +376,10 @@ mod tests {
             ("a &lt; b &amp;&amp; c &gt; d", "a < b && c > d"),
             ("&amp;lt; stays", "&lt; stays"),
             ("see <https://harbor.town/a?b=1&amp;c=2>", "see https://harbor.town/a?b=1&c=2"),
-            ("see <https://harbor.town|harbor.town> now", "see https://harbor.town now"),
+            ("see <https://harbor.town|harbor.town> now", "see harbor.town now"),
+            ("@<http://fox.io|fox.io> hello", "@fox.io hello"),
+            ("<https://harbor.town/a|https://harbor.town/a>", "https://harbor.town/a"),
+            ("read <https://harbor.town/docs|the docs> please", "read the docs (https://harbor.town/docs) please"),
             ("write <mailto:a@b.c|a@b.c> or <mailto:d@e.f>", "write a@b.c or d@e.f"),
             ("<@U123> and <#C1|general> and <!here>", "<@U123> and <#C1|general> and <!here>"),
             ("1 &lt; 2 and <unclosed", "1 < 2 and <unclosed"),

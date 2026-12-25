@@ -11,8 +11,9 @@
 //! when Harbor could not take it, and the sender sends it again with the same id.
 //!
 //! Out, to the address the bridge is given: `{"to": <account id>, "agent": {"handle", "name"} or null, "text": ...}`
-//! for a message, and `{"to", "agent", "working": true}` when an agent has begun. Any 2xx takes it. 429 and 5xx are
-//! sent again, after `Retry-After` seconds if the answer says; any other answer is a refusal and is not.
+//! for a message, and `{"to", "agent", "working": true, "id": <message id> or null}` when an agent has begun on what
+//! the message with that id asked (null when it was asked in Harbor). Any 2xx takes it. 429 and 5xx are sent again,
+//! after `Retry-After` seconds if the answer says; any other answer is a refusal and is not.
 //!
 //! A message that is replayed inside the five minutes is stored once, since it carries its id.
 
@@ -127,8 +128,8 @@ impl Adapter for Webhook {
         self.post(json!({"to": to, "agent": agent.map(shown), "text": text})).await
     }
 
-    async fn working(&self, to: &str, agent: &Agent) -> Result<(), Failed> {
-        self.post(json!({"to": to, "agent": shown(agent), "working": true})).await
+    async fn working(&self, to: &str, agent: &Agent, asked_in: Option<&str>) -> Result<(), Failed> {
+        self.post(json!({"to": to, "agent": shown(agent), "working": true, "id": asked_in})).await
     }
 }
 

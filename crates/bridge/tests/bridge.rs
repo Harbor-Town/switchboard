@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 mod common;
-use common::{Running, answer, asked, last_task, made, quick, serve};
+use common::{Running, answer, asked, gone, last_task, made, quick, serve};
 
 fn later() -> Failed {
     Failed::Later { after: None, why: "the app is busy".into() }
@@ -47,7 +47,10 @@ async fn an_account_links_with_a_code_and_a_real_agent_answers_it() {
     assert!(linked.contains("@me") && linked.contains("@fox"), "{linked}");
     // An agent's whole turn: the sign that it began, and then what it said.
     chat.hears("U1", "hi from the app").await;
-    assert_eq!(chat.next().await, Sent::Working { to: "U1".into(), agent: "fox".into() });
+    assert_eq!(
+        chat.next().await,
+        Sent::Working { to: "U1".into(), agent: "fox".into(), asked_in: Some("U1-3".into()) }
+    );
     let answer = chat.answered("U1", "fox").await;
     assert!(answer.contains("hi from the app"), "the mock harness says back what it was told: {answer}");
     // Unlinked, it is as it was.
@@ -322,7 +325,8 @@ async fn an_app_is_reached_by_signed_http_both_ways() {
     assert_eq!(asked(&org).await, [(fox.clone(), "dig a hole".to_owned())]);
     let task = last_task(&org).await;
     org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
-    assert_eq!(app.next_body().await, json!({"to": "U1", "agent": {"handle": "fox", "name": "fox"}, "working": true}));
+    let begun = json!({"to": "U1", "agent": {"handle": "fox", "name": "fox"}, "working": true, "id": "dig a hole"});
+    assert_eq!(app.next_body().await, begun);
     // An app that refuses a message is not sent it again: the next thing it gets is the next message.
     app.answers.lock().unwrap().push_back((404, None));
     answer(&org, &fox, "refused").await;
@@ -335,11 +339,7 @@ async fn an_app_is_reached_by_signed_http_both_ways() {
 #[tokio::test]
 async fn an_app_is_told_to_send_again_what_harbor_could_not_take() {
     let app = Stub::start().await;
-    // A switchboard that is not there: a port that was open a moment ago and is closed now.
-    let gone = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    let gone = gone().await;
     let webhook = Webhook::new(&app.url, signer(NOW), 4000);
     let bridge = Arc::new(Bridge::new(&gone, "harbor_b_none", webhook, State::in_memory(), quick()));
     let door = serve(router(bridge, signer(NOW))).await;

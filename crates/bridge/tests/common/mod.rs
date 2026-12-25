@@ -116,3 +116,16 @@ pub async fn serve(app: axum::Router) -> String {
     tokio::spawn(async move { axum::serve(listener, app).await });
     url
 }
+
+/// The address of a switchboard that is not there: whoever calls it is hung up on, without a word. The port stays
+/// taken for as long as the test runs, so nothing else of the tests comes to be at it.
+pub async fn gone() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((caller, _)) = listener.accept().await {
+            drop(caller);
+        }
+    });
+    url
+}
