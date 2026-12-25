@@ -131,7 +131,12 @@ pub(super) async fn prove(State(app): Ctx, Json(b): Json<Proof>) -> Reply {
     let proved = oidc.prove(id_token).await?;
     // Someone here by their email who has not signed in as an account yet is this one, as signing in would make
     // them, and the email kept for the account is the one the issuer gives now.
-    let at = db::shown(&app.pool, &proved.subject, &proved.email, proved.at).await?.ok_or_else(|| {
+    let (at, changed) = db::shown(&app.pool, &proved.subject, &proved.email, proved.at).await?;
+    // What this instance keeps of those orgs' people is read again before anyone is answered from it.
+    for org in changed {
+        app.directory_changed(org);
+    }
+    let at = at.ok_or_else(|| {
         ApiError::new(403, "nobody on this server is that account at the issuer, or has its email: sign in first")
     })?;
     app.proved();

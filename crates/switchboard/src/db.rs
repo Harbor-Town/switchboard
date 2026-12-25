@@ -1216,24 +1216,28 @@ struct Followed {
 
 /// The email kept for whoever is this account becomes the one the issuer gives now, in `org` or in every org, so
 /// that a reset later waits for the address they have and not one they had. Not where someone else in the org has
-/// the email, not an address that could not be kept, and not by an ID token no newer than the newest already shown
-/// for the account: a copy of an old one moves nothing back. Every instance is told, and it is written in each
-/// org's log, so call this after anything else the transaction writes. Gives how many were changed.
+/// the email, not an address that could not be kept, and not by an ID token older than the newest already shown
+/// for the account: an old one moves nothing back. One account's are moved one at a time. Gives who was changed,
+/// for `followed` to write down as the last thing the transaction does.
 async fn follow_email(
     c: &mut AsyncPgConnection,
     org: Option<Uuid>,
     subject: &str,
     email: &str,
     at: DateTime<Utc>,
-) -> Result<usize, diesel::result::Error> {
-    let moved: Vec<Followed> = diesel::sql_query(
+) -> Result<Vec<Followed>, diesel::result::Error> {
+    diesel::sql_query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind::<st::Text, _>(subject)
+        .execute(c)
+        .await?;
+    let mut moved: Vec<Followed> = diesel::sql_query(
         "UPDATE actor a SET email = $2 \
          FROM (SELECT id, email AS was FROM actor \
                WHERE subject = $1 AND kind = 'person' AND removed_at IS NULL AND email IS DISTINCT FROM $2 \
                AND ($4::uuid IS NULL OR organization_id = $4) ORDER BY id FOR NO KEY UPDATE) o \
          WHERE a.id = o.id \
          AND NOT EXISTS (SELECT 1 FROM actor b WHERE b.organization_id = a.organization_id AND b.email = $2) \
-         AND NOT EXISTS (SELECT 1 FROM proof p WHERE p.subject = $1 AND p.at >= $3) \
+         AND NOT EXISTS (SELECT 1 FROM proof p WHERE p.subject = $1 AND p.at > $3) \
          AND $2 = lower($2) AND $2 ~ '^[^@[:space:]]+@[^@[:space:]]+$' AND char_length($2) <= 254 \
          RETURNING a.organization_id, a.id, a.handle, o.was",
     )
@@ -1243,7 +1247,27 @@ async fn follow_email(
     .bind::<st::Nullable<st::Uuid>, _>(org)
     .load(c)
     .await?;
-    for m in &moved {
+    // Each org's place in its log is taken in one order, so two accounts changed in the same orgs do not wait on
+    // each other.
+    moved.sort_by_key(|m| m.organization_id);
+    Ok(moved)
+}
+
+/// Write down what `follow_email` changed: the ID token that moved an email is the newest shown for the account
+/// from here, so an older one moves nothing back; every instance is told; and it is in each org's log. Call it
+/// after anything else the transaction writes.
+async fn followed(
+    c: &mut AsyncPgConnection,
+    moved: &[Followed],
+    subject: &str,
+    email: &str,
+    at: DateTime<Utc>,
+) -> Result<(), diesel::result::Error> {
+    if moved.is_empty() {
+        return Ok(());
+    }
+    prove_in(c, subject, at).await?;
+    for m in moved {
         diesel::sql_query("SELECT pg_notify('sb_directory', $1)")
             .bind::<st::Text, _>(m.organization_id.to_string())
             .execute(c)
@@ -1252,22 +1276,35 @@ async fn follow_email(
         let detail = json!({"from": m.was, "to": email, "by": "issuer"});
         record(c, Entry { org: Some(m.organization_id), action: "person.email_changed", target, detail }).await?;
     }
-    Ok(moved.len())
+    Ok(())
 }
 
 /// What showing a fresh ID token does for whoever it names, in every org: someone here by the email who is no
 /// account yet becomes this one, the email kept for the account follows the issuer, and the time it vouched is
-/// kept. Gives the newest time kept, or None if nobody here is that account.
+/// kept. Gives the newest time kept, or None if nobody here is that account, and the orgs where an email changed.
 pub async fn shown(
     pool: &Pool,
     subject: &str,
     email: &str,
     at: DateTime<Utc>,
-) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
+) -> Result<(Option<DateTime<Utc>>, Vec<Uuid>), diesel::result::Error> {
     bind_by_email(pool, subject, email).await?;
     let mut c = pool.get().await.map_err(pool_error)?;
-    c.transaction(async |c| follow_email(c, None, subject, email, at).await).await?;
-    prove(pool, subject, at).await
+    let done = c
+        .transaction(async |c| {
+            let moved = follow_email(c, None, subject, email, at).await?;
+            let kept = prove_in(c, subject, at).await?;
+            followed(c, &moved, subject, email, at).await?;
+            Ok((kept, moved.iter().map(|m| m.organization_id).collect()))
+        })
+        .await;
+    match done {
+        // Someone else took the email in one of the orgs at the same moment: it is theirs, and nothing follows.
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
+            Ok((prove_in(&mut c, subject, at).await?, Vec::new()))
+        }
+        done => done,
+    }
 }
 
 /// Sign an email in to an org. Whoever calls has already proved the email is theirs: by an ID token, in which case
@@ -1391,21 +1428,29 @@ pub async fn sign_in(
                     // Found by their account, their email is the one the issuer gives now.
                     let follow = async |c: &mut AsyncPgConnection| match (subject, at) {
                         (Some(s), Some(at)) if !bound => follow_email(c, Some(org), s, email, at).await,
-                        _ => Ok(0),
+                        _ => Ok(Vec::new()),
+                    };
+                    // Written last, as whatever takes the org's place in its log is.
+                    let wrote = async |c: &mut AsyncPgConnection, moved: &[Followed]| match (subject, at) {
+                        (Some(s), Some(at)) => followed(c, moved, s, email, at).await,
+                        _ => Ok(()),
                     };
                     if role.is_none() && !bound {
-                        if follow(c).await? == 0 {
+                        let moved = follow(c).await?;
+                        if moved.is_empty() {
                             return Err(Stop::With(SignedIn::In(Box::new(a))));
                         }
                         diesel::update(organization::table.find(org))
                             .set(organization::last_seq.eq(organization::last_seq - 1))
                             .execute(c)
                             .await?;
+                        wrote(c, &moved).await?;
                         a.email = Some(email.to_owned());
                         return Ok(a);
                     }
                     accept(c, a.id).await?;
-                    if follow(c).await? > 0 {
+                    let moved = follow(c).await?;
+                    if !moved.is_empty() {
                         a.email = Some(email.to_owned());
                     }
                     // Allowed as an admin before the email was theirs, they are made one now that it is.
@@ -1416,6 +1461,7 @@ pub async fn sign_in(
                             .get_result(c)
                             .await?;
                         logged(c, seq, now.id, &now).await?;
+                        wrote(c, &moved).await?;
                         let target = Some(("person", Some(now.id), now.handle.as_str()));
                         let detail = json!({"role": "admin", "by": "allowed"});
                         record(c, Entry { org: Some(org), action: "person.role_changed", target, detail }).await?;
@@ -1426,6 +1472,7 @@ pub async fn sign_in(
                         .set(organization::last_seq.eq(organization::last_seq - 1))
                         .execute(c)
                         .await?;
+                    wrote(c, &moved).await?;
                     Ok(a)
                 }
                 (Some(_), None) => Err(Stop::With(SignedIn::Removed)),
@@ -1442,12 +1489,17 @@ pub async fn sign_in(
                         .await?;
                     accept(c, back.id).await?;
                     let mut back = back;
-                    if let (Some(s), Some(at)) = (subject, at)
-                        && follow_email(c, Some(org), s, email, at).await? > 0
-                    {
+                    let moved = match (subject, at) {
+                        (Some(s), Some(at)) => follow_email(c, Some(org), s, email, at).await?,
+                        _ => Vec::new(),
+                    };
+                    if !moved.is_empty() {
                         back.email = Some(email.to_owned());
                     }
                     logged(c, seq, back.id, &back).await?;
+                    if let (Some(s), Some(at)) = (subject, at) {
+                        followed(c, &moved, s, email, at).await?;
+                    }
                     let target = Some(("person", Some(back.id), back.handle.as_str()));
                     let detail = json!({"role": back.role, "invite": invited.as_ref().map(|i| i.id)});
                     record(c, Entry { org: Some(org), action: "person.came_back", target, detail }).await?;
@@ -2765,6 +2817,14 @@ pub async fn prove(
     at: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
+    prove_in(&mut c, subject, at).await
+}
+
+async fn prove_in(
+    c: &mut AsyncPgConnection,
+    subject: &str,
+    at: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
     let kept: Option<ProvedAt> = diesel::sql_query(
         "INSERT INTO proof (subject, at) \
          SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM actor WHERE subject = $1 AND removed_at IS NULL) \
@@ -2772,7 +2832,7 @@ pub async fn prove(
     )
     .bind::<st::Text, _>(subject)
     .bind::<st::Timestamptz, _>(at)
-    .get_result(&mut c)
+    .get_result(c)
     .await
     .optional()?;
     Ok(kept.map(|k| k.at))

@@ -242,7 +242,7 @@ cannot show a fresh ID token is signed out each time: set it once the apps in us
 | Setting | Default | |
 | --- | --- | --- |
 | `SB_OIDC_SESSION` | `off` | How long the issuer's word for a person lasts: `30m`, `1h`, `7d`, from `15m` to `366d`. `off` asks only at sign-in. Set it once the apps in use can show a fresh ID token: one that cannot is signed out each time. |
-| `SB_OIDC_RUNNER_SESSION` | `24h` | The same for a person's runners, which work while their owner's app is closed. At least `SB_OIDC_SESSION`, and only with it. |
+| `SB_OIDC_RUNNER_SESSION` | `24h` | The same for a person's runners, which work while their owner's app is closed. At least `SB_OIDC_SESSION`, and only with it: set alone, the server says so and does not start. |
 
 The issuer has to give the apps a refresh token (the `offline_access` scope, at most issuers), and a refresh token
 there should stop working when the account is disabled, which is what makes this a gate. On a server set this way,

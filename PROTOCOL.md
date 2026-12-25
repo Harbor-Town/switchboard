@@ -765,7 +765,7 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `sign_in.refused` | a proved email is turned away, or an invite's code that no longer works is tried | `why` (`not_invited`, `removed`, `invite_not_open`, `other_account`), `by`, and `invite` for a code |
 | `invite.made`, `invite.revoked` | | `role`, `expires_at`, `replaced_one_waiting` |
 | `allowed.added`, `allowed.removed` | an email is put on or taken off the allowed list | `role` |
-| `token.made`, `token.revoked` | | `for`, `expires_at` |
+| `token.made`, `token.revoked` | | `for`, `expires_at`. A token revoked as it was made, because its person's account was reset at that moment, has `for` and `by: "account_reset"`. |
 | `tokens.revoked_all` | every token of a holder is revoked at once | `tokens_revoked`, `enrolments_withdrawn` |
 | `runner.added`, `runner.removed` | | `owner`, `open_to_org`; `tokens_revoked`, or `with_owner` for one that went with its owner |
 | `enrolment.made`, `enrolment.used`, `enrolment.withdrawn` | a code for adding a machine | `open_to_org`, `expires_at`, `replaced_one_waiting`; `runner`, `owner` |

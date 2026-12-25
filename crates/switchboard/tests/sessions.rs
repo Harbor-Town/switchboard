@@ -344,6 +344,38 @@ async fn the_same_account_with_a_new_email_is_the_same_person_and_their_email_he
     assert_eq!(who(&org, sign_in(&org, issuer.token(new)).await.ok()).await, bob_id);
 }
 
+/// Someone in two orgs signs in to each with the one ID token the issuer gave them, and their new email is kept in
+/// both.
+#[tokio::test]
+async fn one_id_token_moves_the_email_in_every_org_it_signs_in_to() {
+    let (issuer, org, ann, _) = asking().await;
+    let other = org.server.org("other").await;
+    let (old, new) = ("bob@example.test", "robert@example.test");
+    ann.post("/v1/invites", json!({"email": old})).await.ok();
+    // The other org's own admin has shown the issuer nothing, so the server's admin lets him in there.
+    let admin = org.server.admin();
+    admin.post(&format!("/v1/admin/orgs/{}/allowed", other.id), json!({"emails": [old]})).await.ok();
+    let ago = |secs: u64| json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - secs);
+    let to = async |id_token: String, at: &Org| {
+        let body = json!({"id_token": id_token, "handle": "bob", "org": at.id});
+        Client::new(org.url(), "").post("/v1/sign-in", body).await
+    };
+    let mut first = issuer.claims(old);
+    first["iat"] = ago(60);
+    let first = issuer.sign(&first);
+    to(first.clone(), &org).await.ok();
+    to(first, &other).await.ok();
+
+    let mut renamed = issuer.claims(new);
+    renamed["sub"] = json!(old);
+    let renamed = issuer.sign(&renamed);
+    assert_eq!(to(renamed.clone(), &org).await.ok()["person"]["email"], new);
+    assert_eq!(to(renamed, &other).await.ok()["person"]["email"], new);
+    let there = admin.get(&format!("/v1/admin/orgs/{}/audit?after=0&limit=1000", other.id)).await.ok();
+    let moved = there["entries"].as_array().unwrap().iter().filter(|e| e["action"] == "person.email_changed");
+    assert_eq!(moved.count(), 1, "{there}");
+}
+
 /// An app that only ever shows fresh ID tokens keeps the email here current too, and an older ID token for the
 /// address they had moves it nowhere.
 #[tokio::test]
