@@ -83,9 +83,9 @@ impl Teams {
         Self {
             http: harbor_sdk::tls::http().timeout(Duration::from_secs(30)).build().expect("an HTTP client"),
             login: login.trim_end_matches('/').to_owned(),
-            app: app.to_owned(),
+            app: app.to_lowercase(),
             password: password.to_owned(),
-            tenant: tenant.to_owned(),
+            tenant: tenant.to_lowercase(),
             token: Mutex::default(),
             state,
         }
@@ -170,7 +170,7 @@ impl Teams {
                 }
                 Err(Failed::Later { after, why })
             }
-            412 | 429 | 500..=599 => Err(Failed::Later { after, why }),
+            408 | 412 | 429 | 500..=599 => Err(Failed::Later { after, why }),
             _ => Err(Failed::Never(why)),
         }
     }
@@ -208,10 +208,22 @@ struct Keys {
     keys: Vec<Key>,
     /// The ways it signs.
     ways: Vec<Algorithm>,
-    /// When it was last asked for them, whatever came of it.
-    asked: Option<Instant>,
     /// When it last gave them.
     read: Option<Instant>,
+    /// When it was last asked for them and did not.
+    failed: Option<Instant>,
+}
+
+impl Keys {
+    fn find(&self, kid: &str, way: Algorithm) -> Option<Key> {
+        let key = self.keys.iter().find(|k| k.jwk.common.key_id.as_deref() == Some(kid));
+        key.filter(|_| self.ways.contains(&way)).cloned()
+    }
+
+    /// Whether it was asked within `REREAD`, whatever came of it.
+    fn just_asked(&self) -> bool {
+        [self.read, self.failed].into_iter().flatten().any(|at| at.elapsed() < REREAD)
+    }
 }
 
 /// A key, and the channels it may sign for.
@@ -229,7 +241,19 @@ pub struct Proof {
     openid: String,
     app: String,
     clock: Clock,
-    keys: Mutex<Keys>,
+    keys: std::sync::Mutex<Keys>,
+    /// Held while the keys are read, so that they are read once however many messages wait for them. A message
+    /// signed by a key that is already here waits for nothing.
+    reading: Mutex<()>,
+    /// When something was last said of a message that was not heard.
+    said: std::sync::Mutex<Option<Instant>>,
+}
+
+/// A message that was not believed: what to answer, and why, for whoever runs the bridge.
+struct Refused(StatusCode, &'static str);
+
+fn refused(why: &'static str) -> Refused {
+    Refused(StatusCode::UNAUTHORIZED, why)
 }
 
 /// What a token says that is looked at here. Its issuer and audience are checked as it is read.
@@ -251,11 +275,19 @@ impl Proof {
 
     /// The same, with the Bot Connector's keys at another address: a test's.
     pub fn at(openid: &str, app: &str, clock: Clock) -> Self {
-        let http = harbor_sdk::tls::http().timeout(Duration::from_secs(8)).build().expect("an HTTP client");
-        Self { http, openid: openid.to_owned(), app: app.to_owned(), clock, keys: Mutex::default() }
+        let http = harbor_sdk::tls::http().timeout(Duration::from_secs(5)).build().expect("an HTTP client");
+        Self {
+            http,
+            openid: openid.to_owned(),
+            app: app.to_lowercase(),
+            clock,
+            keys: Default::default(),
+            reading: Mutex::default(),
+            said: Default::default(),
+        }
     }
 
-    async fn read(&self) -> Result<(Vec<Key>, Vec<Algorithm>), String> {
+    async fn published(&self) -> Result<(Vec<Key>, Vec<Algorithm>), String> {
         let get = async |url: &str| {
             let got = self.http.get(url).send().await?.error_for_status()?;
             got.json::<Value>().await
@@ -274,60 +306,118 @@ impl Proof {
         Ok((known(&set["keys"]), ways))
     }
 
-    /// The key with this id, if the Bot Connector signs with it in the way `way`.
-    async fn key(&self, kid: &str, way: Algorithm) -> Result<Key, StatusCode> {
-        let mut kept = self.keys.lock().await;
-        let find = |kept: &Keys| {
-            let key = kept.keys.iter().find(|k| k.jwk.common.key_id.as_deref() == Some(kid));
-            key.filter(|_| kept.ways.contains(&way)).cloned()
-        };
-        let old = kept.read.is_none_or(|at| at.elapsed() >= KEYS_KEPT);
-        if (old || find(&kept).is_none()) && kept.asked.is_none_or(|at| at.elapsed() >= REREAD) {
-            kept.asked = Some(Instant::now());
-            match self.read().await {
-                Ok((keys, ways)) => {
-                    let now = Some(Instant::now());
-                    *kept = Keys { keys, ways, asked: now, read: now };
-                }
-                Err(e) => eprintln!("harbor-bridge: the Bot Connector's keys could not be read: {e}"),
+    /// Read the keys and keep them. A program does this once as it starts, so the first message has none to wait for.
+    pub async fn read(&self) {
+        let _reading = self.reading.lock().await;
+        self.read_now().await;
+    }
+
+    async fn read_now(&self) {
+        let got = self.published().await;
+        let mut kept = self.keys.lock().unwrap();
+        match got {
+            Ok((keys, ways)) => *kept = Keys { keys, ways, read: Some(Instant::now()), failed: None },
+            Err(e) => {
+                eprintln!("harbor-bridge: the Bot Connector's keys could not be read: {e}");
+                kept.failed = Some(Instant::now());
             }
         }
-        match (find(&kept), kept.read) {
+    }
+
+    /// The key with this id, if the Bot Connector signs with it in the way `way`.
+    async fn key(self: &Arc<Self>, kid: &str, way: Algorithm) -> Result<Key, Refused> {
+        let came = Instant::now();
+        let (found, old) = {
+            let kept = self.keys.lock().unwrap();
+            let old = kept.read.is_some_and(|at| at.elapsed() >= KEYS_KEPT) && !kept.just_asked();
+            (kept.find(kid, way), old)
+        };
+        if let Some(key) = found {
+            // The keys are due to be read again, beside this message and not before it.
+            if old {
+                let proof = self.clone();
+                tokio::spawn(async move {
+                    if let Ok(_reading) = proof.reading.try_lock() {
+                        proof.read_now().await;
+                    }
+                });
+            }
+            return Ok(key);
+        }
+        let _reading = self.reading.lock().await;
+        let ask = {
+            let kept = self.keys.lock().unwrap();
+            match kept.read {
+                // It may be new. But anyone can name a key that is not there, so it is not asked each time.
+                Some(_) => kept.find(kid, way).is_none() && !kept.just_asked(),
+                // There are none yet: ask, unless that failed while this waited its turn.
+                None => kept.failed.is_none_or(|at| at < came),
+            }
+        };
+        if ask {
+            self.read_now().await;
+        }
+        let kept = self.keys.lock().unwrap();
+        match (kept.find(kid, way), kept.read) {
             (Some(key), _) => Ok(key),
-            (None, Some(_)) => Err(StatusCode::UNAUTHORIZED),
-            (None, None) => Err(StatusCode::SERVICE_UNAVAILABLE),
+            (None, Some(_)) => Err(refused("no key of the Bot Connector's signed it")),
+            (None, None) => Err(Refused(StatusCode::SERVICE_UNAVAILABLE, "there are no keys to check it with yet")),
         }
     }
 
     /// Whether `authorization` proves the Bot Connector sent `activity`, or else what to answer.
-    async fn proves(&self, authorization: &str, activity: &Value) -> Result<(), StatusCode> {
-        let refused = StatusCode::UNAUTHORIZED;
-        let token = authorization.strip_prefix("Bearer ").ok_or(refused)?;
-        let header = jsonwebtoken::decode_header(token).map_err(|_| refused)?;
-        let key = self.key(header.kid.as_deref().ok_or(refused)?, header.alg).await?;
+    async fn proves(self: &Arc<Self>, authorization: &str, activity: &Value) -> Result<(), Refused> {
+        let token = authorization.strip_prefix("Bearer ").ok_or(refused("it came with no token"))?;
+        let unread = |_| refused("its token could not be read");
+        let header = jsonwebtoken::decode_header(token).map_err(unread)?;
+        let kid = header.kid.as_deref().ok_or(refused("its token names no key"))?;
+        let key = self.key(kid, header.alg).await?;
         let mut rules = Validation::new(header.alg);
         rules.set_issuer(&[ISSUER]);
         rules.set_audience(&[&self.app]);
         rules.set_required_spec_claims(&["exp", "iss", "aud"]);
         // By this program's clock, below.
         rules.validate_exp = false;
-        let by = DecodingKey::from_jwk(&key.jwk).map_err(|_| refused)?;
-        let claims = jsonwebtoken::decode::<Claims>(token, &by, &rules).map_err(|_| refused)?.claims;
-        let now = (self.clock)();
+        let by = DecodingKey::from_jwk(&key.jwk).map_err(unread)?;
+        let claims = jsonwebtoken::decode::<Claims>(token, &by, &rules).map_err(|e| {
+            use jsonwebtoken::errors::ErrorKind as K;
+            refused(match e.kind() {
+                K::InvalidAudience => "its token is for another bot: is TEAMS_APP_ID right?",
+                K::InvalidIssuer => "its token is from another issuer",
+                K::InvalidSignature => "its token's signature is wrong",
+                _ => "its token could not be read",
+            })
+        })?;
+        let (claims, now) = (claims.claims, (self.clock)());
         if now > claims.exp.saturating_add(WINDOW) || claims.nbf > now.saturating_add(WINDOW) {
-            return Err(refused);
+            return Err(refused("its token is out of date: is this machine's clock right?"));
         }
         let service = activity["serviceUrl"].as_str().unwrap_or_default();
         if service.is_empty() || service.trim_end_matches('/') != claims.serviceurl.trim_end_matches('/') {
-            return Err(refused);
+            return Err(refused("it names another service than its token does"));
         }
         // The key must be one that may speak for where the message says it is from.
         let channel = activity["channelId"].as_str().unwrap_or_default();
         if !key.endorsements.iter().any(|endorsed| endorsed == channel) {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(Refused(StatusCode::FORBIDDEN, "it is signed by a key that may not speak for its channel"));
         }
         Ok(())
     }
+
+    /// Say why a message was not heard, once a minute at most: anyone can post here.
+    fn not_heard(&self, why: &str) {
+        let mut said = self.said.lock().unwrap();
+        if said.is_none_or(|at| at.elapsed() >= REREAD) {
+            *said = Some(Instant::now());
+            eprintln!("harbor-bridge: a message to /teams/messages was not heard: {why}");
+        }
+    }
+}
+
+/// What a person typed, from what Teams sends of it. Its documentation does not say so, but Teams is known to write
+/// `<`, `>`, `&` and a space that does not break as HTML does, in text it calls plain.
+fn plain(text: &str) -> String {
+    text.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 /// The door the Bot Connector's messages come in by: `POST /teams/messages`.
@@ -335,25 +425,22 @@ pub fn router(bridge: Arc<Bridge<Teams>>, proof: Proof) -> Router {
     Router::new().route("/teams/messages", post(messages)).with_state((bridge, Arc::new(proof)))
 }
 
-/// A message a person of `tenant` wrote in their personal chat with the bot, and where to answer it. None for
-/// anything else.
-fn written(activity: &Value, tenant: &str) -> Option<(Said, Place)> {
+/// A message a person wrote in their personal chat with the bot, where to answer it, and the tenant they are of. None
+/// for anything else.
+fn written(activity: &Value) -> Option<(Said, Place, String)> {
     let field = |of: &Value, name: &str| of[name].as_str().filter(|v| !v.is_empty()).map(str::to_owned);
     let chat = &activity["conversation"];
     if activity["type"] != "message" || activity["channelId"] != TEAMS || chat["conversationType"] != "personal" {
         return None;
     }
     let of = field(&activity["channelData"]["tenant"], "id").or_else(|| field(chat, "tenantId"))?;
-    if !of.eq_ignore_ascii_case(tenant) {
-        return None;
-    }
     let (conversation, id) = (field(chat, "id")?, field(activity, "id")?);
     let said = Said {
         from: field(&activity["from"], "aadObjectId")?,
         id: format!("{conversation}:{id}"),
-        text: field(activity, "text")?,
+        text: plain(&field(activity, "text")?),
     };
-    Some((said, Place { service: field(activity, "serviceUrl")?, conversation }))
+    Some((said, Place { service: field(activity, "serviceUrl")?, conversation }, of))
 }
 
 async fn messages(
@@ -364,13 +451,18 @@ async fn messages(
     let authorization = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default();
     // Nothing in it is believed until the token is.
     let activity = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-    if let Err(status) = proof.proves(authorization, &activity).await {
+    if let Err(Refused(status, why)) = proof.proves(authorization, &activity).await {
+        proof.not_heard(why);
         return status;
     }
     let teams = bridge.adapter();
-    if let Some((said, place)) = written(&activity, &teams.tenant) {
-        teams.state.set_place(&said.from, place);
-        bridge.take(said);
+    if let Some((said, place, tenant)) = written(&activity) {
+        if tenant.eq_ignore_ascii_case(&teams.tenant) {
+            teams.state.set_place(&said.from, place);
+            bridge.take(said);
+        } else {
+            proof.not_heard("it is from someone of another tenant than TEAMS_TENANT_ID");
+        }
     }
     StatusCode::OK
 }

@@ -118,6 +118,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if teams {
         let (id, tenant) = (secret("TEAMS_APP_ID")?, secret("TEAMS_TENANT_ID")?);
+        // Microsoft would sign the bot in by the tenant's domain too, and then no message would be from that tenant.
+        for (variable, value) in [("TEAMS_APP_ID", &id), ("TEAMS_TENANT_ID", &tenant)] {
+            if value.len() != 36 || !value.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) {
+                bail!("{variable} is an id, as in 01234567-89ab-cdef-0123-456789abcdef, and not a name or a domain");
+            }
+        }
         let app = Teams::new(&id, &secret("TEAMS_APP_PASSWORD")?, &tenant, state.clone());
         match app.sign_in().await {
             Ok(()) => {}
@@ -126,7 +132,9 @@ async fn main() -> anyhow::Result<()> {
             Err(Failed::Later { why, .. }) => eprintln!("harbor-bridge: {why}"),
         }
         let bridge = Arc::new(Bridge::new(&url, &token, app, state, Settings::default()));
-        let door = teams::router(bridge.clone(), Proof::new(&id, system_clock()));
+        let proof = Proof::new(&id, system_clock());
+        proof.read().await;
+        let door = teams::router(bridge.clone(), proof);
         return carry(bridge, door, &listen, &format!("{url} to the Teams of tenant {tenant}")).await;
     }
     let deliver = deliver.context("say where the app takes messages: --deliver")?;

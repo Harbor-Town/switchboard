@@ -84,7 +84,8 @@ What to know:
 What the bot needs, in the Azure portal and then in Teams:
 
 - An **Azure Bot** resource of type single-tenant. It comes with a Microsoft App ID, and a client secret is made
-  under its app's Certificates & secrets: the password here. The tenant is the Entra tenant it is made in.
+  under its app's Certificates & secrets: the password here. The tenant is the Entra tenant it is made in, by
+  its id and not its domain.
 - Its messaging endpoint: `https://<where the bridge is>/teams/messages`.
 - Under **Channels**, Microsoft Teams turned on.
 - A Teams app whose manifest has `"bots": [{"botId": "<the App ID>", "scopes": ["personal"]}]`, added to Teams by an

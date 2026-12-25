@@ -31,17 +31,23 @@ struct Stub {
     got: UnboundedReceiver<(String, String, Value)>,
     /// How many times the bot signed in.
     signed_in: Arc<Mutex<u32>>,
+    /// How many of the next times it is asked for its keys it cannot say.
+    no_keys: Arc<Mutex<u32>>,
 }
 
 impl Stub {
     async fn start() -> Self {
-        let (answers, signed_in) = (Answers::default(), Arc::new(Mutex::new(0)));
+        let (answers, signed_in, no_keys) = (Answers::default(), Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
         let (sent, got) = unbounded_channel();
         let app = axum::Router::new().fallback({
-            let (answers, signed_in) = (answers.clone(), signed_in.clone());
+            let (answers, signed_in, no_keys) = (answers.clone(), signed_in.clone(), no_keys.clone());
             move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| async move {
                 let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
                 let (status, said) = match uri.path() {
+                    "/openid" if *no_keys.lock().unwrap() > 0 => {
+                        *no_keys.lock().unwrap() -= 1;
+                        (502, json!({}))
+                    }
                     "/openid" => (200, json!({
                         "issuer": "https://api.botframework.com",
                         "jwks_uri": format!("http://{}/keys", header("host")),
@@ -78,7 +84,7 @@ impl Stub {
                     .unwrap()
             }
         });
-        Self { url: serve(app).await, answers, got, signed_in }
+        Self { url: serve(app).await, answers, got, signed_in, no_keys }
     }
 
     fn bot(&self, password: &str, state: &State) -> Teams {
@@ -140,7 +146,7 @@ async fn knock(door: &str, token: &str, activity: &Value) -> u16 {
 async fn teams(org: &Org, stub: &Stub, state: State) -> (Running<Teams>, String) {
     let (id, token) = made(org, "teams").await;
     let chat = Running::start(org, &id, &token, stub.bot("password", &state), state, quick()).await;
-    let proof = Proof::at(&format!("{}/openid", stub.url), "app-1", Arc::new(|| NOW));
+    let proof = Proof::at(&format!("{}/openid", stub.url), "APP-1", Arc::new(|| NOW));
     let door = serve(router(chat.bridge.clone(), proof)).await;
     (chat, door)
 }
@@ -192,6 +198,23 @@ async fn only_what_the_bot_connector_signed_for_this_bot_is_heard() {
 }
 
 #[tokio::test]
+async fn keys_that_could_not_be_read_are_asked_for_again_with_the_next_message() {
+    let org = Org::new().await;
+    let mut stub = Stub::start().await;
+    *stub.no_keys.lock().unwrap() = 1;
+    let (_chat, door) = teams(&org, &stub, State::in_memory()).await;
+    let hello = stub.wrote("1", "hello");
+    assert_eq!(stub.delivers(&door, &hello).await, 503);
+    assert_eq!(stub.delivers(&door, &hello).await, 200);
+    stub.told().await;
+    // A key that is here is used without asking, though one that is not was just asked for and cannot be.
+    *stub.no_keys.lock().unwrap() = 1;
+    assert_eq!(knock(&door, &signed("unknown", &stub.claims()), &hello).await, 401);
+    assert_eq!(stub.delivers(&door, &hello).await, 200);
+    assert_eq!(*stub.no_keys.lock().unwrap(), 1, "no one was asked again so soon");
+}
+
+#[tokio::test]
 async fn a_person_writes_to_their_agent_from_teams_and_reads_what_it_says() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
@@ -216,11 +239,11 @@ async fn a_person_writes_to_their_agent_from_teams_and_reads_what_it_says() {
     }
     // A message that comes twice is said once. The answer to what follows shows both were through.
     for _ in 0..2 {
-        assert_eq!(stub.delivers(&door, &stub.wrote("6", "dig a hole")).await, 200);
+        assert_eq!(stub.delivers(&door, &stub.wrote("6", "dig&nbsp;a hole &lt; 2 &amp;amp; 3")).await, 200);
     }
     assert_eq!(stub.delivers(&door, &stub.wrote("7", "agents")).await, 200);
     stub.told().await;
-    assert_eq!(asked(&org).await, [(fox.clone(), "dig a hole".to_owned())]);
+    assert_eq!(asked(&org).await, [(fox.clone(), "dig a hole < 2 &amp; 3".to_owned())]);
 
     let task = last_task(&org).await;
     org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
@@ -242,8 +265,8 @@ async fn what_teams_puts_off_is_sent_again_and_what_it_refuses_is_not() {
     assert_eq!(stub.delivers(&door, &link).await, 200);
     stub.told().await;
 
-    // Busy, and then the token is no longer taken: the bot signs in again and sends the same.
-    stub.answers.lock().unwrap().extend([(429, json!({})), (401, json!({}))]);
+    // Slow, and then the token is no longer taken: the bot signs in again and sends the same.
+    stub.answers.lock().unwrap().extend([(408, json!({})), (401, json!({}))]);
     org.say(&fox, "dig").await;
     answer(&org, &fox, "dug").await;
     for by in ["Bearer token-1", "Bearer token-1", "Bearer token-2"] {
