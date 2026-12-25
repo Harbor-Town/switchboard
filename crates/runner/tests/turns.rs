@@ -208,7 +208,8 @@ async fn an_agent_whose_harness_is_not_signed_in_says_how_to_mend_it() {
 
 /// A runner shared with the org tells the switchboard it keeps to API keys, which is when others may ask its agents,
 /// and starts a harness on a key alone: an agent whose harness has none, or is opencode, answers whoever asked with
-/// why, and nothing is run. Taken back by its owner, its agents begin again as a person's own.
+/// why, and nothing is run. Taken back by its owner, its agents begin again as a person's own, and what somebody else
+/// asked while it was shared and away is not run.
 #[tokio::test]
 async fn a_shared_runner_takes_the_orgs_asks_and_starts_nothing_without_an_api_key() {
     let org = Org::new().await;
@@ -224,7 +225,7 @@ async fn a_shared_runner_takes_the_orgs_asks_and_starts_nothing_without_an_api_k
     let mut stream = org.me.stream(None).await;
     // No key of Claude's anywhere, whatever the one running the tests keeps for real.
     let none = [("HARBOR_TOKEN_STORE", "file"), ("CLAUDE_CODE_USE_BEDROCK", "0"), ("CLAUDE_CODE_USE_VERTEX", "0")];
-    let _runner = runner(&org, &[], &none);
+    let shared = runner(&org, &[], &none);
     stream.until(|e| e["kind"] == "runner.changed" && e["body"]["keys_only"] == true).await;
     // Bob's conversations with the agents are his: he reads them on a stream of his own.
     let mut bobs = bob.stream(None).await;
@@ -249,8 +250,17 @@ async fn a_shared_runner_takes_the_orgs_asks_and_starts_nothing_without_an_api_k
         );
     }
 
+    // Bob asks while it is away, and its owner takes it back before it returns.
+    drop(shared);
+    stream.until(|e| e["kind"] == "runner.changed" && e["body"]["here"] == false).await;
+    let sent = bob.post("/v1/messages", json!({"to": [owl], "text": "while you were away"})).await.ok();
+    let waiting = sent["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
     org.me.post(&path, json!({"open_to_org": false})).await.ok();
     stream.until(|e| e["kind"] == "runner.changed" && e["body"]["open_to_org"] == false).await;
+    let _runner = runner(&org, &[], &none);
+    let events = turn(&mut bobs, &waiting).await;
+    assert_eq!(kinds(&events), vec!["task.started", "message"], "no step: no harness ran");
+    assert!(reply(&events)["text"].as_str().unwrap().contains("no longer shared with the org"), "{events:?}");
     assert_eq!(bob.post("/v1/messages", json!({"to": [owl], "text": "hi"})).await.status, 403);
     let (events, _) = asked(&org.me, &mut stream, &owl).await;
     assert!(reply(&events)["text"].as_str().unwrap().starts_with("Mock turn 1 "), "it begins again: {events:?}");

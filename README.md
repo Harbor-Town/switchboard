@@ -130,8 +130,9 @@ runner logout                                    # revoke the token and forget i
 - **Who may ask.** A runner you sign in is personal: your own machine, so its agents take asks from you alone. A
   message from anyone else that addresses one is refused, though everyone still reads what the agents do.
   `runner login --shared` makes one shared with the org instead, which takes asks from everyone in it and runs on
-  API keys alone, as said under Try it. `harbor runner shared <name>` and `harbor runner personal <name>` change one that is
-  yours, and a running runner follows without a restart.
+  API keys alone, as said under Try it. `harbor runner shared` and `harbor runner personal` change the one `harbor init` made, and
+  a running runner follows without a restart. A runner from before runners had owners is the org's, and runs as
+  a shared one does.
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
   kept (never the token), the harness and model, the switches below, and each agent's folder. It is
   `runner.json` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`

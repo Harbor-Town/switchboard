@@ -336,9 +336,12 @@ that person's files and logins, so it belongs to one person:
   owner gave it for that, and its agent answers with why when there is none. The runner is what keeps to this, so
   it says that it does: it opens its stream with `keys_only=true`, the server keeps that as the runner's
   `keys_only` at each opening of the stream, and a runner that is `open_to_org` without `keys_only` (one from
-  before this, or not yet connected) is still asked by its owner alone. The 403 then says so: `@wren runs on
-  @ann's runner, which has not yet said it runs on API keys alone: it takes asks only from them until it is updated
-  and connects`.
+  before this, or not yet connected) is still asked by its owner alone. The 403 then says so: `@wren runs on a
+  runner @ann shares with the org, which has not yet said it runs on API keys alone: it takes asks only from them
+  until it is updated and connects`.
+- A runner asks whether it is shared before each turn, and holds to it whatever the server lets through: an ask
+  somebody else made while it was shared, still waiting when its owner takes it back, is answered with why and not
+  run. A runner with no `owner` is the org's and keeps to API keys as a shared one does.
 - A client reads both before anyone types to know whether an agent will take an ask from them: its runner is
   theirs, or is `open_to_org` and `keys_only`, or has no `owner` (a runner from before runners had owners, which
   is the org's).
