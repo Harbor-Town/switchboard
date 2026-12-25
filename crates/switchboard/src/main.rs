@@ -1,5 +1,9 @@
 //! The switchboard server. Settings come from the environment:
-//!   DATABASE_URL      Postgres to use (default: the `just db` container)
+//!   DATABASE_URL      Postgres to use (default: the `just db` container). TLS is used when Postgres offers it, and
+//!                     its certificate is then checked; `?sslmode=require` refuses a Postgres without it, and
+//!                     `?sslmode=disable` never asks (see src/postgres.rs)
+//!   SB_DATABASE_CA    a file of certificate authorities, as PEM, trusted for Postgres's certificate as well as the
+//!                     system's (default: none). For a Postgres signed by an authority of its own, as RDS is
 //!   SB_LISTEN         address to listen on (default 127.0.0.1:4600)
 //!   SB_ADMIN_TOKEN    the token that may create orgs, people and runners (default "dev-admin", for local use only)
 //!   SB_POOL           database connections to keep (default 16)
@@ -46,6 +50,11 @@ async fn main() -> anyhow::Result<()> {
             .filter(|o| !o.is_empty())
             .collect(),
         database_url: env("DATABASE_URL", "postgres://harbor:harbor@127.0.0.1:54329/switchboard"),
+        database_tls: match set("SB_DATABASE_CA") {
+            Some(file) => switchboard::postgres::Tls::trusting(file.as_ref())
+                .map_err(|e| anyhow::anyhow!("SB_DATABASE_CA: {e:#}"))?,
+            None => switchboard::postgres::Tls::system(),
+        },
         admin_token: env("SB_ADMIN_TOKEN", "dev-admin"),
         pool: env("SB_POOL", "16").parse()?,
         limits: Limits {
