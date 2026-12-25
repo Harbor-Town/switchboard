@@ -83,7 +83,7 @@ async fn an_invited_email_signs_in_with_an_id_token_and_becomes_a_person() {
         (&invites["invites"][0]["id"], &invites["invites"][0]["state"], &invites["invites"][0]["accepted_by"]),
         (&json!(id), &json!("accepted"), &made["person"]["id"])
     );
-    assert!(invites.to_string().find("harbor_invite_").is_none(), "a list never shows a code");
+    assert!(invites.to_string().find("harbor_i_").is_none(), "a list never shows a code");
 
     // From now on the email is enough: no invite, no handle.
     let again = sign_in(&org, json!({"id_token": issuer.token("bob@example.test")})).await.ok();

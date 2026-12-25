@@ -109,7 +109,7 @@ async fn an_admin_invites_lists_promotes_and_removes_from_the_command_line() {
     let code = code_in(&printed, org.url());
     let listed = ran(&dir, &["invites"]).await;
     assert!(
-        listed.contains("bob@example.test") && listed.contains("open") && !listed.contains("harbor_invite_"),
+        listed.contains("bob@example.test") && listed.contains("open") && !listed.contains("harbor_i_"),
         "{listed}"
     );
 
@@ -185,8 +185,7 @@ async fn an_invite_on_a_server_with_an_issuer_prints_the_code_a_mailing_service_
     let printed = ran(&dir, &["invite", "bob@example.test"]).await;
     assert!(printed.contains(&format!("through {}", issuer.url)) && !printed.contains("#invite="), "{printed}");
 
-    let code =
-        printed.lines().find(|l| l.starts_with("harbor_invite_")).unwrap_or_else(|| panic!("no code in: {printed}"));
+    let code = printed.lines().find(|l| l.starts_with("harbor_i_")).unwrap_or_else(|| panic!("no code in: {printed}"));
     let checked = Client::new(org.url(), "").post("/v1/invites/check", json!({"code": code})).await.ok();
     assert_eq!(
         (&checked["open"], &checked["email"], &checked["org_slug"]),

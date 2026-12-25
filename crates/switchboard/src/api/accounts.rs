@@ -23,7 +23,7 @@ const INVITE_DAYS: i64 = 7;
 const INVITE_DAYS_MAX: i64 = 30;
 
 fn new_code() -> String {
-    format!("harbor_invite_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    format!("harbor_i_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 /// An email as it is stored: lower case. This checks the shape and nothing more; whether it is anyone's is proved
