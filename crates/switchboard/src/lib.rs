@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod body;
+pub mod commands;
 pub mod db;
 pub mod hub;
 #[cfg(feature = "testing")]
@@ -294,6 +295,11 @@ impl App {
         self.hub.poke(org);
     }
 
+    /// The slug of the org that everyone the issuer signs in may join, if there is one.
+    pub fn everyone_joins(&self) -> Option<&str> {
+        self.oidc.as_ref()?.cfg.everyone_joins.as_deref()
+    }
+
     /// The direct-message conversation between two actors. It never changes once made, so it is remembered for good.
     pub async fn dm(&self, org: Uuid, a: Uuid, b: Uuid) -> Result<Uuid, ApiError> {
         let key = if a < b { (a, b) } else { (b, a) };
@@ -412,6 +418,13 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
              sslmode=require in DATABASE_URL refuses it"
         ),
         Err(e) => tracing::warn!("could not ask Postgres whether the connection is over TLS: {e}"),
+    }
+    if let Some(slug) = cfg.oidc.as_ref().and_then(|o| o.everyone_joins.as_deref()) {
+        api::slug(slug).map_err(|e| anyhow::anyhow!("SB_OIDC_JOIN: {}", e.1))?;
+        // It may be made later, as an installer does, so this is no reason not to start.
+        if db::org_named(&pool, slug).await?.is_none() {
+            tracing::warn!("SB_OIDC_JOIN: there is no org {slug} yet, so nobody can join it");
+        }
     }
     let mut app = App::new(pool, cfg.pool, cfg.admin_token, cfg.limits);
     app.oidc = cfg.oidc.map(oidc::Oidc::new);

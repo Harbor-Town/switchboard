@@ -115,8 +115,15 @@ the one the site offers and runs it, passing on whatever it is given.
   on one address alone (`--bind`), such as the machine's address on your VPN.
 - `--issuer` and `--audience` name the OpenID Connect issuer your people sign in at. With neither, people join by an
   invite link. `--ca-bundle` is for an issuer whose certificate is from a CA of your own.
-- `--org` and `--admin` make an organization and invite its first admin. With an issuer they sign in with that
-  email; without one the link is printed once. The person that makes the invite, `setup`, is left with no token.
+- `--join acme` lets everyone the issuer signs in join `acme`, as a member and with no invite, so who may is chosen at
+  the issuer alone. It is for an issuer of your own: at one where anyone can have an account, anyone could join.
+- `--org` makes an organization, which needs no admin yet. `--admin`, now or on a later run, adds one. With an issuer
+  they sign in with that email, and nothing is sent to them; without one an invite link is printed once, and the
+  person that makes the invite, `setup`, is left with no token.
+- Admins are also added on the machine at any time, where there is an issuer:
+  `docker exec harbor-switchboard-switchboard-1 switchboard admin add ann@example.com --org acme`. It can be run again
+  with the same emails, as a deploy does. From elsewhere, `POST /v1/admin/orgs/{id}/allowed` with the server's admin
+  token does the same (PROTOCOL.md, Admin).
   The switchboard is asked what it has first, so a run that stopped part way goes on where it stopped.
 - `--dry-run` prints the plan and changes nothing. A second run keeps every setting and secret, changes only what
   is said, and says `changed      nothing` when that is nothing. A newer installer run on the same machine starts
@@ -126,6 +133,6 @@ the one the site offers and runs it, passing on whatever it is given.
 `sh install/test-switchboard.sh` tests it on the machine it runs on, which it changes: a dry run changes nothing,
 bad settings are refused, the switchboard answers, the secrets are root's alone and unprinted, Caddy serves it with
 a certificate given, the invite makes the first admin, and a second run changes nothing. Against a switchboard from
-0.2.6 on it also checks that a run goes on from one that stopped before it kept what it made, and that a Postgres of
+0.2.6 on it also checks that an organization can have its admins added later, that a run goes on from one that stopped before it kept what it made, and that a Postgres of
 the company's own is reached over TLS by its own authority's certificate.
 `.github/workflows/install.yml` runs it on Ubuntu, x86 and arm.

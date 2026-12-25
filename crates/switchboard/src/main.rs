@@ -1,4 +1,4 @@
-//! The switchboard server. Settings come from the environment:
+//! The switchboard server, and a few commands for whoever runs it (src/commands.rs). Settings come from the environment:
 //!   DATABASE_URL      Postgres to use (default: the `just db` container). TLS is used when Postgres offers it, and
 //!                     its certificate is then checked; `?sslmode=require` refuses a Postgres without it, and
 //!                     `?sslmode=disable` never asks (see src/postgres.rs)
@@ -22,13 +22,21 @@
 //!   SB_OIDC_EMAIL_VERIFIED  `assumed`: an ID token that does not say whether its email is verified is believed, as
 //!                     one that says it is. For a company's own directory that leaves the word out, as Okta does.
 //!                     One that says the email is not verified is refused all the same (default: it must say so)
+//!   SB_OIDC_JOIN      the slug of an org that everyone the issuer signs in may join, as a member and with no invite
+//!                     (default: none). For an issuer that is a company's own and signs in only those it chose for
+//!                     Harbor: at one where anyone can have an account, anyone could join
 //!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
 
 use switchboard::limit::{Limits, Net, Rate};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| matches!(a.as_str(), "--help" | "-h" | "help")) {
+        println!("{}", switchboard::commands::USAGE);
+        return Ok(());
+    }
+    if args.first().is_some_and(|a| a == "--version") {
         println!("switchboard {} (protocol {})", harbor_sdk::VERSION, harbor_sdk::PROTOCOL);
         return Ok(());
     }
@@ -46,11 +54,18 @@ async fn main() -> anyhow::Result<()> {
         Some(other) => anyhow::bail!("SB_OIDC_EMAIL_VERIFIED: `{other}` is not `assumed`, the one thing it can say"),
     };
     let oidc = match (set("SB_OIDC_ISSUER"), set("SB_OIDC_AUDIENCE")) {
-        (Some(issuer), Some(audience)) => {
-            Some(switchboard::OidcConfig { issuer, audience, amr: set("SB_OIDC_AMR"), email_assumed })
-        }
+        (Some(issuer), Some(audience)) => Some(switchboard::OidcConfig {
+            issuer,
+            audience,
+            amr: set("SB_OIDC_AMR"),
+            email_assumed,
+            everyone_joins: set("SB_OIDC_JOIN").map(|s| s.trim().to_owned()),
+        }),
         (None, None) if email_assumed => {
             anyhow::bail!("SB_OIDC_EMAIL_VERIFIED is about an issuer's tokens: set SB_OIDC_ISSUER too, or unset it")
+        }
+        (None, None) if set("SB_OIDC_JOIN").is_some() => {
+            anyhow::bail!("SB_OIDC_JOIN is about who an issuer signs in: set SB_OIDC_ISSUER too, or unset it")
         }
         (None, None) => None,
         _ => anyhow::bail!("SB_OIDC_ISSUER and SB_OIDC_AUDIENCE go together: set both or neither"),
@@ -80,6 +95,10 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("SB_TRUSTED_PROXIES: {e}"))?,
         },
     };
+    if !args.is_empty() {
+        println!("{}", switchboard::commands::run(args, &cfg).await?);
+        return Ok(());
+    }
     let listener = tokio::net::TcpListener::bind(env("SB_LISTEN", "127.0.0.1:4600")).await?;
     tracing::info!(
         "switchboard {} (protocol {}) listening on http://{}",

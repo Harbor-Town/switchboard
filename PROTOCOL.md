@@ -453,6 +453,7 @@ These take the server's admin token.
 | `GET /v1/admin/organizations?slug=` | | `{"slug", "organizations": [{"id", "slug", "name"}]}`: the organization of that name, or none. For whoever made one and did not hear its id. |
 | `GET /v1/admin/orgs/{id}/people?handle=` | | `{"handle", "people": [...]}`: the person of the org with that handle, as the directory shows them, or none. Never an agent. |
 | `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
+| `GET /v1/admin/orgs/{id}/allowed`, `POST`, `POST …/allowed/remove` | as `/v1/allowed` | The same for the server's admin: how an org gets its first admin, or another, by email alone. Whoever runs the server can do it there with `switchboard admin add <email> --org <slug>`. |
 | `POST /v1/admin/orgs/{id}/runners` | `name`, `owner` (a person's id), optionally `open_to_org`, `days` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`: a runner that person owns, shared with the org if `open_to_org` is true. 422 without `owner`. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
@@ -503,13 +504,15 @@ Who signs in is decided by the email alone: the ID token's, or the invite's.
 - Someone in the org with that email gets a token. An open invite for them is marked accepted and changes nothing else.
 - Someone removed from the org is refused with 403 unless an invite is open for their email. With one they are back,
   as who they were, with the invite's role.
+- With an ID token, an email the org allows (Allowed emails, below) is as good as an open invite, and so, for someone
+  new, is the org being the one everyone at the issuer may join.
 - Anyone else needs an open invite for their email. It makes them a person with the invite's role. They must send
   `handle`: without it the answer is 422 with `"needs": "handle"`, and the invite is not used. A handle that is taken
   is 409 with `"needs": "handle"`. Both carry `org_slug` and `org_name`, to say which org the handle is for.
 - With no `org`, an email known to one org on the server signs in to it. Known to several, the answer is 409 with
-  `"needs": "org"` and `"orgs": [{"id", "slug", "name"}]`. An email is known to an org if a person there has it or
-  an invite is open for it.
-- 403 if no one has the email and no invite is open for it. 401 if the proof itself is bad.
+  `"needs": "org"` and `"orgs": [{"id", "slug", "name"}]`. An email is known to an org if a person there has it,
+  an invite is open for it, the org allows it, or everyone may join the org.
+- 403 if no one has the email and nothing lets it in. 401 if the proof itself is bad.
 
 An ID token is believed when all of these hold. Any failure is a 401 that says which.
 
@@ -563,6 +566,25 @@ service and does not know it exists.
 Where no issuer is trusted the code is the proof, so it is a secret until used. The command line prints it as a link,
 `<switchboard address>/v1/sign-in#invite=<code>`, and a client that is given such a link reads the address and the
 code out of it. The code is after the `#` so that opening the link by mistake sends it nowhere.
+
+### Allowed emails
+
+Where an issuer is trusted, an org can keep a list of emails that may join it. It is an invite with no code and no
+end: nothing is passed on to anyone, and whoever proves such an email at `POST /v1/sign-in` is let in, new or brought
+back, with the role it was allowed with. The email is then off the list, so someone removed later is not let in again
+until they are allowed again.
+
+| Route | Who | Body | Does |
+| --- | --- | --- | --- |
+| `POST /v1/allowed` | an admin | `emails` (1 to 1000), optionally `role` (default `member`), `bring_back` (default false) | Allows them. `{"emails": [{"email", "result"}]}`: `allowed`; `made_admin`, for someone in the org already who was a member and is an admin now; `already_in`; or `removed`, for someone who was removed from the org and stays out, unless `bring_back` is true, which allows them like anyone new. Nobody is made less than they are, so the same list can be sent again and again. 403 where no issuer is trusted. |
+| `GET /v1/allowed` | an admin | | `{"allowed": [{"email", "role", "allowed_by", "created_at"}], "everyone"}`: those who have not joined yet. `allowed_by` is null when it was the server's admin. |
+| `POST /v1/allowed/remove` | an admin | `emails` | Takes them off. `{"removed": [...]}`: those that were on it. Someone who has joined is not touched. |
+
+`everyone` is true for the one org, if any, that the server is set to let everyone join whom the issuer signs in
+(`SB_OIDC_JOIN`). They join as members, whether or not the org has an admin yet. Someone an admin removed stays out, until they are
+invited or allowed again. They are known by the email they had when they were removed: someone who has two accounts at
+the issuer, or was made here without an email, can come in as someone new by the other, so take them out at the issuer
+as well.
 
 ### People
 

@@ -20,6 +20,17 @@ diesel::table! {
 }
 
 diesel::table! {
+    allowed_email (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        email -> Text,
+        role -> Text,
+        allowed_by -> Nullable<Uuid>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     conversation (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -160,6 +171,7 @@ diesel::table! {
 }
 
 diesel::joinable!(actor -> organization (organization_id));
+diesel::joinable!(allowed_email -> organization (organization_id));
 diesel::joinable!(conversation -> organization (organization_id));
 diesel::joinable!(enrolment -> organization (organization_id));
 diesel::joinable!(event -> organization (organization_id));
@@ -171,6 +183,7 @@ diesel::joinable!(token -> organization (organization_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     actor,
+    allowed_email,
     conversation,
     conversation_member,
     enrolment,

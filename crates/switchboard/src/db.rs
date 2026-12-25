@@ -58,6 +58,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0005_runner_open_to_org", include_str!("../../../migrations/0005_runner_open_to_org.sql")),
     ("0006_one_persons_runner", include_str!("../../../migrations/0006_one_persons_runner.sql")),
     ("0007_runner_keys_only", include_str!("../../../migrations/0007_runner_keys_only.sql")),
+    ("0008_allowed_email", include_str!("../../../migrations/0008_allowed_email.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -927,20 +928,154 @@ pub async fn invite_by_hash(pool: &Pool, code_hash: &[u8]) -> Result<Option<Invi
 }
 
 /// The orgs an email can sign in to: those where it is a person who was not removed, and those with an open invite
-/// to it. Each with its slug and name, by slug.
-pub async fn orgs_of(pool: &Pool, email: &str) -> Result<Vec<(Uuid, String, String)>, diesel::result::Error> {
+/// to it, or that allow it. `everyone` is the slug of the org that anyone the issuer signs in may join, if the server
+/// is set to have one: it is there too, unless they were removed from it. Each with its slug and name, by slug.
+pub async fn orgs_of(
+    pool: &Pool,
+    email: &str,
+    everyone: Option<&str>,
+) -> Result<Vec<(Uuid, String, String)>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let known = diesel::dsl::sql::<st::Bool>("(EXISTS (SELECT 1 FROM actor a WHERE a.organization_id = organization.id AND a.removed_at IS NULL AND a.email = ")
         .bind::<st::Text, _>(email)
         .sql(") OR EXISTS (SELECT 1 FROM invite i WHERE i.organization_id = organization.id AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now() AND i.email = ")
         .bind::<st::Text, _>(email)
-        .sql("))");
+        .sql(") OR EXISTS (SELECT 1 FROM allowed_email l WHERE l.organization_id = organization.id AND l.email = ")
+        .bind::<st::Text, _>(email)
+        .sql(") OR (organization.slug = ")
+        .bind::<st::Nullable<st::Text>, _>(everyone)
+        .sql(" AND NOT EXISTS (SELECT 1 FROM actor r WHERE r.organization_id = organization.id AND r.removed_at IS NOT NULL AND r.email = ")
+        .bind::<st::Text, _>(email)
+        .sql(")))");
     organization::table
         .filter(known)
         .order(organization::slug)
         .select((organization::id, organization::slug, organization::name))
         .load(&mut c)
         .await
+}
+
+/// An email that may join an org by signing in at the issuer (migrations/0008_allowed_email.sql).
+#[derive(Queryable, Selectable, Serialize)]
+#[diesel(table_name = allowed_email)]
+pub struct Allowed {
+    pub email: String,
+    pub role: String,
+    pub allowed_by: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What allowing an email came to.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowedAs {
+    /// They may join, once, when they first sign in.
+    Allowed,
+    /// They are in the org already, and were made an admin of it now.
+    MadeAdmin,
+    /// They are in the org already, with that role or more.
+    AlreadyIn,
+    /// They were removed from the org, and stay out: whoever asked did not say to bring such people back.
+    Removed,
+}
+
+/// Let these emails join an org by signing in at the issuer. Someone who is in it already is made an admin if that is
+/// the role; nobody is made less than they are, here or in the list, so that the same emails can be sent again and
+/// again. For the same reason someone who was removed is not let back in unless `bring_back` says so: a list that a
+/// deploy sends would undo every removal. `by` is the admin of the org who asks, or none for the server's admin. None
+/// if there is no such org.
+pub async fn allow(
+    pool: &Pool,
+    org: Uuid,
+    by: Option<Uuid>,
+    emails: &[String],
+    role: &str,
+    bring_back: bool,
+) -> Result<Option<Vec<AllowedAs>>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        // The org's row is locked first, as a sign-in locks it: an email is not allowed while its person joins.
+        let there = organization::table.find(org).select(organization::id).for_update().first::<Uuid>(c).await;
+        if there.optional()?.is_none() {
+            return Ok(None);
+        }
+        let mut done = Vec::with_capacity(emails.len());
+        for email in emails {
+            let known: Option<Actor> = actor::table
+                .filter(actor::organization_id.eq(org))
+                .filter(actor::email.eq(email))
+                .select(Actor::as_select())
+                .first(c)
+                .await
+                .optional()?;
+            done.push(match known.filter(|a| a.removed_at.is_none() || !bring_back) {
+                Some(a) if a.removed_at.is_some() => AllowedAs::Removed,
+                Some(a) if role == "admin" && !a.is_admin() => {
+                    let seq = next_seq(c, org).await?;
+                    let now: Actor = diesel::update(actor::table.find(a.id))
+                        .set(actor::role.eq("admin"))
+                        .returning(Actor::as_returning())
+                        .get_result(c)
+                        .await?;
+                    logged(c, seq, by.unwrap_or(now.id), &now).await?;
+                    AllowedAs::MadeAdmin
+                }
+                Some(_) => AllowedAs::AlreadyIn,
+                None => {
+                    let row = (
+                        allowed_email::organization_id.eq(org),
+                        allowed_email::email.eq(email),
+                        allowed_email::role.eq(role),
+                        allowed_email::allowed_by.eq(by),
+                    );
+                    let made = diesel::insert_into(allowed_email::table).values(row);
+                    let key = (allowed_email::organization_id, allowed_email::email);
+                    if role == "admin" {
+                        let given = (allowed_email::role.eq(role), allowed_email::allowed_by.eq(by));
+                        let raised = made.on_conflict(key).do_update().set(given);
+                        // Said in full, since a query of a table has a `filter` of this name too.
+                        diesel::query_dsl::methods::FilterDsl::filter(raised, allowed_email::role.ne(role))
+                            .execute(c)
+                            .await?;
+                    } else {
+                        made.on_conflict(key).do_nothing().execute(c).await?;
+                    }
+                    AllowedAs::Allowed
+                }
+            });
+        }
+        // Something was logged, and the instances' tails are told of it as they are of a post.
+        if done.contains(&AllowedAs::MadeAdmin) {
+            diesel::sql_query("SELECT pg_notify('sb_event', $1)")
+                .bind::<st::Text, _>(org.to_string())
+                .execute(c)
+                .await?;
+        }
+        Ok(Some(done))
+    })
+    .await
+}
+
+/// The emails an org allows that no one has joined with yet, by email.
+pub async fn allowed(pool: &Pool, org: Uuid) -> Result<Vec<Allowed>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    allowed_email::table
+        .filter(allowed_email::organization_id.eq(org))
+        .order(allowed_email::email)
+        .select(Allowed::as_select())
+        .load(&mut c)
+        .await
+}
+
+/// Take these emails off an org's list. Gives those that were on it.
+pub async fn disallow(pool: &Pool, org: Uuid, emails: &[String]) -> Result<Vec<String>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    diesel::delete(
+        allowed_email::table.filter(allowed_email::organization_id.eq(org)).filter(allowed_email::email.eq_any(emails)),
+    )
+    .returning(allowed_email::email)
+    .get_results(&mut c)
+    .await
 }
 
 /// The org with this slug, if there is one.
@@ -984,11 +1119,15 @@ impl<T> From<diesel::result::Error> for Stop<T> {
 ///
 /// Someone already in the org is signed in as they are. Someone new, or removed, needs an open invite: it makes
 /// them, with `handle` and `name`, or brings them back, with the role the invite gives. An invite is used once.
+///
+/// An email the org allows (`allow`) is as good as an invite to it, where an ID token proves it. And `everyone` is
+/// the slug of the org that whoever has such a token may join as a member, though not come back to once removed.
 pub async fn sign_in(
     pool: &Pool,
     org: Uuid,
     email: &str,
     by_invite: Option<Uuid>,
+    everyone: Option<&str>,
     handle: Option<&str>,
     name: Option<&str>,
 ) -> Result<SignedIn, diesel::result::Error> {
@@ -1016,22 +1155,68 @@ pub async fn sign_in(
                 open = open.filter(invite::id.eq(id));
             }
             let invited: Option<Invite> = open.first(c).await.optional()?;
-            let accept = async |c: &mut AsyncPgConnection, who: Uuid| match &invited {
-                Some(i) => diesel::update(invite::table.find(i.id))
-                    .set((invite::accepted_at.eq(diesel::dsl::now), invite::accepted_by.eq(who)))
-                    .execute(c)
+            let allowed: Option<String> = match by_invite {
+                Some(_) => None,
+                None => allowed_email::table
+                    .filter(allowed_email::organization_id.eq(org))
+                    .filter(allowed_email::email.eq(email))
+                    .select(allowed_email::role)
+                    .first(c)
                     .await
-                    .map(|_| ()),
-                None => Ok(()),
+                    .optional()?,
             };
-            match (known, &invited) {
+            let made_admin = allowed.as_deref() == Some("admin");
+            // Either lets them in, and both are used up by it. Of the two roles, the one that may do more.
+            let role = match (&invited, allowed) {
+                (Some(i), Some(allowed)) if i.role == "admin" || allowed == "admin" => Some("admin".to_owned()),
+                (Some(i), _) => Some(i.role.clone()),
+                (None, allowed) => allowed,
+            };
+            let accept = async |c: &mut AsyncPgConnection, who: Uuid| {
+                if let Some(i) = &invited {
+                    diesel::update(invite::table.find(i.id))
+                        .set((invite::accepted_at.eq(diesel::dsl::now), invite::accepted_by.eq(who)))
+                        .execute(c)
+                        .await?;
+                }
+                diesel::delete(
+                    allowed_email::table
+                        .filter(allowed_email::organization_id.eq(org))
+                        .filter(allowed_email::email.eq(email)),
+                )
+                .execute(c)
+                .await
+            };
+            // Someone new may join the org that is everyone's. Someone removed from it may not.
+            let role = match (&known, role) {
+                (None, None) if by_invite.is_none() && everyone.is_some() => organization::table
+                    .find(org)
+                    .filter(organization::slug.nullable().eq(everyone))
+                    .select(organization::id)
+                    .first::<Uuid>(c)
+                    .await
+                    .optional()?
+                    .map(|_| "member".to_owned()),
+                (_, role) => role,
+            };
+            match (known, role) {
                 // By a code, the code must be good even for someone who is already in.
                 (Some(_), None) if by_invite.is_some() => Err(Stop::With(SignedIn::NotInvited)),
-                (Some(a), _) if a.removed_at.is_none() => {
-                    if invited.is_none() {
+                (Some(a), role) if a.removed_at.is_none() => {
+                    if role.is_none() {
                         return Err(Stop::With(SignedIn::In(Box::new(a))));
                     }
                     accept(c, a.id).await?;
+                    // Allowed as an admin before the email was theirs, they are made one now that it is.
+                    if made_admin && !a.is_admin() {
+                        let now: Actor = diesel::update(actor::table.find(a.id))
+                            .set(actor::role.eq("admin"))
+                            .returning(Actor::as_returning())
+                            .get_result(c)
+                            .await?;
+                        logged(c, seq, now.id, &now).await?;
+                        return Ok(now);
+                    }
                     // Nothing about them changed, so nothing is logged, and the seq is given back.
                     diesel::update(organization::table.find(org))
                         .set(organization::last_seq.eq(organization::last_seq - 1))
@@ -1040,9 +1225,9 @@ pub async fn sign_in(
                     Ok(a)
                 }
                 (Some(_), None) => Err(Stop::With(SignedIn::Removed)),
-                (Some(a), Some(i)) => {
+                (Some(a), Some(role)) => {
                     let back: Actor = diesel::update(actor::table.find(a.id))
-                        .set((actor::removed_at.eq(None::<DateTime<Utc>>), actor::role.eq(&i.role)))
+                        .set((actor::removed_at.eq(None::<DateTime<Utc>>), actor::role.eq(role)))
                         .returning(Actor::as_returning())
                         .get_result(c)
                         .await?;
@@ -1051,7 +1236,7 @@ pub async fn sign_in(
                     Ok(back)
                 }
                 (None, None) => Err(Stop::With(SignedIn::NotInvited)),
-                (None, Some(i)) => {
+                (None, Some(role)) => {
                     let Some(handle) = handle else { return Err(Stop::With(SignedIn::NeedsHandle)) };
                     let made: Actor = diesel::insert_into(actor::table)
                         .values((
@@ -1061,7 +1246,7 @@ pub async fn sign_in(
                             actor::handle.eq(handle),
                             actor::name.eq(name.unwrap_or(handle)),
                             actor::email.eq(email),
-                            actor::role.eq(&i.role),
+                            actor::role.eq(role),
                         ))
                         .returning(Actor::as_returning())
                         .get_result(c)
@@ -1174,6 +1359,21 @@ pub async fn change_person(
                             .execute(c)
                             .await?;
                         }
+                    }
+                    // Nor may an email that was allowed while they were in bring them back.
+                    if let Some(email) = &them.email {
+                        diesel::delete(
+                            allowed_email::table
+                                .filter(allowed_email::organization_id.eq(org))
+                                .filter(allowed_email::email.eq(email)),
+                        )
+                        .execute(c)
+                        .await?;
+                    }
+                    if alone {
+                        diesel::delete(allowed_email::table.filter(allowed_email::organization_id.eq(org)))
+                            .execute(c)
+                            .await?;
                     }
                     let theirs = token::table
                         .filter(token::organization_id.eq(org))
