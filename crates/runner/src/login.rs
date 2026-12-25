@@ -433,6 +433,6 @@ pub async fn renew(api: &Client, conf: &Conf, me: &Value) -> Result<bool> {
     if let Some(old) = me["token"]["id"].as_str() {
         let _ = api.post(&format!("/v1/tokens/{old}/revoke"), &json!({})).await;
     }
-    eprintln!("runner: its token was close to running out, so it has a new one, kept in {}", conf.now()?.token);
+    say!("runner: its token was close to running out, so it has a new one, kept in {}", conf.now()?.token);
     Ok(true)
 }

@@ -52,6 +52,14 @@
 //! The runner learns who is in the org from the stream. An `actor.changed` event for an agent it hosts starts a
 //! worker for a new agent, and makes a changed one begin its next turn in a new session.
 
+/// A line of the runner's log, on standard error. Under systemd the journal gives each line its time; anywhere else,
+/// such as the log the Windows task writes, the line begins with its own, in UTC, so that a line can be placed.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::log_line(format_args!($($arg)*))
+    };
+}
+
 mod acp;
 mod conf;
 mod keys;
@@ -158,7 +166,7 @@ async fn main() -> Result<()> {
             let ended = tokio::select! {
                 ended = run(api.clone(), setup.clone()) => ended,
                 why = procs::quit(parent_pipe) => {
-                    eprintln!("runner: stopping, because {why}");
+                    say!("runner: stopping, because {why}");
                     interrupt(&api, &setup).await;
                     Ok(())
                 }
@@ -169,7 +177,7 @@ async fn main() -> Result<()> {
                 && refusal(e).is_some()
             {
                 // Said apart from every other ending, so that whoever keeps this runner up (the app) stops trying.
-                eprintln!("runner: {e:#}");
+                say!("runner: {e:#}");
                 std::process::exit(REFUSED);
             }
             ended
@@ -266,7 +274,7 @@ fn start(
     // A token the runner keeps for itself is one it can replace when it is close to running out.
     let renews = given.is_none() && now.token.keeps();
     if renews && let Err(e) = login::ready(&now.token) {
-        eprintln!("runner: {e:#}. Its token stays where it is, beside its settings, when it is renewed.");
+        say!("runner: {e:#}. Its token stays where it is, beside its settings, when it is renewed.");
     }
     let token = match given {
         Some(token) => token,
@@ -478,7 +486,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     if let Ok(v) = api.get("/v1/version").await
         && let Some(theirs) = v["protocol"].as_u64().filter(|p| *p > u64::from(PROTOCOL))
     {
-        eprintln!(
+        say!(
             "runner: this switchboard speaks protocol {theirs}, newer than this runner's {PROTOCOL}; update the runner"
         );
     }
@@ -486,7 +494,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     if let Ok(now) = hosted.setup.conf.now()
         && let Err(e) = keys::given(&acp::command(&now.harness))
     {
-        eprintln!("runner: {e:#}. Turns on this harness fail until it can");
+        say!("runner: {e:#}. Turns on this harness fail until it can");
     }
     // The settings file is read again when it changes. Each agent takes what changed at its next turn.
     let conf = hosted.setup.conf.clone();
@@ -494,7 +502,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         loop {
             tokio::time::sleep(settings_poll()).await;
             if conf.reload() {
-                eprintln!("runner: the settings changed; each agent takes them up at its next turn");
+                say!("runner: the settings changed; each agent takes them up at its next turn");
             }
         }
     });
@@ -507,13 +515,13 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
                 if let Ok(me) = api.get("/v1/me").await
                     && let Err(e) = login::renew(&api, &conf, &me).await
                 {
-                    eprintln!("runner: its token is close to running out and could not be replaced: {e:#}");
+                    say!("runner: its token is close to running out and could not be replaced: {e:#}");
                 }
             }
         });
     }
     if hosted.queues.is_empty() {
-        eprintln!(
+        say!(
             "runner: hosting no agents yet; one made for this runner (`harbor agent <handle>`) is picked up as it is made"
         );
     }
@@ -524,13 +532,13 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         let token = api.token();
         let Err(e) = follow(&api, &mut hosted, &mut seen, &mut last).await else { continue };
         let Some(refused) = refusal(&e) else {
-            eprintln!("runner: stream dropped ({e:#}); reconnecting");
+            say!("runner: stream dropped ({e:#}); reconnecting");
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         };
         if api.token() != token {
             // The runner replaced its own token while the stream was open, and the old one was revoked under it.
-            eprintln!("runner: signing in again with its new token");
+            say!("runner: signing in again with its new token");
             continue;
         }
         if !api.can_renew() {
@@ -538,14 +546,14 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         }
         if !api.renew(&token) {
             // A refused token stays refused, so the switchboard is not asked again: only the file is watched.
-            eprintln!(
+            say!(
                 "runner: {refused}. Waiting for a new runner_token in .harbor.json. A token that has expired or been revoked cannot make its own replacement, so `harbor rotate` will not work now: the switchboard's admin makes a new one (POST /v1/admin/orgs/<org id>/tokens)"
             );
             while !api.renew(&token) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
-        eprintln!("runner: signing in again with the new token in .harbor.json");
+        say!("runner: signing in again with the new token in .harbor.json");
     }
 }
 
@@ -570,7 +578,7 @@ impl Hosted {
         self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
         let renewed = self.setup.renews
             && login::renew(&self.api, &self.setup.conf, &me).await.unwrap_or_else(|e| {
-                eprintln!("runner: its token is close to running out and could not be replaced: {e:#}");
+                say!("runner: its token is close to running out and could not be replaced: {e:#}");
                 false
             });
         let token = self.api.token();
@@ -579,7 +587,7 @@ impl Hosted {
         }
         if self.warned != token {
             if let Some(warning) = expiring(&me) {
-                eprintln!("runner: {warning}");
+                say!("runner: {warning}");
             }
             self.warned = token;
         }
@@ -596,8 +604,8 @@ impl Hosted {
             let handle = self.setup.name(&id);
             // Its folder is chosen now, so that it can be seen and changed before its first turn.
             match self.setup.conf.folder(&id, &handle) {
-                Ok(folder) => eprintln!("runner: hosting @{handle} in {}", folder.display()),
-                Err(e) => eprintln!("runner: hosting @{handle}, whose folder is not ready: {e:#}"),
+                Ok(folder) => say!("runner: hosting @{handle} in {}", folder.display()),
+                Err(e) => say!("runner: hosting @{handle}, whose folder is not ready: {e:#}"),
             }
             tokio::spawn(worker(self.api.clone(), id, jobs, self.setup.clone(), self.stops.subscribe()));
         }
@@ -714,7 +722,7 @@ async fn worker(
             Err(e) => {
                 // The harness may be in any state now, so the next turn starts a new one. The one who asked is told,
                 // which also closes the task, so they are not left waiting on a turn that will never finish.
-                eprintln!("runner: @{handle} failed a turn: {e:#}");
+                say!("runner: @{handle} failed a turn: {e:#}");
                 session = None;
                 (
                     json!({"as": agent, "closes": job.task, "failed": true, "text": format!("My harness failed on this turn: {e:#}")}),
@@ -727,10 +735,11 @@ async fn worker(
             continue;
         }
         match close(&api, reply, CLOSE_FOR).await {
-            Ok(()) => eprintln!("runner: @{handle} {how} @{} in {} ms", job.from, t0.elapsed().as_millis()),
-            Err(e) => eprintln!(
+            Ok(()) => say!("runner: @{handle} {how} @{} in {} ms", job.from, t0.elapsed().as_millis()),
+            Err(e) => say!(
                 "runner: @{handle} could not post its reply to @{}, so task {} stays open until this runner is started again: {e}",
-                job.from, job.task
+                job.from,
+                job.task
             ),
         }
     }
@@ -913,6 +922,33 @@ fn closing(agent: &str, task: &str, full: String, stopped: bool) -> Value {
     reply
 }
 
+/// Writes one line of the log: see `say!`.
+fn log_line(line: std::fmt::Arguments) {
+    static STAMPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *STAMPED.get_or_init(|| std::env::var_os("JOURNAL_STREAM").is_none()) {
+        eprintln!("{} {line}", utc(std::time::SystemTime::now()));
+    } else {
+        eprintln!("{line}");
+    }
+}
+
+/// A time as RFC 3339 in UTC, to the second: 2026-12-24T23:13:27Z.
+fn utc(at: std::time::SystemTime) -> String {
+    let secs = at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // Days since 1970-01-01 to a date in the proleptic Gregorian calendar (Howard Hinnant's civil_from_days).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rest / 3_600, rest % 3_600 / 60, rest % 60)
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -922,6 +958,14 @@ mod tests {
 
     fn args(line: &str) -> Args {
         Args(line.split_whitespace().map(str::to_owned).collect())
+    }
+
+    #[rstest]
+    #[case(0, "1970-01-01T00:00:00Z")]
+    #[case(951_782_400, "2000-02-29T00:00:00Z")]
+    #[case(1_798_154_007, "2026-12-24T23:13:27Z")]
+    fn a_log_line_s_time_is_in_utc_to_the_second(#[case] secs: u64, #[case] want: &str) {
+        assert_eq!(utc(std::time::UNIX_EPOCH + Duration::from_secs(secs)), want);
     }
 
     #[test]

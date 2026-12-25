@@ -162,14 +162,14 @@ pub fn close_to_others() -> Result<()> {
                     // Only a warning: some volumes refuse root a change of owner (NFS that squashes root, some cloud
                     // file shares) and are writable by the agents' user anyway. Where it is not, each turn says so.
                     if let Err(e) = give_to(&work, agents.uid) {
-                        eprintln!(
+                        say!(
                             "runner: could not give {} to the agents' user (HARBOR_AGENT_UID): {e}. If that user cannot write there, no agent can start",
                             work.display()
                         );
                     }
                 }
             }
-            None => eprintln!(
+            None => say!(
                 "runner: in this container the runner and its agents are one user, so an agent can read and change what is in {}. Start the container as root, as the image does unless told otherwise, and agents are run as a user of their own",
                 dir.display()
             ),

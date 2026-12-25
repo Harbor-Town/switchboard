@@ -74,9 +74,7 @@ impl Conf {
                 differs
             }
             Err(e) => {
-                eprintln!(
-                    "runner: the settings file changed and cannot be read, so the settings stay as they were: {e}"
-                );
+                say!("runner: the settings file changed and cannot be read, so the settings stay as they were: {e}");
                 saved.1 = at;
                 false
             }
@@ -112,7 +110,7 @@ impl Conf {
                                 kept
                             }
                             Err(e) => {
-                                eprintln!(
+                                say!(
                                     "runner: @{handle} works in {} for now; it could not be kept in {}: {e}",
                                     folder.display(),
                                     file.display()
