@@ -155,9 +155,13 @@ plain --image "$image" 'A-Za-z0-9._/:@-'
 }
 [ -z "$cert" ] || file --cert "$cert"
 [ -z "$key" ] || file --key "$key"
-[ -z "$ca" ] || file --ca-bundle "$ca"
+# The switchboard in its container is not root: what it is to read must be readable by anyone, as certificates are.
+readable() { # readable <option> <path>
+  [ "$dry_run" = 1 ] || [ -n "$(find "$2" -perm -004 2>/dev/null)" ] || die "$1: the switchboard cannot read $2, which only its owner can. Certificates are no secret: chmod 644 $2"
+}
+[ -z "$ca" ] || { file --ca-bundle "$ca" && readable --ca-bundle "$ca"; }
 [ -z "$database_file" ] || file --database-url-file "$database_file"
-[ -z "$database_ca" ] || file --database-ca "$database_ca"
+[ -z "$database_ca" ] || { file --database-ca "$database_ca" && readable --database-ca "$database_ca"; }
 if [ -n "$issuer" ]; then
   case $issuer in https://?*) ;; *) die "--issuer is an https:// address, as the issuer's tokens name it" ;; esac
   plain --issuer "$issuer" 'A-Za-z0-9._~:/-'
@@ -285,6 +289,8 @@ if [ -n "$database_file" ]; then
         curl -fsS -m 60 -o rds-ca.pem.new https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem ||
           die "could not download Amazon's certificate authorities for RDS. Download global-bundle.pem from https://truststore.pki.rds.amazonaws.com/global/ yourself and give it as --database-ca"
         grep -q 'BEGIN CERTIFICATE' rds-ca.pem.new || die "what Amazon's address for RDS's certificate authorities sent is not a certificate"
+        # Certificates are no secret, and the switchboard in its container is not root.
+        chmod 644 rds-ca.pem.new
         mv rds-ca.pem.new rds-ca.pem
         database_ca=$DIR/rds-ca.pem
         say "downloaded   Amazon's certificate authorities for RDS, to $database_ca"

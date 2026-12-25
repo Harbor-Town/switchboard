@@ -166,6 +166,12 @@ printf 'postgres://postgres:test-only@owndb:5432/switchboard\n' >$tls/url
 if sh "$installer" "$@" --database-url-file $tls/url >"$out/untrusted" 2>&1; then
   fail "it reached a database whose certificate is from an authority nobody named" "$out/untrusted"
 fi
+chmod 600 $tls/ca.pem
+if sh "$installer" "$@" --database-url-file $tls/url --database-ca $tls/ca.pem >"$out/unread" 2>&1; then
+  fail "it took an authority's certificate that the switchboard, which is not root, cannot read" "$out/unread"
+fi
+grep -q 'chmod 644' "$out/unread" || fail "it does not say how to let the switchboard read the certificate" "$out/unread"
+chmod 644 $tls/ca.pem
 sh "$installer" "$@" --database-url-file $tls/url --database-ca $tls/ca.pem >"$out/own" 2>&1 || fail "the run with a database of its own failed" "$out/own"
 grep -q "^DATABASE_URL='postgres://postgres:test-only@owndb:5432/switchboard?sslmode=require'$" $dir/secrets.env ||
   fail "the database's address was not kept as one that asks for TLS"
