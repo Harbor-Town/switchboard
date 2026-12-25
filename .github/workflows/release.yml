@@ -399,7 +399,7 @@ jobs:
           grep -Fxq "RUNNER_VERSION=$VERSION" "harbor-install-$VERSION-linux.sh"
           grep -Fxq "\$RunnerVersion = '$VERSION'" "harbor-install-$VERSION-windows.ps1"
           grep -Fxq "SWITCHBOARD_VERSION=$VERSION" "harbor-install-switchboard-$VERSION-linux.sh"
-          sh "harbor-install-switchboard-$VERSION-linux.sh" --dry-run | grep -F "switchboard:$VERSION"
+          sh "harbor-install-switchboard-$VERSION-linux.sh" --dry-run --database-here | grep -F "switchboard:$VERSION"
           sha256sum "harbor-install-$VERSION-linux.sh" "harbor-install-$VERSION-windows.ps1" "harbor-install-switchboard-$VERSION-linux.sh" >> SHA256SUMS
           sort -k2 -o SHA256SUMS SHA256SUMS
           sha256sum --check SHA256SUMS

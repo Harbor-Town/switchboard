@@ -63,7 +63,9 @@ set -eu
 # What is run. Only install/pins.sh changes the first line: a release's own installer names that release.
 SWITCHBOARD_VERSION=0.2.3
 SWITCHBOARD_IMAGE=ghcr.io/harbor-town/switchboard
-POSTGRES_IMAGE=postgres:19
+# For --database-here. Not the newest: what is tried out here is moved to a database of the company's own by a
+# backup read into it, which Postgres promises only into the same version or a newer one, and RDS's newest is 18.
+POSTGRES_IMAGE=postgres:18
 CADDY_IMAGE=caddy:2
 
 # Where it goes.
@@ -112,6 +114,9 @@ domain=${domain:-$(saved DOMAIN)} cert=${cert:-$(saved CERT)} key=${key:-$(saved
 listen=${listen:-$(saved LISTEN)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
 [ -z "$database_ca" ] || [ "$database_here" = 0 ] || die "--database-ca is for a database of your own, not for --database-here"
+# What this run was given is told from what an earlier one kept: a new address at RDS takes Amazon's unless this
+# run names another.
+database_ca_given=$database_ca
 database_ca=${database_ca:-$(saved DATABASE_CA)}
 listen=${listen:-127.0.0.1:4600}
 image=${image:-$SWITCHBOARD_IMAGE:$SWITCHBOARD_VERSION}
@@ -197,6 +202,8 @@ elif grep -q '^DATABASE_URL=' "$DIR/secrets.env" 2>/dev/null; then
   own_database=1
 elif [ "$(saved DATABASE_HERE)" = 1 ] || grep -q '^  db:$' "$DIR/compose.yaml" 2>/dev/null; then
   own_database=0
+elif [ "$dry_run" = 1 ] && [ -d "$DIR" ] && [ ! -r "$DIR" ]; then
+  die "there is a switchboard here already, and what it was given is in $DIR, which only root can read: run the dry run as root"
 else
   die "say where the database is: --database-url-file FILE, for the Postgres your company runs (FILE holds postgres://user:password@host:5432/database), or --database-here to try it out with one on this machine that nothing backs up"
 fi
@@ -280,12 +287,16 @@ if [ -n "$database_file" ]; then
   chmod 600 secrets.env.new
   mv secrets.env.new secrets.env
   say "kept         your database's address, in $DIR/secrets.env: delete $database_file now"
-  # Amazon signs RDS's certificates with an authority of its own, which no machine trusts until it is told to.
-  host=${database_url#*://} && host=${host%%[/?]*} && host=${host##*@} && host=${host%%:*}
   database_url=''
+fi
+if [ "$own_database" = 1 ]; then
+  # Amazon signs RDS's certificates with an authority of its own, which no machine trusts until it is told to.
+  # Asked of the address that is kept, on every run: one that stopped after keeping it goes on from here, with the
+  # file it was given already deleted.
+  host=$(sed -n "s/^DATABASE_URL='[a-z]*:\/\/\([^/?]*\).*$/\1/p" secrets.env) && host=${host##*@} && host=${host%%:*}
   case $host in
     *.rds.amazonaws.com | *.rds.amazonaws.com.cn)
-      if [ -z "$database_ca" ] && [ "$database_ca_refused" = 0 ]; then
+      if [ "$database_ca_refused" = 0 ] && { [ -z "$database_ca" ] || { [ -n "$database_file" ] && [ -z "$database_ca_given" ]; }; }; then
         curl -fsS -m 60 -o rds-ca.pem.new https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem ||
           die "could not download Amazon's certificate authorities for RDS. Download global-bundle.pem from https://truststore.pki.rds.amazonaws.com/global/ yourself and give it as --database-ca"
         grep -q 'BEGIN CERTIFICATE' rds-ca.pem.new || die "what Amazon's address for RDS's certificate authorities sent is not a certificate"
@@ -298,7 +309,7 @@ if [ -n "$database_file" ]; then
       ;;
   esac
   host=''
-elif [ "$own_database" = 0 ]; then
+else
   # The one here has a password of its own, and an address of yours from before is let go.
   {
     grep -v '^DATABASE_URL=' secrets.env || :
