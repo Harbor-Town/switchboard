@@ -48,6 +48,10 @@ refused "a certificate with no key" --domain sb.example.com --cert /etc/hostname
 refused "an address to bind with no domain" --bind 127.0.0.1
 refused "an invite link with no address to put in it" --org acme --admin ann@example.com
 refused "an option it does not know" --token abc
+refused "a --listen with a space in it" --listen "foo bar:4600"
+refused "a --listen that names two addresses" --listen '127.0.0.1:4600", "0.0.0.0:22'
+refused "a --listen with no address" --listen :4600
+refused "a --listen whose port is not a number" --listen 1.2.3.4:4600x
 ok "what is not plainly a setting is refused"
 
 # Its own certificate, for a name only this machine knows, on the loopback alone.
@@ -60,13 +64,19 @@ sh "$installer" "$@" --domain sb.test.internal --cert /etc/harbor-test-tls/cert.
 curl -fsS http://127.0.0.1:4600/healthz >/dev/null || fail "the switchboard does not answer on the loopback" "$out/first"
 ok "the first run ends with the switchboard answering"
 
-[ "$(stat -c %a $dir)" = 700 ] && [ "$(stat -c %a $dir/secrets.env)" = 600 ] || fail "the secrets can be read by others than root"
+modes="$(stat -c %a $dir) $(stat -c %a $dir/secrets.env) $(stat -c %a $dir/.env)"
+[ "$modes" = "700 600 600" ] || fail "the secrets can be read by others than root: the folder, secrets.env and .env are $modes"
 token=$(sed -n 's/^SB_ADMIN_TOKEN=//p' $dir/secrets.env)
 [ ${#token} = 64 ] || fail "the admin token is not 32 random bytes"
 if grep -q -e "$token" -e "$(sed -n 's/^POSTGRES_PASSWORD=//p' $dir/secrets.env)" "$out/first" $dir/compose.yaml; then
   fail "a secret was printed, or written into compose.yaml"
 fi
 ok "the secrets are root's alone, and are not printed nor in compose.yaml"
+
+# Caddy is on the machine's own network, so its admin port would be open to everyone on the machine.
+grep -q 'admin off' $dir/Caddyfile || fail "Caddy's admin port is not turned off" $dir/Caddyfile
+if curl -fsS -m 3 http://127.0.0.1:2019/config/ >/dev/null 2>&1; then fail "Caddy's admin port answers on this machine"; fi
+ok "Caddy takes no orders from the machine it is on"
 
 tries=0
 until curl -fsS --cacert "$out/cert.pem" --resolve sb.test.internal:443:127.0.0.1 https://sb.test.internal/v1/sign-in >"$out/https" 2>&1; do
@@ -87,9 +97,9 @@ grep -q '"org_slug":"acme"' "$out/signed" || fail "the invite was not for acme" 
 ok "the invite link makes the first admin of the organization"
 
 printf 'authorization: Bearer %s\n' "$token" >"$out/admin"
-org=$(sed -n 1p $dir/org.id)
+org=$(cat $dir/org.acme.id)
 curl -fsS "http://127.0.0.1:4600/v1/admin/orgs/$org/tokens" -H @"$out/admin" >"$out/tokens"
-setup=$(cat $dir/setup.id)
+setup=$(cat $dir/setup.acme.id)
 tr '{' '\n' <"$out/tokens" | grep "$setup" >"$out/setup-tokens" || fail "the switchboard lists no token of the setup person" "$out/tokens"
 if grep -q '"revoked_at":null' "$out/setup-tokens"; then fail "the setup person still has a working token" "$out/setup-tokens"; fi
 ok "the person that made the invite has no working token left"

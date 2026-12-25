@@ -17,7 +17,8 @@
 #
 # The switchboard listens on this machine alone (127.0.0.1:4600) until you say otherwise: with --domain Caddy serves
 # it over HTTPS, and without one you put your own proxy in front. `--dry-run` prints the plan and changes nothing.
-# What was said on an earlier run is kept: a second run needs only what is to change.
+# What was said on an earlier run is kept: a second run needs only what is to change. To take one back, give it as
+# none: --domain none (and with it the certificate and --bind), --cert none, --bind none, --url none, --ca-bundle none.
 #
 #   --domain NAME    serve it as https://NAME with Caddy, on ports 443 and 80. With no --cert, Caddy gets the
 #                    certificate from Let's Encrypt, so NAME must point here and both ports be open to the internet
@@ -72,7 +73,7 @@ database_file='' org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
     --domain | --cert | --key | --bind | --listen | --url | --issuer | --audience | --amr | --ca-bundle | --database-url-file | --org | --admin | --image)
-      [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
+      { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
         --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --url) url=$2 ;;
         --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --ca-bundle) ca=$2 ;;
@@ -82,6 +83,8 @@ while [ $# -gt 0 ]; do
       ;;
     --dry-run) dry_run=1 && shift ;;
     -h | --help)
+      # The options are this file's first lines. Piped into a shell there is no file to read them from.
+      grep -q '^set -eu$' "$0" 2>/dev/null || die "the options are at the top of this file: download it and read it, or run it as a file with --help"
       sed -n '2,/^set -eu$/p' "$0" | sed '$d; s/^# \{0,1\}//'
       exit 0
       ;;
@@ -101,6 +104,11 @@ listen=${listen:-127.0.0.1:4600}
 image=${image:-$SWITCHBOARD_IMAGE:$SWITCHBOARD_VERSION}
 [ "$issuer" != none ] || issuer='' audience='' amr=''
 [ "$amr" != none ] || amr=''
+[ "$domain" != none ] || domain='' cert='' key='' bind=''
+if [ "$cert" = none ] || [ "$key" = none ]; then cert='' key=''; fi
+[ "$bind" != none ] || bind=''
+[ "$url" != none ] || url=''
+[ "$ca" != none ] || ca=''
 
 # Everything given is written into a file that Docker or Caddy reads, so each is refused unless it is plainly what
 # it should be and nothing in it could be read as anything else.
@@ -118,9 +126,11 @@ file() { # file <option> <path>: a file that is there, named from the root
   case $domain in *.*) ;; *) die "--domain needs a whole name, such as switchboard.example.com" ;; esac
 }
 [ -z "$bind" ] || plain --bind "$bind" '0-9a-fA-F.:'
-plain --listen "$listen" '0-9a-fA-F.:[]'
-case $listen in *:[0-9]*) ;; *) die "--listen is an address and a port, such as 127.0.0.1:4600" ;; esac
+# The bracket comes first in the set, where a pattern reads it as itself.
+plain --listen "$listen" '][0-9a-fA-F.:'
 port=${listen##*:}
+case $listen in ?*:"$port") ;; *) port='' ;; esac
+case $port in '' | *[!0-9]*) die "--listen is an address and a port, such as 127.0.0.1:4600" ;; esac
 plain --image "$image" 'A-Za-z0-9._/:@-'
 [ -z "$url" ] || {
   case $url in https://?*) ;; *) die "--url is the https:// address people reach the switchboard at" ;; esac
@@ -142,14 +152,14 @@ else
   [ -z "$amr" ] || die "--amr needs --issuer"
 fi
 if [ -n "$cert$key" ]; then
-  [ -n "$cert" ] && [ -n "$key" ] || die "--cert and --key go together"
+  { [ -n "$cert" ] && [ -n "$key" ]; } || die "--cert and --key go together"
   [ -n "$domain" ] || die "--cert is for the name --domain gives"
 fi
 [ -z "$bind" ] || [ -n "$domain" ] || die "--bind is where Caddy listens, so it needs --domain. Without one, --listen says where the switchboard is"
 if [ -n "$org$admin" ]; then
-  [ -n "$org" ] && [ -n "$admin" ] || die "--org and --admin go together: an organization, and its first admin's email"
+  { [ -n "$org" ] && [ -n "$admin" ]; } || die "--org and --admin go together: an organization, and its first admin's email"
   plain --org "$org" 'a-z0-9-'
-  [ ${#org} -ge 2 ] && [ ${#org} -le 40 ] || die "--org is 2 to 40 characters"
+  { [ ${#org} -ge 2 ] && [ ${#org} -le 40 ]; } || die "--org is 2 to 40 characters"
   plain --admin "$admin" 'A-Za-z0-9._%+@-'
   case $admin in ?*@?*.?*) ;; *) die "--admin is an email address" ;; esac
   case $admin in *@*@*) die "--admin is one email address" ;; esac
@@ -178,7 +188,8 @@ else
 fi
 if [ -n "$domain" ]; then
   say "proxy        $CADDY_IMAGE, as https://$domain on ${bind:-every address}, ports 443 and 80"
-  say "  certificate  ${cert:-from Let\'s Encrypt, which must reach this machine at $domain}"
+  lets_encrypt="from Let's Encrypt, which must reach this machine at $domain"
+  say "  certificate  ${cert:-$lets_encrypt}"
 else
   say "proxy        none: put your own in front of $listen${url:+, as $url}"
 fi
@@ -203,6 +214,7 @@ docker info >/dev/null 2>&1 || die "Docker is installed but not running: start i
 command -v curl >/dev/null 2>&1 || die "this needs curl"
 
 step "Secrets and settings"
+# Said outright as well as by the umask: a folder above may hand down other rights (a default ACL, say).
 umask 077
 mkdir -p "$DIR"
 chmod 700 "$DIR"
@@ -213,19 +225,21 @@ if [ ! -s secrets.env ]; then
     printf 'POSTGRES_PASSWORD=%s\n' "$(random 24)"
     printf 'SB_ADMIN_TOKEN=%s\n' "$(random 32)"
   } >secrets.env.new
+  chmod 600 secrets.env.new
   mv secrets.env.new secrets.env
   say "made         the admin token and the database's password, in $DIR/secrets.env"
 else
   say "kept         the secrets made before, in $DIR/secrets.env"
 fi
 if [ -n "$database_file" ]; then
-  url=$(sed -n '1p' "$database_file" | tr -d '\r')
-  case $url in postgres://?* | postgresql://?*) ;; *) die "--database-url-file: the first line of $database_file is not a postgres:// address" ;; esac
+  database_url=$(sed -n '1p' "$database_file" | tr -d '\r')
+  case $database_url in postgres://?* | postgresql://?*) ;; *) die "--database-url-file: the first line of $database_file is not a postgres:// address" ;; esac
   # It is kept between single quotes, where Docker reads every character as itself.
-  case $url in *"'"* | *' '*) die "--database-url-file: the address has a quote or a space in it. Write those as %27 and %20" ;; esac
-  { grep -v '^DATABASE_URL=' secrets.env || :; printf "DATABASE_URL='%s'\n" "$url"; } >secrets.env.new
+  case $database_url in *"'"* | *' '*) die "--database-url-file: the address has a quote or a space in it. Write those as %27 and %20" ;; esac
+  { grep -v '^DATABASE_URL=' secrets.env || :; printf "DATABASE_URL='%s'\n" "$database_url"; } >secrets.env.new
+  chmod 600 secrets.env.new
   mv secrets.env.new secrets.env
-  url=''
+  database_url=''
   say "kept         your database's address, in $DIR/secrets.env: delete $database_file now"
 fi
 
@@ -314,6 +328,10 @@ COMPOSE
 if [ -n "$domain" ]; then
   {
     say "# Written by Harbor's installer (switchboard.sh), which writes it anew each run."
+    # Caddy shares the machine's network, where its admin port would let anyone on the machine give it a new file.
+    say "{"
+    say "	admin off"
+    say "}"
     say "$domain {"
     [ -z "$bind" ] || say "	bind $bind"
     [ -z "$cert" ] || say "	tls /tls/cert.pem /tls/key.pem"
@@ -333,6 +351,7 @@ changed=''
 for f in settings.env compose.yaml Caddyfile .env; do
   [ -e "$f.new" ] || continue
   if cmp -s "$f.new" "$f" 2>/dev/null; then rm "$f.new"; else
+    chmod 600 "$f.new"
     mv "$f.new" "$f"
     changed="$changed $f"
   fi
@@ -343,8 +362,14 @@ say "changed     ${changed:- nothing}"
 step "Starting"
 # Docker's own account of each image's layers is noise here; what it started or left alone is not.
 docker compose up -d --quiet-pull --remove-orphans
-# Caddy reads its file only when it starts.
-case $changed in *Caddyfile*) [ -z "$domain" ] || docker compose restart caddy >/dev/null ;; esac
+# Caddy reads its file only when it starts, and a certificate of your own likewise: one renewed in place is read by
+# running this again.
+if [ -n "$domain" ]; then
+  case $changed in
+    *Caddyfile*) docker compose restart caddy >/dev/null ;;
+    *) [ -z "$cert" ] || docker compose restart caddy >/dev/null ;;
+  esac
+fi
 tries=0
 until curl -fsS -m 5 "http://$local_address/healthz" >/dev/null 2>&1; do
   tries=$((tries + 1))
@@ -363,39 +388,45 @@ api=http://$local_address
 field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$2" | head -1; }
 call() { # call <header file> <path> <body>: the answer goes to ./answer; a refusal is shown and stops this
   status=$(curl -sS -m 20 -o answer -w '%{http_code}' -X POST "$api$2" -H @"$1" -H 'content-type: application/json' -d "$3") || die "could not reach the switchboard at $api"
-  case $status in 2??) ;; *) die "the switchboard refused $2 ($status): $(head -c 300 answer)" ;; esac
+  case $status in
+    2??) ;;
+    409) die "the switchboard has that already ($2): $(head -c 300 answer). If an earlier run stopped before it kept what it made, this script cannot go on from there: use another --org, or make the invite with the admin token" ;;
+    *) die "the switchboard refused $2 ($status): $(head -c 300 answer)" ;;
+  esac
 }
 if [ -n "$org" ]; then
   step "The organization"
   sed -n 's/^SB_ADMIN_TOKEN=/authorization: Bearer /p' secrets.env >admin.header
   trap 'rm -f "$DIR/admin.header" "$DIR/setup.header" "$DIR/answer"' EXIT
-  if [ -s org.invited ] && [ "$(cat org.invited)" = "$org $admin" ]; then
+  # What each step made is kept by the organization's name, so going back to an earlier one finds it.
+  if [ -s "org.$org.invited" ] && [ "$(cat "org.$org.invited")" = "$admin" ]; then
     say "kept         $org, with $admin invited already"
   else
-    if [ ! -s org.id ] || [ "$(sed -n 2p org.id)" != "$org" ]; then
+    if [ ! -s "org.$org.id" ]; then
       call admin.header /v1/admin/orgs "{\"slug\":\"$org\",\"name\":\"$org\"}"
       id=$(field id answer)
       [ -n "$id" ] || die "the switchboard made the organization but did not say its id"
-      printf '%s\n%s\n' "$id" "$org" >org.id
-      rm -f setup.id
+      printf '%s\n' "$id" >"org.$org.id"
       say "made         the organization $org"
     fi
-    id=$(sed -n 1p org.id)
+    id=$(cat "org.$org.id")
     # An invite is made by a person of the organization, so its first person is one this script makes and then
     # locks: "setup", whose every token is revoked as soon as the invite is made.
-    if [ ! -s setup.id ]; then
+    if [ ! -s "setup.$org.id" ]; then
       call admin.header "/v1/admin/orgs/$id/people" '{"handle":"setup","name":"Setup","days":1}'
-      field id answer >setup.id
+      setup=$(field id answer)
+      [ -n "$setup" ] || die "the switchboard made the setup person but did not say its id"
+      printf '%s\n' "$setup" >"setup.$org.id"
       printf 'authorization: Bearer %s\n' "$(field token answer)" >setup.header
     else
-      call admin.header "/v1/admin/orgs/$id/tokens" "{\"person\":\"$(cat setup.id)\",\"label\":\"setup\",\"days\":1}"
+      call admin.header "/v1/admin/orgs/$id/tokens" "{\"person\":\"$(cat "setup.$org.id")\",\"label\":\"setup\",\"days\":1}"
       printf 'authorization: Bearer %s\n' "$(field secret answer)$(field token answer)" >setup.header
     fi
     call setup.header /v1/invites "{\"email\":\"$admin\",\"role\":\"admin\",\"days\":7}"
     code=$(field code answer)
     [ -n "$code" ] || die "the switchboard made the invite but gave no code"
-    call admin.header "/v1/admin/orgs/$id/tokens/revoke-all" "{\"person\":\"$(cat setup.id)\"}"
-    printf '%s %s\n' "$org" "$admin" >org.invited
+    call admin.header "/v1/admin/orgs/$id/tokens/revoke-all" "{\"person\":\"$(cat "setup.$org.id")\"}"
+    printf '%s\n' "$admin" >"org.$org.invited"
     say "invited      $admin, as an admin of $org, for 7 days"
     if [ -n "$issuer" ]; then
       say "             They sign in with that email in the Harbor app: \"Use your own switchboard\", then ${address:-its address}"
