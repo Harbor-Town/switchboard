@@ -183,7 +183,8 @@ case $port in '' | *[!0-9]*) die "--listen is an address and a port, such as 127
   metrics_port=${metrics##*:}
   case $metrics in ?*:"$metrics_port") ;; *) metrics_port='' ;; esac
   case $metrics_port in '' | *[!0-9]*) die "--metrics is an address and a port, such as 127.0.0.1:4601" ;; esac
-  [ "$metrics" != "$listen" ] || die "--metrics needs an address of its own, not the switchboard's ($listen)"
+  # The same port on another address is refused too: one of the two may be every address, which holds the other's.
+  [ "$metrics_port" != "$port" ] || die "--metrics needs a port of its own, not the switchboard's ($port)"
 }
 plain --image "$image" 'A-Za-z0-9._/:@-'
 [ -z "$url" ] || {
@@ -297,6 +298,18 @@ command -v docker >/dev/null 2>&1 || die "this needs Docker. Install it first (h
 docker compose version >/dev/null 2>&1 || die "this needs Docker's compose plugin (\`docker compose\`). Docker's own packages have it; on Debian and Ubuntu's, install docker-compose-v2"
 docker info >/dev/null 2>&1 || die "Docker is installed but not running: start it (systemctl start docker), then run this again"
 command -v curl >/dev/null 2>&1 || die "this needs curl"
+# Asked before anything is written: a port something else holds would stop the switchboard that is running now, as
+# Docker makes its container again to add the port and cannot start it. Curl ends with 7 when nothing listens.
+if [ -n "$metrics" ] && [ "$metrics" != "$(saved METRICS)" ]; then
+  case $metrics in 0.0.0.0:* | '[::]':*) asked=127.0.0.1:$metrics_port ;; *) asked=$metrics ;; esac
+  taken=0
+  curl -s -m 3 -o /dev/null "http://$asked/" 2>/dev/null || taken=$?
+  case $taken in
+    7) ;;
+    28) die "--metrics: nothing answers at $metrics, and nothing refuses either. Is it an address of this machine?" ;;
+    *) die "--metrics: something is listening on $metrics already. Give a port nothing else has; nothing was changed" ;;
+  esac
+fi
 
 step "Secrets and settings"
 # Said outright as well as by the umask: a folder above may hand down other rights (a default ACL, say).

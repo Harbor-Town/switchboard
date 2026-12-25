@@ -69,9 +69,10 @@ impl Hub {
         }
     }
 
-    /// How many orgs have a tail here: those that have had a stream since this instance started.
+    /// How many orgs have a stream open here now. An org's channel is kept once made, so it is the streams reading
+    /// it that are counted.
     pub fn live(&self) -> usize {
-        self.orgs.lock().unwrap().len()
+        self.orgs.lock().unwrap().values().filter(|h| h.tx.receiver_count() > 0).count()
     }
 
     /// Wake every tail. For when announcements may have been missed.

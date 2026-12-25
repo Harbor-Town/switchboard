@@ -16,9 +16,10 @@ use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::get;
-use diesel_async::SimpleAsyncConnection;
+use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
 
 use crate::App;
+use crate::postgres::{self, Tls};
 
 /// The upper bounds of a request's time, in seconds. The last bucket, for everything, is written as `+Inf`.
 const BOUNDS: [f64; 11] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
@@ -53,6 +54,10 @@ pub struct Metrics {
     /// Whether the connection that hears the other instances is up, and how many times it has been made.
     pub listening: AtomicBool,
     pub listens: AtomicU64,
+    /// Where Postgres is, and the one connection a scrape asks it on. It is not one of the pool's: with every one of
+    /// those busy the database is slow to reach, not gone, and `sb_db_waiting` is what says so.
+    pub database: Option<(String, Tls)>,
+    ping: tokio::sync::Mutex<Option<AsyncPgConnection>>,
 }
 
 impl Default for Metrics {
@@ -64,6 +69,8 @@ impl Default for Metrics {
             streams_behind: AtomicU64::new(0),
             listening: AtomicBool::new(false),
             listens: AtomicU64::new(0),
+            database: None,
+            ping: tokio::sync::Mutex::default(),
         }
     }
 }
@@ -82,6 +89,25 @@ fn method(m: &axum::http::Method) -> &'static str {
 }
 
 impl Metrics {
+    /// Whether Postgres answers on the scrape's own connection, which is made on the first scrape and again after
+    /// any that failed. It is put back only once it has answered, so one a scrape gave up on is never asked again.
+    async fn ping(&self) -> bool {
+        let mut kept = self.ping.lock().await;
+        let mut c = match (kept.take(), &self.database) {
+            (Some(c), _) => c,
+            (None, Some((url, tls))) => match postgres::connect(url, tls).await {
+                Ok(c) => c,
+                Err(_) => return false,
+            },
+            (None, None) => return false,
+        };
+        let answered = c.batch_execute("SELECT 1").await.is_ok();
+        if answered {
+            *kept = Some(c);
+        }
+        answered
+    }
+
     fn answered(&self, method: &'static str, route: &str, status: u16, took: Duration) {
         let seconds = took.as_secs_f64();
         let mut r = self.requests.lock().unwrap();
@@ -97,15 +123,34 @@ impl Metrics {
     }
 }
 
-/// Counts every request the router answers, and how long the answer took. A stream is counted when it is opened:
+/// The status a request is counted under when its caller went away before it was answered. No answer has it.
+const GAVE_UP: u16 = 499;
+
+/// One request being answered. It is counted when this is dropped, which is also what happens when the caller goes
+/// away first: the slowest requests are the ones most often given up on, and they are the ones to see.
+struct Counted {
+    app: Arc<App>,
+    method: &'static str,
+    route: String,
+    start: Instant,
+    status: u16,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.app.metrics.answered(self.method, &self.route, self.status, self.start.elapsed());
+    }
+}
+
+/// Counts every request the router is asked, and how long the answer took. A stream is counted when it is opened:
 /// its answer is the switch to a WebSocket, not the stream's whole life.
 pub async fn count(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let method = method(req.method());
     // A path no route matched is one a caller made up, so all of them are counted as one.
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_owned(), |p| p.as_str().to_owned());
-    let start = Instant::now();
+    let mut counted = Counted { app, method, route, start: Instant::now(), status: GAVE_UP };
     let response = next.run(req).await;
-    app.metrics.answered(method, &route, response.status().as_u16(), start.elapsed());
+    counted.status = response.status().as_u16();
     response
 }
 
@@ -145,7 +190,12 @@ pub async fn render(app: &App) -> String {
 
     {
         let r = app.metrics.requests.lock().unwrap();
-        head(&mut out, "sb_http_requests_total", "counter", "Requests answered, by method, route and status.");
+        head(
+            &mut out,
+            "sb_http_requests_total",
+            "counter",
+            "Requests, by method, route and status. 499 is a caller that went away before the answer.",
+        );
         for ((method, route, status), n) in &r.answered {
             let _ = writeln!(
                 out,
@@ -181,13 +231,7 @@ pub async fn render(app: &App) -> String {
         "Times a stream read too slowly to keep up and went back to the database for what it missed.",
         app.metrics.streams_behind.load(Ordering::Relaxed),
     );
-    one(
-        &mut out,
-        "sb_orgs_live",
-        "gauge",
-        "Orgs this instance is sending events for: those that have had a stream since it started.",
-        app.hub.live(),
-    );
+    one(&mut out, "sb_orgs_live", "gauge", "Orgs with a stream open on this instance now.", app.hub.live());
     one(
         &mut out,
         "sb_listening",
@@ -212,18 +256,19 @@ pub async fn render(app: &App) -> String {
     );
     one(&mut out, "sb_db_waiting", "gauge", "Requests waiting for a connection to Postgres.", pool.waiting);
     let start = Instant::now();
-    let up = tokio::time::timeout(DATABASE_WAIT, async {
-        let mut c = app.pool.get().await.ok()?;
-        c.batch_execute("SELECT 1").await.ok()
-    })
-    .await
-    .is_ok_and(|answered| answered.is_some());
-    one(&mut out, "sb_db_up", "gauge", "1 if Postgres answered this scrape within two seconds.", u8::from(up));
+    let up = tokio::time::timeout(DATABASE_WAIT, app.metrics.ping()).await.unwrap_or(false);
+    one(
+        &mut out,
+        "sb_db_up",
+        "gauge",
+        "1 if Postgres answered this scrape within two seconds, on a connection kept for scrapes.",
+        u8::from(up),
+    );
     one(
         &mut out,
         "sb_db_ping_seconds",
         "gauge",
-        "How long Postgres took to answer this scrape, a free connection included.",
+        "How long Postgres took to answer this scrape.",
         start.elapsed().as_secs_f64(),
     );
     out

@@ -215,13 +215,13 @@ route it matched (`/v1/tasks/{id}`), never the path that was sent. Each instance
 
 | Metric | What it says |
 | --- | --- |
-| `sb_http_requests_total{method,route,status}` | Requests answered. 5xx are the server's faults, 429 are callers past their limit, 401 on `/v1/admin/...` are wrong admin tokens. |
+| `sb_http_requests_total{method,route,status}` | Requests. 5xx are the server's faults, 429 are callers past their limit, 401 on `/v1/admin/...` are wrong admin tokens, and 499 is a caller that went away before the answer. |
 | `sb_http_request_seconds{method,route}` | How long an answer took, as a histogram. |
 | `sb_streams_open{who}` | Streams open now, people's and runners'. `sb_streams_opened_total` counts every one opened. |
 | `sb_streams_behind_total` | Times a stream read too slowly and went back to the database for what it missed. |
-| `sb_orgs_live` | Orgs this instance is sending events for. |
+| `sb_orgs_live` | Orgs with a stream open on this instance now. |
 | `sb_listening`, `sb_listens_total` | Whether the connection that hears the other instances is up, and how often it was made. |
-| `sb_db_up`, `sb_db_ping_seconds` | Whether Postgres answered this scrape within two seconds, and how fast. |
+| `sb_db_up`, `sb_db_ping_seconds` | Whether Postgres answered this scrape within two seconds, and how fast, on a connection kept for scrapes: one more than `SB_POOL`. A busy pool shows in `sb_db_waiting`, not here. |
 | `sb_db_connections{state}`, `sb_db_waiting` | The pool: `max`, `open` and `idle` connections, and requests waiting for one. |
 | `sb_build_info{version,protocol}`, `process_start_time_seconds` | What is running, and since when. |
 

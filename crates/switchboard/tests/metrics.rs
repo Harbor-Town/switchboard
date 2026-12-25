@@ -10,6 +10,19 @@ fn value(text: &str, line: &str) -> f64 {
     found[0].rsplit(' ').next().unwrap().parse().unwrap()
 }
 
+/// Reads the metrics until `line` is `want`, for what the server does a moment after it answers.
+async fn until(server: &TestServer, line: &str, want: f64) -> f64 {
+    let read = async {
+        loop {
+            if value(&server.metrics().await, line) == want {
+                return want;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), read).await.unwrap_or(f64::NAN)
+}
+
 #[tokio::test]
 async fn requests_are_counted_by_route_and_status_and_never_by_what_was_sent() {
     let server = TestServer::start().await;
@@ -52,8 +65,17 @@ async fn an_open_stream_is_counted_while_it_is_open() {
     assert_eq!(value(&text, r#"sb_streams_open{who="person"}"#), 1.0);
     assert_eq!(value(&text, "sb_streams_opened_total "), 1.0);
     assert_eq!(value(&text, "sb_orgs_live "), 1.0);
-    assert_eq!(value(&text, "sb_listening "), 1.0);
     drop(stream);
+    assert_eq!(until(&server, "sb_orgs_live ", 0.0).await, 0.0, "an org nobody is reading is not live");
+    assert_eq!(value(&server.metrics().await, "sb_streams_opened_total "), 1.0);
+}
+
+/// The server answers before its listen connection is made, so this waits for it.
+#[tokio::test]
+async fn the_connection_that_hears_the_other_instances_is_reported() {
+    let server = TestServer::start().await;
+    assert_eq!(until(&server, "sb_listening ", 1.0).await, 1.0);
+    assert_eq!(value(&server.metrics().await, "sb_listens_total "), 1.0);
 }
 
 #[tokio::test]

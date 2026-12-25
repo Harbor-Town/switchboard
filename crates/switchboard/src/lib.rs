@@ -447,6 +447,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     let mut app = App::new(pool, cfg.pool, cfg.admin_token, cfg.limits);
     app.oidc = cfg.oidc.map(oidc::Oidc::new);
     app.allowed_origins = cfg.allowed_origins;
+    app.metrics.database = Some((cfg.database_url.clone(), cfg.database_tls.clone()));
     let app = Arc::new(app);
 
     // What every instance announces arrives here: posts, which wake this instance's tails, and changes to who is
@@ -456,10 +457,11 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     let listening_app = app.clone();
     tokio::spawn(async move {
         loop {
-            if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone()).await {
+            let listening = &listening_app.metrics.listening;
+            if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone(), listening).await {
                 tracing::warn!("listen: {e}; reconnecting");
             }
-            listening_app.metrics.listening.store(false, Ordering::Relaxed);
+            listening.store(false, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
@@ -487,7 +489,6 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
                 Heard::Token(id) => app.forget_token(id),
                 // Anything may have been announced while the connection was down, so nothing kept is trusted.
                 Heard::Listening => {
-                    app.metrics.listening.store(true, Ordering::Relaxed);
                     app.metrics.listens.fetch_add(1, Ordering::Relaxed);
                     app.forget_token(Uuid::nil());
                     let orgs: Vec<Uuid> = app.directories.lock().unwrap().keys().copied().collect();

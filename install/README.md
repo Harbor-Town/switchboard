@@ -143,13 +143,17 @@ switchboard at the database restored.
 **What to back up**
 
 - **The database.** With one of your own, use what it offers: on Amazon RDS, automated backups with point-in-time
-  recovery, and a snapshot before each upgrade. Anywhere, `pg_dump` works while the switchboard runs:
+  recovery, and a snapshot before each upgrade. Anywhere, `pg_dump` works while the switchboard runs. Give it the
+  database's address without the password, which it then asks for:
 
   ```sh
-  pg_dump --format=custom --file=switchboard.dump "$(cat /root/database-url)"
+  pg_dump --format=custom --file=switchboard.dump --dbname "postgres://switchboard@db.example.com:5432/switchboard"
   ```
 
-  A dump holds every message and every token's hash: keep it as you keep the database.
+  To run it on a timer, keep the password in a [`.pgpass` file](https://www.postgresql.org/docs/current/libpq-pgpass.html)
+  and never on the command line, which everyone on the machine can read. The address the switchboard uses is in
+  `/opt/harbor-switchboard/secrets.env`. A dump holds every message and every token's hash: keep it as you keep
+  the database.
 - **`--database-here`** keeps its Postgres in the Docker volume `harbor-switchboard_db`, which nothing backs up and
   which is lost with the machine. It is for trying a switchboard out. To keep what is in one:
 
@@ -167,11 +171,12 @@ switchboard at the database restored.
    empty database on Postgres of the same version or newer:
 
    ```sh
-   pg_restore --no-owner --dbname "$(cat /root/database-url)" switchboard.dump
+   pg_restore --no-owner --dbname "postgres://switchboard@db.example.com:5432/switchboard" switchboard.dump
    ```
 
-2. Write the restored database's address in a file, and run the installer of **the same release as before or a newer
-   one**, with the options you ran it with before:
+2. Write the restored database's address, with its password, as the one line of a file that only root can read
+   (here `/root/database-url`), and run the installer of **the same release as before or a newer one**, with the
+   options you ran it with before:
 
    ```sh
    sudo sh switchboard.sh --database-url-file /root/database-url --domain switchboard.example.com

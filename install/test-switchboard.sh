@@ -74,6 +74,7 @@ refused "a --listen whose port is not a number" --listen 1.2.3.4:4600x
 refused "a --metrics with no port" --metrics 127.0.0.1
 refused "a --metrics that names two addresses" --metrics '127.0.0.1:4601", "0.0.0.0:22'
 refused "metrics on the address people reach" --listen 127.0.0.1:4600 --metrics 127.0.0.1:4600
+refused "metrics on the port people reach, at another address" --listen 127.0.0.1:4600 --metrics 0.0.0.0:4600
 ok "what is not plainly a setting is refused"
 
 # Its own certificate, for a name only this machine knows, on the loopback alone.
@@ -179,7 +180,16 @@ else
   printf 'skipped  the checks of admins added later: this switchboard is from before them\n'
 fi
 
-# What the switchboard counts, for whoever runs it to watch.
+# What the switchboard counts, for whoever runs it to watch. A port that something else has (here Caddy) is refused
+# before anything is changed: it would stop the switchboard that is running.
+if sh "$installer" "$@" --metrics 127.0.0.1:443 >"$out/metrics-taken" 2>&1; then
+  fail "it took a --metrics port that Caddy is listening on" "$out/metrics-taken"
+fi
+grep -q 'something is listening on 127.0.0.1:443 already' "$out/metrics-taken" || fail "a taken --metrics port is refused for another reason" "$out/metrics-taken"
+if grep -q '^METRICS=.' $dir/settings.env; then fail "a refused --metrics was kept" $dir/settings.env; fi
+curl -fsS http://127.0.0.1:4600/healthz >/dev/null || fail "the switchboard stopped answering after a refused --metrics"
+ok "a --metrics port that is taken is refused, and the switchboard goes on answering"
+
 if sh "$installer" "$@" --metrics 127.0.0.1:4601 >"$out/metrics" 2>&1; then
   curl -fsS -m 5 http://127.0.0.1:4601/metrics >"$out/counted" 2>&1 || fail "metrics are not served where --metrics said" "$out/counted"
   grep -q '^sb_db_up 1$' "$out/counted" || fail "the metrics do not say the database answers" "$out/counted"

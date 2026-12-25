@@ -104,12 +104,21 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", switchboard::commands::run(args, &cfg).await?);
         return Ok(());
     }
-    if let Some(address) = set("SB_METRICS") {
-        let listener = std::net::TcpListener::bind(address.trim())
-            .map_err(|e| anyhow::anyhow!("SB_METRICS: cannot listen on {address}: {e}"))?;
+    let address = env("SB_LISTEN", "127.0.0.1:4600");
+    if let Some(metrics) = set("SB_METRICS") {
+        let metrics = metrics.trim();
+        anyhow::ensure!(
+            metrics != address.trim(),
+            "SB_METRICS is the address in SB_LISTEN ({metrics}): metrics need one of their own, which only your \
+             monitoring reaches"
+        );
+        let listener = std::net::TcpListener::bind(metrics)
+            .map_err(|e| anyhow::anyhow!("SB_METRICS: cannot listen on {metrics}: {e}"))?;
         cfg.metrics = Some(listener);
     }
-    let listener = tokio::net::TcpListener::bind(env("SB_LISTEN", "127.0.0.1:4600")).await?;
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .map_err(|e| anyhow::anyhow!("SB_LISTEN: cannot listen on {address}: {e}"))?;
     tracing::info!(
         "switchboard {} (protocol {}) listening on http://{}",
         harbor_sdk::VERSION,
