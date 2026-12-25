@@ -12,6 +12,9 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
+futures-util.workspace = true
+# Discord is read over a WebSocket.
+tokio-tungstenite.workspace = true
 # The door the other app's messages come in by.
 axum.workspace = true
 harbor-sdk = { path = "../sdk" }

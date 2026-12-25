@@ -346,3 +346,34 @@ async fn an_app_is_told_to_send_again_what_harbor_could_not_take() {
     let said = json!({"from": "U1", "id": "1", "text": "hello"}).to_string();
     assert_eq!(knock(&door, &signer(NOW), &said).await, 503);
 }
+
+#[tokio::test]
+async fn what_an_app_will_not_send_again_is_held_until_harbor_takes_it_or_the_account_is_told() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let chat = Running::new(&org).await;
+    chat.links(&org, "U1").await;
+    chat.told("U1").await;
+    let said = |id: &str, text: &str| Said { from: "U1".into(), id: id.into(), text: text.into() };
+    // What one account writes is said in the order it wrote it.
+    for n in 1..=5 {
+        chat.bridge.take(said(&format!("t{n}"), &format!("number {n}")));
+    }
+    chat.bridge.take(said("t6", "agents"));
+    chat.told("U1").await;
+    let in_order: Vec<_> = (1..=5).map(|n| (fox.clone(), format!("number {n}"))).collect();
+    assert_eq!(asked(&org).await, in_order);
+
+    // And with no Harbor to take it, it is tried as often as the bridge is set to, and then its account is told.
+    let nowhere = Arc::new(Bridge::new(&gone().await, "harbor_b_none", Fake::new(4000), State::in_memory(), quick()));
+    let run = tokio::spawn({
+        let nowhere = nowhere.clone();
+        async move { nowhere.run().await }
+    });
+    nowhere.take(said("t7", "dig a hole"));
+    match nowhere.adapter().next(PATIENCE).await {
+        Sent::Said { to, agent: None, text } if to == "U1" => assert!(text.contains("\"dig a hole\""), "{text}"),
+        other => panic!("expected to be told, got {other:?}"),
+    }
+    run.abort();
+}

@@ -2,11 +2,13 @@
 //!
 //!   harbor-bridge --url <switchboard> --deliver <the app's address> [--limit 4000]
 //!   harbor-bridge --url <switchboard> --slack
+//!   harbor-bridge --url <switchboard> --discord
 //!
-//! and for either: [--listen 127.0.0.1:4610] [--state harbor-bridge.json]
+//! and for any: [--state harbor-bridge.json], and for all but Discord: [--listen 127.0.0.1:4610]
 //!
 //! With `--deliver` the app is reached by signed HTTP (see webhook.rs for the two bodies and the signature). With
-//! `--slack` it is a Slack app (see slack.rs for what the app needs), whose events come to `/slack/events` here.
+//! `--slack` it is a Slack app (see slack.rs for what the app needs), whose events come to `/slack/events` here. With
+//! `--discord` it is a Discord bot (see discord.rs), which this connects out to: nothing has to reach it.
 //! Secrets are read from the environment, never from the command line, where other programs on the machine could
 //! read them:
 //!
@@ -14,12 +16,14 @@
 //!   HARBOR_BRIDGE_SECRET  with --deliver: what the bridge and the app sign with, at least 32 bytes
 //!   SLACK_BOT_TOKEN       with --slack: the Slack app's bot token, `xoxb-...`
 //!   SLACK_SIGNING_SECRET  with --slack: the Slack app's signing secret
+//!   DISCORD_BOT_TOKEN     with --discord: the bot's token
 //!
-//! It listens on this machine alone unless told otherwise: put it behind whatever serves HTTPS for the app to reach.
+//! Where it listens, it is on this machine alone unless told otherwise: put it behind whatever serves HTTPS for the app to reach.
 
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use harbor_bridge::discord::{self, Discord};
 use harbor_bridge::slack::{self, Signing, Slack};
 use harbor_bridge::webhook::{self, Signer, Webhook, system_clock};
 use harbor_bridge::{Adapter, Bridge, Failed, Settings, State};
@@ -45,29 +49,38 @@ async fn main() -> anyhow::Result<()> {
         println!(
             "harbor-bridge --url <switchboard> --deliver <the app's address> [--limit 4000]\n\
              harbor-bridge --url <switchboard> --slack\n\
-             and for either: [--listen 127.0.0.1:4610] [--state harbor-bridge.json]\n\
+             harbor-bridge --url <switchboard> --discord\n\
+             and for any: [--state harbor-bridge.json], and for all but Discord: [--listen 127.0.0.1:4610]\n\
              with HARBOR_BRIDGE_TOKEN in the environment, and HARBOR_BRIDGE_SECRET with --deliver,\n\
-             or SLACK_BOT_TOKEN and SLACK_SIGNING_SECRET with --slack"
+             SLACK_BOT_TOKEN and SLACK_SIGNING_SECRET with --slack, or DISCORD_BOT_TOKEN with --discord"
         );
         return Ok(());
     }
     let url = take(&mut args, "--url")?
         .or_else(|| std::env::var("HARBOR_URL").ok())
         .context("say where the switchboard is: --url")?;
-    let slack = args.iter().position(|a| a == "--slack").map(|at| args.remove(at)).is_some();
+    let mut chosen = |flag: &str| args.iter().position(|a| a == flag).map(|at| args.remove(at)).is_some();
+    let (slack, discord) = (chosen("--slack"), chosen("--discord"));
     let deliver = take(&mut args, "--deliver")?;
-    let listen = take(&mut args, "--listen")?.unwrap_or_else(|| "127.0.0.1:4610".into());
+    let listen = take(&mut args, "--listen")?;
     let state = take(&mut args, "--state")?.unwrap_or_else(|| "harbor-bridge.json".into());
     let limit = take(&mut args, "--limit")?;
     if let Some(unknown) = args.first() {
         bail!("{unknown} is not something harbor-bridge takes: see --help");
     }
+    if [slack, discord, deliver.is_some()].into_iter().filter(|chosen| *chosen).count() != 1 {
+        bail!("say where the app is, one of --deliver, --slack and --discord: a bridge carries one app");
+    }
+    if limit.is_some() && deliver.is_none() {
+        bail!("--limit goes with --deliver: how much Slack or Discord takes is known");
+    }
+    if discord && listen.is_some() {
+        bail!("--listen does not go with --discord: this connects to Discord, and nothing connects to it");
+    }
+    let listen = listen.unwrap_or_else(|| "127.0.0.1:4610".into());
     let token = secret("HARBOR_BRIDGE_TOKEN")?;
     let state = State::load(state.into()).context("the state file could not be read")?;
     if slack {
-        if deliver.is_some() || limit.is_some() {
-            bail!("--slack is the whole of where the app is: leave out --deliver and --limit");
-        }
         let app = Slack::new(&secret("SLACK_BOT_TOKEN")?);
         let team = match app.sign_in().await {
             Ok(team) => team,
@@ -78,7 +91,19 @@ async fn main() -> anyhow::Result<()> {
         let door = slack::router(bridge.clone(), signing);
         return carry(bridge, door, &listen, &format!("{url} to the Slack workspace {team}")).await;
     }
-    let deliver = deliver.context("say where the app takes messages: --deliver, or --slack")?;
+    if discord {
+        let app = Discord::new(&secret("DISCORD_BOT_TOKEN")?);
+        if let Err(Failed::Later { why, .. } | Failed::Never(why)) = app.sign_in().await {
+            bail!("DISCORD_BOT_TOKEN was not taken: {why}");
+        }
+        let bridge = Arc::new(Bridge::new(&url, &token, app, state, Settings::default()));
+        eprintln!("harbor-bridge: carrying {url} to Discord");
+        tokio::select! {
+            stopped = discord::listen(bridge.clone()) => bail!("{stopped}"),
+            refused = bridge.run() => bail!("{refused}: make a new bridge in Harbor and start this with its token"),
+        }
+    }
+    let deliver = deliver.context("say where the app takes messages: --deliver")?;
     let limit: usize = match limit {
         Some(limit) => limit.parse().ok().filter(|l| *l > 0).context("--limit is a number of characters")?,
         None => 4000,

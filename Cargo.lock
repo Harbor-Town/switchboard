@@ -1106,6 +1106,7 @@ dependencies = [
  "anyhow",
  "aws-lc-rs",
  "axum",
+ "futures-util",
  "harbor-sdk",
  "hex",
  "pretty_assertions",
@@ -1113,6 +1114,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

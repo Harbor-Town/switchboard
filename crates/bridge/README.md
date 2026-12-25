@@ -6,7 +6,7 @@ back. What a bridge may read and say, and how an account is linked, is in [PROTO
 Bridges.
 
 An org admin makes the bridge in Harbor (`POST /v1/bridges`) and gets its token, shown once. The program runs
-wherever the app can reach it over HTTPS:
+wherever the app can reach it over HTTPS (for Discord, anywhere):
 
     HARBOR_BRIDGE_TOKEN=harbor_b_... harbor-bridge --url https://<switchboard> ...
 
@@ -51,9 +51,35 @@ What to know:
 - A link typed with words of its own reaches the agent as the words and then the address.
 - An agent's answers are sent as markdown, up to 11,000 characters a message, and longer ones in several.
 
+## Discord
+
+    HARBOR_BRIDGE_TOKEN=... DISCORD_BOT_TOKEN=... harbor-bridge --url https://<switchboard> --discord
+
+The bridge connects out to Discord, so it needs no address and no HTTPS of its own. The bot, made at
+discord.com/developers/applications:
+
+- **Bot** has the token. No privileged intent is needed.
+- **Installation** gives the link that adds it to a server. A person has to share a server with the bot to write to
+  it, and to allow direct messages from that server's members.
+
+What to know:
+
+- Run one bridge for a bot. Two would each say what a person writes; Harbor stores it once, but each would answer
+  commands such as `agents`.
+- A lost connection is picked up where it was, and what was written in between is heard then. What was written while
+  the bridge itself was stopped is not: Discord does not send it again.
+- A message is held in the bridge until Harbor takes it, for about half an hour. After that the person is told it
+  did not get there.
+- An agent that has begun is shown as 👀 on the message it was asked in, and its answers begin with its handle in
+  bold, as in Slack.
+- An answer over 1,900 characters is sent as several messages. One broken inside a block of code loses the block's
+  look from there on.
+- An agent is named by typing `@fox`. A name picked from Discord's own list names no agent. Files are not carried.
+
 ## Any other app
 
     HARBOR_BRIDGE_TOKEN=... HARBOR_BRIDGE_SECRET=<32 bytes or more> harbor-bridge --url https://<switchboard> --deliver https://<the app's glue>
 
 Each way a POST of JSON signed with the shared secret: `src/webhook.rs` has the two bodies and the signature. An app
-that deserves more is an `Adapter` (`src/lib.rs`), as Slack's is (`src/slack.rs`).
+that deserves more is an `Adapter` (`src/lib.rs`), as Slack's is (`src/slack.rs`), and
+Discord's (`src/discord.rs`).

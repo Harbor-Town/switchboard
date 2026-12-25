@@ -12,15 +12,18 @@
 //! its agent: `@fox what is the weather`. One with no name goes to the agent they last wrote to, or to their only
 //! one.
 
+pub mod discord;
 pub mod fake;
 pub mod slack;
 pub mod state;
 pub mod webhook;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use harbor_sdk::{Client, Error};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -119,6 +122,9 @@ pub struct Bridge<A> {
     /// What `heard` has to tell accounts, for `run` to send.
     notices: UnboundedSender<Notice>,
     waiting: Mutex<UnboundedReceiver<Notice>>,
+    /// What `take` was given, for `run` to say.
+    taken: UnboundedSender<Said>,
+    to_say: Mutex<UnboundedReceiver<Said>>,
     /// Whether `run` has its place in the log yet.
     following: watch::Sender<bool>,
     /// The tasks opened lately by what was written in the app, oldest first: the task, and the app's id for the
@@ -161,6 +167,7 @@ impl<A: Adapter> Bridge<A> {
     /// A bridge for the switchboard at `url`, signed in with a bridge's `token`.
     pub fn new(url: &str, token: &str, adapter: A, state: State, settings: Settings) -> Self {
         let (notices, waiting) = unbounded_channel();
+        let (taken, to_say) = unbounded_channel();
         Self {
             harbor: Client::new(url, token, None),
             adapter,
@@ -168,6 +175,8 @@ impl<A: Adapter> Bridge<A> {
             settings,
             notices,
             waiting: Mutex::new(waiting),
+            taken,
+            to_say: Mutex::new(to_say),
             following: watch::Sender::new(false),
             asked: std::sync::Mutex::default(),
         }
@@ -218,6 +227,59 @@ impl<A: Adapter> Bridge<A> {
             let _ = self.notices.send((said.from.clone(), tell));
         }
         Ok(())
+    }
+
+    /// Take something an account wrote, for an app that will not deliver it again. `run` hears it, and hears it again
+    /// until Harbor takes it or it was tried as often as `Settings` says; the account is told if it was given up
+    /// on. What one account writes is said in the order it wrote it, and no account waits on another. It is held in
+    /// memory: what a bridge has not said when it stops is lost.
+    pub fn take(&self, said: Said) {
+        // Its other end is this bridge's own, so it is always there to take it.
+        let _ = self.taken.send(said);
+    }
+
+    /// Say what `take` was given.
+    async fn say_taken(&self) {
+        let mut to_say = self.to_say.lock().await;
+        // What each account wrote that is behind the one now being said for it.
+        let mut behind: HashMap<String, VecDeque<Said>> = HashMap::new();
+        let mut saying = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                Some(said) = to_say.recv() => match behind.get_mut(&said.from) {
+                    Some(behind) => behind.push_back(said),
+                    None => {
+                        behind.insert(said.from.clone(), VecDeque::new());
+                        saying.push(self.hear_through(said));
+                    }
+                },
+                Some(account) = saying.next() => match behind.get_mut(&account).and_then(VecDeque::pop_front) {
+                    Some(said) => saying.push(self.hear_through(said)),
+                    None => drop(behind.remove(&account)),
+                },
+            }
+        }
+    }
+
+    /// Hear one message until Harbor takes it, or give up and tell the account. Gives back the account.
+    async fn hear_through(&self, said: Said) -> String {
+        let mut wait = self.settings.again_after;
+        for tried in 1..=self.settings.tries.max(1) {
+            match self.heard(&said).await {
+                Ok(()) => return said.from,
+                Err(e) => eprintln!("harbor-bridge: a message from {} was not taken (try {tried}): {e}", said.from),
+            }
+            if tried < self.settings.tries {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(LONGEST_WAIT);
+            }
+        }
+        let shown: String = said.text.chars().take(100).collect();
+        let _ = self.notices.send((
+            said.from.clone(),
+            format!("Harbor could not be reached, and this did not get there: \"{shown}\". Send it again later."),
+        ));
+        said.from
     }
 
     async fn link(&self, account: &str, code: &str) -> Result<Option<String>, Error> {
@@ -313,7 +375,8 @@ impl<A: Adapter> Bridge<A> {
     /// carries that event again when it starts, so an account may see a message twice. It misses one only when the
     /// app refuses it, or takes none of `Settings::tries` tries.
     ///
-    /// What `heard` has to tell accounts is sent from here too, beside the log and not behind it.
+    /// What `heard` has to tell accounts is sent from here too, and what `take` was given is said, both beside the
+    /// log and not behind it.
     pub async fn run(&self) -> Error {
         let tell = async {
             let mut waiting = self.waiting.lock().await;
@@ -325,6 +388,7 @@ impl<A: Adapter> Bridge<A> {
         tokio::select! {
             stopped = self.follow() => stopped,
             stopped = tell => stopped,
+            () = self.say_taken() => unreachable!("it says what it is given for as long as it is let"),
         }
     }
 
@@ -460,7 +524,7 @@ fn key(id: &str) -> String {
     }
 }
 
-/// `s` as a value in a query: everything but letters, digits and `-._~` as `%XX`.
+/// `s` as a value in a query or a part of a path: everything but letters, digits and `-._~` as `%XX`.
 fn in_a_query(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
