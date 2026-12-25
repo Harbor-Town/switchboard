@@ -56,6 +56,7 @@ grep -q 'taken as verified' "$out/assumed" || fail "the plan does not say emails
 refused "a domain with a space in it" --domain 'sb.example.com evil'
 refused "an admin of no organization" --admin ann@example.com
 refused "everyone joining with no issuer to say who they are" --join acme
+refused "everyone joining one organization while another is made" --issuer https://id.example.com --audience abc --join acme --org beta
 refused "a --join that is no organization's name" --issuer https://id.example.com --audience abc --join 'a"b'
 sh "$installer" --dry-run --database-here --issuer https://id.example.com --audience abc --join acme >"$out/join" 2>&1 || fail "a dry run with --join failed" "$out/join"
 grep -q 'everyone it signs in may join acme' "$out/join" || fail "the plan does not say that everyone may join" "$out/join"

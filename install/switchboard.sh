@@ -122,8 +122,12 @@ domain=${domain:-$(saved DOMAIN)} cert=${cert:-$(saved CERT)} key=${key:-$(saved
 if [ -n "$issuer" ] && [ "$issuer" != "$(saved ISSUER)" ]; then
   email_verified=${email_verified:-none} join=${join:-none}
 fi
-# The organization everyone joins is made by the run that names it, unless that run names another to make.
-[ -z "$join" ] || [ "$join" = none ] || org=${org:-$join}
+# The organization everyone joins is made by the run that names it.
+join_given=''
+if [ -n "$join" ] && [ "$join" != none ]; then
+  [ -z "$org" ] || [ "$org" = "$join" ] || die "--join $join and --org $org: name one organization at a time, in two runs"
+  org=$join join_given=1
+fi
 join=${join:-$(saved JOIN)}
 listen=${listen:-$(saved LISTEN)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
@@ -532,23 +536,31 @@ if [ -n "$org" ]; then
   fi
   printf '%s\n' "$id" >"org.$org.id"
   # Where an issuer proves whose an email is, the email alone is let in, and nothing is made or sent. A switchboard
-  # from before it could be (404) is given an invite instead, as one with no issuer is.
-  allowed=''
-  if [ -n "$admin" ] && [ -n "$issuer" ]; then
+  # from before it kept such a list (404) is given an invite instead, as one with no issuer is.
+  allowed='' keeps_list=0
+  if [ -n "$issuer" ]; then
+    ask "/v1/admin/orgs/$id/allowed"
+    [ "$status" != 200 ] || keeps_list=1
+    if [ -n "$join_given" ]; then
+      [ "$keeps_list" = 1 ] || die "this switchboard ($image) is from before --join, so nobody can join $org by it: use a newer installer, or give --join none"
+      grep -q '"everyone":true' answer || die "the switchboard does not say that everyone may join $org: its logs may say why (docker compose -p $PROJECT logs switchboard)"
+    fi
+  fi
+  if [ -n "$admin" ] && [ "$keeps_list" = 1 ]; then
     status=$(curl -sS -m 20 -o answer -w '%{http_code}' -X POST "$api/v1/admin/orgs/$id/allowed" -H @admin.header \
       -H 'content-type: application/json' -d "{\"emails\":[\"$admin\"],\"role\":\"admin\"}") || die "could not reach the switchboard at $api"
     case $status in
       200) allowed=$(field result answer) ;;
-      404 | 405) ;;
       *) die "the switchboard refused to let $admin in ($status): $(head -c 300 answer)" ;;
     esac
   fi
   if [ -z "$admin" ]; then
-    [ -n "$issuer" ] && add="docker exec $PROJECT-switchboard-1 switchboard admin add you@example.com --org $org" || add="this again, with --org $org --admin you@example.com"
+    [ "$keeps_list" = 1 ] && add="docker exec $PROJECT-switchboard-1 switchboard admin add you@example.com --org $org" || add="this again, with --org $org --admin you@example.com"
     say "admin        none named. To add one, at any time: $add"
   elif [ -n "$allowed" ]; then
     case $allowed in
       allowed) say "admin        $admin can sign in, as an admin of $org" ;;
+      removed) die "$admin was removed from $org. To let them back in: docker exec $PROJECT-switchboard-1 switchboard admin add $admin --org $org --bring-back" ;;
       made_admin) say "admin        $admin, who was in $org already, is an admin of it now" ;;
       *) say "admin        $admin is an admin of $org already" ;;
     esac

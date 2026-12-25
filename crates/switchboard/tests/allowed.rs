@@ -65,7 +65,12 @@ async fn a_removed_person_is_not_let_back_in_by_having_been_allowed() {
     org.me.post(&format!("/v1/people/{id}/remove"), json!({})).await.ok();
     sign_in(&issuer, &org, "bob@example.test", "bob").await.fails(403);
 
-    allow(&org.me, &["bob@example.test"], "admin").await;
+    // Nor by the same list sent again, as a deploy sends it. Bringing someone back is asked for.
+    assert_eq!(allow(&org.me, &["bob@example.test"], "admin").await, ["bob@example.test removed"]);
+    assert_eq!(listed(&org.me).await, []);
+    sign_in(&issuer, &org, "bob@example.test", "bob").await.fails(403);
+    let again = json!({"emails": ["bob@example.test"], "role": "admin", "bring_back": true});
+    org.me.post("/v1/allowed", again).await.ok();
     let back = sign_in(&issuer, &org, "bob@example.test", "bob").await.ok();
     assert_eq!((&back["person"]["id"], &back["person"]["role"]), (&json!(id), &json!("admin")));
 }
@@ -101,6 +106,35 @@ async fn allowing_again_changes_nothing_but_can_make_an_admin() {
     let people = org.me.get("/v1/people").await.ok();
     let bob = people["people"].as_array().unwrap().iter().find(|p| p["handle"] == "bob").unwrap().clone();
     assert_eq!(bob["role"], "admin");
+}
+
+/// Someone already in the org proves an email that was allowed as an admin's: they are an admin, not just let by.
+#[tokio::test]
+async fn a_member_who_proves_an_email_allowed_as_an_admin_becomes_one() {
+    let (issuer, org) = trusting(None).await;
+    let hired = json!({"emails": ["bob@example.test"], "role": "member"});
+    org.me.post("/v1/allowed", hired).await.ok();
+    let bob = sign_in(&issuer, &org, "bob@example.test", "bob").await.ok();
+    let bobs = Client::new(org.url(), bob["token"].as_str().unwrap());
+    allow(&org.me, &["bob@new.test"], "admin").await;
+    let mine = format!("/v1/people/{}/email", bob["person"]["id"].as_str().unwrap());
+    bobs.put(&mine, json!({"id_token": issuer.token("bob@new.test")})).await.ok();
+    assert_eq!(sign_in(&issuer, &org, "bob@new.test", "bob").await.ok()["person"]["role"], "admin");
+    assert_eq!(org.log().await.pop().unwrap()["body"]["role"], "admin");
+    assert_eq!(listed(&org.me).await, []);
+}
+
+/// Whoever made an email an admin's is who the list names.
+#[tokio::test]
+async fn the_list_names_who_gave_the_role() {
+    let (_issuer, org) = trusting(None).await;
+    let path = format!("/v1/admin/orgs/{}/allowed", org.id);
+    let by = async || org.me.get("/v1/allowed").await.ok()["allowed"][0]["allowed_by"].clone();
+    allow(&org.me, &["eve@example.test"], "member").await;
+    org.server.admin().post(&path, json!({"emails": ["eve@example.test"]})).await.ok();
+    assert_eq!(by().await, json!(org.me_id));
+    org.server.admin().post(&path, json!({"emails": ["eve@example.test"], "role": "admin"})).await.ok();
+    assert_eq!(by().await, Value::Null);
 }
 
 #[tokio::test]
@@ -209,6 +243,13 @@ async fn an_org_and_its_admins_are_added_from_the_servers_command_line() {
     );
     assert_eq!(stream.next().await["body"]["role"], "admin");
     bobs.get("/v1/allowed").await.ok();
+    // The deploy that added ann runs again after she was removed, and does not undo it.
+    let anns = format!("/v1/people/{}/remove", ann["person"]["id"].as_str().unwrap());
+    bobs.post(&anns, json!({})).await.ok();
+    assert!(run(&add).await.contains("was removed from late and stays out"));
+    sign_in(&issuer, &org, "ann@example.test", "ann").await.fails(403);
+    assert_eq!(run(&[&add[..], &["--bring-back"]].concat()).await, "ann@example.test can sign in to late");
+    sign_in(&issuer, &org, "ann@example.test", "ann").await.ok();
 }
 
 #[tokio::test]

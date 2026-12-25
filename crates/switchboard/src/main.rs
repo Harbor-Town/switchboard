@@ -59,7 +59,7 @@ async fn main() -> anyhow::Result<()> {
             audience,
             amr: set("SB_OIDC_AMR"),
             email_assumed,
-            everyone_joins: set("SB_OIDC_JOIN"),
+            everyone_joins: set("SB_OIDC_JOIN").map(|s| s.trim().to_owned()),
         }),
         (None, None) if email_assumed => {
             anyhow::bail!("SB_OIDC_EMAIL_VERIFIED is about an issuer's tokens: set SB_OIDC_ISSUER too, or unset it")

@@ -14,6 +14,7 @@ switchboard                                    run the server
 switchboard org add <slug> [--name <name>]     make an org, if it is not there
 switchboard admin add <email>... --org <slug>  let them sign in to the org as an admin; whoever is in it is made one
 switchboard member add <email>... --org <slug> let them sign in to the org as a member
+    --bring-back                               and those among them who were removed from it, too
 switchboard --version";
 
 fn said(e: ApiError) -> anyhow::Error {
@@ -34,13 +35,14 @@ fn take(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
 /// Do what these arguments ask. Gives what to print.
 pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
     let (org, name) = (take(&mut args, "--org")?, take(&mut args, "--name")?);
+    let bring_back = args.iter().position(|a| a == "--bring-back").map(|i| args.remove(i)).is_some();
     if let Some(unknown) = args.iter().find(|a| a.starts_with('-')) {
         bail!("no option {unknown}\n\n{USAGE}");
     }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let pool = db::pool(&cfg.database_url, &cfg.database_tls, 1)?;
     match (words.as_slice(), org) {
-        (["org", "add", slug], None) => {
+        (["org", "add", slug], None) if !bring_back => {
             let slug = api::slug(slug).map_err(said)?;
             if db::org_named(&pool, slug).await?.is_some() {
                 return Ok(format!("{slug} is there already"));
@@ -57,10 +59,15 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
             let Some((org, _, _)) = db::org_named(&pool, &slug).await? else {
                 bail!("there is no org {slug}: make it with `switchboard org add {slug}`");
             };
-            let done = db::allow(&pool, org, None, &emails, role).await?.ok_or(anyhow!("there is no org {slug}"))?;
+            let done = db::allow(&pool, org, None, &emails, role, bring_back)
+                .await?
+                .ok_or(anyhow!("there is no org {slug}"))?;
             let lines = emails.iter().zip(done).map(|(email, done)| match done {
                 db::AllowedAs::Allowed => format!("{email} can sign in to {slug}"),
                 db::AllowedAs::MadeAdmin => format!("{email} is an admin of {slug} now"),
+                db::AllowedAs::Removed => {
+                    format!("{email} was removed from {slug} and stays out, without --bring-back")
+                }
                 db::AllowedAs::AlreadyIn => format!("{email} is in {slug} already"),
             });
             Ok(lines.collect::<Vec<_>>().join("\n"))

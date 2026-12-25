@@ -301,6 +301,9 @@ const ALLOWED_MAX: usize = 1000;
 pub(super) struct Emails {
     emails: Vec<String>,
     role: Option<String>,
+    /// Let those back in who were removed.
+    #[serde(default)]
+    bring_back: bool,
 }
 
 impl Emails {
@@ -324,10 +327,11 @@ async fn allow_in(app: Arc<App>, org: Uuid, by: Option<Uuid>, b: Emails) -> Repl
             "this server trusts no issuer to say whose an email is; make an invite instead",
         ));
     }
+    let bring_back = b.bring_back;
     let (emails, role) = (b.read()?, role(b.role.as_deref().unwrap_or("member"))?.to_owned());
     // Run it to the end even if the caller hangs up, so that who is an admin now is told to everyone.
     tokio::spawn(async move {
-        let done = db::allow(&app.pool, org, by, &emails, &role).await?;
+        let done = db::allow(&app.pool, org, by, &emails, &role, bring_back).await?;
         let done = done.ok_or(ApiError::new(404, format!("no org has the id {org}")))?;
         if done.contains(&db::AllowedAs::MadeAdmin) {
             app.directory_changed(org);

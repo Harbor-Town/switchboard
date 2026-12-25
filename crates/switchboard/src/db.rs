@@ -975,17 +975,22 @@ pub enum AllowedAs {
     MadeAdmin,
     /// They are in the org already, with that role or more.
     AlreadyIn,
+    /// They were removed from the org, and stay out: whoever asked did not say to bring such people back.
+    Removed,
 }
 
 /// Let these emails join an org by signing in at the issuer. Someone who is in it already is made an admin if that is
 /// the role; nobody is made less than they are, here or in the list, so that the same emails can be sent again and
-/// again. `by` is the admin of the org who asks, or none for the server's admin. None if there is no such org.
+/// again. For the same reason someone who was removed is not let back in unless `bring_back` says so: a list that a
+/// deploy sends would undo every removal. `by` is the admin of the org who asks, or none for the server's admin. None
+/// if there is no such org.
 pub async fn allow(
     pool: &Pool,
     org: Uuid,
     by: Option<Uuid>,
     emails: &[String],
     role: &str,
+    bring_back: bool,
 ) -> Result<Option<Vec<AllowedAs>>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
@@ -999,12 +1004,12 @@ pub async fn allow(
             let known: Option<Actor> = actor::table
                 .filter(actor::organization_id.eq(org))
                 .filter(actor::email.eq(email))
-                .filter(actor::removed_at.is_null())
                 .select(Actor::as_select())
                 .first(c)
                 .await
                 .optional()?;
-            done.push(match known {
+            done.push(match known.filter(|a| a.removed_at.is_none() || !bring_back) {
+                Some(a) if a.removed_at.is_some() => AllowedAs::Removed,
                 Some(a) if role == "admin" && !a.is_admin() => {
                     let seq = next_seq(c, org).await?;
                     let now: Actor = diesel::update(actor::table.find(a.id))
@@ -1026,7 +1031,12 @@ pub async fn allow(
                     let made = diesel::insert_into(allowed_email::table).values(row);
                     let key = (allowed_email::organization_id, allowed_email::email);
                     if role == "admin" {
-                        made.on_conflict(key).do_update().set(allowed_email::role.eq(role)).execute(c).await?;
+                        let given = (allowed_email::role.eq(role), allowed_email::allowed_by.eq(by));
+                        let raised = made.on_conflict(key).do_update().set(given);
+                        // Said in full, since a query of a table has a `filter` of this name too.
+                        diesel::query_dsl::methods::FilterDsl::filter(raised, allowed_email::role.ne(role))
+                            .execute(c)
+                            .await?;
                     } else {
                         made.on_conflict(key).do_nothing().execute(c).await?;
                     }
@@ -1155,6 +1165,7 @@ pub async fn sign_in(
                     .await
                     .optional()?,
             };
+            let made_admin = allowed.as_deref() == Some("admin");
             // Either lets them in, and both are used up by it. Of the two roles, the one that may do more.
             let role = match (&invited, allowed) {
                 (Some(i), Some(allowed)) if i.role == "admin" || allowed == "admin" => Some("admin".to_owned()),
@@ -1196,6 +1207,16 @@ pub async fn sign_in(
                         return Err(Stop::With(SignedIn::In(Box::new(a))));
                     }
                     accept(c, a.id).await?;
+                    // Allowed as an admin before the email was theirs, they are made one now that it is.
+                    if made_admin && !a.is_admin() {
+                        let now: Actor = diesel::update(actor::table.find(a.id))
+                            .set(actor::role.eq("admin"))
+                            .returning(Actor::as_returning())
+                            .get_result(c)
+                            .await?;
+                        logged(c, seq, now.id, &now).await?;
+                        return Ok(now);
+                    }
                     // Nothing about them changed, so nothing is logged, and the seq is given back.
                     diesel::update(organization::table.find(org))
                         .set(organization::last_seq.eq(organization::last_seq - 1))
