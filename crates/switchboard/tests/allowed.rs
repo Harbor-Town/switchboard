@@ -15,6 +15,7 @@ async fn trusting(everyone: Option<&str>) -> (Issuer, Org) {
         amr: None,
         email_assumed: false,
         everyone_joins: everyone.map(Into::into),
+        sessions: None,
     };
     let org = TestServer::trusting(oidc, &[]).await.org("acme").await;
     (issuer, org)

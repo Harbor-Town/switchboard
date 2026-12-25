@@ -275,6 +275,7 @@ async fn an_issuer_that_leaves_the_word_out_is_believed_only_where_the_server_is
         amr: None,
         email_assumed: true,
         everyone_joins: None,
+        sessions: None,
     };
     let org = TestServer::trusting(oidc, &[ORIGIN]).await.org("acme").await;
     invite(&org.me, "bob@example.test", "member").await;

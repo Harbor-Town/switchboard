@@ -1,0 +1,162 @@
+//! Sessions: on a server that asks its issuer again, tokens work only while the issuer's word for their holder holds.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use diesel_async::RunQueryDsl;
+use pretty_assertions::assert_eq;
+use serde_json::{Value, json};
+use switchboard::issuer::{AUDIENCE, Issuer};
+use switchboard::oidc::Sessions;
+use switchboard::testing::{Client, Org, TestServer};
+
+const ANN: &str = "ann@example.test";
+
+/// An org on a server whose issuer's word lasts this long, and Ann, an admin of it, signed in through the issuer
+/// with a token of these claims. Keep the issuer: it stops when it is dropped.
+async fn asking_with(sessions: Sessions, claims: impl FnOnce(&Issuer) -> Value) -> (Issuer, Org, Client, String) {
+    let issuer = Issuer::start();
+    let oidc = switchboard::OidcConfig {
+        issuer: issuer.url.clone(),
+        audience: AUDIENCE.into(),
+        amr: None,
+        email_assumed: false,
+        everyone_joins: None,
+        sessions: Some(sessions),
+    };
+    let org = TestServer::trusting(oidc, &[]).await.org("acme").await;
+    let people = format!("/v1/admin/orgs/{}/people", org.id);
+    let made = org.server.admin().post(&people, json!({"handle": "ann", "name": "Ann", "email": ANN})).await.ok();
+    let id_token = issuer.sign(&claims(&issuer));
+    let anyone = Client::new(org.url(), "");
+    let signed_in = anyone.post("/v1/sign-in", json!({"id_token": id_token})).await.ok();
+    let ann = Client::new(org.url(), signed_in["token"].as_str().unwrap());
+    (issuer, org, ann, made["id"].as_str().unwrap().to_owned())
+}
+
+/// The same, with a person's word lasting an hour and a runner's a day.
+async fn asking() -> (Issuer, Org, Client, String) {
+    let sessions = Sessions { people: Duration::from_secs(3600), runners: Duration::from_secs(86_400) };
+    asking_with(sessions, |issuer| issuer.claims(ANN)).await
+}
+
+/// Make it as if the issuer last vouched for everyone this long ago.
+async fn vouched(org: &Org, ago: &str) {
+    let mut c = org.server.pool().get().await.unwrap();
+    diesel::sql_query(format!("UPDATE proof SET at = now() - interval '{ago}'")).execute(&mut c).await.unwrap();
+}
+
+/// Another token of the caller's, never yet shown to the server, so no instance remembers it as good.
+async fn another(of: &Client) -> Client {
+    let made = of.post("/v1/tokens", json!({"label": "spare"})).await.ok();
+    Client::new(&of.url, made["token"].as_str().unwrap())
+}
+
+async fn proofs(org: &Org) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct N {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let mut c = org.server.pool().get().await.unwrap();
+    diesel::sql_query("SELECT count(*) AS n FROM proof").get_result::<N>(&mut c).await.unwrap().n
+}
+
+#[tokio::test]
+async fn a_token_stops_when_the_issuers_word_runs_out_and_works_again_when_it_is_given() {
+    let (issuer, org, ann, _) = asking().await;
+    let anyone = Client::new(org.url(), "");
+    let said = anyone.get("/v1/sign-in").await.ok();
+    assert_eq!(said["oidc"]["session_seconds"], 3600, "an app is told how often to come back");
+    ann.get("/v1/directory").await.ok();
+    let spare = another(&ann).await;
+
+    vouched(&org, "61 minutes").await;
+    let refused = spare.get("/v1/directory").await;
+    assert_eq!((refused.status, &refused.body["needs"]), (401, &json!("proof")), "{}", refused.body);
+
+    let proved = anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.token(ANN)})).await.ok();
+    assert_eq!(proved["email"], ANN);
+    assert!(proved["good_until"].is_string(), "{proved}");
+    spare.get("/v1/directory").await.ok();
+    // The token was never dead: it is listed as it was, and nothing was written about it.
+    let listed = ann.get("/v1/tokens").await.ok();
+    assert!(listed["tokens"].as_array().unwrap().iter().all(|t| t["revoked_at"].is_null()), "{listed}");
+}
+
+/// Whoever the issuer cannot be asked about is not let in: a person the server's admin made with no email, and a
+/// runner of theirs. The admin token is the way in that is left.
+#[tokio::test]
+async fn nobody_gets_in_without_the_issuers_word() {
+    let (_issuer, org, _ann, _) = asking().await;
+    for client in [&org.me, &org.runner] {
+        let refused = client.get("/v1/directory").await;
+        assert_eq!((refused.status, &refused.body["needs"]), (401, &json!("proof")), "{}", refused.body);
+    }
+    org.server.admin().get("/v1/admin/audit").await.ok();
+}
+
+#[tokio::test]
+async fn a_runner_lasts_as_long_as_its_owners_word_does_for_runners() {
+    let (_issuer, org, ann, ann_id) = asking().await;
+    let runners = format!("/v1/admin/orgs/{}/runners", org.id);
+    let mut made = Vec::new();
+    for name in ["desk", "rack"] {
+        let r = org.server.admin().post(&runners, json!({"name": name, "owner": ann_id})).await.ok();
+        made.push(Client::new(org.url(), r["token"].as_str().unwrap()));
+    }
+    let spare = another(&ann).await;
+
+    // Past a person's hour and within a runner's day.
+    vouched(&org, "2 hours").await;
+    spare.get("/v1/directory").await.fails(401);
+    made[0].get("/v1/directory").await.ok();
+
+    vouched(&org, "25 hours").await;
+    let refused = made[1].get("/v1/directory").await;
+    assert_eq!((refused.status, &refused.body["needs"]), (401, &json!("proof")), "{}", refused.body);
+    assert!(refused.body["error"].as_str().unwrap().contains("owner"), "{}", refused.body);
+}
+
+#[tokio::test]
+async fn an_old_id_token_moves_nothing_back_and_a_stranger_proves_nothing() {
+    let (issuer, org, _ann, _) = asking().await;
+    let anyone = Client::new(org.url(), "");
+    let fresh = anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.token(ANN)})).await.ok();
+    let mut old = issuer.claims(ANN);
+    old["iat"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 300);
+    let again = anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.sign(&old)})).await.ok();
+    assert_eq!(again["proved_at"], fresh["proved_at"]);
+
+    anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.token("eve@example.test")})).await.fails(403);
+    assert_eq!(proofs(&org).await, 1, "and nothing is kept about an email no one here has");
+    anyone.post("/v1/sign-in/proof", json!({"id_token": "not a token"})).await.fails(401);
+    anyone.post("/v1/sign-in/proof", json!({})).await.fails(422);
+    let plain = Org::new().await;
+    Client::new(plain.url(), "").post("/v1/sign-in/proof", json!({"id_token": "x"})).await.fails(403);
+}
+
+/// A stream open when the word runs out is closed, as it is when its token is revoked.
+#[tokio::test]
+async fn a_stream_closes_when_the_issuers_word_runs_out() {
+    // An ID token made a while ago and a word that lasts a little longer than that: it runs out in seconds.
+    let sessions = Sessions { people: Duration::from_secs(600), runners: Duration::from_secs(600) };
+    let (_issuer, _org, ann, _) = asking_with(sessions, |issuer| {
+        let mut claims = issuer.claims(ANN);
+        claims["iat"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 594);
+        claims
+    })
+    .await;
+    let mut stream = ann.stream(None).await;
+    let (code, why) = stream.closed().await;
+    assert_eq!(code, 4001, "{why}");
+    assert!(why.contains("issuer"), "{why}");
+}
+
+/// Someone who deletes their account has their email forgotten here too.
+#[tokio::test]
+async fn deleting_an_account_forgets_when_its_email_was_proved() {
+    let (_issuer, org, ann, _) = asking().await;
+    assert_eq!(proofs(&org).await, 1);
+    ann.post("/v1/me/delete", json!({})).await.ok();
+    assert_eq!(proofs(&org).await, 0);
+}

@@ -180,6 +180,7 @@ impl TestServer {
             amr: amr.map(Into::into),
             email_assumed: false,
             everyone_joins: None,
+            sessions: None,
         };
         Self::trusting(oidc, origins).await
     }

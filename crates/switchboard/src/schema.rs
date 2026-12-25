@@ -143,6 +143,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    proof (id) {
+        id -> Uuid,
+        email -> Text,
+        at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     runner (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -221,6 +229,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     event,
     invite,
     organization,
+    proof,
     runner,
     spent_sign_in,
     task,

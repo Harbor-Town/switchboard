@@ -437,7 +437,7 @@ makes runners and their tokens as well, so revoking all of a person's revokes th
 for while that happens is either revoked with the rest or not made. A person then signs
 in again; a runner's owner gives it a new one with `POST /v1/tokens`.
 
-To move to a new token, make one, start using it, then revoke the old one. A revoked or expired token gets a 401 that
+To move to a new token, make one, start using it, then revoke the old one. A token the issuer's word has run out for gets a 401 with `"needs": "proof"` and is neither (see Sessions). A revoked or expired token gets a 401 that
 says which and when, on every instance at once. A stream signed in with it is closed with code `4001` and the same
 reason; so is a stream whose token reaches its expiry while it is open. On `4001` a client signs in again with a token
 that holds, and resumes from the last `seq` it saw.
@@ -540,6 +540,54 @@ It is a question and nothing more: it gives no token, makes no one, uses no invi
 which signs in afterwards as it would have. The list is empty for an email no organization knows. The ID token is
 believed as a sign-in believes it, less the last check, and a bad one is the same 401. 403 where no issuer is
 trusted. A front door asks this to show someone their organizations before they pick one to sign in to.
+
+### Sessions: asking the issuer again
+
+A server that trusts an issuer can be set to go on asking it (`SB_OIDC_SESSION`, one hour unless set otherwise;
+`off` asks only at sign-in). `GET /v1/sign-in` then says so:
+
+```json
+{"oidc": {"issuer": "https://id.example", "client_id": "...", "session_seconds": 3600}}
+```
+
+The server keeps, for each email, when the issuer made the newest ID token shown for it: at sign-in, or at
+`POST /v1/sign-in/proof`. Every token of a person with that email, in every org here, works for `session_seconds`
+after that time and no longer, however long the token itself has left. So:
+
+- Someone the issuer no longer signs in gets no fresh ID token, and is out when the time is up.
+- If the issuer cannot be reached, nobody gets one, and everybody is out when their time is up. The server lets
+  nobody in on the strength of what the issuer said before.
+- A person with no email has nobody to vouch for them, and their tokens do not work at all. Neither does a runner
+  that nobody owns. The admin token is not a person's and works as it did.
+- A runner's tokens depend on its owner's email in the same way, for a time of their own
+  (`SB_OIDC_RUNNER_SESSION`, a day unless set otherwise, and never less than a person's): a machine goes on working
+  while its owner is away from theirs.
+
+`POST /v1/sign-in/proof` takes no token of this server's:
+
+```json
+{"id_token": "<a fresh ID token>"}
+```
+
+```json
+{"email": "bob@example.com", "proved_at": "2026-01-01T12:00:00Z", "good_until": "2026-01-01T13:00:00Z"}
+```
+
+The ID token is believed as a sign-in believes it. It is not spent, and one older than the newest shown moves
+nothing back. `good_until` is when the person's own tokens stop unless a fresh one is shown first, and null where
+the server does not ask again. 403 if no one here has the email, or no issuer is trusted. An app keeps what its
+issuer gave it for getting new ID tokens (a refresh token), asks for one well before `good_until`, and sends it
+here.
+
+A token whose time is up is answered
+
+```json
+{"error": "this server's issuer has not vouched for you lately: …", "needs": "proof"}
+```
+
+with 401, on every route. It is not revoked and not expired: it works again as soon as a fresh ID token is shown,
+so a client that sees `needs` does that, or waits for its owner to, and does not throw the token away. A stream
+open when the time runs out is closed with 4001 and the same words, unless a fresh ID token was shown meanwhile.
 
 ### Invites
 

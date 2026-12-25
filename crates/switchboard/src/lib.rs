@@ -57,6 +57,9 @@ pub struct Principal {
     pub token: Uuid,
     pub hash: [u8; 32],
     pub expires_at: DateTime<Utc>,
+    /// When the token stops working unless something changes: when it expires, or sooner, when the issuer's word
+    /// for its holder runs out (see `oidc::Sessions`). That time moves on each time the issuer vouches again.
+    pub good_until: DateTime<Utc>,
 }
 
 /// An org's people and agents, by id. Small, read on every post, so it is kept in memory. It is kept until an actor
@@ -198,7 +201,7 @@ impl App {
     ///   * A caller whose token is due to be read again does not queue behind those lookups: a token this instance
     ///     has seen good is read without one. It is never trusted past `KEEP` without that read.
     pub async fn check(&self, hash: &[u8; 32]) -> Result<Principal, ApiError> {
-        let kept = self.tokens.lock().unwrap().get(hash).copied().filter(|(p, _)| p.expires_at > Utc::now());
+        let kept = self.tokens.lock().unwrap().get(hash).copied().filter(|(p, _)| p.good_until > Utc::now());
         if let Some((p, at)) = kept
             && at.elapsed() < KEEP
         {
@@ -231,7 +234,31 @@ impl App {
             return Err(ApiError::new(401, why));
         }
         let who = t.holder().ok_or(ApiError::new(401, "unknown token"))?;
-        let p = Principal { org: t.organization_id, who, token: t.id, hash: *hash, expires_at: t.expires_at };
+        let mut good_until = t.expires_at;
+        if let Some(sessions) = self.oidc.as_ref().and_then(|o| o.cfg.sessions) {
+            let length = match who {
+                Who::Person(_) => sessions.people,
+                Who::Runner(_) => sessions.runners,
+            };
+            match db::proved_at(&self.pool, who).await?.map(|at| at + length) {
+                Some(until) if until > Utc::now() => good_until = good_until.min(until),
+                // Not remembered as dead: it works again as soon as the issuer vouches again.
+                _ => {
+                    self.tokens.lock().unwrap().remove(hash);
+                    let why = match who {
+                        Who::Person(_) => {
+                            "this server's issuer has not vouched for you lately: get a fresh ID token from it and send it to POST /v1/sign-in/proof"
+                        }
+                        Who::Runner(_) => {
+                            "this server's issuer has not vouched for this runner's owner lately: it works again once their app has shown it a fresh ID token"
+                        }
+                    };
+                    return Err(ApiError::needing(401, why, "proof"));
+                }
+            }
+        }
+        let p =
+            Principal { org: t.organization_id, who, token: t.id, hash: *hash, expires_at: t.expires_at, good_until };
         // A token revoked while it was being read is not kept as good: the read may be from before the revoke, and
         // the stream that hears of the revoke asks here whether its token still holds. This request alone is let by.
         let mut tokens = self.tokens.lock().unwrap();
@@ -349,19 +376,28 @@ fn too_many(why: impl Into<String>) -> ApiError {
     ApiError::new(429, why)
 }
 
-/// An error as the caller sees it: a status and one line of why.
+/// An error as the caller sees it: a status and one line of why, and for one a program can put right, what it
+/// `needs` to send.
 #[derive(Debug)]
-pub struct ApiError(pub StatusCode, pub String);
+pub struct ApiError(pub StatusCode, pub String, pub Option<&'static str>);
 
 impl ApiError {
     pub fn new(status: u16, why: impl Into<String>) -> Self {
-        Self(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), why.into())
+        Self(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), why.into(), None)
+    }
+
+    pub fn needing(status: u16, why: impl Into<String>, needs: &'static str) -> Self {
+        Self(Self::new(status, "").0, why.into(), Some(needs))
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut r = (self.0, axum::Json(serde_json::json!({"error": self.1}))).into_response();
+        let mut body = serde_json::json!({"error": self.1});
+        if let Some(needs) = self.2 {
+            body["needs"] = needs.into();
+        }
+        let mut r = (self.0, axum::Json(body)).into_response();
         if self.0 == StatusCode::TOO_MANY_REQUESTS {
             r.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static("1"));
         }
@@ -636,6 +672,7 @@ mod tests {
             token: Uuid::nil(),
             hash,
             expires_at: Utc::now() + chrono::Duration::days(1),
+            good_until: Utc::now() + chrono::Duration::days(1),
         }
     }
 

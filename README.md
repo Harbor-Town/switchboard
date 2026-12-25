@@ -230,6 +230,24 @@ one's streams); `sb_db_waiting > 0` for minutes (raise `SB_POOL`, or the databas
 and the 99th percentile of `sb_http_request_seconds` for `POST /v1/messages` above a second. `GET /healthz` says only
 that the process answers, and is what a load balancer asks.
 
+## Asking the identity provider again
+
+With an issuer set (`SB_OIDC_ISSUER`), signing in is the issuer's to allow, and the server goes on asking it: a
+person's tokens work for an hour after the issuer last gave them an ID token, and their app shows a fresh one in the
+background before the hour is up. Someone taken out at the issuer is out of Harbor within the hour, with nothing to
+do here. If the issuer is down, nobody can get a fresh ID token, and within the hour nobody gets in: the server does
+not fall back on what it was told before.
+
+| Setting | Default | |
+| --- | --- | --- |
+| `SB_OIDC_SESSION` | `1h` | How long the issuer's word for a person lasts: `30m`, `8h`, `7d`. `off` asks only at sign-in. |
+| `SB_OIDC_RUNNER_SESSION` | `24h` | The same for a person's runners, which work while their owner's app is closed. At least `SB_OIDC_SESSION`. |
+
+The issuer has to give the apps a refresh token (the `offline_access` scope, at most issuers), and a refresh token
+there should stop working when the account is disabled, which is what makes this a gate. On a server set this way,
+someone made with the admin token and no email cannot get in; give them an email the issuer signs in. The admin
+token itself works whatever the issuer does. PROTOCOL.md has the rest under Sessions.
+
 ## The audit log
 
 Whatever changes who can get in, or what they may do, is written to an audit log with the change itself: people

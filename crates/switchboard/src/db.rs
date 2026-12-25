@@ -61,6 +61,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0007_runner_keys_only", include_str!("../../../migrations/0007_runner_keys_only.sql")),
     ("0008_allowed_email", include_str!("../../../migrations/0008_allowed_email.sql")),
     ("0009_audit", include_str!("../../../migrations/0009_audit.sql")),
+    ("0010_proof", include_str!("../../../migrations/0010_proof.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -1424,6 +1425,14 @@ pub async fn change_person(
                                 .set(actor::email.eq(None::<String>))
                                 .execute(c)
                                 .await?;
+                            // And from when it was last proved, unless they are still someone in another org.
+                            diesel::sql_query(
+                                "DELETE FROM proof WHERE email = $1 \
+                                 AND NOT EXISTS (SELECT 1 FROM actor WHERE email = $1 AND removed_at IS NULL)",
+                            )
+                            .bind::<st::Text, _>(&email)
+                            .execute(c)
+                            .await?;
                             diesel::delete(theirs.filter(invite::email.eq(email))).execute(c).await?;
                         }
                         // With nobody left, an invite still open would bring someone into an org with no admin.
@@ -2426,6 +2435,52 @@ async fn token_made(c: &mut AsyncPgConnection, t: &Token) -> Result<(), diesel::
 }
 
 /// The token with this hash, expired and revoked ones too, so the caller can be told which it is.
+#[derive(QueryableByName)]
+struct ProvedAt {
+    #[diesel(sql_type = st::Timestamptz)]
+    at: DateTime<Utc>,
+}
+
+/// Write that the issuer vouched for this email at `at`, if someone here has it. Gives the newest time it was
+/// vouched for, which an older proof than the one kept does not change, or None if no one here has the email.
+pub async fn prove(
+    pool: &Pool,
+    email: &str,
+    at: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let kept: Option<ProvedAt> = diesel::sql_query(
+        "INSERT INTO proof (email, at) \
+         SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM actor WHERE email = $1 AND kind = 'person' AND removed_at IS NULL) \
+         ON CONFLICT (email) DO UPDATE SET at = greatest(proof.at, excluded.at) RETURNING at",
+    )
+    .bind::<st::Text, _>(email)
+    .bind::<st::Timestamptz, _>(at)
+    .get_result(&mut c)
+    .await
+    .optional()?;
+    Ok(kept.map(|k| k.at))
+}
+
+/// When the issuer last vouched for whoever answers for this holder: the person, or the runner's owner. None if it
+/// never did, or there is no such person: one with no email, one who was removed, or a runner nobody owns.
+pub async fn proved_at(pool: &Pool, who: Who) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let (whose, id) = match who {
+        Who::Person(id) => ("$1", id),
+        Who::Runner(id) => ("(SELECT owner_id FROM runner WHERE id = $1 AND deleted_at IS NULL)", id),
+    };
+    let found: Option<ProvedAt> = diesel::sql_query(format!(
+        "SELECT p.at FROM actor a JOIN proof p ON p.email = a.email \
+         WHERE a.id = {whose} AND a.kind = 'person' AND a.removed_at IS NULL"
+    ))
+    .bind::<st::Uuid, _>(id)
+    .get_result(&mut c)
+    .await
+    .optional()?;
+    Ok(found.map(|f| f.at))
+}
+
 pub async fn token_by_hash(pool: &Pool, hash: &[u8]) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     token::table.filter(token::hash.eq(hash)).select(Token::as_select()).first(&mut c).await.optional()

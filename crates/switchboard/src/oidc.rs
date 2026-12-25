@@ -30,6 +30,69 @@ pub struct OidcConfig {
     /// The slug of the org that everyone this issuer signs in may join, as a member, with no invite. The issuer then
     /// says who is let in: for a company's own directory, where the company chooses who may use Harbor.
     pub everyone_joins: Option<String>,
+    /// How long the issuer's word is good for. None: it is asked once, when someone signs in, and never again.
+    pub sessions: Option<Sessions>,
+}
+
+/// How long after the issuer last vouched for someone their tokens work. When the time is up they show a fresh ID
+/// token, which the issuer gives only to someone it still signs in, or they are out. So is everyone if the issuer
+/// cannot be reached: nobody is let in on the strength of what it said before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sessions {
+    /// A person's own tokens.
+    pub people: Duration,
+    /// Their runners' tokens. A machine works while its owner is away from theirs, so this may be longer.
+    pub runners: Duration,
+}
+
+impl Sessions {
+    /// A person's, unless set.
+    pub const PEOPLE: &str = "1h";
+    /// A runner's, unless set, or a person's if that is longer.
+    pub const RUNNERS: &str = "24h";
+    /// The shortest either can be: an app needs time to show a fresh token before the last one runs out.
+    const LEAST: Duration = Duration::from_secs(300);
+
+    /// From `SB_OIDC_SESSION` and `SB_OIDC_RUNNER_SESSION` as they were set. `off` for the first means the issuer
+    /// is asked only at sign-in.
+    pub fn parse(people: Option<&str>, runners: Option<&str>) -> Result<Option<Self>, String> {
+        if people.map(str::trim) == Some("off") {
+            return match runners {
+                None => Ok(None),
+                Some(_) => Err("SB_OIDC_RUNNER_SESSION is set and SB_OIDC_SESSION is `off`: unset one".into()),
+            };
+        }
+        let people = span("SB_OIDC_SESSION", people.unwrap_or(Self::PEOPLE))?;
+        let runners = match runners {
+            Some(r) => span("SB_OIDC_RUNNER_SESSION", r)?,
+            None => span("SB_OIDC_RUNNER_SESSION", Self::RUNNERS)?.max(people),
+        };
+        if runners < people {
+            return Err(
+                "SB_OIDC_RUNNER_SESSION is shorter than SB_OIDC_SESSION: a runner lasts at least as long as its owner"
+                    .into(),
+            );
+        }
+        Ok(Some(Self { people, runners }))
+    }
+}
+
+/// A length of time as a setting gives it: a whole number and `m`, `h` or `d`.
+fn span(key: &str, s: &str) -> Result<Duration, String> {
+    let s = s.trim();
+    let (n, unit) = s.split_at_checked(s.len().saturating_sub(1)).unwrap_or_default();
+    let each = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => 0,
+    };
+    let d = Duration::from_secs(n.parse::<u64>().unwrap_or(0).saturating_mul(each));
+    if d >= Sessions::LEAST && d <= Duration::from_secs(366 * 86_400) {
+        Ok(d)
+    } else {
+        Err(format!("{key}: `{s}` is not a length of time from 5m to 366d, written like 30m, 1h or 7d"))
+    }
 }
 
 /// The issuer's keys are read again no more often than this, however many tokens name a key that is not among them.
@@ -55,6 +118,8 @@ pub struct Proved {
     pub name: Option<String>,
     /// What tells this token from every other: the SHA-256 of the part its signature covers.
     pub hash: Vec<u8>,
+    /// When the issuer made it.
+    pub at: chrono::DateTime<chrono::Utc>,
     /// When it becomes too old to be believed.
     pub good_until: chrono::DateTime<chrono::Utc>,
 }
@@ -166,6 +231,10 @@ impl Oidc {
         // A minute more than it is believed for, so that it is never forgotten while it could still be shown.
         let good_until = chrono::DateTime::from_timestamp(iat.saturating_add(old + 60), 0)
             .ok_or_else(|| refused("it could not be read"))?;
+        // Never later than now, whatever the issuer's clock says: this is where a session is counted from.
+        let at = chrono::DateTime::from_timestamp(iat, 0)
+            .ok_or_else(|| refused("it could not be read"))?
+            .min(chrono::Utc::now());
         // The signature itself can be written in more than one way; what it covers cannot.
         let signed = id_token.rsplit_once('.').map_or(id_token, |(signed, _)| signed);
         let hash = sha2::Sha256::digest(signed).to_vec();
@@ -182,7 +251,7 @@ impl Oidc {
         };
         match claims.email {
             Some(email) if verified => {
-                Ok(Proved { email: email.trim().to_lowercase(), name: claims.name, hash, good_until })
+                Ok(Proved { email: email.trim().to_lowercase(), name: claims.name, hash, at, good_until })
             }
             Some(_) if claims.email_verified.is_none() => Err(refused(
                 "it does not say its email is verified. If this issuer is a company's own directory that leaves that out, as Okta does, the server can be told to take its emails as verified (SB_OIDC_EMAIL_VERIFIED=assumed)",
@@ -190,5 +259,38 @@ impl Oidc {
             Some(_) => Err(refused("its email is not verified")),
             None => Err(refused("it carries no email")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn secs(people: u64, runners: u64) -> Result<Option<Sessions>, ()> {
+        Ok(Some(Sessions { people: Duration::from_secs(people), runners: Duration::from_secs(runners) }))
+    }
+
+    #[rstest]
+    #[case::unset(None, None, secs(3600, 86_400))]
+    #[case::off(Some("off"), None, Ok(None))]
+    #[case::minutes(Some("30m"), Some("2h"), secs(1800, 7200))]
+    #[case::a_runner_lasts_as_long_as_a_person(Some("7d"), None, secs(604_800, 604_800))]
+    #[case::the_same(Some(" 8h "), Some("8h"), secs(28_800, 28_800))]
+    #[case::runner_shorter(Some("8h"), Some("1h"), Err(()))]
+    #[case::off_with_a_runner(Some("off"), Some("1h"), Err(()))]
+    #[case::too_short(Some("1m"), None, Err(()))]
+    #[case::too_long(Some("9999d"), None, Err(()))]
+    #[case::no_unit(Some("3600"), None, Err(()))]
+    #[case::not_a_number(Some("soon"), None, Err(()))]
+    #[case::empty(Some(""), None, Err(()))]
+    #[case::not_ascii(Some("1\u{1F550}"), None, Err(()))]
+    fn session_lengths(
+        #[case] people: Option<&str>,
+        #[case] runners: Option<&str>,
+        #[case] want: Result<Option<Sessions>, ()>,
+    ) {
+        assert_eq!(Sessions::parse(people, runners).map_err(|_| ()), want);
     }
 }

@@ -113,6 +113,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/audit", get(admin_org_audit))
         .route("/v1/sign-in", get(accounts::accepts).post(accounts::sign_in))
         .route("/v1/sign-in/organizations", post(accounts::sign_in_organizations))
+        .route("/v1/sign-in/proof", post(accounts::prove))
         .route("/v1/allowed", get(accounts::allowed).post(accounts::allow))
         .route("/v1/allowed/remove", post(accounts::disallow))
         .route("/v1/admin/orgs/{id}/allowed", get(accounts::admin_allowed).post(accounts::admin_allow))
@@ -1782,12 +1783,13 @@ async fn pump(
     // Whether anything has come in since the last ping: only then is the runner seen again.
     let mut answered = false;
     let mut revoked = app.revoked.subscribe();
-    let expires = tokio::time::sleep((p.expires_at - Utc::now()).to_std().unwrap_or_default());
+    let left = |p: &Principal| (p.good_until - Utc::now()).to_std().unwrap_or_default();
+    let expires = tokio::time::sleep(left(&p));
     tokio::pin!(expires);
     let mut behind = true;
     loop {
         if behind {
-            let readers = readers(&app, p).await.map_err(|ApiError(_, why)| anyhow::anyhow!(why))?;
+            let readers = readers(&app, p).await.map_err(|ApiError(_, why, _)| anyhow::anyhow!(why))?;
             // Everything up to here is read from the database. The channel has whatever comes after.
             let upto = db::org_seq(&app.pool, p.org).await?;
             loop {
@@ -1821,7 +1823,7 @@ async fn pump(
                             let moved = f.about.is_some_and(|a| scope.actors.contains(&a) || (f.conversation.is_none() && matches!(p.who, Who::Runner(_))));
                             let stranger = f.conversation.is_some_and(|c| !scope.knows(c) && !strangers.contains(&c));
                             if moved || stranger {
-                                let readers = readers(&app, p).await.map_err(|ApiError(_, why)| anyhow::anyhow!(why))?;
+                                let readers = readers(&app, p).await.map_err(|ApiError(_, why, _)| anyhow::anyhow!(why))?;
                                 scope = db::scope(&app.pool, p.org, readers).await?;
                                 if moved {
                                     strangers.clear();
@@ -1877,11 +1879,17 @@ async fn pump(
                     Err(RecvError::Lagged(_)) => true,
                     Err(RecvError::Closed) => return Ok(()),
                 };
-                if maybe && let Err(ApiError(_, why)) = app.check(&p.hash).await {
+                if maybe && let Err(ApiError(_, why, _)) = app.check(&p.hash).await {
                     return close(out, &why).await;
                 }
             }
-            () = &mut expires => return close(out, "this token expired; ask for a new one").await,
+            // The token has run out, or the issuer's word for its holder has. That word may have been given again
+            // since this stream opened, and then the stream stays for as long as the new one holds.
+            () = &mut expires => match app.check(&p.hash).await {
+                _ if p.expires_at <= Utc::now() => return close(out, "this token expired; ask for a new one").await,
+                Ok(now) => expires.as_mut().reset(tokio::time::Instant::now() + left(&now)),
+                Err(ApiError(_, why, _)) => return close(out, &why).await,
+            },
         }
     }
 }

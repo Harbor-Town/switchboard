@@ -2,6 +2,7 @@
 //!
 //!   GET  /v1/sign-in                 what this server accepts as proof
 //!   POST /v1/sign-in                 swap an ID token, or an invite's code, for a token
+//!   POST /v1/sign-in/proof           show a fresh ID token, so that tokens go on working where the issuer is asked again
 //!   POST /v1/invites/check           whether an invite's code is open, and whose it is
 //!   GET  /v1/invites, POST           the org's invites; invite an email (an org admin)
 //!   POST /v1/invites/{id}/revoke     take an invite back
@@ -57,7 +58,13 @@ async fn org_admin(app: &App, p: Principal) -> Result<Arc<db::Actor>, ApiError> 
 
 pub(super) async fn accepts(State(app): Ctx) -> Json<Value> {
     Json(match &app.oidc {
-        Some(o) => json!({"oidc": {"issuer": o.cfg.issuer, "client_id": o.cfg.audience}}),
+        Some(o) => {
+            let mut oidc = json!({"issuer": o.cfg.issuer, "client_id": o.cfg.audience});
+            if let Some(s) = o.cfg.sessions {
+                oidc["session_seconds"] = s.people.as_secs().into();
+            }
+            json!({"oidc": oidc})
+        }
         None => json!({"invite": true}),
     })
 }
@@ -103,6 +110,24 @@ pub(super) async fn sign_in_organizations(State(app): Ctx, Json(b): Json<Proof>)
     let organizations: Vec<Value> =
         db::orgs_of(&app.pool, &proved.email, app.everyone_joins()).await?.into_iter().map(organization).collect();
     Ok(Json(json!({"email": proved.email, "organizations": organizations})))
+}
+
+/// Show a fresh ID token, so that the tokens of whoever it names go on working. Where this server asks the issuer
+/// again (`SB_OIDC_SESSION`), a person's tokens and their runners' work only so long after the issuer made the
+/// newest ID token shown for their email, here or at sign-in. An app asks its issuer for a new one in the
+/// background and sends it here before that time is up. It takes no token of this server's: the ID token says who,
+/// and it counts in every org that knows the email. Nothing is spent, and an old ID token moves nothing back.
+pub(super) async fn prove(State(app): Ctx, Json(b): Json<Proof>) -> Reply {
+    let Some(oidc) = &app.oidc else {
+        return Err(ApiError::new(403, "this server trusts no issuer, and asks for no proof"));
+    };
+    let Some(id_token) = &b.id_token else {
+        return Err(ApiError::new(422, "send an `id_token`"));
+    };
+    let proved = oidc.prove(id_token).await?;
+    let at = db::prove(&app.pool, &proved.email, proved.at).await?.ok_or_else(not_invited)?;
+    let until = oidc.cfg.sessions.map(|s| at + s.people);
+    Ok(Json(json!({"email": proved.email, "proved_at": at, "good_until": until})))
 }
 
 /// A refusal the caller can act on: `needs` says what to send next time.
@@ -154,7 +179,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                     }
                 }
             };
-            proof = Some((proved.hash, proved.good_until));
+            proof = Some((proved.hash, proved.good_until, proved.at));
             (org, proved.email, None)
         }
         (None, Some(code), None) => {
@@ -218,13 +243,17 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
     };
     // An ID token gives one token in an org. It is spent only here, where one is about to be given: asked which org
     // or for a handle, the caller shows the same one again.
-    if let Some((hash, good_until)) = proof
-        && !db::spend_sign_in(&app.pool, org, &hash, good_until).await?
-    {
-        return Err(ApiError::new(
-            401,
-            "the ID token is refused: it has already signed in to this org once; sign in again",
-        ));
+    if let Some((hash, good_until, at)) = proof {
+        if !db::spend_sign_in(&app.pool, org, &hash, good_until).await? {
+            return Err(ApiError::new(
+                401,
+                "the ID token is refused: it has already signed in to this org once; sign in again",
+            ));
+        }
+        // The issuer has just vouched for them, and the token they are about to get works from that.
+        if let Some(email) = &who.email {
+            db::prove(&app.pool, email, at).await?;
+        }
     }
     let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at, None, None).await?;
     let (org_slug, org_name) = db::org_info(&app.pool, org).await?;
@@ -508,6 +537,7 @@ pub(super) async fn set_email(
     Json(b): Json<NewEmail>,
 ) -> Reply {
     let them = id(&them)?;
+    let mut proved_at = None;
     let address = match (&app.oidc, &b.email, &b.id_token) {
         (_, Some(_), Some(_)) => return Err(ApiError::new(422, "send an `email` or an `id_token`, not both")),
         (_, None, None) => {
@@ -538,6 +568,7 @@ pub(super) async fn set_email(
                     "the ID token is refused: it has already been used in this org; sign in again",
                 ));
             }
+            proved_at = Some(proved.at);
             Some(proved.email)
         }
     };
@@ -547,6 +578,10 @@ pub(super) async fn set_email(
         }
         e => e.into(),
     })?;
+    // The email is theirs from here, and the issuer has just vouched for it.
+    if let (Some(email), Some(at), Some(_)) = (&address, proved_at, &a) {
+        db::prove(&app.pool, email, at).await?;
+    }
     app.forget_directory(p.org);
     Ok(Json(person(&a.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?, true)))
 }
