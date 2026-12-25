@@ -1298,8 +1298,23 @@ pub async fn sign_in(
                 diesel::update(actor::table.find(a.id)).set(actor::subject.eq(s)).execute(c).await?;
                 if let Some(was) = &a.subject {
                     forget_proof(c, was).await?;
+                    // What the old account holds stops here: its tokens, and those of the runners it signed in.
+                    // Otherwise the new account's proof would keep them working.
+                    revoke_tokens_of(c, org, Who::Person(a.id)).await?;
+                    let runners: Vec<Uuid> = runner::table
+                        .filter(runner::organization_id.eq(org))
+                        .filter(runner::owner_id.eq(a.id))
+                        .select(runner::id)
+                        .load(c)
+                        .await?;
+                    for r in runners {
+                        revoke_tokens_of(c, org, Who::Runner(r)).await?;
+                    }
                     let target = Some(("person", Some(a.id), a.handle.as_str()));
-                    let detail = json!({"by": "invite"});
+                    let detail = match &invited {
+                        Some(i) => json!({"by": "invite", "invite": i.id}),
+                        None => json!({"by": "allowed"}),
+                    };
                     record(c, Entry { org: Some(org), action: "person.account_changed", target, detail }).await?;
                 }
                 Ok::<_, diesel::result::Error>(true)
@@ -1585,8 +1600,9 @@ pub async fn change_person(
 /// Give a person an email, or take it away. Nothing is logged: an email is not part of what the directory shows.
 /// None if no person of the org has that id.
 ///
-/// `subject` is the account at the issuer that proved the email, and they are that account from here. With none,
-/// they are no account: whoever next signs in with the email is them, and until then the issuer vouches for no one.
+/// `subject` is the account at the issuer that proved the email, and they are that account from here. With none
+/// and another email than they had, they are no account: whoever next signs in with the email is them, and until
+/// then the issuer vouches for no one.
 pub async fn set_email(
     pool: &Pool,
     org: Uuid,
@@ -1604,6 +1620,12 @@ pub async fn set_email(
             .filter(actor::removed_at.is_null());
         let before: Option<(Option<String>, Option<String>)> =
             them.select((actor::email, actor::subject)).for_no_key_update().first(c).await.optional()?;
+        // Given the email they had and no account, they stay the account they were.
+        let subject = match &before {
+            Some((was, account)) if subject.is_none() && was.as_deref() == email => account.clone(),
+            _ => subject.map(str::to_owned),
+        };
+        let subject = subject.as_deref();
         let changed: Option<Actor> = diesel::update(them)
             .set((actor::email.eq(email), actor::subject.eq(subject)))
             .returning(Actor::as_returning())
@@ -2523,6 +2545,22 @@ pub async fn prove(
     .await
     .optional()?;
     Ok(kept.map(|k| k.at))
+}
+
+/// Whoever has this email and is no account at the issuer yet becomes this one, in every org where nobody else is
+/// it, as signing in would make them. So someone who signed in before accounts were kept, or by an invite's code,
+/// can show a fresh ID token without signing in to each org again. Gives how many they were.
+pub async fn bind_by_email(pool: &Pool, subject: &str, email: &str) -> Result<usize, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    diesel::sql_query(
+        "UPDATE actor a SET subject = $1 \
+         WHERE a.kind = 'person' AND a.email = $2 AND a.subject IS NULL AND a.removed_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM actor b WHERE b.organization_id = a.organization_id AND b.subject = $1)",
+    )
+    .bind::<st::Text, _>(subject)
+    .bind::<st::Text, _>(email)
+    .execute(&mut c)
+    .await
 }
 
 /// When the issuer last vouched for whoever answers for this holder: the person, or the runner's owner. None if it

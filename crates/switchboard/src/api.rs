@@ -1879,8 +1879,12 @@ async fn pump(
                     Err(RecvError::Lagged(_)) => true,
                     Err(RecvError::Closed) => return Ok(()),
                 };
-                if maybe && let Err(e) = app.check(&p.hash).await {
-                    return close(out, &e).await;
+                if maybe {
+                    match app.check(&p.hash).await {
+                        // It holds, for as long as it is now said to: that may be sooner than when this stream opened.
+                        Ok(now) => expires.as_mut().reset(tokio::time::Instant::now() + left(&now)),
+                        Err(e) => return close(out, &e).await,
+                    }
                 }
             }
             // The token has run out, or the issuer's word for its holder has. That word may have been given again

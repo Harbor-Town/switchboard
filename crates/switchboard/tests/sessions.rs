@@ -145,10 +145,11 @@ async fn an_old_id_token_moves_nothing_back_and_a_stranger_proves_nothing() {
 /// holds it is to wait for the word and not throw the token away.
 #[tokio::test]
 async fn a_stream_closes_when_the_issuers_word_runs_out() {
-    // A word that lasts a few seconds: the stream is closed by its own clock, with nothing else said to it.
-    let sessions = Sessions { people: Duration::from_secs(3), runners: Duration::from_secs(3) };
-    let (_issuer, _org, ann, _) = asking_with(sessions, |issuer| issuer.claims(ANN)).await;
+    let (_issuer, org, ann, _) = asking().await;
     let mut stream = ann.stream(None).await;
+    // The word has two seconds left when the stream looks at its token again, so the stream is still open then,
+    // and is closed by its own clock with nothing more said to it.
+    vouched(&org, "3598 seconds").await;
     let (code, why) = stream.closed().await;
     assert_eq!(code, 4002, "{why}");
     assert!(why.contains("issuer") && why.len() <= 123, "{why}");
@@ -199,13 +200,48 @@ async fn another_account_with_the_same_email_is_not_let_in_until_an_admin_says_i
     // An admin invites the email again, and the new account is Ann from then on.
     ann.post("/v1/invites", json!({"email": ANN})).await.ok();
     other["jti"] = json!(uuid::Uuid::now_v7());
+    let (_, anns_runner) = {
+        let runners = format!("/v1/admin/orgs/{}/runners", org.id);
+        let r = org.server.admin().post(&runners, json!({"name": "anns", "owner": ann_id})).await.ok();
+        (r["id"].clone(), Client::new(org.url(), r["token"].as_str().unwrap()))
+    };
+    anns_runner.get("/v1/directory").await.ok();
     let joined = sign_in(&org, issuer.sign(&other)).await.ok();
+    let now = Client::new(org.url(), joined["token"].as_str().unwrap());
     assert_eq!(who(&org, joined).await, ann_id);
-    let audit = ann.get("/v1/audit?after=0&limit=1000").await.ok();
+    let audit = now.get("/v1/audit?after=0&limit=1000").await.ok();
     let entries = audit["entries"].as_array().unwrap();
-    assert!(entries.iter().any(|e| e["action"] == "person.account_changed"), "{audit}");
+    let changed = entries.iter().find(|e| e["action"] == "person.account_changed").unwrap_or_else(|| panic!("{audit}"));
+    assert_eq!(changed["detail"]["by"], "invite", "{changed}");
+    assert!(changed["detail"]["invite"].is_string(), "{changed}");
+    // What the old account held is no good now: its tokens, and its runners'. They are revoked, not waiting.
+    for old in [&ann, &anns_runner] {
+        let refused = old.get("/v1/directory").await;
+        assert_eq!((refused.status, &refused.body["needs"]), (401, &Value::Null), "{}", refused.body);
+    }
     // And the account she was before is the stranger now.
     sign_in(&org, issuer.token(ANN)).await.fails(403);
+}
+
+/// Someone who was here before accounts were kept, or who came in by an invite's code, has a token and an email and
+/// is no account yet. A fresh ID token for their email is enough: they need not sign in to each org again.
+#[tokio::test]
+async fn someone_here_by_their_email_shows_a_fresh_id_token_and_is_that_account() {
+    let (issuer, org, _ann, _) = asking().await;
+    let people = format!("/v1/admin/orgs/{}/people", org.id);
+    let bob = "bob@example.test";
+    let made = org.server.admin().post(&people, json!({"handle": "bob", "name": "Bob", "email": bob})).await.ok();
+    let bobs = Client::new(org.url(), made["token"].as_str().unwrap());
+    let refused = bobs.get("/v1/directory").await;
+    assert_eq!((refused.status, &refused.body["needs"]), (401, &json!("proof")), "{}", refused.body);
+
+    let anyone = Client::new(org.url(), "");
+    anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.token(bob)})).await.ok();
+    bobs.get("/v1/directory").await.ok();
+    // He is that account from here: another one with his email proves nothing for him.
+    let mut other = issuer.claims(bob);
+    other["sub"] = json!("someone-else");
+    anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.sign(&other)})).await.fails(403);
 }
 
 /// Someone who deletes their account has the account they were at the issuer forgotten here too.

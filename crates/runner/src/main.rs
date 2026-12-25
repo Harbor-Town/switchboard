@@ -450,26 +450,32 @@ fn refusal(e: &anyhow::Error) -> Option<&harbor_sdk::Error> {
     e.downcast_ref::<harbor_sdk::Error>().filter(|e| matches!(e, harbor_sdk::Error::Refused(_)))
 }
 
-/// Post the reply that closes a task, and keep trying for `CLOSE_FOR` while it may yet be taken. The one who asked is
-/// waiting on it, and the turn's work is lost if it is dropped.
+/// Post the reply that closes a task, and keep trying for `CLOSE_FOR` while it may yet be taken, and for as long as
+/// it takes where the switchboard is only waiting on the issuer's word. The one who asked is waiting on it, and the
+/// turn's work is lost if it is dropped.
 ///
 /// Sending it again is safe: it carries a `idempotency_key`, and the switchboard stores one event for it however many times
 /// it arrives, including a time whose answer never came back.
 async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(), harbor_sdk::Error> {
     use harbor_sdk::Error::{Refused, Status, Transport, Waiting};
     reply["idempotency_key"] = json!(format!("closes-{}", reply["closes"].as_str().unwrap_or_default()));
-    let until = Instant::now() + patience;
+    let mut until = Instant::now() + patience;
     let mut pause = Duration::from_secs(1);
     loop {
         let e = match api.post("/v1/messages", &reply).await {
             Ok(_) => return Ok(()),
             Err(e) => e,
         };
+        // The token is good, and the reply goes once the owner's app has shown the issuer's word again. That may be
+        // hours from now, when they open it, so this wait is not counted. The asks behind this one wait with it.
+        if matches!(e, Waiting(_)) {
+            tokio::time::sleep(proof_wait()).await;
+            (until, pause) = (Instant::now() + patience, Duration::from_secs(1));
+            continue;
+        }
         let worth_another_try = match &e {
             // Busy, restarting, or out of reach.
             Status(429 | 500..=599, _) | Transport(_) => true,
-            // The token is good and the owner's app is about to say so again.
-            Waiting(_) => true,
             // `harbor rotate` may be about to save a new token; `post` reads the file again each time.
             Refused(_) => api.can_renew(),
             // Anything else was understood and turned down, and would be again.
@@ -862,7 +868,14 @@ async fn turn(
             "closed an interrupted turn for",
         ));
     }
-    if let Err(e) = api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await {
+    let started = loop {
+        match api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await {
+            // The switchboard is waiting on the issuer's word for the runner's owner. The ask is kept until it has it.
+            Err(harbor_sdk::Error::Waiting(_)) => tokio::time::sleep(proof_wait()).await,
+            done => break done,
+        }
+    };
+    if let Err(e) = started {
         // The stop came after the check above but before the start: the switchboard refuses to start a task asked to
         // stop, and it is closed as though the stop had come first.
         if e.status() == Some(409) && !api.get(&format!("/v1/tasks/{}", job.task)).await?["stop_seq"].is_null() {

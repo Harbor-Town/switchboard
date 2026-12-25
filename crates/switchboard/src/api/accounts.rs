@@ -128,8 +128,10 @@ pub(super) async fn prove(State(app): Ctx, Json(b): Json<Proof>) -> Reply {
         return Err(ApiError::new(422, "send an `id_token`"));
     };
     let proved = oidc.prove(id_token).await?;
+    // Someone here by their email who has not signed in as an account yet is this one, as signing in would make them.
+    db::bind_by_email(&app.pool, &proved.subject, &proved.email).await?;
     let at = db::prove(&app.pool, &proved.subject, proved.at).await?.ok_or_else(|| {
-        ApiError::new(403, "nobody on this server has signed in as that account at the issuer: sign in first")
+        ApiError::new(403, "nobody on this server is that account at the issuer, or has its email: sign in first")
     })?;
     app.proved();
     let until = oidc.cfg.sessions.map(|s| at + s.people);

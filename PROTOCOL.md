@@ -521,12 +521,14 @@ Who signs in is decided by the email alone: the ID token's, or the invite's.
   `"needs": "org"` and `"orgs": [{"id", "slug", "name"}]`. An email is known to an org if a person there has it,
   an invite is open for it, the org allows it, or everyone may join the org.
 - 403 if no one has the email and nothing lets it in. 401 if the proof itself is bad.
-- With an ID token, a person is the account at the issuer (its `sub`) that they first signed in as, and it is by the
-  account that they are found from then on, whatever email it has later. The same email under another account is
+- With an ID token, a person is the account at the issuer (its `iss` and `sub` together) that they first signed in
+  as, and it is by the account that they are found from then on, whatever email it has later. The same email under another account is
   not them: 403, and `sign_in.refused` with `why: "other_account"` in the audit log. An admin who knows it is the
   same person (their account at the issuer was made again, or the org moved to another issuer) invites the email
   again or allows it: whoever proves the email next is that person, as that account, and the log says
-  `person.account_changed`. Removing someone forgets which account they were.
+  `person.account_changed`. Every token the person had, and every token of their runners, is revoked then: what the
+  old account holds stops working, and the runners are signed in again. Removing someone forgets which account
+  they were.
 
 An ID token is believed when all of these hold. Any failure is a 401 that says which.
 
@@ -564,7 +566,7 @@ A server that trusts an issuer can be set to go on asking it (`SB_OIDC_SESSION`,
 {"oidc": {"issuer": "https://id.example", "client_id": "...", "session_seconds": 3600}}
 ```
 
-The server keeps, for each account at the issuer (an ID token's `sub`), when the issuer made the newest ID token
+The server keeps, for each account at the issuer (an ID token's `iss` and `sub`), when the issuer made the newest ID token
 shown for it: at sign-in, or at `POST /v1/sign-in/proof`. Every token of a person who signed in as that account, in
 every org here, works for `session_seconds` after that time and no longer, however long the token itself has left.
 It goes by the account and not the email, so an email that passes to someone else at the issuer vouches for nobody
@@ -591,10 +593,11 @@ here. So:
 
 The ID token is believed as a sign-in believes it. It is not spent, and one older than the newest shown moves
 nothing back. `good_until` is when the person's own tokens stop unless a fresh one is shown first, and null where
-the server does not ask again. 403 if no one here has signed in as that account, or no issuer is trusted; 401 for
-an ID token with no `sub`. An app keeps what its
-issuer gave it for getting new ID tokens (a refresh token), asks for one well before `good_until`, and sends it
-here.
+the server does not ask again. Someone here by their email who is no account yet (they came in by an invite's code,
+or before the server kept accounts) becomes this one, in every org where they have the email, as signing in would
+make them. 403 if no one here is that account or has its email so, or no issuer is trusted; 401 for an ID token
+with no `sub`. An app keeps what its issuer gave it for getting new ID tokens (a refresh token), asks for one well
+before `good_until`, and sends it here.
 
 A token whose time is up is answered
 
@@ -743,7 +746,7 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `person.joined`, `person.came_back` | someone signs in for the first time, or again after being removed | `role`, `invite` |
 | `person.role_changed` | a role changes | `from`, `to`; or `role`, `by: "allowed"` for an email allowed as an admin's |
 | `person.email_changed` | a person's email is set, changed or cleared | `from`, `to` |
-| `person.account_changed` | someone signs in as another account at the issuer than the one they were, after an admin let their email in again | `by` |
+| `person.account_changed` | someone signs in as another account at the issuer than the one they were, after an admin let their email in again; their tokens and their runners' are revoked | `by` (`invite`, `allowed`), and `invite` |
 | `person.removed`, `person.deleted_account` | an admin removes someone, or they delete their account | `tokens_revoked`, `runners_removed`, `enrolments_withdrawn` |
 | `sign_in.refused` | a proved email is turned away, or an invite's code that no longer works is tried | `why` (`not_invited`, `removed`, `invite_not_open`, `other_account`), `by`, and `invite` for a code |
 | `invite.made`, `invite.revoked` | | `role`, `expires_at`, `replaced_one_waiting` |

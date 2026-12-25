@@ -250,10 +250,11 @@ token itself works whatever the issuer does. PROTOCOL.md has the rest under Sess
 
 A person here is their account at the issuer, not their email: the first sign-in ties the two, and after that the
 same email under a different account is turned away. If someone's account at the issuer is made again, or you move
-to another issuer, an admin invites their email again and the next sign-in is them.
+to another issuer, an admin invites their email again and the next sign-in is them. The tokens they had, and their
+runners', are revoked at that sign-in, so the runners are signed in again.
 
 A runner needs nothing set for any of this. While the issuer's word for its owner is out, it waits and tries again
-on its own, and carries on once the owner's app has renewed.
+on its own, and carries on once the owner's app has renewed. An answer it had ready is kept and sent then.
 
 ## The audit log
 

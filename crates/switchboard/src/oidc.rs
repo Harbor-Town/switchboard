@@ -102,6 +102,9 @@ const REREAD: Duration = Duration::from_secs(30);
 /// A token made longer ago than this is refused, in date or not: it is shown once, straight after signing in.
 const FRESH: i64 = 600;
 
+/// The most bytes of an account's name here: the issuer, a space, and a `sub`. The database holds the same rule.
+const SUBJECT_MOST: usize = 2048;
+
 /// The clocks of the issuer and this server may differ by this many seconds.
 const LEEWAY: u64 = 30;
 
@@ -119,7 +122,8 @@ pub struct Proved {
     pub name: Option<String>,
     /// What tells this token from every other: the SHA-256 of the part its signature covers.
     pub hash: Vec<u8>,
-    /// Who the issuer says this is: its `sub`, which stays theirs whatever becomes of the email.
+    /// Who the issuer says this is, which stays theirs whatever becomes of the email: the issuer, a space, and the
+    /// token's `sub`. A `sub` alone is one account only at the issuer that gave it.
     pub subject: String,
     /// When the issuer made it.
     pub at: chrono::DateTime<chrono::Utc>,
@@ -240,10 +244,16 @@ impl Oidc {
             .ok_or_else(|| refused("it could not be read"))?
             .min(chrono::Utc::now());
         // Every ID token has one, of at most 255 characters (OpenID Connect Core, 2).
-        let Some(subject) = claims.sub.filter(|s| !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control))
-        else {
+        let Some(sub) = claims.sub.filter(|s| !s.is_empty()) else {
             return Err(refused("it does not say who it is for (`sub`)"));
         };
+        if sub.chars().count() > 255 || sub.chars().any(char::is_control) {
+            return Err(refused("its `sub` is longer than 255 characters, or has a character that is not text"));
+        }
+        let subject = format!("{} {sub}", self.cfg.issuer);
+        if subject.len() > SUBJECT_MOST {
+            return Err(refused("its `sub` and this server's issuer are too long together to keep"));
+        }
         // The signature itself can be written in more than one way; what it covers cannot.
         let signed = id_token.rsplit_once('.').map_or(id_token, |(signed, _)| signed);
         let hash = sha2::Sha256::digest(signed).to_vec();
