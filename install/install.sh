@@ -68,7 +68,7 @@ while [ $# -gt 0 ]; do
     --url | --name | --harness | --code | --from)
       [ $# -ge 2 ] || die "$1 needs a value"
       case $1 in
-        --url) url=$2 ;; --name) name=$2 ;; --harness) harness=$2 ;; --code) code=$2 && give code ;; --from) from=${2%/} ;;
+        --url) url=$2 ;; --name) name=$2 ;; --harness) harness=$2 ;; --code) code=$2 && give code ;; --from) from=$(printf '%s' "$2" | sed 's:/*$::') && [ -n "$from" ] || die "--from needs the folder the runner is in" ;;
       esac
       shift 2
       ;;

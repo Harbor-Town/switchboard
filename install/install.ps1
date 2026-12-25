@@ -82,6 +82,7 @@ function Die($text) { throw "install.ps1: $text" }
 
 # How the sign-in is handed over, which is one way at most.
 if ($PSBoundParameters.ContainsKey('Code') -and -not $Code) { Die '-Code needs the code' }
+if ($PSBoundParameters.ContainsKey('From') -and -not $From.TrimEnd('/')) { Die '-From needs the folder the runner is in' }
 $Given = @(if ($Code) { 'Code' }; if ($CodeStdin) { 'CodeStdin' }; if ($TokenStdin) { 'TokenStdin' })
 if ($Given.Count -gt 1) { Die "-$($Given[0]) and -$($Given[1]) are two ways to sign in: give one" }
 $Given = if ($Given.Count) { $Given[0] } else { '' }

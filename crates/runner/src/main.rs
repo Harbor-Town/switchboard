@@ -925,11 +925,31 @@ fn closing(agent: &str, task: &str, full: String, stopped: bool) -> Value {
 /// Writes one line of the log: see `say!`.
 fn log_line(line: std::fmt::Arguments) {
     static STAMPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *STAMPED.get_or_init(|| std::env::var_os("JOURNAL_STREAM").is_none()) {
+    let journal = || on_journal(std::env::var("JOURNAL_STREAM").ok().as_deref(), stderr_id());
+    if *STAMPED.get_or_init(|| !journal()) {
         eprintln!("{} {line}", utc(std::time::SystemTime::now()));
     } else {
         eprintln!("{line}");
     }
+}
+
+/// Whether stderr is journald's stream, which times each line itself. `JOURNAL_STREAM` (`device:inode`) names the
+/// stream systemd gave a service, and is inherited by whatever it starts: a desktop session's apps have it too, with
+/// their stderr somewhere else. So it counts only if it is the stream stderr is, as systemd.exec(5) says to check.
+fn on_journal(stream: Option<&str>, stderr: Option<(u64, u64)>) -> bool {
+    let (Some((dev, ino)), Some(at)) = (stream.and_then(|s| s.split_once(':')), stderr) else { return false };
+    (dev.parse().ok(), ino.parse().ok()) == (Some(at.0), Some(at.1))
+}
+
+/// The device and inode of what stderr writes to, where journald is: on Linux.
+fn stderr_id() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self/fd/2").ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// A time as RFC 3339 in UTC, to the second: 2026-12-24T23:13:27Z.
@@ -1150,5 +1170,19 @@ mod tests {
         assert!(h.note(&json!({"handle": "fox", "runner": "r1"}), false).is_none());
         assert!(h.note(&json!({"id": "a1", "runner": "r1"}), false).is_none());
         assert_eq!((h.queues.len(), h.setup.names.lock().unwrap().len()), (0, 0));
+    }
+
+    #[rstest]
+    #[case::the_journal_s_stream(Some("8:123"), Some((8, 123)), true)]
+    #[case::another_stream_inherited(Some("8:123"), Some((8, 124)), false)]
+    #[case::no_journal(None, Some((8, 123)), false)]
+    #[case::nonsense(Some("journal"), Some((8, 123)), false)]
+    #[case::stderr_unknown(Some("8:123"), None, false)]
+    fn a_line_goes_untimed_only_to_the_journal_s_own_stream(
+        #[case] stream: Option<&str>,
+        #[case] stderr: Option<(u64, u64)>,
+        #[case] journal: bool,
+    ) {
+        assert_eq!(on_journal(stream, stderr), journal);
     }
 }

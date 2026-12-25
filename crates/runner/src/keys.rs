@@ -189,7 +189,7 @@ fn mark() {
     let marker = marker();
     let made = marker.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&marker, b""));
     if let Err(e) = made {
-        eprintln!(
+        say!(
             "runner: could not write {}: {e}. A runner that is running takes this up when it is started again",
             marker.display()
         );
