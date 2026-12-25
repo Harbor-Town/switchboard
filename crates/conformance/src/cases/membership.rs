@@ -65,6 +65,8 @@ pub async fn a_conversation_is_read_only_by_those_in_it(t: Target) {
     {
         seen.extend(told(&e));
     }
+    // A delta is in no order with events, so it can come before the message.
+    seen.sort_unstable();
     assert_eq!(seen, ["secret", "…typing"], "whoever is in it gets it all");
     for stream in [&mut bobs, &mut others] {
         let first = stream.until(|e| e["kind"] != "runner.changed").await;
