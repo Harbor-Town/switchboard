@@ -32,9 +32,12 @@
 //!
 //!   GET  /v1/tokens?all=1          every token of my org (an org admin), who can also revoke any of them
 //!
+//!   GET  /v1/audit                 my org's audit log: who changed who can get in, and what they may do (an org admin)
+//!
 //!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/sign-in/organizations, /v1/invites, /v1/allowed, /v1/people
 //!
 //!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
+//!   GET  /v1/admin/audit, /v1/admin/orgs/{id}/audit   the server's own audit log, and an org's (admin token)
 //!
 //! A request names an org, an actor or a runner by its id, never by its slug, handle or name. Those are labels to
 //! show, and the directory maps one to the other. Making or changing an actor stores an `actor.changed` event, so
@@ -45,6 +48,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
+use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
@@ -56,7 +60,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
-use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, body, db, hash_token, new_token};
+use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, audit, body, db, hash_token, new_token};
 
 mod accounts;
 pub(crate) use accounts::email;
@@ -104,6 +108,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/tokens", get(admin_tokens).post(admin_new_token))
         .route("/v1/admin/orgs/{id}/tokens/{token}/revoke", post(admin_revoke_token))
         .route("/v1/admin/orgs/{id}/tokens/revoke-all", post(admin_revoke_all_tokens))
+        .route("/v1/audit", get(audit_log))
+        .route("/v1/admin/audit", get(admin_audit))
+        .route("/v1/admin/orgs/{id}/audit", get(admin_org_audit))
         .route("/v1/sign-in", get(accounts::accepts).post(accounts::sign_in))
         .route("/v1/sign-in/organizations", post(accounts::sign_in_organizations))
         .route("/v1/allowed", get(accounts::allowed).post(accounts::allow))
@@ -119,6 +126,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/people/{id}/email", put(accounts::set_email))
         .layer(cors(&app.allowed_origins))
         .layer(axum::middleware::from_fn_with_state(app.clone(), crate::metrics::count))
+        // Outermost, so that every answer carries its id: one the CORS layer gives on its own too.
+        .layer(axum::middleware::from_fn_with_state(app.clone(), caused))
         .with_state(app)
 }
 
@@ -131,7 +140,24 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
         .allow_origin(origins)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        // So that a page can say which request it was when it asks about one.
+        .expose_headers([header::HeaderName::from_static("x-request-id")])
         .max_age(std::time::Duration::from_secs(600))
+}
+
+/// Runs a request so that whatever it writes in the audit log says where it came from, what sent it, and the id
+/// it is answered with (`x-request-id`), which is how an entry and an answer are matched.
+async fn caused(State(app): State<Arc<App>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let (parts, body) = req.into_parts();
+    let from = peer(&parts, &app);
+    let client = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let request = Uuid::now_v7();
+    let req = axum::extract::Request::from_parts(parts, body);
+    let mut response = audit::scope(from, &client, request, next.run(req)).await;
+    if let Ok(id) = request.to_string().parse() {
+        response.headers_mut().insert("x-request-id", id);
+    }
+    response
 }
 
 /// What this server is: its build, and the version of the protocol it speaks. Needs no token, so a client can tell
@@ -173,7 +199,9 @@ impl FromRequestParts<Arc<App>> for Principal {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiError> {
         let token = bearer(parts).ok_or(ApiError::new(401, "send a token: Authorization: Bearer <token>"))?;
-        app.principal(&token).await
+        let p = app.principal(&token).await?;
+        audit::by(audit::By::Holder(p.who, p.token));
+        Ok(p)
     }
 }
 
@@ -191,7 +219,27 @@ struct Admin;
 impl FromRequestParts<Arc<App>> for Admin {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, ApiError> {
-        app.check_admin(header_token(parts).as_deref(), peer(parts, app)).map(|_| Admin)
+        match app.check_admin(header_token(parts).as_deref(), peer(parts, app)) {
+            Ok(()) => {
+                audit::by(audit::By::ServerAdmin);
+                Ok(Admin)
+            }
+            Err(e) => {
+                // A wrong token, not an address that has none left to try: those are refused unread, so what this
+                // writes is bounded by what an address may try.
+                if e.0 == StatusCode::UNAUTHORIZED {
+                    let path = parts.uri.path().to_owned();
+                    let entry = audit::Entry {
+                        org: None,
+                        action: "server_admin.refused",
+                        target: None,
+                        detail: json!({"method": parts.method.as_str(), "path": path}),
+                    };
+                    audit::refused(&app.pool, entry).await;
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -322,7 +370,7 @@ async fn sender(app: &App, p: Principal, as_: Option<&str>) -> Result<Arc<db::Ac
 /// Run a write to the end even if the caller hangs up, then tell the org's tail there is something to read.
 async fn append(app: &Arc<App>, org: Uuid, a: db::Append) -> Result<db::Event, ApiError> {
     let app = app.clone();
-    tokio::spawn(async move {
+    audit::spawn(async move {
         let done = db::append(&app.pool, a).await;
         if done.is_ok() {
             app.hub.poke(org);
@@ -733,7 +781,7 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
     let runner_name = name("name", &b.name)?.to_owned();
     let expires_at = expiry(b.days)?;
     // The runner and its token are made even if the caller hangs up, so no runner is left without a token.
-    tokio::spawn(async move {
+    audit::spawn(async move {
         let made =
             db::create_runner(&app.pool, p.org, &runner_name, Some(owner), b.open_to_org, Some(RUNNERS_EACH)).await?;
         let id = match made {
@@ -946,7 +994,7 @@ async fn enrol(State(app): Ctx, From(from): From, Json(b): Json<Enrol>) -> Reply
     }
     let expires_at = expiry(None)?;
     // Runs to the end even if the caller hangs up, so that the answer is at least made whole.
-    tokio::spawn(async move {
+    audit::spawn(async move {
         let token = new_token(Who::Runner(Uuid::nil()));
         let last_six = &token[token.len() - 6..];
         let done = db::enrol(&app.pool, &hash_token(&b.code), RUNNERS_EACH, &hash_token(&token), last_six, expires_at).await;
@@ -1024,7 +1072,7 @@ async fn change_member(app: &Arc<App>, p: Principal, conversation: Uuid, actor: 
     }
     let app = app.clone();
     // Run it to the end even if the caller hangs up, as a post is.
-    let done = tokio::spawn(async move {
+    let done = audit::spawn(async move {
         let done = db::change_member(&app.pool, p.org, from.id, conversation, actor, add).await;
         if done.is_ok() {
             app.hub.poke(p.org);
@@ -1596,6 +1644,50 @@ async fn revoke_all_my_tokens(State(app): Ctx, p: Principal, b: Option<Json<Whos
 async fn admin_revoke_all_tokens(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Whose>) -> Reply {
     let who = named(&b)?.ok_or(ApiError::new(422, "say whose tokens: a person's id or a runner's"))?;
     revoke_all_of(&app, id(&org)?, who).await
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    /// Entries after this one, oldest first: for following the log.
+    after: Option<i64>,
+    /// Entries before this one, newest first: for reading back through it.
+    before: Option<i64>,
+    action: Option<String>,
+    limit: Option<i64>,
+}
+
+/// A page of an org's audit log, or of the server's own for None. `more` says whether the log goes on past it.
+async fn audit_page(app: &App, org: Option<Uuid>, q: AuditQuery) -> Reply {
+    let page = match (q.after, q.before) {
+        (Some(_), Some(_)) => return Err(ApiError::new(422, "say `after` or `before`, not both")),
+        (Some(seq), None) => audit::Page::After(seq),
+        (None, before) => audit::Page::Before(before),
+    };
+    let limit = q.limit.unwrap_or(100);
+    if !(1..=1000).contains(&limit) {
+        return Err(ApiError::new(422, "`limit` is from 1 to 1000"));
+    }
+    let mut entries = audit::read(&app.pool, org, page, q.action.as_deref(), limit + 1).await?;
+    let more = entries.len() as i64 > limit;
+    entries.truncate(limit as usize);
+    Ok(Json(json!({"entries": entries, "more": more})))
+}
+
+/// The caller's org's audit log, for its admins.
+async fn audit_log(State(app): Ctx, p: Principal, Query(q): Query<AuditQuery>) -> Reply {
+    if !is_org_admin(&app, p).await? {
+        return Err(ApiError::new(403, "only an admin of the org can read its audit log"));
+    }
+    audit_page(&app, Some(p.org), q).await
+}
+
+/// What was done to the server itself: orgs made, and admin tokens that were refused.
+async fn admin_audit(State(app): Ctx, _: Admin, Query(q): Query<AuditQuery>) -> Reply {
+    audit_page(&app, None, q).await
+}
+
+async fn admin_org_audit(State(app): Ctx, _: Admin, Path(org): Path<String>, Query(q): Query<AuditQuery>) -> Reply {
+    audit_page(&app, Some(id(&org)?), q).await
 }
 
 async fn admin_tokens(State(app): Ctx, _: Admin, Path(org): Path<String>) -> Reply {

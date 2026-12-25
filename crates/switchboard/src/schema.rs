@@ -31,6 +31,35 @@ diesel::table! {
 }
 
 diesel::table! {
+    audit (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        seq -> Int8,
+        at -> Timestamptz,
+        action -> Text,
+        outcome -> Text,
+        actor_kind -> Text,
+        actor_id -> Nullable<Uuid>,
+        actor_name -> Text,
+        token_id -> Nullable<Uuid>,
+        target_kind -> Nullable<Text>,
+        target_id -> Nullable<Uuid>,
+        target_name -> Text,
+        ip -> Nullable<Inet>,
+        client -> Text,
+        request_id -> Nullable<Uuid>,
+        detail -> Jsonb,
+    }
+}
+
+diesel::table! {
+    audit_head (id) {
+        id -> Uuid,
+        seq -> Int8,
+    }
+}
+
+diesel::table! {
     conversation (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -184,6 +213,8 @@ diesel::joinable!(token -> organization (organization_id));
 diesel::allow_tables_to_appear_in_same_query!(
     actor,
     allowed_email,
+    audit,
+    audit_head,
     conversation,
     conversation_member,
     enrolment,

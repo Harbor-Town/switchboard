@@ -27,7 +27,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 # last, and a server such as Caddy then settles on X25519 alone.
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "uuid", "chrono", "serde_json"] }
+diesel = { version = "2.4", default-features = false, features = ["postgres_backend", "uuid", "chrono", "serde_json", "32-column-tables"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
 axum = { version = "0.8", features = ["ws"] }
 sha2 = "0.10"

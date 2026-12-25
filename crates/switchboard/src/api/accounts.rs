@@ -135,7 +135,12 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                 None => {
                     let mut orgs = db::orgs_of(&app.pool, &proved.email, app.everyone_joins()).await?;
                     match orgs.len() {
-                        0 => return Err(not_invited()),
+                        0 => {
+                            // In no org, so it is the server's own log that says who was turned away.
+                            turned_away(&app, None, proved.email, json!({"why": "not_invited", "by": "id_token"}))
+                                .await;
+                            return Err(not_invited());
+                        }
                         1 => orgs.remove(0).0,
                         _ => {
                             let orgs: Vec<Value> = orgs.into_iter().map(organization).collect();
@@ -153,23 +158,36 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
             (org, proved.email, None)
         }
         (None, Some(code), None) => {
-            let i = db::invite_by_hash(&app.pool, &hash_token(code))
-                .await?
-                .filter(|i| i.state() == "open")
-                .ok_or_else(bad_invite)?;
+            let i = db::invite_by_hash(&app.pool, &hash_token(code)).await?.ok_or_else(bad_invite)?;
+            if i.state() != "open" {
+                let detail = json!({"why": "invite_not_open", "by": "invite", "invite": i.id});
+                turned_away(&app, Some(i.organization_id), i.email, detail).await;
+                return Err(bad_invite());
+            }
             (i.organization_id, i.email, Some(i.id))
         }
     };
     let new_handle = new_handle.map(str::to_owned);
     let app2 = app.clone();
     // Run it to the end even if the caller hangs up: an invite is used once, and whoever used it must get in.
-    let done = tokio::spawn(async move {
+    let done = audit::spawn(async move {
         let everyone = app2.everyone_joins();
         let done =
             db::sign_in(&app2.pool, org, &address, by_invite, everyone, new_handle.as_deref(), new_name.as_deref())
                 .await;
         if done.is_ok() {
             app2.directory_changed(org);
+        }
+        // Written here, so that it is written even if the caller has hung up.
+        let why = match &done {
+            Ok(db::SignedIn::NotInvited) if by_invite.is_some() => Some("invite_not_open"),
+            Ok(db::SignedIn::NotInvited) => Some("not_invited"),
+            Ok(db::SignedIn::Removed) => Some("removed"),
+            _ => None,
+        };
+        if let Some(why) = why {
+            let by = if by_invite.is_some() { "invite" } else { "id_token" };
+            turned_away(&app2, Some(org), address, json!({"why": why, "by": by})).await;
         }
         done
     });
@@ -211,6 +229,17 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
     let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at, None, None).await?;
     let (org_slug, org_name) = db::org_info(&app.pool, org).await?;
     Ok(Json(json!({"token": token, "id": t.id, "expires_at": t.expires_at, "org": org, "org_slug": org_slug, "org_name": org_name, "person": person(&who, true)})).into_response())
+}
+
+/// Write in the audit log that this email, proved, was not let in: in the org's, or the server's own for an email
+/// no org knows. It is written to the end even if the caller hangs up.
+async fn turned_away(app: &Arc<App>, org: Option<Uuid>, email: String, detail: Value) {
+    let app = app.clone();
+    let wrote = audit::spawn(async move {
+        let e = audit::Entry { org, action: "sign_in.refused", target: Some(("email", None, &email)), detail };
+        audit::refused(&app.pool, e).await;
+    });
+    let _ = wrote.await;
 }
 
 fn not_invited() -> ApiError {
@@ -330,7 +359,7 @@ async fn allow_in(app: Arc<App>, org: Uuid, by: Option<Uuid>, b: Emails) -> Repl
     let bring_back = b.bring_back;
     let (emails, role) = (b.read()?, role(b.role.as_deref().unwrap_or("member"))?.to_owned());
     // Run it to the end even if the caller hangs up, so that who is an admin now is told to everyone.
-    tokio::spawn(async move {
+    audit::spawn(async move {
         let done = db::allow(&app.pool, org, by, &emails, &role, bring_back).await?;
         let done = done.ok_or(ApiError::new(404, format!("no org has the id {org}")))?;
         if done.contains(&db::AllowedAs::MadeAdmin) {
@@ -407,7 +436,7 @@ async fn change_person(app: Arc<App>, p: Principal, them: &str, change: db::Pers
 /// Make the change to `them` as `by`, who may: an admin, or the person themself deleting their account.
 async fn changed(app: Arc<App>, p: Principal, by: Uuid, them: Uuid, change: db::PersonChange<'static>) -> Reply {
     // Run it to the end even if the caller hangs up, as a post is.
-    let done = tokio::spawn(async move {
+    let done = audit::spawn(async move {
         let done = db::change_person(&app.pool, p.org, by, them, change).await;
         if let Ok(db::PersonChanged::Done(_, revoked)) = &done {
             revoked.iter().for_each(|t| app.forget_token(*t));

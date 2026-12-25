@@ -1,6 +1,7 @@
 //! The switchboard: HTTP POST up, WebSocket down, every event numbered per org, one Postgres.
 
 pub mod api;
+pub mod audit;
 pub mod body;
 pub mod commands;
 pub mod db;
@@ -609,7 +610,9 @@ mod tests {
         let sql: String = db::MIGRATIONS.iter().map(|(_, sql)| *sql).collect();
         let reasons: Vec<&str> =
             sql.split("USING CONSTRAINT = '").skip(1).map(|rest| rest.split('\'').next().unwrap()).collect();
-        assert_eq!(reasons.len(), sql.matches("RAISE EXCEPTION").count(), "every RAISE names its reason");
+        // But for what guards the audit log: no request changes or deletes an entry, so that one is a 500 if seen.
+        let guards = sql.matches("RAISE EXCEPTION 'the audit log is only added to'").count();
+        assert_eq!(reasons.len() + guards, sql.matches("RAISE EXCEPTION").count(), "every RAISE names its reason");
         for r in reasons {
             let e = db(K::Unknown, "", Some(Box::leak(r.to_owned().into_boxed_str())));
             assert!(db::Refusal::of(&e).is_some(), "`{r}` is raised by the schema but is not a Refusal");

@@ -230,6 +230,23 @@ one's streams); `sb_db_waiting > 0` for minutes (raise `SB_POOL`, or the databas
 and the 99th percentile of `sb_http_request_seconds` for `POST /v1/messages` above a second. `GET /healthz` says only
 that the process answers, and is what a load balancer asks.
 
+## The audit log
+
+Whatever changes who can get in, or what they may do, is written to an audit log with the change itself: people
+added, removed and made admins, sign-ins turned away, invites, tokens made and revoked, runners, and wrong admin
+tokens. Each entry says who did it, to what, when, from which address and with which token. Entries are never
+changed or deleted. Messages are not in it.
+
+An org's admins read their org's (`GET /v1/audit`). With the admin token you read any org's, and the server's own:
+
+```sh
+curl -H "Authorization: Bearer $SB_ADMIN_TOKEN" "$URL/v1/admin/orgs/$ORG/audit?after=0"
+curl -H "Authorization: Bearer $SB_ADMIN_TOKEN" "$URL/v1/admin/audit"
+```
+
+To keep a copy elsewhere, ask again with `after=` set to the last `seq` you have: entries are numbered with no gaps,
+so nothing is missed. [PROTOCOL.md](PROTOCOL.md#the-audit-log) lists what an entry holds and every action.
+
 ## Harbor in an editor
 
 `harbor-acp` makes Harbor an agent in any editor that speaks ACP. The editor starts it and talks ACP on stdio; it

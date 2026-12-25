@@ -10,9 +10,10 @@ use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfi
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::audit::{Entry, record};
 use crate::postgres::{self, Tls};
 
 pub type Pool = DeadPool<AsyncPgConnection>;
@@ -59,6 +60,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0006_one_persons_runner", include_str!("../../../migrations/0006_one_persons_runner.sql")),
     ("0007_runner_keys_only", include_str!("../../../migrations/0007_runner_keys_only.sql")),
     ("0008_allowed_email", include_str!("../../../migrations/0008_allowed_email.sql")),
+    ("0009_audit", include_str!("../../../migrations/0009_audit.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -605,8 +607,15 @@ pub async fn change_member(
     add: bool,
 ) -> Result<Event, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let (seq, created_at): (i64, DateTime<Utc>) =
-        diesel::select(sb_member(org, by, conversation, actor, add)).get_result(&mut c).await?;
+    let (seq, created_at): (i64, DateTime<Utc>) = c
+        .transaction(async |c| {
+            let changed = diesel::select(sb_member(org, by, conversation, actor, add)).get_result(c).await?;
+            let action = if add { "conversation.member_added" } else { "conversation.member_removed" };
+            let detail = json!({"conversation": conversation});
+            record(c, Entry { org: Some(org), action, target: Some(("actor", Some(actor), "")), detail }).await?;
+            Ok::<_, diesel::result::Error>(changed)
+        })
+        .await?;
     let body = crate::body::json(if add {
         crate::body::MemberChanged::Added(actor)
     } else {
@@ -741,10 +750,22 @@ pub async fn org_info(pool: &Pool, org: Uuid) -> Result<(String, String), diesel
 pub async fn create_org(pool: &Pool, slug: &str, name: &str) -> Result<Uuid, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let id = Uuid::now_v7();
-    diesel::insert_into(organization::table)
-        .values((organization::id.eq(id), organization::slug.eq(slug), organization::name.eq(name)))
-        .execute(&mut c)
-        .await?;
+    c.transaction(async |c| {
+        diesel::insert_into(organization::table)
+            .values((organization::id.eq(id), organization::slug.eq(slug), organization::name.eq(name)))
+            .execute(c)
+            .await?;
+        // In the server's own log, as it is the server's admin who makes one, and in the org's, where it is first.
+        let made = |org| Entry {
+            org,
+            action: "org.made",
+            target: Some(("org", Some(id), slug)),
+            detail: json!({"name": name}),
+        };
+        record(c, made(None)).await?;
+        record(c, made(Some(id))).await
+    })
+    .await?;
     Ok(id)
 }
 
@@ -821,6 +842,11 @@ pub async fn create_actor(pool: &Pool, n: NewActor<'_>) -> Result<Actor, diesel:
             .get_result(c)
             .await?;
         logged(c, seq, n.owner.unwrap_or(id), &made).await?;
+        let (action, detail) = match n.kind {
+            "person" => ("person.added", json!({"role": n.role, "email": n.email})),
+            _ => ("agent.made", json!({"owner": n.owner, "runner": n.runner, "harness": n.harness, "model": n.model})),
+        };
+        record(c, Entry { org: Some(n.org), action, target: Some((n.kind, Some(id), n.handle)), detail }).await?;
         Ok(made)
     })
     .await
@@ -875,8 +901,8 @@ pub async fn create_invite(
             .filter(invite::email.eq(email))
             .filter(invite::accepted_at.is_null())
             .filter(invite::revoked_at.is_null());
-        diesel::update(waiting).set(invite::revoked_at.eq(diesel::dsl::now)).execute(c).await?;
-        diesel::insert_into(invite::table)
+        let replaced = diesel::update(waiting).set(invite::revoked_at.eq(diesel::dsl::now)).execute(c).await?;
+        let made: Invite = diesel::insert_into(invite::table)
             .values((
                 invite::id.eq(Uuid::now_v7()),
                 invite::organization_id.eq(org),
@@ -888,7 +914,12 @@ pub async fn create_invite(
             ))
             .returning(Invite::as_returning())
             .get_result(c)
-            .await
+            .await?;
+        let detail = json!({"role": role, "expires_at": expires_at, "replaced_one_waiting": replaced > 0});
+        let entry =
+            Entry { org: Some(org), action: "invite.made", target: Some(("invite", Some(made.id), email)), detail };
+        record(c, entry).await?;
+        Ok(made)
     })
     .await
 }
@@ -907,18 +938,26 @@ pub async fn invites(pool: &Pool, org: Uuid) -> Result<Vec<Invite>, diesel::resu
 /// Revoke an invite that is neither accepted nor revoked yet. None if there is none to revoke.
 pub async fn revoke_invite(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Invite>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::update(
-        invite::table
-            .filter(invite::organization_id.eq(org))
-            .filter(invite::id.eq(id))
-            .filter(invite::accepted_at.is_null())
-            .filter(invite::revoked_at.is_null()),
-    )
-    .set(invite::revoked_at.eq(diesel::dsl::now))
-    .returning(Invite::as_returning())
-    .get_result(&mut c)
+    c.transaction(async |c| {
+        let revoked: Option<Invite> = diesel::update(
+            invite::table
+                .filter(invite::organization_id.eq(org))
+                .filter(invite::id.eq(id))
+                .filter(invite::accepted_at.is_null())
+                .filter(invite::revoked_at.is_null()),
+        )
+        .set(invite::revoked_at.eq(diesel::dsl::now))
+        .returning(Invite::as_returning())
+        .get_result(c)
+        .await
+        .optional()?;
+        if let Some(i) = &revoked {
+            let target = Some(("invite", Some(i.id), i.email.as_str()));
+            record(c, Entry { org: Some(org), action: "invite.revoked", target, detail: json!({}) }).await?;
+        }
+        Ok(revoked)
+    })
     .await
-    .optional()
 }
 
 /// The invite with this code, whatever state it is in.
@@ -1000,6 +1039,8 @@ pub async fn allow(
             return Ok(None);
         }
         let mut done = Vec::with_capacity(emails.len());
+        // What to write in the audit log, once everything else is done.
+        let mut entries: Vec<(&str, Option<Uuid>, &str)> = Vec::new();
         for email in emails {
             let known: Option<Actor> = actor::table
                 .filter(actor::organization_id.eq(org))
@@ -1018,6 +1059,7 @@ pub async fn allow(
                         .get_result(c)
                         .await?;
                     logged(c, seq, by.unwrap_or(now.id), &now).await?;
+                    entries.push(("person.role_changed", Some(now.id), email));
                     AllowedAs::MadeAdmin
                 }
                 Some(_) => AllowedAs::AlreadyIn,
@@ -1030,15 +1072,19 @@ pub async fn allow(
                     );
                     let made = diesel::insert_into(allowed_email::table).values(row);
                     let key = (allowed_email::organization_id, allowed_email::email);
-                    if role == "admin" {
+                    let changed = if role == "admin" {
                         let given = (allowed_email::role.eq(role), allowed_email::allowed_by.eq(by));
                         let raised = made.on_conflict(key).do_update().set(given);
                         // Said in full, since a query of a table has a `filter` of this name too.
                         diesel::query_dsl::methods::FilterDsl::filter(raised, allowed_email::role.ne(role))
                             .execute(c)
-                            .await?;
+                            .await?
                     } else {
-                        made.on_conflict(key).do_nothing().execute(c).await?;
+                        made.on_conflict(key).do_nothing().execute(c).await?
+                    };
+                    // An email that was on the list as this already is not allowed a second time.
+                    if changed > 0 {
+                        entries.push(("allowed.added", None, email));
                     }
                     AllowedAs::Allowed
                 }
@@ -1050,6 +1096,14 @@ pub async fn allow(
                 .bind::<st::Text, _>(org.to_string())
                 .execute(c)
                 .await?;
+        }
+        for (action, id, email) in entries {
+            // A person is named by their handle, which the entry looks up; an email that is nobody's yet, by itself.
+            let (kind, name, detail) = match id {
+                Some(_) => ("person", "", json!({"role": "admin", "by": "allowed"})),
+                None => ("email", email, json!({"role": role})),
+            };
+            record(c, Entry { org: Some(org), action, target: Some((kind, id, name)), detail }).await?;
         }
         Ok(Some(done))
     })
@@ -1070,11 +1124,21 @@ pub async fn allowed(pool: &Pool, org: Uuid) -> Result<Vec<Allowed>, diesel::res
 /// Take these emails off an org's list. Gives those that were on it.
 pub async fn disallow(pool: &Pool, org: Uuid, emails: &[String]) -> Result<Vec<String>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    diesel::delete(
-        allowed_email::table.filter(allowed_email::organization_id.eq(org)).filter(allowed_email::email.eq_any(emails)),
-    )
-    .returning(allowed_email::email)
-    .get_results(&mut c)
+    c.transaction(async |c| {
+        let gone: Vec<String> = diesel::delete(
+            allowed_email::table
+                .filter(allowed_email::organization_id.eq(org))
+                .filter(allowed_email::email.eq_any(emails)),
+        )
+        .returning(allowed_email::email)
+        .get_results(c)
+        .await?;
+        for email in &gone {
+            let target = Some(("email", None, email.as_str()));
+            record(c, Entry { org: Some(org), action: "allowed.removed", target, detail: json!({}) }).await?;
+        }
+        Ok(gone)
+    })
     .await
 }
 
@@ -1215,6 +1279,9 @@ pub async fn sign_in(
                             .get_result(c)
                             .await?;
                         logged(c, seq, now.id, &now).await?;
+                        let target = Some(("person", Some(now.id), now.handle.as_str()));
+                        let detail = json!({"role": "admin", "by": "allowed"});
+                        record(c, Entry { org: Some(org), action: "person.role_changed", target, detail }).await?;
                         return Ok(now);
                     }
                     // Nothing about them changed, so nothing is logged, and the seq is given back.
@@ -1233,6 +1300,9 @@ pub async fn sign_in(
                         .await?;
                     accept(c, back.id).await?;
                     logged(c, seq, back.id, &back).await?;
+                    let target = Some(("person", Some(back.id), back.handle.as_str()));
+                    let detail = json!({"role": back.role, "invite": invited.as_ref().map(|i| i.id)});
+                    record(c, Entry { org: Some(org), action: "person.came_back", target, detail }).await?;
                     Ok(back)
                 }
                 (None, None) => Err(Stop::With(SignedIn::NotInvited)),
@@ -1253,6 +1323,9 @@ pub async fn sign_in(
                         .await?;
                     accept(c, made.id).await?;
                     logged(c, seq, made.id, &made).await?;
+                    let target = Some(("person", Some(made.id), made.handle.as_str()));
+                    let detail = json!({"role": made.role, "invite": invited.as_ref().map(|i| i.id)});
+                    record(c, Entry { org: Some(org), action: "person.joined", target, detail }).await?;
                     Ok(made)
                 }
             }
@@ -1323,6 +1396,9 @@ pub async fn change_person(
                     return Err(Stop::With(PersonChanged::LastAdmin));
                 }
             }
+            // What went with them, for the audit log: their runners, and the codes they had waiting.
+            let mut runners_gone: Vec<(Uuid, String)> = Vec::new();
+            let mut withdrawn = 0;
             let (changed, revoked): (Actor, Vec<Uuid>) = match change {
                 PersonChange::Role(role) => (
                     diesel::update(actor::table.find(id))
@@ -1396,25 +1472,43 @@ pub async fn change_person(
                         .filter(runner::organization_id.eq(org))
                         .filter(runner::owner_id.eq(id))
                         .filter(runner::deleted_at.is_null());
-                    let runners: Vec<Uuid> = diesel::update(theirs)
+                    runners_gone = diesel::update(theirs)
                         .set((runner::deleted_at.eq(diesel::dsl::now), runner::stream.eq(None::<Uuid>)))
-                        .returning(runner::id)
+                        .returning((runner::id, runner::name))
                         .get_results(c)
                         .await?;
-                    for r in runners {
-                        revoked.extend(revoke_tokens_of(c, org, Who::Runner(r)).await?);
-                        announce_runner(c, r).await?;
+                    for (r, _) in &runners_gone {
+                        revoked.extend(revoke_tokens_of(c, org, Who::Runner(*r)).await?);
+                        announce_runner(c, *r).await?;
                     }
                     // And the machines they were adding: a code of theirs is not there to work if they come back.
                     let adding = enrolment::table
                         .filter(enrolment::organization_id.eq(org))
                         .filter(enrolment::owner_id.eq(id))
                         .filter(enrolment::used_at.is_null());
-                    diesel::delete(adding).execute(c).await?;
+                    withdrawn = diesel::delete(adding).execute(c).await?;
                     (gone, revoked)
                 }
             };
             logged(c, seq, by, &changed).await?;
+            let went = json!({
+                "tokens_revoked": revoked.len(),
+                "runners_removed": runners_gone.len(),
+                "enrolments_withdrawn": withdrawn,
+            });
+            let (action, detail) = match change {
+                PersonChange::Role(role) => ("person.role_changed", json!({"from": them.role, "to": role})),
+                PersonChange::Remove => ("person.removed", went),
+                PersonChange::Delete => ("person.deleted_account", went),
+            };
+            let target = Some(("person", Some(id), them.handle.as_str()));
+            record(c, Entry { org: Some(org), action, target, detail }).await?;
+            // Each runner that went with them is written as removed, so whoever follows runners sees it go.
+            for (r, name) in &runners_gone {
+                let target = Some(("runner", Some(*r), name.as_str()));
+                let detail = json!({"with_owner": id});
+                record(c, Entry { org: Some(org), action: "runner.removed", target, detail }).await?;
+            }
             Ok((changed, revoked))
         })
         .await;
@@ -1441,7 +1535,8 @@ pub async fn set_email(
             .filter(actor::kind.eq("person"))
             // Someone removed stays removed: an email given to them afterwards would let an invite bring them back.
             .filter(actor::removed_at.is_null());
-        let changed = diesel::update(them)
+        let before: Option<Option<String>> = them.select(actor::email).for_no_key_update().first(c).await.optional()?;
+        let changed: Option<Actor> = diesel::update(them)
             .set(actor::email.eq(email))
             .returning(Actor::as_returning())
             .get_result(c)
@@ -1452,6 +1547,14 @@ pub async fn set_email(
             .bind::<st::Text, _>(org.to_string())
             .execute(c)
             .await?;
+        // Given the email they had, nothing changed, and nothing is written.
+        if let (Some(a), Some(was)) = (&changed, before)
+            && was.as_deref() != email
+        {
+            let target = Some(("person", Some(id), a.handle.as_str()));
+            let detail = json!({"from": was, "to": email});
+            record(c, Entry { org: Some(org), action: "person.email_changed", target, detail }).await?;
+        }
         Ok(changed)
     })
     .await
@@ -1487,6 +1590,7 @@ pub async fn update_agent(
                 .filter(actor::id.eq(id))
                 .filter(actor::kind.eq("agent"))
                 .filter(actor::owner_id.eq(owner));
+            let was: Actor = mine.select(Actor::as_select()).for_no_key_update().first(c).await?;
             let changed: Actor = diesel::update(mine)
                 .set((
                     ch.handle.map(|h| actor::handle.eq(h)),
@@ -1500,6 +1604,23 @@ pub async fn update_agent(
                 .get_result(c)
                 .await?;
             logged(c, seq, owner, &changed).await?;
+            // Which things are different now, and where it runs. What it is told to do is not for this log.
+            let what: Vec<&str> = [
+                (was.handle != changed.handle).then_some("handle"),
+                (was.name != changed.name).then_some("name"),
+                (was.instructions != changed.instructions).then_some("instructions"),
+                (was.harness != changed.harness).then_some("harness"),
+                (was.model != changed.model).then_some("model"),
+                (was.runner_id != changed.runner_id).then_some("runner"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !what.is_empty() {
+                let target = Some(("agent", Some(id), changed.handle.as_str()));
+                let detail = json!({"changed": what, "runner": changed.runner_id});
+                record(c, Entry { org: Some(org), action: "agent.changed", target, detail }).await?;
+            }
             Ok(changed)
         })
         .await;
@@ -1634,6 +1755,9 @@ async fn make_runner(
         ))
         .execute(c)
         .await?;
+    let detail = json!({"owner": owner, "open_to_org": open_to_org});
+    record(c, Entry { org: Some(org), action: "runner.added", target: Some(("runner", Some(id), name)), detail })
+        .await?;
     Ok(id)
 }
 
@@ -1722,8 +1846,8 @@ pub async fn create_enrolment(
             .filter(enrolment::owner_id.eq(owner))
             .filter(enrolment::name.eq(name))
             .filter(enrolment::used_at.is_null());
-        diesel::delete(earlier).execute(c).await?;
-        diesel::insert_into(enrolment::table)
+        let replaced = diesel::delete(earlier).execute(c).await?;
+        let made: Enrolment = diesel::insert_into(enrolment::table)
             .values((
                 enrolment::id.eq(Uuid::now_v7()),
                 enrolment::organization_id.eq(org),
@@ -1737,8 +1861,12 @@ pub async fn create_enrolment(
             ))
             .returning(Enrolment::as_returning())
             .get_result(c)
-            .await
-            .map(EnrolmentMade::Made)
+            .await?;
+        let target = Some(("enrolment", Some(made.id), name));
+        let detail =
+            json!({"open_to_org": open_to_org, "expires_at": made.expires_at, "replaced_one_waiting": replaced > 0});
+        record(c, Entry { org: Some(org), action: "enrolment.made", target, detail }).await?;
+        Ok(EnrolmentMade::Made(made))
     })
     .await
 }
@@ -1814,6 +1942,10 @@ pub async fn enrol(
                 .returning(Token::as_returning())
                 .get_result(c)
                 .await?;
+            let target = Some(("enrolment", Some(used.id), used.name.as_str()));
+            let detail = json!({"runner": runner, "owner": used.owner_id});
+            record(c, Entry { org: Some(org), action: "enrolment.used", target, detail }).await?;
+            token_made(c, &token).await?;
             Ok((used, token))
         })
         .await;
@@ -1847,7 +1979,15 @@ pub async fn withdraw_enrolment(pool: &Pool, org: Uuid, owner: Uuid, id: Uuid) -
         .filter(enrolment::id.eq(id))
         .filter(enrolment::used_at.is_null())
         .filter(enrolment::expires_at.gt(diesel::dsl::now));
-    Ok(diesel::delete(it).execute(&mut c).await? > 0)
+    c.transaction(async |c| {
+        let gone: Option<String> = diesel::delete(it).returning(enrolment::name).get_result(c).await.optional()?;
+        if let Some(name) = &gone {
+            let target = Some(("enrolment", Some(id), name.as_str()));
+            record(c, Entry { org: Some(org), action: "enrolment.withdrawn", target, detail: json!({}) }).await?;
+        }
+        Ok(gone.is_some())
+    })
+    .await
 }
 
 /// The org's runners that have not been removed, by name.
@@ -1915,18 +2055,26 @@ pub async fn remove_runner(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Ve
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
         let it = runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id));
+        // Whether it was still there: removing one twice is not written twice.
+        let here: Option<bool> =
+            it.select(runner::deleted_at.is_null()).for_no_key_update().first(c).await.optional()?;
         let removed = diesel::update(it)
             .set((
                 runner::deleted_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(deleted_at, now())")),
                 runner::stream.eq(None::<Uuid>),
             ))
-            .execute(c)
-            .await?;
-        if removed == 0 {
-            return Ok(None);
-        }
+            .returning(runner::name)
+            .get_result::<String>(c)
+            .await
+            .optional()?;
+        let Some(name) = removed else { return Ok(None) };
         let revoked = revoke_tokens_of(c, org, Who::Runner(id)).await?;
         announce_runner(c, id).await?;
+        if here == Some(true) {
+            let target = Some(("runner", Some(id), name.as_str()));
+            let detail = json!({"tokens_revoked": revoked.len()});
+            record(c, Entry { org: Some(org), action: "runner.removed", target, detail }).await?;
+        }
         Ok(Some(revoked))
     })
     .await
@@ -1964,6 +2112,7 @@ pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<U
     c.transaction(async |c| {
         hold(c, org, who).await?;
         let mut revoked = revoke_tokens_of(c, org, who).await?;
+        let mut withdrawn = 0;
         if let Who::Person(owner) = who {
             let theirs: Vec<Uuid> = runner::table
                 .filter(runner::organization_id.eq(org))
@@ -1981,8 +2130,15 @@ pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<U
                 .filter(enrolment::organization_id.eq(org))
                 .filter(enrolment::owner_id.eq(owner))
                 .filter(enrolment::used_at.is_null());
-            diesel::delete(waiting).execute(c).await?;
+            withdrawn = diesel::delete(waiting).execute(c).await?;
         }
+        let (kind, id) = match who {
+            Who::Person(a) => ("person", a),
+            Who::Runner(r) => ("runner", r),
+        };
+        let detail = json!({"tokens_revoked": revoked.len(), "enrolments_withdrawn": withdrawn});
+        record(c, Entry { org: Some(org), action: "tokens.revoked_all", target: Some((kind, Some(id), "")), detail })
+            .await?;
         Ok(revoked)
     })
     .await
@@ -2058,18 +2214,30 @@ pub async fn set_asks_paused(
 ) -> Result<(Option<DateTime<Utc>>, Option<String>), diesel::result::Error> {
     use organization::{asks_paused_reason as why, asks_paused_since as since};
     let mut c = pool.get().await.map_err(pool_error)?;
-    let q = diesel::update(organization::table.find(org));
-    if paused {
-        q.set((since.eq(diesel::dsl::sql("coalesce(asks_paused_since, now())")), why.eq(reason)))
-            .returning((since, why))
-            .get_result(&mut c)
-            .await
-    } else {
-        q.set((since.eq(None::<DateTime<Utc>>), why.eq(None::<String>)))
-            .returning((since, why))
-            .get_result(&mut c)
-            .await
-    }
+    c.transaction(async |c| {
+        let before: (Option<DateTime<Utc>>, Option<String>) =
+            organization::table.find(org).select((since, why)).for_no_key_update().first(c).await?;
+        let q = diesel::update(organization::table.find(org));
+        let now = if paused {
+            q.set((since.eq(diesel::dsl::sql("coalesce(asks_paused_since, now())")), why.eq(reason)))
+                .returning((since, why))
+                .get_result(c)
+                .await?
+        } else {
+            q.set((since.eq(None::<DateTime<Utc>>), why.eq(None::<String>)))
+                .returning((since, why))
+                .get_result(c)
+                .await?
+        };
+        // Resumed when not paused, or paused again for the same reason, nothing changed.
+        if before.0.is_some() != paused || (paused && before.1.as_deref() != reason) {
+            let action = if paused { "org.asks_paused" } else { "org.asks_resumed" };
+            let detail = json!({"reason": reason});
+            record(c, Entry { org: Some(org), action, target: Some(("org", Some(org), "")), detail }).await?;
+        }
+        Ok(now)
+    })
+    .await
 }
 
 /// Who holds a token, and so who is calling: a person or a runner, of the token's org.
@@ -2212,7 +2380,7 @@ pub async fn store_token(
                 return Ok(Stored::Full);
             }
         }
-        diesel::insert_into(token::table)
+        let t: Token = diesel::insert_into(token::table)
             .values((
                 token::id.eq(Uuid::now_v7()),
                 token::hash.eq(hash),
@@ -2225,10 +2393,36 @@ pub async fn store_token(
             ))
             .returning(Token::as_returning())
             .get_result(c)
-            .await
-            .map(Stored::Made)
+            .await?;
+        token_made(c, &t).await?;
+        Ok(Stored::Made(t))
     })
     .await
+}
+
+/// What the audit log calls a token: its label, or how it ends where it has none. Never the token.
+fn token_name(t: &Token) -> String {
+    match (t.label.as_str(), &t.last_six) {
+        ("", Some(end)) => format!("…{end}"),
+        (label, _) => label.to_owned(),
+    }
+}
+
+/// Who a token is for, as the audit log says it.
+fn token_for(t: &Token) -> Value {
+    match t.holder() {
+        Some(Who::Person(a)) => json!({"kind": "person", "id": a}),
+        Some(Who::Runner(r)) => json!({"kind": "runner", "id": r}),
+        None => Value::Null,
+    }
+}
+
+/// Write in the audit log that this token was made.
+async fn token_made(c: &mut AsyncPgConnection, t: &Token) -> Result<(), diesel::result::Error> {
+    let name = token_name(t);
+    let target = Some(("token", Some(t.id), name.as_str()));
+    let detail = json!({"for": token_for(t), "expires_at": t.expires_at});
+    record(c, Entry { org: Some(t.organization_id), action: "token.made", target, detail }).await
 }
 
 /// The token with this hash, expired and revoked ones too, so the caller can be told which it is.
@@ -2259,6 +2453,15 @@ pub async fn revoke_token(
 ) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
+        // Whether it still worked: revoking one twice is not written twice.
+        let live: Option<bool> = token::table
+            .filter(token::organization_id.eq(org))
+            .filter(token::id.eq(id))
+            .select(token::revoked_at.is_null())
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional()?;
         let mut q =
             diesel::update(token::table).filter(token::organization_id.eq(org)).filter(token::id.eq(id)).into_boxed();
         match who {
@@ -2276,6 +2479,12 @@ pub async fn revoke_token(
             return Ok(None);
         };
         diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(id.to_string()).execute(c).await?;
+        if live == Some(true) {
+            let name = token_name(&t);
+            let target = Some(("token", Some(id), name.as_str()));
+            let detail = json!({"for": token_for(&t)});
+            record(c, Entry { org: Some(org), action: "token.revoked", target, detail }).await?;
+        }
         Ok(Some(t))
     })
     .await
@@ -2340,7 +2549,7 @@ pub async fn over_tls(pool: &Pool) -> QueryResult<bool> {
     Ok(found.is_some_and(|s| s.ssl))
 }
 
-fn pool_error(e: diesel_async::pooled_connection::deadpool::PoolError) -> diesel::result::Error {
+pub(crate) fn pool_error(e: diesel_async::pooled_connection::deadpool::PoolError) -> diesel::result::Error {
     diesel::result::Error::QueryBuilderError(format!("no database connection: {e}").into())
 }
 
