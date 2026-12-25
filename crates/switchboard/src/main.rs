@@ -40,16 +40,17 @@ async fn main() -> anyhow::Result<()> {
         Err(_) => Ok(d),
     };
     let set = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let email_assumed = match set("SB_OIDC_EMAIL_VERIFIED").as_deref() {
+        None => false,
+        Some("assumed") => true,
+        Some(other) => anyhow::bail!("SB_OIDC_EMAIL_VERIFIED: `{other}` is not `assumed`, the one thing it can say"),
+    };
     let oidc = match (set("SB_OIDC_ISSUER"), set("SB_OIDC_AUDIENCE")) {
         (Some(issuer), Some(audience)) => {
-            let email_assumed = match set("SB_OIDC_EMAIL_VERIFIED").as_deref() {
-                None => false,
-                Some("assumed") => true,
-                Some(other) => {
-                    anyhow::bail!("SB_OIDC_EMAIL_VERIFIED: `{other}` is not `assumed`, the one thing it can say")
-                }
-            };
             Some(switchboard::OidcConfig { issuer, audience, amr: set("SB_OIDC_AMR"), email_assumed })
+        }
+        (None, None) if email_assumed => {
+            anyhow::bail!("SB_OIDC_EMAIL_VERIFIED is about an issuer's tokens: set SB_OIDC_ISSUER too, or unset it")
         }
         (None, None) => None,
         _ => anyhow::bail!("SB_OIDC_ISSUER and SB_OIDC_AUDIENCE go together: set both or neither"),

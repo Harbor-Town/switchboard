@@ -114,6 +114,8 @@ done
 saved() { sed -n "s/^$1=//p" "$DIR/settings.env" 2>/dev/null || :; }
 # Reading what was saved needs root, as the folder is root's alone. A dry run by anyone else plans a first run.
 domain=${domain:-$(saved DOMAIN)} cert=${cert:-$(saved CERT)} key=${key:-$(saved KEY)} bind=${bind:-$(saved BIND)}
+# Emails were taken as verified on the word of one issuer: that does not pass to another one.
+if [ -n "$issuer" ] && [ "$issuer" != "$(saved ISSUER)" ] && [ -z "$email_verified" ]; then email_verified=none; fi
 listen=${listen:-$(saved LISTEN)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
 email_verified=${email_verified:-$(saved EMAIL_VERIFIED)}

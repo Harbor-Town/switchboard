@@ -56,10 +56,17 @@ pub struct Proved {
     pub good_until: chrono::DateTime<chrono::Utc>,
 }
 
+/// A claim that is there, whatever it holds: a `null` too, which serde would otherwise read as a claim left out.
+fn said<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(from).map(Some)
+}
+
 #[derive(Deserialize)]
 struct Claims {
     email: Option<String>,
-    /// A boolean, though some issuers send it as text.
+    /// A boolean, though some issuers send it as text. A `null` is something said, and is not `true`: only a token
+    /// with no such claim at all says nothing.
+    #[serde(default, deserialize_with = "said")]
     email_verified: Option<Value>,
     #[serde(default)]
     amr: Vec<String>,

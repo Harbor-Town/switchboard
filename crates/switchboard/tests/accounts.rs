@@ -256,6 +256,17 @@ async fn an_id_token_shown_many_times_at_once_gives_one_token() {
 /// Okta leaves `email_verified` out of an ID token it gives with an access token. A server told to takes such an
 /// email as verified, and still refuses one the token says is not.
 #[tokio::test]
+async fn an_id_token_with_no_word_on_its_email_is_refused_and_told_of_the_setting() {
+    let (issuer, org) = trusting().await;
+    invite(&org.me, "bob@example.test", "member").await;
+    let mut claims = issuer.claims("bob@example.test");
+    claims.as_object_mut().unwrap().remove("email_verified");
+    let refused = sign_in(&org, json!({"id_token": issuer.sign(&claims), "handle": "bob"})).await.fails(401);
+    assert!(refused.contains("does not say its email is verified"), "{refused}");
+    assert!(refused.contains("SB_OIDC_EMAIL_VERIFIED=assumed"), "{refused}");
+}
+
+#[tokio::test]
 async fn an_issuer_that_leaves_the_word_out_is_believed_only_where_the_server_is_told_to() {
     let issuer = Issuer::start();
     let oidc = switchboard::OidcConfig {
@@ -274,6 +285,8 @@ async fn an_issuer_that_leaves_the_word_out_is_believed_only_where_the_server_is
 
     let refused = sign_in(&org, json!({"id_token": with(json!(false)), "handle": "bob"})).await.fails(401);
     assert!(refused.contains("not verified"), "{refused}");
+    let null = sign_in(&org, json!({"id_token": with(Value::Null), "handle": "bob"})).await.fails(401);
+    assert!(null.contains("not verified"), "{null}");
     let mut claims = issuer.claims("bob@example.test");
     claims.as_object_mut().unwrap().remove("email_verified");
     let unsaid = sign_in(&org, json!({"id_token": issuer.sign(&claims), "handle": "bob"})).await.ok();
@@ -309,7 +322,7 @@ async fn an_email_in_two_orgs_says_which_one_it_means() {
 #[case::made_long_ago(json!({"iat": now() - 3600, "exp": now() + 3600}), "too old")]
 #[case::made_who_knows_when(json!({"iat": null}), "too old")]
 #[case::an_unverified_email(json!({"email_verified": false}), "not verified")]
-#[case::no_word_on_the_email(json!({"email_verified": null}), "does not say its email is verified")]
+#[case::a_null_for_the_verified_email(json!({"email_verified": null}), "not verified")]
 #[case::no_email(json!({"email": null}), "no email")]
 #[case::a_sign_in_that_skipped_the_code(json!({"amr": []}), "`otp`")]
 #[case::a_sign_in_by_another_means(json!({"amr": ["pwd"]}), "`otp`")]
