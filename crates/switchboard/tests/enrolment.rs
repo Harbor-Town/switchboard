@@ -122,6 +122,35 @@ async fn a_code_that_ran_out_was_withdrawn_or_never_was_makes_nothing() {
     assert!(!names(&bob.get("/v1/runners").await.ok()).iter().any(|n| ["late", "gone"].contains(n)));
 }
 
+/// A person who asks again for a machine, having lost the first code or given up on it, has one code that works: the
+/// newest. Someone else's code for that name is theirs, and stays.
+#[tokio::test]
+async fn asking_again_for_a_machine_withdraws_the_code_asked_for_before() {
+    let org = Org::new().await;
+    let (bob, _) = org.person("bob").await;
+    let first = code(&bob, "desk").await;
+    let others = code(&org.me, "desk").await;
+    let second = bob.post("/v1/enrolments", json!({"name": "desk"})).await.ok();
+    let waiting = bob.get("/v1/enrolments").await.ok();
+    assert_eq!(waiting["enrolments"].as_array().unwrap().len(), 1, "{waiting}");
+    assert_eq!(waiting["enrolments"][0]["id"], second["id"]);
+    assert_eq!(machine(&org).post("/v1/enrol", json!({"code": first})).await.status, 404);
+    assert_eq!(org.me.get("/v1/enrolments").await.ok()["enrolments"].as_array().unwrap().len(), 1);
+
+    machine(&org).post("/v1/enrol", json!({"code": second["code"]})).await.ok();
+    machine(&org).post("/v1/enrol", json!({"code": others})).await.fails(409);
+
+    // At the limit of codes waiting, a new one for a name that has one takes its place, and is not one more.
+    for n in 0..10 {
+        code(&bob, &format!("machine {n}")).await;
+    }
+    code(&bob, "machine 3").await;
+    assert_eq!(bob.get("/v1/enrolments").await.ok()["enrolments"].as_array().unwrap().len(), 10);
+    assert!(bob.post("/v1/enrolments", json!({"name": "one more"})).await.fails(409).contains("10 codes waiting"));
+    let after = bob.get("/v1/enrolments").await.ok();
+    assert_eq!(after["enrolments"].as_array().unwrap().len(), 10, "a refused ask makes no code");
+}
+
 #[tokio::test]
 async fn only_a_person_asks_and_within_limits() {
     let org = Org::new().await;
@@ -151,7 +180,8 @@ async fn only_a_person_asks_and_within_limits() {
 async fn what_is_in_the_way_leaves_the_code_to_be_used_after() {
     let org = Org::new().await;
     let (bob, _) = org.person("bob").await;
-    let (first, second) = (code(&bob, "desk").await, code(&bob, "desk").await);
+    // Two people's codes for one name: the first used takes it.
+    let (first, second) = (code(&org.me, "desk").await, code(&bob, "desk").await);
     machine(&org).post("/v1/enrol", json!({"code": first})).await.ok();
     assert!(
         machine(&org)
@@ -163,7 +193,7 @@ async fn what_is_in_the_way_leaves_the_code_to_be_used_after() {
 
     let full = code(&bob, "the eleventh").await;
     let mut made = Vec::new();
-    for n in 0..9 {
+    for n in 0..10 {
         made.push(bob.post("/v1/runners", json!({"name": format!("r{n}")})).await.ok());
     }
     assert!(machine(&org).post("/v1/enrol", json!({"code": full})).await.fails(409).contains("already has 10 runners"));

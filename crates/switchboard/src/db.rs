@@ -1442,7 +1442,8 @@ pub enum EnrolmentMade {
 }
 
 /// Keep a code for adding a machine called `name` as `owner`, who came with the token `by`, unless they have
-/// `at_most` waiting already. The org's enrolments that ended a day ago or more are removed here.
+/// `at_most` waiting already, not counting one for that name, which this withdraws. The org's enrolments that ended
+/// a day ago or more are removed here.
 ///
 /// The owner's row is held, so the count holds however many are asked for at once, and so that it is made only
 /// while the caller's token still works: `revoke_all_tokens` holds the same row while it withdraws their codes, so
@@ -1476,9 +1477,11 @@ pub async fn create_enrolment(
             .filter(enrolment::organization_id.eq(org))
             .filter(enrolment::expires_at.lt(Utc::now() - chrono::Duration::days(1)));
         diesel::delete(old).execute(c).await?;
+        // A code still waiting for this name is not counted: the new one takes its place.
         let waiting: i64 = enrolment::table
             .filter(enrolment::organization_id.eq(org))
             .filter(enrolment::owner_id.eq(owner))
+            .filter(enrolment::name.ne(name))
             .filter(enrolment::used_at.is_null())
             .filter(enrolment::expires_at.gt(diesel::dsl::now))
             .count()
@@ -1487,6 +1490,14 @@ pub async fn create_enrolment(
         if waiting >= at_most {
             return Ok(EnrolmentMade::TooMany);
         }
+        // A new code for a name withdraws the owner's earlier one that is still waiting for it, as a code shown once
+        // and lost would otherwise be: of one person's codes for one machine, only the newest makes it.
+        let earlier = enrolment::table
+            .filter(enrolment::organization_id.eq(org))
+            .filter(enrolment::owner_id.eq(owner))
+            .filter(enrolment::name.eq(name))
+            .filter(enrolment::used_at.is_null());
+        diesel::delete(earlier).execute(c).await?;
         diesel::insert_into(enrolment::table)
             .values((
                 enrolment::id.eq(Uuid::now_v7()),

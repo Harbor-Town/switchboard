@@ -28,6 +28,8 @@
 #   --name NAME      the runner's name in its org (default: the machine's name). Not with a code, which has its name
 #   --harness NAME   what an agent that names no harness runs on: claude, codex, gemini, opencode, or a command line
 #   --token-stdin    with --url: the runner is already made, and its token is on standard input
+#   --from URL       the folder the runner is downloaded from, such as a release candidate's on GitHub (default: its
+#                    release's folder on dl.harbor.town). It is still kept only if it is the file pinned below
 #   --dry-run        print the plan and stop
 set -eu
 
@@ -55,7 +57,7 @@ die() {
   exit 1
 }
 
-url='' name='' harness='' code='' given='' dry_run=0
+url='' name='' harness='' code='' from='' given='' dry_run=0
 # give <how>: how the sign-in is handed over, which is one way at most.
 give() {
   [ -z "$given" ] || [ "$given" = "$1" ] || die "--$given and --$1 are two ways to sign in: give one"
@@ -63,9 +65,11 @@ give() {
 }
 while [ $# -gt 0 ]; do
   case $1 in
-    --url | --name | --harness | --code)
+    --url | --name | --harness | --code | --from)
       [ $# -ge 2 ] || die "$1 needs a value"
-      case $1 in --url) url=$2 ;; --name) name=$2 ;; --harness) harness=$2 ;; --code) code=$2 && give code ;; esac
+      case $1 in
+        --url) url=$2 ;; --name) name=$2 ;; --harness) harness=$2 ;; --code) code=$2 && give code ;; --from) from=$(printf '%s' "$2" | sed 's:/*$::'); [ -n "$from" ] || die "--from needs the folder the runner is in" ;;
+      esac
       shift 2
       ;;
     --token-stdin) give token-stdin && shift ;;
@@ -96,7 +100,7 @@ case $(uname -m) in
   *) die "there is no runner for a $(uname -m) machine: only x86_64 and aarch64" ;;
 esac
 runner_file=harbor-runner-$RUNNER_VERSION-linux-$arch
-runner_url=$RUNNER_FROM/$RUNNER_VERSION/$runner_file.tar.gz
+runner_url=${from:-$RUNNER_FROM/$RUNNER_VERSION}/$runner_file.tar.gz
 node_file=node-v$NODE_VERSION-linux-$node_arch
 node_url=$NODE_FROM/v$NODE_VERSION/$node_file.tar.xz
 
