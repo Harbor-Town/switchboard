@@ -629,7 +629,7 @@ revokes the one before.
 
 | Route | Who | Body | Does |
 | --- | --- | --- | --- |
-| `POST /v1/invites` | an admin | `email`, optionally `role` (default `member`), `days` (1 to 30, default 7) | Makes an invite. The answer has `code`, this once: `harbor_i_` and 64 hex digits (`harbor_invite_` before 0.2.5, and those still work). The server keeps only its hash. |
+| `POST /v1/invites` | an admin | `email`, optionally `role` (default `member`), `days` (1 to 30, default 7) | Makes an invite. The answer has `code`, this once: `harbor_i_` and 64 hex digits (`harbor_invite_` before 0.3.0, and those still work). The server keeps only its hash. |
 | `GET /v1/invites` | an admin | | `{"invites": [...]}`, newest first, without codes. |
 | `POST /v1/invites/{id}/revoke` | an admin | `{}` | Takes an open invite back. 404 if it is not open. |
 | `POST /v1/invites/check` | anyone | `code` | `{"open": false}`, or `{"open": true, "email", "role", "org", "org_slug", "org_name", "expires_at"}`. It uses nothing up. |
