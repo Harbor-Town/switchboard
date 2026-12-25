@@ -107,16 +107,19 @@ pub(super) async fn sign_in_organizations(State(app): Ctx, Json(b): Json<Proof>)
         return Err(ApiError::new(422, "send an `id_token`"));
     };
     let proved = oidc.prove(id_token).await?;
-    let organizations: Vec<Value> =
-        db::orgs_of(&app.pool, &proved.email, app.everyone_joins()).await?.into_iter().map(organization).collect();
+    let organizations: Vec<Value> = db::orgs_of(&app.pool, &proved.email, Some(&proved.subject), app.everyone_joins())
+        .await?
+        .into_iter()
+        .map(organization)
+        .collect();
     Ok(Json(json!({"email": proved.email, "organizations": organizations})))
 }
 
 /// Show a fresh ID token, so that the tokens of whoever it names go on working. Where this server asks the issuer
 /// again (`SB_OIDC_SESSION`), a person's tokens and their runners' work only so long after the issuer made the
-/// newest ID token shown for their email, here or at sign-in. An app asks its issuer for a new one in the
+/// newest ID token shown for their account there, here or at sign-in. An app asks its issuer for a new one in the
 /// background and sends it here before that time is up. It takes no token of this server's: the ID token says who,
-/// and it counts in every org that knows the email. Nothing is spent, and an old ID token moves nothing back.
+/// by its `sub`, and it counts in every org they are in. Nothing is spent, and an old ID token moves nothing back.
 pub(super) async fn prove(State(app): Ctx, Json(b): Json<Proof>) -> Reply {
     let Some(oidc) = &app.oidc else {
         return Err(ApiError::new(403, "this server trusts no issuer, and asks for no proof"));
@@ -125,7 +128,10 @@ pub(super) async fn prove(State(app): Ctx, Json(b): Json<Proof>) -> Reply {
         return Err(ApiError::new(422, "send an `id_token`"));
     };
     let proved = oidc.prove(id_token).await?;
-    let at = db::prove(&app.pool, &proved.email, proved.at).await?.ok_or_else(not_invited)?;
+    let at = db::prove(&app.pool, &proved.subject, proved.at).await?.ok_or_else(|| {
+        ApiError::new(403, "nobody on this server has signed in as that account at the issuer: sign in first")
+    })?;
+    app.proved();
     let until = oidc.cfg.sessions.map(|s| at + s.people);
     Ok(Json(json!({"email": proved.email, "proved_at": at, "good_until": until})))
 }
@@ -158,7 +164,8 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
             let org = match &b.org {
                 Some(org) => id(org)?,
                 None => {
-                    let mut orgs = db::orgs_of(&app.pool, &proved.email, app.everyone_joins()).await?;
+                    let mut orgs =
+                        db::orgs_of(&app.pool, &proved.email, Some(&proved.subject), app.everyone_joins()).await?;
                     match orgs.len() {
                         0 => {
                             // In no org, so it is the server's own log that says who was turned away.
@@ -179,7 +186,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                     }
                 }
             };
-            proof = Some((proved.hash, proved.good_until, proved.at));
+            proof = Some((proved.hash, proved.good_until, proved.at, proved.subject));
             (org, proved.email, None)
         }
         (None, Some(code), None) => {
@@ -193,13 +200,14 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         }
     };
     let new_handle = new_handle.map(str::to_owned);
+    let subject = proof.as_ref().map(|(_, _, _, subject)| subject.clone());
     let app2 = app.clone();
     // Run it to the end even if the caller hangs up: an invite is used once, and whoever used it must get in.
     let done = audit::spawn(async move {
         let everyone = app2.everyone_joins();
-        let done =
-            db::sign_in(&app2.pool, org, &address, by_invite, everyone, new_handle.as_deref(), new_name.as_deref())
-                .await;
+        let (handle, name) = (new_handle.as_deref(), new_name.as_deref());
+        let proven = db::Proven { email: &address, subject: subject.as_deref(), by_invite };
+        let done = db::sign_in(&app2.pool, org, proven, everyone, handle, name).await;
         if done.is_ok() {
             app2.directory_changed(org);
         }
@@ -208,6 +216,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
             Ok(db::SignedIn::NotInvited) if by_invite.is_some() => Some("invite_not_open"),
             Ok(db::SignedIn::NotInvited) => Some("not_invited"),
             Ok(db::SignedIn::Removed) => Some("removed"),
+            Ok(db::SignedIn::OtherAccount) => Some("other_account"),
             _ => None,
         };
         if let Some(why) = why {
@@ -236,6 +245,12 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         Ok(db::SignedIn::Removed) => {
             return Err(ApiError::new(403, "you were removed from this org; an admin can invite you back"));
         }
+        Ok(db::SignedIn::OtherAccount) => {
+            return Err(ApiError::new(
+                403,
+                "that email is someone's in this org, and the issuer says you are a different account from theirs; an admin can invite the email again to say it is you",
+            ));
+        }
         Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
             return Ok(needs(StatusCode::CONFLICT, "handle", "that handle is taken; pick another", which().await?));
         }
@@ -243,7 +258,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
     };
     // An ID token gives one token in an org. It is spent only here, where one is about to be given: asked which org
     // or for a handle, the caller shows the same one again.
-    if let Some((hash, good_until, at)) = proof {
+    if let Some((hash, good_until, at, subject)) = proof {
         if !db::spend_sign_in(&app.pool, org, &hash, good_until).await? {
             return Err(ApiError::new(
                 401,
@@ -251,9 +266,8 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
             ));
         }
         // The issuer has just vouched for them, and the token they are about to get works from that.
-        if let Some(email) = &who.email {
-            db::prove(&app.pool, email, at).await?;
-        }
+        db::prove(&app.pool, &subject, at).await?;
+        app.proved();
     }
     let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at, None, None).await?;
     let (org_slug, org_name) = db::org_info(&app.pool, org).await?;
@@ -537,7 +551,7 @@ pub(super) async fn set_email(
     Json(b): Json<NewEmail>,
 ) -> Reply {
     let them = id(&them)?;
-    let mut proved_at = None;
+    let mut account = None;
     let address = match (&app.oidc, &b.email, &b.id_token) {
         (_, Some(_), Some(_)) => return Err(ApiError::new(422, "send an `email` or an `id_token`, not both")),
         (_, None, None) => {
@@ -568,19 +582,21 @@ pub(super) async fn set_email(
                     "the ID token is refused: it has already been used in this org; sign in again",
                 ));
             }
-            proved_at = Some(proved.at);
+            account = Some((proved.subject, proved.at));
             Some(proved.email)
         }
     };
-    let a = db::set_email(&app.pool, p.org, them, address.as_deref()).await.map_err(|e| match e {
+    let subject = account.as_ref().map(|(subject, _)| subject.as_str());
+    let a = db::set_email(&app.pool, p.org, them, address.as_deref(), subject).await.map_err(|e| match e {
         diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _) => {
-            ApiError::new(409, "someone else in this org has that email")
+            ApiError::new(409, "someone else in this org has that email, or is that account at the issuer")
         }
         e => e.into(),
     })?;
-    // The email is theirs from here, and the issuer has just vouched for it.
-    if let (Some(email), Some(at), Some(_)) = (&address, proved_at, &a) {
-        db::prove(&app.pool, email, at).await?;
+    // They are that account from here, and the issuer has just vouched for it.
+    if let (Some((subject, at)), Some(_)) = (&account, &a) {
+        db::prove(&app.pool, subject, *at).await?;
+        app.proved();
     }
     app.forget_directory(p.org);
     Ok(Json(person(&a.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?, true)))

@@ -85,6 +85,11 @@ pub struct App {
     /// Tokens known to be revoked or expired, and what their holder is told. Neither is ever undone, so these are
     /// refused from here for good, without a read.
     dead: Mutex<HashMap<[u8; 32], String>>,
+    /// Tokens found waiting on the issuer's word, what their holder is told, and when. Unlike the dead these work
+    /// again, so each is refused from here only for `LAPSED`, or until this instance hears the issuer vouch.
+    lapsed: Mutex<HashMap<[u8; 32], (&'static str, Instant)>>,
+    /// How many times the issuer's word has been taken here. A token read from before one is not kept as lapsed.
+    proofs: AtomicU64,
     /// How many tokens can be looked up in the database at once. See `check`.
     lookups: tokio::sync::Semaphore,
     /// Tells open streams a token was revoked, so one signed in with it closes. Nil means "some may have been".
@@ -107,6 +112,16 @@ pub struct App {
 /// How long a token is trusted before it is read again. Revoking one is announced, so this only matters if the
 /// announcement is lost.
 const KEEP: Duration = Duration::from_secs(10);
+
+/// How long a token found waiting on the issuer's word is refused without a read. A client that keeps asking with
+/// one then costs a read this often, and a word given on another instance takes this long to count here.
+const LAPSED: Duration = Duration::from_secs(2);
+
+/// What the holder of a token is told when the issuer's word for them has run out, and for a runner's token, its
+/// owner's. Short enough to be the reason a stream closes with.
+const NO_PROOF: &str = "the issuer has not vouched for you lately: send a fresh ID token to POST /v1/sign-in/proof";
+const NO_OWNERS_PROOF: &str =
+    "the issuer has not vouched for this runner's owner lately: it works again when their app renews it";
 
 /// The most dead tokens remembered. Only tokens that were once issued get in, so this is far more than there are.
 const DEAD_MAX: usize = 100_000;
@@ -210,12 +225,18 @@ impl App {
         if let Some(why) = self.dead.lock().unwrap().get(hash) {
             return Err(ApiError::new(401, why.clone()));
         }
+        if let Some((why, at)) = self.lapsed.lock().unwrap().get(hash)
+            && at.elapsed() < LAPSED
+        {
+            return Err(ApiError::needing(401, *why, "proof"));
+        }
         // Only a token this instance has never seen good takes a lookup. One it has is read again at once.
         let _lookup = match kept {
             Some(_) => None,
             None => Some(self.lookups.acquire().await.map_err(|_| ApiError::new(500, "the server is stopping"))?),
         };
         let before = self.forgotten.load(Ordering::SeqCst);
+        let proofs = self.proofs.load(Ordering::SeqCst);
         let t = db::token_by_hash(&self.pool, hash).await?.ok_or(ApiError::new(401, "unknown token"))?;
         let why = match t.revoked_at {
             Some(at) => Some(format!("this token was revoked at {}", at.format("%Y-%m-%d %H:%M UTC"))),
@@ -242,17 +263,21 @@ impl App {
             };
             match db::proved_at(&self.pool, who).await?.map(|at| at + length) {
                 Some(until) if until > Utc::now() => good_until = good_until.min(until),
-                // Not remembered as dead: it works again as soon as the issuer vouches again.
+                // Not remembered as dead: it works again as soon as the issuer vouches again. It is remembered
+                // for a moment, so that a client that keeps asking meanwhile reads the database once in that time.
                 _ => {
                     self.tokens.lock().unwrap().remove(hash);
                     let why = match who {
-                        Who::Person(_) => {
-                            "this server's issuer has not vouched for you lately: get a fresh ID token from it and send it to POST /v1/sign-in/proof"
-                        }
-                        Who::Runner(_) => {
-                            "this server's issuer has not vouched for this runner's owner lately: it works again once their app has shown it a fresh ID token"
-                        }
+                        Who::Person(_) => NO_PROOF,
+                        Who::Runner(_) => NO_OWNERS_PROOF,
                     };
+                    let mut lapsed = self.lapsed.lock().unwrap();
+                    if lapsed.len() >= DEAD_MAX {
+                        lapsed.clear();
+                    }
+                    if self.proofs.load(Ordering::SeqCst) == proofs {
+                        lapsed.insert(*hash, (why, Instant::now()));
+                    }
                     return Err(ApiError::needing(401, why, "proof"));
                 }
             }
@@ -266,6 +291,13 @@ impl App {
             tokens.insert(*hash, (p, Instant::now()));
         }
         Ok(p)
+    }
+
+    /// The issuer vouched for someone here. Whichever tokens were waiting on that are read again when next shown.
+    pub fn proved(&self) {
+        let mut lapsed = self.lapsed.lock().unwrap();
+        self.proofs.fetch_add(1, Ordering::SeqCst);
+        lapsed.clear();
     }
 
     /// A token was revoked, here or on another instance. Nil means any may have been.
@@ -445,6 +477,8 @@ impl App {
             tokens: Mutex::default(),
             forgotten: AtomicU64::new(0),
             dead: Mutex::default(),
+            lapsed: Mutex::default(),
+            proofs: AtomicU64::new(0),
             lookups: tokio::sync::Semaphore::new((pool_size / 4).max(1)),
             revoked: tokio::sync::broadcast::channel(64).0,
             people: Buckets::new(limits.person),

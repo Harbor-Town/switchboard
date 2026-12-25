@@ -1285,7 +1285,7 @@ async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) 
     };
     match (accounts::given(q.email.as_deref())?, q.slug.as_deref()) {
         (Some(email), None) => {
-            let organizations = found(db::orgs_of(&app.pool, &email, app.everyone_joins()).await?);
+            let organizations = found(db::orgs_of(&app.pool, &email, None, app.everyone_joins()).await?);
             Ok(Json(json!({"email": email, "organizations": organizations})))
         }
         (None, Some(named)) => {
@@ -1879,24 +1879,36 @@ async fn pump(
                     Err(RecvError::Lagged(_)) => true,
                     Err(RecvError::Closed) => return Ok(()),
                 };
-                if maybe && let Err(ApiError(_, why, _)) = app.check(&p.hash).await {
-                    return close(out, &why).await;
+                if maybe && let Err(e) = app.check(&p.hash).await {
+                    return close(out, &e).await;
                 }
             }
             // The token has run out, or the issuer's word for its holder has. That word may have been given again
             // since this stream opened, and then the stream stays for as long as the new one holds.
             () = &mut expires => match app.check(&p.hash).await {
-                _ if p.expires_at <= Utc::now() => return close(out, "this token expired; ask for a new one").await,
+                _ if p.expires_at <= Utc::now() => {
+                    return close(out, &ApiError::new(401, "this token expired; ask for a new one")).await;
+                }
                 Ok(now) => expires.as_mut().reset(tokio::time::Instant::now() + left(&now)),
-                Err(ApiError(_, why, _)) => return close(out, &why).await,
+                Err(e) => return close(out, &e).await,
             },
         }
     }
 }
 
-/// Close a stream, saying why. 4001 is "sign in again".
-async fn close(mut out: futures_util::stream::SplitSink<WebSocket, Message>, why: &str) -> anyhow::Result<()> {
-    let frame = axum::extract::ws::CloseFrame { code: 4001, reason: why.chars().take(120).collect::<String>().into() };
+/// Close a stream whose token could not be checked again, saying why. 4001 is "sign in again": the token was
+/// revoked or has expired. 4002 is "show the issuer's word again": the token is good, and works once a fresh ID
+/// token has been shown (`POST /v1/sign-in/proof`). Anything else that kept it from being checked, such as a
+/// database that did not answer, is 1013, "try again later": the stream is closed all the same, since a token
+/// that cannot be checked is not taken, but the client has nothing to put right.
+async fn close(mut out: futures_util::stream::SplitSink<WebSocket, Message>, e: &ApiError) -> anyhow::Result<()> {
+    let ApiError(status, why, needs) = e;
+    let code = match (*status, *needs) {
+        (StatusCode::UNAUTHORIZED, Some("proof")) => 4002,
+        (StatusCode::UNAUTHORIZED, _) => 4001,
+        _ => 1013,
+    };
+    let frame = axum::extract::ws::CloseFrame { code, reason: why.chars().take(120).collect::<String>().into() };
     out.send(Message::Close(Some(frame))).await?;
     Ok(())
 }

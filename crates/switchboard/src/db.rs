@@ -176,6 +176,9 @@ pub struct Actor {
     /// are shown it.
     #[serde(skip)]
     pub email: Option<String>,
+    /// Who a person is at the issuer: the `sub` of the ID token they first signed in with. Shown to nobody.
+    #[serde(skip)]
+    pub subject: Option<String>,
     /// A person's: `admin` or `member`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -970,15 +973,21 @@ pub async fn invite_by_hash(pool: &Pool, code_hash: &[u8]) -> Result<Option<Invi
 /// The orgs an email can sign in to: those where it is a person who was not removed, and those with an open invite
 /// to it, or that allow it. `everyone` is the slug of the org that anyone the issuer signs in may join, if the server
 /// is set to have one: it is there too, unless they were removed from it. Each with its slug and name, by slug.
+///
+/// `subject` is who the issuer says they are, where an ID token proved the email: an org they are in as that
+/// account is theirs to sign in to even if their email has changed since.
 pub async fn orgs_of(
     pool: &Pool,
     email: &str,
+    subject: Option<&str>,
     everyone: Option<&str>,
 ) -> Result<Vec<(Uuid, String, String)>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let known = diesel::dsl::sql::<st::Bool>("(EXISTS (SELECT 1 FROM actor a WHERE a.organization_id = organization.id AND a.removed_at IS NULL AND a.email = ")
+    let known = diesel::dsl::sql::<st::Bool>("(EXISTS (SELECT 1 FROM actor a WHERE a.organization_id = organization.id AND a.removed_at IS NULL AND (a.email = ")
         .bind::<st::Text, _>(email)
-        .sql(") OR EXISTS (SELECT 1 FROM invite i WHERE i.organization_id = organization.id AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now() AND i.email = ")
+        .sql(" OR a.subject = ")
+        .bind::<st::Nullable<st::Text>, _>(subject)
+        .sql(")) OR EXISTS (SELECT 1 FROM invite i WHERE i.organization_id = organization.id AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now() AND i.email = ")
         .bind::<st::Text, _>(email)
         .sql(") OR EXISTS (SELECT 1 FROM allowed_email l WHERE l.organization_id = organization.id AND l.email = ")
         .bind::<st::Text, _>(email)
@@ -1164,6 +1173,8 @@ pub enum SignedIn {
     NotInvited,
     /// They were removed, and no invite is open to bring them back.
     Removed,
+    /// Someone in the org has the email, as another account at the issuer, and no invite is open for it.
+    OtherAccount,
 }
 
 /// Why a change that takes several steps stopped: the database refused, or there was nothing to do and this is the
@@ -1179,6 +1190,15 @@ impl<T> From<diesel::result::Error> for Stop<T> {
     }
 }
 
+/// What someone signing in has proved: an email, and either the account an issuer says they are or the invite
+/// whose code they had.
+#[derive(Clone, Copy)]
+pub struct Proven<'a> {
+    pub email: &'a str,
+    pub subject: Option<&'a str>,
+    pub by_invite: Option<Uuid>,
+}
+
 /// Sign an email in to an org. Whoever calls has already proved the email is theirs: by an ID token, in which case
 /// the email's open invite is used if it has one, or by an invite's code, in which case `by_invite` is that invite.
 ///
@@ -1187,27 +1207,34 @@ impl<T> From<diesel::result::Error> for Stop<T> {
 ///
 /// An email the org allows (`allow`) is as good as an invite to it, where an ID token proves it. And `everyone` is
 /// the slug of the org that whoever has such a token may join as a member, though not come back to once removed.
+///
+/// `subject` is who the issuer says they are, where an ID token proved the email. Someone in the org as that account
+/// is who signs in, whatever email the token has. Otherwise whoever has the email does, and is that account from
+/// then on: the same email under another account is refused, until an admin invites or allows the email again,
+/// which says that whoever proves it now is that person.
 pub async fn sign_in(
     pool: &Pool,
     org: Uuid,
-    email: &str,
-    by_invite: Option<Uuid>,
+    proven: Proven<'_>,
     everyone: Option<&str>,
     handle: Option<&str>,
     name: Option<&str>,
 ) -> Result<SignedIn, diesel::result::Error> {
+    let Proven { email, subject, by_invite } = proven;
     let mut c = pool.get().await.map_err(pool_error)?;
     let done = c
         .transaction(async |c| {
             // The org's row is locked first, as a post locks it, and so two sign-ins with one invite take turns.
             let seq = next_seq(c, org).await?;
-            let known: Option<Actor> = actor::table
-                .filter(actor::organization_id.eq(org))
-                .filter(actor::email.eq(email))
-                .select(Actor::as_select())
-                .first(c)
-                .await
-                .optional()?;
+            let here = actor::table.filter(actor::organization_id.eq(org));
+            let as_account: Option<Actor> = match subject {
+                Some(s) => here.filter(actor::subject.eq(s)).select(Actor::as_select()).first(c).await.optional()?,
+                None => None,
+            };
+            let known: Option<Actor> = match as_account {
+                Some(a) => Some(a),
+                None => here.filter(actor::email.eq(email)).select(Actor::as_select()).first(c).await.optional()?,
+            };
             let mut open = invite::table
                 .filter(invite::organization_id.eq(org))
                 .filter(invite::email.eq(email))
@@ -1264,11 +1291,37 @@ pub async fn sign_in(
                     .map(|_| "member".to_owned()),
                 (_, role) => role,
             };
+            // Who they are at the issuer is written the first time it says, and again when an admin has let the
+            // email in anew. Gives whether it changed.
+            let account = async |c: &mut AsyncPgConnection, a: &Actor| {
+                let Some(s) = subject.filter(|s| a.subject.as_deref() != Some(*s)) else { return Ok(false) };
+                diesel::update(actor::table.find(a.id)).set(actor::subject.eq(s)).execute(c).await?;
+                if let Some(was) = &a.subject {
+                    forget_proof(c, was).await?;
+                    let target = Some(("person", Some(a.id), a.handle.as_str()));
+                    let detail = json!({"by": "invite"});
+                    record(c, Entry { org: Some(org), action: "person.account_changed", target, detail }).await?;
+                }
+                Ok::<_, diesel::result::Error>(true)
+            };
             match (known, role) {
                 // By a code, the code must be good even for someone who is already in.
                 (Some(_), None) if by_invite.is_some() => Err(Stop::With(SignedIn::NotInvited)),
-                (Some(a), role) if a.removed_at.is_none() => {
-                    if role.is_none() {
+                // The email is someone's here, and the issuer says this is not them.
+                (Some(a), None)
+                    if a.removed_at.is_none()
+                        && subject.is_some()
+                        && a.subject.is_some()
+                        && a.subject.as_deref() != subject =>
+                {
+                    Err(Stop::With(SignedIn::OtherAccount))
+                }
+                (Some(mut a), role) if a.removed_at.is_none() => {
+                    let bound = account(c, &a).await?;
+                    if bound {
+                        a.subject = subject.map(str::to_owned);
+                    }
+                    if role.is_none() && !bound {
                         return Err(Stop::With(SignedIn::In(Box::new(a))));
                     }
                     accept(c, a.id).await?;
@@ -1295,7 +1348,11 @@ pub async fn sign_in(
                 (Some(_), None) => Err(Stop::With(SignedIn::Removed)),
                 (Some(a), Some(role)) => {
                     let back: Actor = diesel::update(actor::table.find(a.id))
-                        .set((actor::removed_at.eq(None::<DateTime<Utc>>), actor::role.eq(role)))
+                        .set((
+                            actor::removed_at.eq(None::<DateTime<Utc>>),
+                            actor::role.eq(role),
+                            actor::subject.eq(subject),
+                        ))
                         .returning(Actor::as_returning())
                         .get_result(c)
                         .await?;
@@ -1317,6 +1374,7 @@ pub async fn sign_in(
                             actor::handle.eq(handle),
                             actor::name.eq(name.unwrap_or(handle)),
                             actor::email.eq(email),
+                            actor::subject.eq(subject),
                             actor::role.eq(role),
                         ))
                         .returning(Actor::as_returning())
@@ -1410,11 +1468,15 @@ pub async fn change_person(
                     Vec::new(),
                 ),
                 PersonChange::Remove | PersonChange::Delete => {
+                    // Who they were at the issuer goes: brought back, they are whoever then proves the email.
                     let mut gone: Actor = diesel::update(actor::table.find(id))
-                        .set(actor::removed_at.eq(diesel::dsl::now))
+                        .set((actor::removed_at.eq(diesel::dsl::now), actor::subject.eq(None::<String>)))
                         .returning(Actor::as_returning())
                         .get_result(c)
                         .await?;
+                    if let Some(account) = &them.subject {
+                        forget_proof(c, account).await?;
+                    }
                     if matches!(change, PersonChange::Delete) {
                         // Their email goes from every invite too: the one they came in by, whatever email it was
                         // to, and any to the email they have now.
@@ -1425,14 +1487,6 @@ pub async fn change_person(
                                 .set(actor::email.eq(None::<String>))
                                 .execute(c)
                                 .await?;
-                            // And from when it was last proved, unless they are still someone in another org.
-                            diesel::sql_query(
-                                "DELETE FROM proof WHERE email = $1 \
-                                 AND NOT EXISTS (SELECT 1 FROM actor WHERE email = $1 AND removed_at IS NULL)",
-                            )
-                            .bind::<st::Text, _>(&email)
-                            .execute(c)
-                            .await?;
                             diesel::delete(theirs.filter(invite::email.eq(email))).execute(c).await?;
                         }
                         // With nobody left, an invite still open would bring someone into an org with no admin.
@@ -1530,11 +1584,15 @@ pub async fn change_person(
 
 /// Give a person an email, or take it away. Nothing is logged: an email is not part of what the directory shows.
 /// None if no person of the org has that id.
+///
+/// `subject` is the account at the issuer that proved the email, and they are that account from here. With none,
+/// they are no account: whoever next signs in with the email is them, and until then the issuer vouches for no one.
 pub async fn set_email(
     pool: &Pool,
     org: Uuid,
     id: Uuid,
     email: Option<&str>,
+    subject: Option<&str>,
 ) -> Result<Option<Actor>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
@@ -1544,20 +1602,26 @@ pub async fn set_email(
             .filter(actor::kind.eq("person"))
             // Someone removed stays removed: an email given to them afterwards would let an invite bring them back.
             .filter(actor::removed_at.is_null());
-        let before: Option<Option<String>> = them.select(actor::email).for_no_key_update().first(c).await.optional()?;
+        let before: Option<(Option<String>, Option<String>)> =
+            them.select((actor::email, actor::subject)).for_no_key_update().first(c).await.optional()?;
         let changed: Option<Actor> = diesel::update(them)
-            .set(actor::email.eq(email))
+            .set((actor::email.eq(email), actor::subject.eq(subject)))
             .returning(Actor::as_returning())
             .get_result(c)
             .await
             .optional()?;
+        if let Some((_, Some(account))) = &before
+            && Some(account.as_str()) != subject
+        {
+            forget_proof(c, account).await?;
+        }
         // Every instance keeps the directory, emails and all, so each must read it again.
         diesel::sql_query("SELECT pg_notify('sb_directory', $1)")
             .bind::<st::Text, _>(org.to_string())
             .execute(c)
             .await?;
         // Given the email they had, nothing changed, and nothing is written.
-        if let (Some(a), Some(was)) = (&changed, before)
+        if let (Some(a), Some((was, _))) = (&changed, before)
             && was.as_deref() != email
         {
             let target = Some(("person", Some(id), a.handle.as_str()));
@@ -2434,27 +2498,26 @@ async fn token_made(c: &mut AsyncPgConnection, t: &Token) -> Result<(), diesel::
     record(c, Entry { org: Some(t.organization_id), action: "token.made", target, detail }).await
 }
 
-/// The token with this hash, expired and revoked ones too, so the caller can be told which it is.
 #[derive(QueryableByName)]
 struct ProvedAt {
     #[diesel(sql_type = st::Timestamptz)]
     at: DateTime<Utc>,
 }
 
-/// Write that the issuer vouched for this email at `at`, if someone here has it. Gives the newest time it was
-/// vouched for, which an older proof than the one kept does not change, or None if no one here has the email.
+/// Write that the issuer vouched for this subject at `at`, if someone here is that account. Gives the newest time
+/// it was vouched for, which an older proof than the one kept does not change, or None if no one here is.
 pub async fn prove(
     pool: &Pool,
-    email: &str,
+    subject: &str,
     at: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let kept: Option<ProvedAt> = diesel::sql_query(
-        "INSERT INTO proof (email, at) \
-         SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM actor WHERE email = $1 AND kind = 'person' AND removed_at IS NULL) \
-         ON CONFLICT (email) DO UPDATE SET at = greatest(proof.at, excluded.at) RETURNING at",
+        "INSERT INTO proof (subject, at) \
+         SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM actor WHERE subject = $1 AND removed_at IS NULL) \
+         ON CONFLICT (subject) DO UPDATE SET at = greatest(proof.at, excluded.at) RETURNING at",
     )
-    .bind::<st::Text, _>(email)
+    .bind::<st::Text, _>(subject)
     .bind::<st::Timestamptz, _>(at)
     .get_result(&mut c)
     .await
@@ -2463,7 +2526,8 @@ pub async fn prove(
 }
 
 /// When the issuer last vouched for whoever answers for this holder: the person, or the runner's owner. None if it
-/// never did, or there is no such person: one with no email, one who was removed, or a runner nobody owns.
+/// never did, or there is no such person: one who has not signed in through the issuer, one who was removed, or a
+/// runner nobody owns.
 pub async fn proved_at(pool: &Pool, who: Who) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let (whose, id) = match who {
@@ -2471,7 +2535,7 @@ pub async fn proved_at(pool: &Pool, who: Who) -> Result<Option<DateTime<Utc>>, d
         Who::Runner(id) => ("(SELECT owner_id FROM runner WHERE id = $1 AND deleted_at IS NULL)", id),
     };
     let found: Option<ProvedAt> = diesel::sql_query(format!(
-        "SELECT p.at FROM actor a JOIN proof p ON p.email = a.email \
+        "SELECT p.at FROM actor a JOIN proof p ON p.subject = a.subject \
          WHERE a.id = {whose} AND a.kind = 'person' AND a.removed_at IS NULL"
     ))
     .bind::<st::Uuid, _>(id)
@@ -2481,6 +2545,16 @@ pub async fn proved_at(pool: &Pool, who: Who) -> Result<Option<DateTime<Utc>>, d
     Ok(found.map(|f| f.at))
 }
 
+/// Forget when this subject was last vouched for, once nobody here is that account.
+async fn forget_proof(c: &mut AsyncPgConnection, subject: &str) -> Result<(), diesel::result::Error> {
+    diesel::sql_query("DELETE FROM proof WHERE subject = $1 AND NOT EXISTS (SELECT 1 FROM actor WHERE subject = $1)")
+        .bind::<st::Text, _>(subject)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// The token with this hash, expired and revoked ones too, so the caller can be told which it is.
 pub async fn token_by_hash(pool: &Pool, hash: &[u8]) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     token::table.filter(token::hash.eq(hash)).select(Token::as_select()).first(&mut c).await.optional()

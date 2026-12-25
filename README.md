@@ -240,13 +240,20 @@ not fall back on what it was told before.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `SB_OIDC_SESSION` | `1h` | How long the issuer's word for a person lasts: `30m`, `8h`, `7d`. `off` asks only at sign-in. |
+| `SB_OIDC_SESSION` | `1h` | How long the issuer's word for a person lasts: `30m`, `8h`, `7d`, from `15m` to `366d`. `off` asks only at sign-in. |
 | `SB_OIDC_RUNNER_SESSION` | `24h` | The same for a person's runners, which work while their owner's app is closed. At least `SB_OIDC_SESSION`. |
 
 The issuer has to give the apps a refresh token (the `offline_access` scope, at most issuers), and a refresh token
 there should stop working when the account is disabled, which is what makes this a gate. On a server set this way,
 someone made with the admin token and no email cannot get in; give them an email the issuer signs in. The admin
 token itself works whatever the issuer does. PROTOCOL.md has the rest under Sessions.
+
+A person here is their account at the issuer, not their email: the first sign-in ties the two, and after that the
+same email under a different account is turned away. If someone's account at the issuer is made again, or you move
+to another issuer, an admin invites their email again and the next sign-in is them.
+
+A runner needs nothing set for any of this. While the issuer's word for its owner is out, it waits and tries again
+on its own, and carries on once the owner's app has renewed.
 
 ## The audit log
 

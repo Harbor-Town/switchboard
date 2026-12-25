@@ -8,7 +8,7 @@
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -125,6 +125,20 @@ impl TestServer {
         Self::with(&["--oidc"])
     }
 
+    /// `with_oidc`, on a server that asks for the issuer's word again: every hour for a person, every day for their
+    /// runners. See `lapse` and `Org::signed_in`.
+    pub async fn with_sessions() -> Self {
+        Self::with(&["--sessions"])
+    }
+
+    /// Make it as if the issuer last vouched for everyone two days ago. Every open stream is closed for it (code
+    /// 4002), which is how a test knows it has happened.
+    pub fn lapse(&self) {
+        let mut input = self.0.input.lock().unwrap();
+        let input = input.as_mut().expect("the server is running");
+        input.write_all(b"lapse\n").and_then(|()| input.flush()).expect("the test switchboard is listening");
+    }
+
     /// A server that holds each runner to this rate, written as `<per second>/<burst>`, such as `2/8`.
     pub async fn with_runner_rate(rate: &str) -> Self {
         Self::with(&["--runner-rate", rate])
@@ -168,6 +182,30 @@ impl TestServer {
 
     pub fn admin(&self) -> Caller {
         Caller::new(self.url(), &self.0.admin_token)
+    }
+
+    /// An org on a server started `with_oidc` or `with_sessions`, whose `me` has this email and signed in through
+    /// the test issuer. `local` is theirs.
+    pub async fn org_signed_in(&self, slug: &str, email: &str) -> Org {
+        let id = self.admin().post("/v1/admin/orgs", json!({"slug": slug, "name": slug})).await.ok()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let people = format!("/v1/admin/orgs/{id}/people");
+        let made = self.admin().post(&people, json!({"handle": "me", "name": "me", "email": email})).await.ok();
+        let none = Caller::new(self.url(), "");
+        let id_token = self.issuer().token(email).await;
+        let signed_in = none.post("/v1/sign-in", json!({"id_token": id_token})).await.ok();
+        let mut org = Org {
+            server: self.clone(),
+            id,
+            me: Caller::new(self.url(), signed_in["token"].as_str().unwrap()),
+            me_id: made["id"].as_str().unwrap().to_owned(),
+            runner: none,
+            runner_id: String::new(),
+        };
+        (org.runner, org.runner_id) = org.new_runner("local").await;
+        org
     }
 
     /// An org with one person, `me`, and one runner, `local`.

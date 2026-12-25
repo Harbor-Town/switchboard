@@ -1,5 +1,6 @@
 //! The runner end to end: the built binary, signed in to a test switchboard, giving its agents' turns to the mock harness.
 
+use futures_util::StreamExt;
 use harbor_sdk::testing::{Caller, Hold, Org, PATIENCE, Stream, TestServer};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -724,6 +725,43 @@ async fn a_runner_given_its_token_by_variable_stops_when_it_is_revoked() {
     rotate(&org, std::path::Path::new("unused"), false).await;
     let status = tokio::time::timeout(PATIENCE, runner.wait()).await.expect("the runner stopped").unwrap();
     assert!(!status.success());
+}
+
+/// On a server that asks its issuer again, a runner whose owner's word has run out is not turned away for good: its
+/// token is good, so it waits and carries on when the owner's app has shown the issuer's word again.
+#[tokio::test]
+async fn a_runner_waits_out_its_owners_word_running_out() {
+    const ANN: &str = "ann@example.test";
+    let server = TestServer::with_sessions().await;
+    let org = server.org_signed_in("acme", ANN).await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    // Given its token by variable: a runner that took this for a refusal would stop, with no file to wait on.
+    let mut runner = runner(&org, &[], &[("HARBOR_PROOF_WAIT_MS", "100")]);
+    ask_and_wait(&org, &mut stream, &fox, "one").await;
+    drop(stream);
+
+    let mut open = harbor_sdk::Client::new(org.url(), &org.me.token, None).stream(None).await.unwrap();
+    server.lapse();
+    let closed = loop {
+        let frame = tokio::time::timeout(PATIENCE, open.next()).await.expect("the stream is closed").unwrap().unwrap();
+        if let Some(e) = harbor_sdk::refused(&frame) {
+            break e;
+        }
+    };
+    assert!(matches!(closed, harbor_sdk::Error::Waiting(_)), "{closed}");
+    let (me, its) = (org.me.get("/v1/directory").await, org.runner.get("/v1/me").await);
+    assert_eq!(
+        (me.status, &me.body["needs"], its.status, &its.body["needs"]),
+        (401, &json!("proof"), 401, &json!("proof"))
+    );
+
+    let id_token = server.issuer().token(ANN).await;
+    Caller::new(org.url(), "").post("/v1/sign-in/proof", json!({"id_token": id_token})).await.ok();
+    let mut stream = org.me.stream(None).await;
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert!(said["text"].as_str().unwrap().ends_with("You said: @me says: two"), "{said}");
+    assert!(runner.try_wait().unwrap().is_none(), "the runner is still running");
 }
 
 /// A turn was under way when the runner's token was revoked. Its reply is refused, and is posted once the file holds a

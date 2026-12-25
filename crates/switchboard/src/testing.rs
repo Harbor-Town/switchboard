@@ -232,6 +232,18 @@ impl TestServer {
         &self.0.database_url
     }
 
+    /// Make it as if the issuer last vouched for everyone this long ago (`2 hours`), and have every open stream
+    /// look at its token again, as it does when another instance says a token may have changed.
+    pub async fn vouched(&self, ago: &str) {
+        let mut c = self.pool().get().await.unwrap();
+        c.batch_execute(&format!(
+            "UPDATE proof SET at = now() - interval '{ago}'; SELECT pg_notify('sb_token', '{}')",
+            Uuid::nil()
+        ))
+        .await
+        .unwrap();
+    }
+
     /// A pool on this server's database, for looking at what was stored.
     pub fn pool(&self) -> crate::db::Pool {
         crate::db::pool(&self.0.database_url, &Tls::system(), 2).unwrap()

@@ -16,6 +16,7 @@ diesel::table! {
         role -> Nullable<Text>,
         removed_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
+        subject -> Nullable<Text>,
     }
 }
 
@@ -145,7 +146,7 @@ diesel::table! {
 diesel::table! {
     proof (id) {
         id -> Uuid,
-        email -> Text,
+        subject -> Text,
         at -> Timestamptz,
     }
 }

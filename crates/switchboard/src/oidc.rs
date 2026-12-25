@@ -50,8 +50,9 @@ impl Sessions {
     pub const PEOPLE: &str = "1h";
     /// A runner's, unless set, or a person's if that is longer.
     pub const RUNNERS: &str = "24h";
-    /// The shortest either can be: an app needs time to show a fresh token before the last one runs out.
-    const LEAST: Duration = Duration::from_secs(300);
+    /// The shortest either can be. An ID token is believed for up to `FRESH` and `LEEWAY` after it was made, and a
+    /// session is counted from when it was made: any shorter, and one could be over as it began.
+    const LEAST: Duration = Duration::from_secs(900);
 
     /// From `SB_OIDC_SESSION` and `SB_OIDC_RUNNER_SESSION` as they were set. `off` for the first means the issuer
     /// is asked only at sign-in.
@@ -91,7 +92,7 @@ fn span(key: &str, s: &str) -> Result<Duration, String> {
     if d >= Sessions::LEAST && d <= Duration::from_secs(366 * 86_400) {
         Ok(d)
     } else {
-        Err(format!("{key}: `{s}` is not a length of time from 5m to 366d, written like 30m, 1h or 7d"))
+        Err(format!("{key}: `{s}` is not a length of time from 15m to 366d, written like 30m, 1h or 7d"))
     }
 }
 
@@ -118,6 +119,8 @@ pub struct Proved {
     pub name: Option<String>,
     /// What tells this token from every other: the SHA-256 of the part its signature covers.
     pub hash: Vec<u8>,
+    /// Who the issuer says this is: its `sub`, which stays theirs whatever becomes of the email.
+    pub subject: String,
     /// When the issuer made it.
     pub at: chrono::DateTime<chrono::Utc>,
     /// When it becomes too old to be believed.
@@ -139,6 +142,7 @@ struct Claims {
     #[serde(default)]
     amr: Vec<String>,
     name: Option<String>,
+    sub: Option<String>,
     iat: Option<i64>,
 }
 
@@ -235,6 +239,11 @@ impl Oidc {
         let at = chrono::DateTime::from_timestamp(iat, 0)
             .ok_or_else(|| refused("it could not be read"))?
             .min(chrono::Utc::now());
+        // Every ID token has one, of at most 255 characters (OpenID Connect Core, 2).
+        let Some(subject) = claims.sub.filter(|s| !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control))
+        else {
+            return Err(refused("it does not say who it is for (`sub`)"));
+        };
         // The signature itself can be written in more than one way; what it covers cannot.
         let signed = id_token.rsplit_once('.').map_or(id_token, |(signed, _)| signed);
         let hash = sha2::Sha256::digest(signed).to_vec();
@@ -251,7 +260,7 @@ impl Oidc {
         };
         match claims.email {
             Some(email) if verified => {
-                Ok(Proved { email: email.trim().to_lowercase(), name: claims.name, hash, at, good_until })
+                Ok(Proved { email: email.trim().to_lowercase(), name: claims.name, subject, hash, at, good_until })
             }
             Some(_) if claims.email_verified.is_none() => Err(refused(
                 "it does not say its email is verified. If this issuer is a company's own directory that leaves that out, as Okta does, the server can be told to take its emails as verified (SB_OIDC_EMAIL_VERIFIED=assumed)",
@@ -280,7 +289,8 @@ mod tests {
     #[case::the_same(Some(" 8h "), Some("8h"), secs(28_800, 28_800))]
     #[case::runner_shorter(Some("8h"), Some("1h"), Err(()))]
     #[case::off_with_a_runner(Some("off"), Some("1h"), Err(()))]
-    #[case::too_short(Some("1m"), None, Err(()))]
+    #[case::too_short(Some("14m"), None, Err(()))]
+    #[case::the_shortest(Some("15m"), Some("15m"), secs(900, 900))]
     #[case::too_long(Some("9999d"), None, Err(()))]
     #[case::no_unit(Some("3600"), None, Err(()))]
     #[case::not_a_number(Some("soon"), None, Err(()))]

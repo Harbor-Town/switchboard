@@ -207,6 +207,10 @@ fn note(actors: &Mutex<Vec<Actor>>, a: Actor) {
     actors.sort_by(|a, b| a.handle.cmp(&b.handle));
 }
 
+/// How long before the stream is tried again when the switchboard is waiting on the issuer's word for this person.
+/// Their token is good, and the Harbor app gives that word on its own.
+const WAITING: Duration = Duration::from_secs(5);
+
 /// Hold the org's stream open and pass every frame on, noting who joins the org or changes. A dropped connection
 /// resumes after the last seq seen, so stored events are never missed; only deltas in the gap are, and the reply
 /// carries the full text anyway.
@@ -224,12 +228,21 @@ async fn follow(
     loop {
         let token = api.token();
         let mut refused = None;
+        // How long before the stream is tried again.
+        let mut pause = Duration::from_secs(1);
         match api.stream(last).await {
             Ok(mut ws) => {
                 while let Some(Ok(frame)) = ws.next().await {
-                    if let Some(Error::Refused(why)) = harbor_sdk::refused(&frame) {
-                        refused = Some(why);
-                        break;
+                    match harbor_sdk::refused(&frame) {
+                        Some(Error::Refused(why)) => {
+                            refused = Some(why);
+                            break;
+                        }
+                        Some(Error::Waiting(_)) => {
+                            pause = WAITING;
+                            break;
+                        }
+                        _ => {}
                     }
                     let Ok(e) = serde_json::from_str::<Value>(frame.to_text().unwrap_or_default()) else { continue };
                     if e["kind"] == "hello" {
@@ -252,10 +265,11 @@ async fn follow(
                 }
             }
             Err(Error::Refused(why)) => refused = Some(why),
+            Err(Error::Waiting(_)) => pause = WAITING,
             Err(_) => {}
         }
         let Some(why) = refused else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(pause).await;
             continue;
         };
         if api.renew(&token) {

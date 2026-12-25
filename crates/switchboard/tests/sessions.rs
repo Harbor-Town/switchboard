@@ -41,8 +41,7 @@ async fn asking() -> (Issuer, Org, Client, String) {
 
 /// Make it as if the issuer last vouched for everyone this long ago.
 async fn vouched(org: &Org, ago: &str) {
-    let mut c = org.server.pool().get().await.unwrap();
-    diesel::sql_query(format!("UPDATE proof SET at = now() - interval '{ago}'")).execute(&mut c).await.unwrap();
+    org.server.vouched(ago).await;
 }
 
 /// Another token of the caller's, never yet shown to the server, so no instance remembers it as good.
@@ -128,33 +127,90 @@ async fn an_old_id_token_moves_nothing_back_and_a_stranger_proves_nothing() {
     assert_eq!(again["proved_at"], fresh["proved_at"]);
 
     anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.token("eve@example.test")})).await.fails(403);
-    assert_eq!(proofs(&org).await, 1, "and nothing is kept about an email no one here has");
+    assert_eq!(proofs(&org).await, 1, "and nothing is kept about an account no one here has signed in as");
+    // The word is for an account at the issuer, not an email: another account that says Ann's email proves nothing.
+    let mut other = issuer.claims(ANN);
+    other["sub"] = json!("someone-else");
+    anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.sign(&other)})).await.fails(403);
+    let mut nobody = issuer.claims(ANN);
+    nobody.as_object_mut().unwrap().remove("sub");
+    anyone.post("/v1/sign-in/proof", json!({"id_token": issuer.sign(&nobody)})).await.fails(401);
     anyone.post("/v1/sign-in/proof", json!({"id_token": "not a token"})).await.fails(401);
     anyone.post("/v1/sign-in/proof", json!({})).await.fails(422);
     let plain = Org::new().await;
     Client::new(plain.url(), "").post("/v1/sign-in/proof", json!({"id_token": "x"})).await.fails(403);
 }
 
-/// A stream open when the word runs out is closed, as it is when its token is revoked.
+/// A stream open when the word runs out is closed with a code of its own, 4002: the token is good, and whoever
+/// holds it is to wait for the word and not throw the token away.
 #[tokio::test]
 async fn a_stream_closes_when_the_issuers_word_runs_out() {
-    // An ID token made a while ago and a word that lasts a little longer than that: it runs out in seconds.
-    let sessions = Sessions { people: Duration::from_secs(600), runners: Duration::from_secs(600) };
-    let (_issuer, _org, ann, _) = asking_with(sessions, |issuer| {
-        let mut claims = issuer.claims(ANN);
-        claims["iat"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 594);
-        claims
-    })
-    .await;
+    // A word that lasts a few seconds: the stream is closed by its own clock, with nothing else said to it.
+    let sessions = Sessions { people: Duration::from_secs(3), runners: Duration::from_secs(3) };
+    let (_issuer, _org, ann, _) = asking_with(sessions, |issuer| issuer.claims(ANN)).await;
     let mut stream = ann.stream(None).await;
     let (code, why) = stream.closed().await;
-    assert_eq!(code, 4001, "{why}");
-    assert!(why.contains("issuer"), "{why}");
+    assert_eq!(code, 4002, "{why}");
+    assert!(why.contains("issuer") && why.len() <= 123, "{why}");
 }
 
-/// Someone who deletes their account has their email forgotten here too.
+/// And one whose token is looked at again for another reason, after the word ran out, is closed the same way.
 #[tokio::test]
-async fn deleting_an_account_forgets_when_its_email_was_proved() {
+async fn a_stream_looked_at_again_after_the_word_ran_out_is_closed() {
+    let (_issuer, org, ann, _) = asking().await;
+    let mut stream = ann.stream(None).await;
+    vouched(&org, "61 minutes").await;
+    let (code, why) = stream.closed().await;
+    assert_eq!(code, 4002, "{why}");
+}
+
+async fn sign_in(org: &Org, id_token: String) -> switchboard::testing::Reply {
+    Client::new(org.url(), "").post("/v1/sign-in", json!({"id_token": id_token})).await
+}
+
+/// Whose token a sign-in gave.
+async fn who(org: &Org, signed_in: Value) -> String {
+    let me = Client::new(org.url(), signed_in["token"].as_str().unwrap()).get("/v1/me").await.ok();
+    me["person"]["id"].as_str().unwrap_or_else(|| panic!("{me}")).to_owned()
+}
+
+/// A person is the account at the issuer they first signed in as. Another account that says the same email is not
+/// them, until an admin invites the email again.
+#[tokio::test]
+async fn another_account_with_the_same_email_is_not_let_in_until_an_admin_says_it_is_them() {
+    let (issuer, org, ann, ann_id) = asking().await;
+    let mut other = issuer.claims(ANN);
+    other["sub"] = json!("anns-new-account");
+    let refused = sign_in(&org, issuer.sign(&other)).await;
+    assert_eq!(refused.status, 403, "{}", refused.body);
+    assert!(refused.body["error"].as_str().unwrap().contains("different account"), "{}", refused.body);
+    let audit = ann.get("/v1/audit?after=0&limit=1000").await.ok();
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["action"] == "sign_in.refused" && e["detail"]["why"] == "other_account"),
+        "{audit}"
+    );
+
+    // The same account under a new email is still Ann, found by who the issuer says she is.
+    let mut moved = issuer.claims("ann@new.example.test");
+    moved["sub"] = json!(ANN);
+    assert_eq!(who(&org, sign_in(&org, issuer.sign(&moved)).await.ok()).await, ann_id);
+
+    // An admin invites the email again, and the new account is Ann from then on.
+    ann.post("/v1/invites", json!({"email": ANN})).await.ok();
+    other["jti"] = json!(uuid::Uuid::now_v7());
+    let joined = sign_in(&org, issuer.sign(&other)).await.ok();
+    assert_eq!(who(&org, joined).await, ann_id);
+    let audit = ann.get("/v1/audit?after=0&limit=1000").await.ok();
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["action"] == "person.account_changed"), "{audit}");
+    // And the account she was before is the stranger now.
+    sign_in(&org, issuer.token(ANN)).await.fails(403);
+}
+
+/// Someone who deletes their account has the account they were at the issuer forgotten here too.
+#[tokio::test]
+async fn deleting_an_account_forgets_when_it_was_proved() {
     let (_issuer, org, ann, _) = asking().await;
     assert_eq!(proofs(&org).await, 1);
     ann.post("/v1/me/delete", json!({})).await.ok();
