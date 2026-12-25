@@ -1318,7 +1318,25 @@ pub async fn sign_in(
                     if bound {
                         a.subject = subject.map(str::to_owned);
                     }
-                    if role.is_none() && !bound {
+                    // Found by their account, their email is the one the issuer gives now, unless someone else here
+                    // has it. So a reset later waits for the address they have, not one they had.
+                    let mut moved = false;
+                    if subject.is_some() && !bound && a.email.as_deref() != Some(email) {
+                        let taken: i64 = here.filter(actor::email.eq(email)).count().get_result(c).await?;
+                        if taken == 0 {
+                            moved = true;
+                            let was = a.email.clone();
+                            a = diesel::update(actor::table.find(a.id))
+                                .set(actor::email.eq(email))
+                                .returning(Actor::as_returning())
+                                .get_result(c)
+                                .await?;
+                            let target = Some(("person", Some(a.id), a.handle.as_str()));
+                            let detail = json!({"from": was, "to": email, "by": "sign_in"});
+                            record(c, Entry { org: Some(org), action: "person.email_changed", target, detail }).await?;
+                        }
+                    }
+                    if role.is_none() && !bound && !moved {
                         return Err(Stop::With(SignedIn::In(Box::new(a))));
                     }
                     accept(c, a.id).await?;
@@ -1635,8 +1653,9 @@ pub async fn set_email(
                 .get_result(c)
                 .await
                 .optional()?;
+            let dropped = matches!(&before, Some((_, Some(_)))) && subject.is_none();
             if let Some((_, Some(account))) = &before
-                && subject.is_none()
+                && dropped
             {
                 forget_proof(c, account).await?;
                 // The tokens they hold answer for no account now, so no instance goes on taking one it kept as good.
@@ -1658,7 +1677,7 @@ pub async fn set_email(
                 let detail = json!({"from": was, "to": email});
                 record(c, Entry { org: Some(org), action: "person.email_changed", target, detail }).await?;
             }
-            Ok(EmailSet::Done(changed.map(Box::new)))
+            Ok(EmailSet::Done(changed.map(Box::new), dropped))
         })
         .await;
     match done {
@@ -1670,12 +1689,9 @@ pub async fn set_email(
 /// Forget which account at the issuer a person is, so that whoever next proves their email is them: for when their
 /// account there was made again, or the org moved to another issuer. It is the one way a person becomes another
 /// account, and an admin does it for one person at a time. What the old account held stops working: their tokens,
-/// and their runners'. Gives the person and the tokens revoked, or None if no person of the org has that id.
-pub async fn reset_account(
-    pool: &Pool,
-    org: Uuid,
-    id: Uuid,
-) -> Result<Option<(Actor, Vec<Uuid>)>, diesel::result::Error> {
+/// their runners', and the codes they had for adding a machine. Someone with no email is not reset: nobody could
+/// prove to be them after.
+pub async fn reset_account(pool: &Pool, org: Uuid, id: Uuid) -> Result<Reset, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
         let them = actor::table
@@ -1685,8 +1701,11 @@ pub async fn reset_account(
             .filter(actor::removed_at.is_null());
         let Some(was): Option<Actor> = them.select(Actor::as_select()).for_no_key_update().first(c).await.optional()?
         else {
-            return Ok(None);
+            return Ok(Reset::NoOne);
         };
+        if was.email.is_none() {
+            return Ok(Reset::NoEmail);
+        }
         let now: Actor = diesel::update(actor::table.find(id))
             .set(actor::subject.eq(None::<String>))
             .returning(Actor::as_returning())
@@ -1696,27 +1715,83 @@ pub async fn reset_account(
             forget_proof(c, account).await?;
         }
         let mut revoked = revoke_tokens_of(c, org, Who::Person(id)).await?;
+        // Their runners' rows are held as `revoke_all_tokens` holds them, so a token a runner makes itself beside
+        // this is either made before, and revoked here, or asked for after, with a token that no longer works.
         let runners: Vec<Uuid> = runner::table
             .filter(runner::organization_id.eq(org))
             .filter(runner::owner_id.eq(id))
             .select(runner::id)
+            .order(runner::id)
+            .for_no_key_update()
             .load(c)
             .await?;
         for r in runners {
             revoked.extend(revoke_tokens_of(c, org, Who::Runner(r)).await?);
         }
+        // A code for adding a machine is as good as a token of theirs until it is used.
+        let waiting = enrolment::table
+            .filter(enrolment::organization_id.eq(org))
+            .filter(enrolment::owner_id.eq(id))
+            .filter(enrolment::used_at.is_null());
+        let withdrawn = diesel::delete(waiting).execute(c).await?;
         let target = Some(("person", Some(id), now.handle.as_str()));
-        let detail = json!({"had_account": was.subject.is_some(), "tokens_revoked": revoked.len()});
+        let detail = json!({
+            "had_account": was.subject.is_some(),
+            "tokens_revoked": revoked.len(),
+            "enrolments_withdrawn": withdrawn,
+        });
         record(c, Entry { org: Some(org), action: "person.account_reset", target, detail }).await?;
-        Ok(Some((now, revoked)))
+        Ok(Reset::Done(Box::new(now), revoked))
+    })
+    .await
+}
+
+/// What came of resetting someone's account.
+pub enum Reset {
+    /// The person now, and the tokens revoked.
+    Done(Box<Actor>, Vec<Uuid>),
+    /// They have no email, so nobody could prove to be them.
+    NoEmail,
+    /// No person of the org has that id.
+    NoOne,
+}
+
+/// The token just given to someone who signed in as `subject` holds only if they are still that account. An
+/// admin's reset between the sign-in and the token would otherwise leave the old account one that works: the
+/// person's row is held here as the reset holds it, so the token is either revoked by the reset or revoked here.
+/// False if it was revoked.
+pub async fn keep_if_account(
+    pool: &Pool,
+    org: Uuid,
+    person: Uuid,
+    subject: &str,
+    given: Uuid,
+) -> Result<bool, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let theirs: Option<Option<String>> = actor::table
+            .filter(actor::organization_id.eq(org))
+            .filter(actor::id.eq(person))
+            .select(actor::subject)
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional()?;
+        if theirs.flatten().as_deref() == Some(subject) {
+            return Ok(true);
+        }
+        diesel::update(token::table.find(given)).set(token::revoked_at.eq(diesel::dsl::now)).execute(c).await?;
+        diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(given.to_string()).execute(c).await?;
+        Ok(false)
     })
     .await
 }
 
 /// What came of saying what someone's email is.
 pub enum EmailSet {
-    /// It is theirs now, or None if no person of the org has that id.
-    Done(Option<Box<Actor>>),
+    /// It is theirs now, or None if no person of the org has that id. True if they were an account at the issuer
+    /// and with the email taken away are none now.
+    Done(Option<Box<Actor>>, bool),
     /// They are one account at the issuer and another proved the email, so it is not theirs.
     OtherAccount,
 }

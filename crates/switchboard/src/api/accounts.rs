@@ -204,6 +204,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
     };
     let new_handle = new_handle.map(str::to_owned);
     let subject = proof.as_ref().map(|(_, _, _, subject)| subject.clone());
+    let signed_in_as = subject.clone();
     let app2 = app.clone();
     // Run it to the end even if the caller hangs up: an invite is used once, and whoever used it must get in.
     let done = audit::spawn(async move {
@@ -246,7 +247,10 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         Ok(db::SignedIn::NotInvited) if by_invite.is_some() => return Err(bad_invite()),
         Ok(db::SignedIn::NotInvited) => return Err(not_invited()),
         Ok(db::SignedIn::Removed) => {
-            return Err(ApiError::new(403, "you were removed from this org; an admin can invite you back"));
+            return Err(ApiError::new(
+                403,
+                "you were removed from this org, or someone who was had this email; an admin can invite you",
+            ));
         }
         Ok(db::SignedIn::OtherAccount) => {
             return Err(ApiError::new(
@@ -254,8 +258,14 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                 "that email is someone's in this org, and the issuer says you are a different account from theirs; an admin can invite you, and you join as someone new",
             ));
         }
-        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, info))
+            if !matches!(info.constraint_name(), Some("actor_subject" | "actor_email")) =>
+        {
             return Ok(needs(StatusCode::CONFLICT, "handle", "that handle is taken; pick another", which().await?));
+        }
+        // Their account or their email was being written by another call of theirs at the same moment.
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
+            return Err(ApiError::new(409, "your account here was being changed at the same moment; sign in again"));
         }
         Err(e) => return Err(e.into()),
     };
@@ -273,6 +283,12 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         app.proved();
     }
     let (token, t) = issue(&app, org, Who::Person(who.id), &b.label, expires_at, None, None).await?;
+    if let Some(subject) = &signed_in_as
+        && !db::keep_if_account(&app.pool, org, who.id, subject, t.id).await?
+    {
+        app.forget_token(t.id);
+        return Err(ApiError::new(409, "your account here was reset at the same moment; sign in again"));
+    }
     let (org_slug, org_name) = db::org_info(&app.pool, org).await?;
     Ok(Json(json!({"token": token, "id": t.id, "expires_at": t.expires_at, "org": org, "org_slug": org_slug, "org_name": org_name, "person": person(&who, true)})).into_response())
 }
@@ -538,10 +554,13 @@ pub(super) async fn set_role(State(app): Ctx, p: Principal, Path(them): Path<Str
 /// are revoked, so the old account keeps nothing.
 pub(super) async fn reset_account(State(app): Ctx, p: Principal, Path(them): Path<String>) -> Reply {
     org_admin(&app, p).await?;
+    if app.oidc.is_none() {
+        return Err(ApiError::new(403, "this server trusts no issuer, so nobody here is an account at one"));
+    }
     let them = id(&them)?;
     let done = audit::spawn(async move {
         let done = db::reset_account(&app.pool, p.org, them).await;
-        if let Ok(Some((_, revoked))) = &done {
+        if let Ok(db::Reset::Done(_, revoked)) = &done {
             revoked.iter().for_each(|t| app.forget_token(*t));
             app.directory_changed(p.org);
         }
@@ -549,7 +568,16 @@ pub(super) async fn reset_account(State(app): Ctx, p: Principal, Path(them): Pat
     })
     .await
     .map_err(|_| ApiError::new(500, "the write was cut short"))??;
-    let (a, revoked) = done.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?;
+    let (a, revoked) = match done {
+        db::Reset::Done(a, revoked) => (*a, revoked),
+        db::Reset::NoEmail => {
+            return Err(ApiError::new(
+                409,
+                "they have no email, so nobody could prove to be them after a reset, and they would be locked out",
+            ));
+        }
+        db::Reset::NoOne => return Err(ApiError::new(404, format!("no person in this org has the id {them}"))),
+    };
     let mut answer = person(&a, true);
     answer["tokens_revoked"] = revoked.len().into();
     Ok(Json(answer))
@@ -620,7 +648,13 @@ pub(super) async fn set_email(
         e => e.into(),
     })?;
     let a = match a {
-        db::EmailSet::Done(a) => a,
+        db::EmailSet::Done(a, dropped) => {
+            // They are no account now, and a token of theirs kept as good here would go on being taken.
+            if dropped {
+                app.forget_token(Uuid::nil());
+            }
+            a
+        }
         db::EmailSet::OtherAccount => {
             return Err(ApiError::new(
                 409,
@@ -632,10 +666,6 @@ pub(super) async fn set_email(
     if let (Some((subject, at)), Some(_)) = (&account, &a) {
         db::prove(&app.pool, subject, *at).await?;
         app.proved();
-    }
-    // With no email they are no account, and a token of theirs kept as good here would go on being taken.
-    if address.is_none() {
-        app.forget_token(Uuid::nil());
     }
     app.forget_directory(p.org);
     Ok(Json(person(&*a.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?, true)))
