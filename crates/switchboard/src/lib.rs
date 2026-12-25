@@ -8,6 +8,7 @@ pub mod hub;
 pub mod issuer;
 pub mod limit;
 pub mod oidc;
+pub mod postgres;
 pub mod schema;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -31,6 +32,8 @@ use uuid::Uuid;
 
 pub struct Config {
     pub database_url: String,
+    /// Whose certificates are believed when Postgres shows one.
+    pub database_tls: postgres::Tls,
     pub admin_token: String,
     pub pool: usize,
     pub limits: Limits,
@@ -400,8 +403,16 @@ impl App {
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Result<()> {
-    db::migrate(&cfg.database_url).await?;
-    let pool = db::pool(&cfg.database_url, cfg.pool)?;
+    db::migrate(&cfg.database_url, &cfg.database_tls).await?;
+    let pool = db::pool(&cfg.database_url, &cfg.database_tls, cfg.pool)?;
+    match db::over_tls(&pool).await {
+        Ok(true) => tracing::info!("Postgres is reached over TLS"),
+        Ok(false) => tracing::info!(
+            "Postgres is reached without TLS, which is right only where nobody else is on the network between: \
+             sslmode=require in DATABASE_URL refuses it"
+        ),
+        Err(e) => tracing::warn!("could not ask Postgres whether the connection is over TLS: {e}"),
+    }
     let mut app = App::new(pool, cfg.pool, cfg.admin_token, cfg.limits);
     app.oidc = cfg.oidc.map(oidc::Oidc::new);
     app.allowed_origins = cfg.allowed_origins;
@@ -410,10 +421,10 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     // What every instance announces arrives here: posts, which wake this instance's tails, and changes to who is
     // in an org, which also drop the directory kept for it.
     let (heard_tx, mut heard_rx) = tokio::sync::mpsc::unbounded_channel();
-    let url = cfg.database_url.clone();
+    let (url, tls) = (cfg.database_url.clone(), cfg.database_tls.clone());
     tokio::spawn(async move {
         loop {
-            if let Err(e) = db::listen(url.clone(), heard_tx.clone()).await {
+            if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone()).await {
                 tracing::warn!("listen: {e}; reconnecting");
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -539,7 +550,12 @@ mod tests {
 
     /// An app whose database is not there: anything that reads it is a 500, so a 401 or an Ok was answered from memory.
     fn app_without_a_database() -> App {
-        App::new(db::pool("postgres://nobody@127.0.0.1:1/nothing", 4).unwrap(), 4, "admin".into(), Limits::default())
+        App::new(
+            db::pool("postgres://nobody@127.0.0.1:1/nothing", &postgres::Tls::system(), 4).unwrap(),
+            4,
+            "admin".into(),
+            Limits::default(),
+        )
     }
 
     fn someone(hash: [u8; 32]) -> Principal {

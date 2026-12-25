@@ -1,0 +1,192 @@
+#!/bin/sh
+# Tests switchboard.sh on the machine it runs on, which it changes: for a machine made for the test (CI's, or a
+# container that has Docker in it). Run it as root. It needs the network: it pulls the images the installer names.
+#
+#   sh install/test-switchboard.sh [image]
+#
+# With no image it runs the switchboard the installer pins. A candidate's image tests this installer against it:
+#   sh install/test-switchboard.sh ghcr.io/harbor-town/switchboard:0.2.5-rc.5
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+installer=$here/switchboard.sh
+dir=/opt/harbor-switchboard
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+set -- ${1:+--image "$1"}
+
+n=0
+ok() {
+  n=$((n + 1))
+  printf 'ok %s  %s\n' "$n" "$1"
+}
+fail() {
+  printf 'FAILED  %s\n' "$1" >&2
+  [ -z "${2:-}" ] || cat "$2" >&2
+  exit 1
+}
+# refused <why> <options...>: the installer must stop before it changes anything. Each is given a database, so
+# that it is refused for what it is.
+refused() {
+  why=$1 && shift
+  if sh "$installer" --dry-run --database-here "$@" >"$out/refused" 2>&1; then fail "it took $why" "$out/refused"; fi
+}
+
+[ ! -e $dir ] || fail "this machine already has $dir: the test is for a fresh machine"
+
+sh "$installer" --dry-run --database-url-file /root/database-url --domain sb.example.com --org acme --admin ann@example.com >"$out/dry" 2>&1 || fail "a dry run failed" "$out/dry"
+[ ! -e $dir ] || fail "a dry run changed the machine"
+grep -q "https://sb.example.com" "$out/dry" || fail "the plan does not name the address" "$out/dry"
+grep -q "^database     yours, named in /root/database-url, over TLS" "$out/dry" || fail "the plan does not say the database is the company's own" "$out/dry"
+ok "a dry run prints the plan and changes nothing"
+
+if sh "$installer" --dry-run --domain sb.example.com >"$out/refused" 2>&1; then fail "it chose a database nobody named" "$out/refused"; fi
+grep -q -e '--database-url-file' "$out/refused" || fail "it does not say how to name the database" "$out/refused"
+if sh "$installer" --dry-run --database-here --database-url-file /root/database-url >"$out/refused" 2>&1; then fail "it took two databases" "$out/refused"; fi
+if sh "$installer" --dry-run --database-here --database-ca /etc/hostname >"$out/refused" 2>&1; then fail "it took a certificate authority for the database it runs itself" "$out/refused"; fi
+[ ! -e $dir ] || fail "a refused run changed the machine"
+ok "the database is named, or asked for here: none is assumed"
+
+refused "an issuer with no audience" --issuer https://id.example.com
+refused "an audience with no issuer" --audience abc
+refused "an issuer that is not https" --issuer http://id.example.com --audience abc
+refused "emails taken as verified with no issuer to say them" --email-verified assumed
+refused "a word for --email-verified that it does not know" --issuer https://id.example.com --audience abc --email-verified yes
+sh "$installer" --dry-run --database-here --issuer https://id.example.com --audience abc --email-verified assumed >"$out/assumed" 2>&1 || fail "a dry run with --email-verified assumed failed" "$out/assumed"
+grep -q 'taken as verified' "$out/assumed" || fail "the plan does not say emails are taken as verified" "$out/assumed"
+refused "a domain with a space in it" --domain 'sb.example.com evil'
+refused "an organization with no admin" --org acme
+refused "an admin that is no email" --org acme --admin ann
+refused "an email with a quote in it" --org acme --admin 'a"b@example.com'
+refused "a certificate with no key" --domain sb.example.com --cert /etc/hostname
+refused "an address to bind with no domain" --bind 127.0.0.1
+refused "an invite link with no address to put in it" --org acme --admin ann@example.com
+refused "an option it does not know" --token abc
+refused "a --listen with a space in it" --listen "foo bar:4600"
+refused "a --listen that names two addresses" --listen '127.0.0.1:4600", "0.0.0.0:22'
+refused "a --listen with no address" --listen :4600
+refused "a --listen whose port is not a number" --listen 1.2.3.4:4600x
+ok "what is not plainly a setting is refused"
+
+# Its own certificate, for a name only this machine knows, on the loopback alone.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=sb.test.internal \
+  -addext subjectAltName=DNS:sb.test.internal -keyout "$out/key.pem" -out "$out/cert.pem" 2>/dev/null
+mkdir -p /etc/harbor-test-tls && cp "$out/cert.pem" "$out/key.pem" /etc/harbor-test-tls/
+
+sh "$installer" "$@" --database-here --domain sb.test.internal --cert /etc/harbor-test-tls/cert.pem --key /etc/harbor-test-tls/key.pem \
+  --bind 127.0.0.1 --org acme --admin ann@example.com >"$out/first" 2>&1 || fail "the first run failed" "$out/first"
+curl -fsS http://127.0.0.1:4600/healthz >/dev/null || fail "the switchboard does not answer on the loopback" "$out/first"
+ok "the first run ends with the switchboard answering"
+
+modes="$(stat -c %a $dir) $(stat -c %a $dir/secrets.env) $(stat -c %a $dir/.env)"
+[ "$modes" = "700 600 600" ] || fail "the secrets can be read by others than root: the folder, secrets.env and .env are $modes"
+token=$(sed -n 's/^SB_ADMIN_TOKEN=//p' $dir/secrets.env)
+[ ${#token} = 64 ] || fail "the admin token is not 32 random bytes"
+if grep -q -e "$token" -e "$(sed -n 's/^POSTGRES_PASSWORD=//p' $dir/secrets.env)" "$out/first" $dir/compose.yaml; then
+  fail "a secret was printed, or written into compose.yaml"
+fi
+ok "the secrets are root's alone, and are not printed nor in compose.yaml"
+
+# Caddy is on the machine's own network, so its admin port would be open to everyone on the machine.
+grep -q 'admin off' $dir/Caddyfile || fail "Caddy's admin port is not turned off" $dir/Caddyfile
+if curl -fsS -m 3 http://127.0.0.1:2019/config/ >/dev/null 2>&1; then fail "Caddy's admin port answers on this machine"; fi
+ok "Caddy takes no orders from the machine it is on"
+
+tries=0
+until curl -fsS --cacert "$out/cert.pem" --resolve sb.test.internal:443:127.0.0.1 https://sb.test.internal/v1/sign-in >"$out/https" 2>&1; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 30 ] || fail "Caddy does not serve the switchboard over HTTPS with the certificate given" "$out/https"
+  sleep 1
+done
+grep -q '"invite":true' "$out/https" || fail "over HTTPS it is not the switchboard that answers" "$out/https"
+ok "Caddy serves it over HTTPS with the certificate given"
+
+link=$(sed -n 's/^  \(https:\/\/sb\.test\.internal\/v1\/sign-in#invite=.*\)$/\1/p' "$out/first")
+[ -n "$link" ] || fail "no invite link was printed for the first admin" "$out/first"
+printf '{"invite":"%s","handle":"ann"}' "${link#*#invite=}" >"$out/body"
+curl -fsS -X POST http://127.0.0.1:4600/v1/sign-in -H 'content-type: application/json' -d @"$out/body" >"$out/signed" 2>&1 ||
+  fail "the invite link's code did not sign anyone in" "$out/signed"
+grep -q '"role":"admin"' "$out/signed" || fail "the invite did not make an admin" "$out/signed"
+grep -q '"org_slug":"acme"' "$out/signed" || fail "the invite was not for acme" "$out/signed"
+ok "the invite link makes the first admin of the organization"
+
+printf 'authorization: Bearer %s\n' "$token" >"$out/admin"
+org=$(cat $dir/org.acme.id)
+curl -fsS "http://127.0.0.1:4600/v1/admin/orgs/$org/tokens" -H @"$out/admin" >"$out/tokens"
+setup=$(cat $dir/setup.acme.id)
+tr '{' '\n' <"$out/tokens" | grep "$setup" >"$out/setup-tokens" || fail "the switchboard lists no token of the setup person" "$out/tokens"
+if grep -q '"revoked_at":null' "$out/setup-tokens"; then fail "the setup person still has a working token" "$out/setup-tokens"; fi
+ok "the person that made the invite has no working token left"
+
+sh "$installer" "$@" >"$out/second" 2>&1 || fail "a second run failed" "$out/second"
+grep -q '^changed      nothing$' "$out/second" || fail "a second run, with nothing given, changed something" "$out/second"
+grep -q 'invited already' "$out/second" && fail "a second run with no --org spoke of the organization" "$out/second"
+grep -q 'https://sb.test.internal' "$out/second" || fail "a second run forgot the domain" "$out/second"
+grep -q '^database     postgres:' "$out/second" || fail "a second run forgot where the database is" "$out/second"
+[ "$(sed -n 's/^SB_ADMIN_TOKEN=//p' $dir/secrets.env)" = "$token" ] || fail "a second run made new secrets"
+ok "a second run keeps every setting and secret, and changes nothing"
+
+sh "$installer" "$@" --org acme --admin ann@example.com >"$out/third" 2>&1 || fail "a run that names the same organization failed" "$out/third"
+grep -q 'invited already' "$out/third" || fail "the same organization and admin were made again" "$out/third"
+ok "naming the same organization again makes nothing"
+
+# What follows needs a switchboard that can be asked what it has, and that reaches Postgres over TLS: 0.2.6 on.
+status=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:4600/v1/admin/organizations?slug=acme" -H @"$out/admin")
+if [ "$status" != 200 ]; then
+  printf 'skipped  the checks of a stopped run and of a database over TLS: this switchboard is from before them\n'
+  printf '%s test switchboard installer checks passed\n' "$n"
+  exit 0
+fi
+
+# A run that stopped after the switchboard made the organization and its setup person, before either was kept.
+rm $dir/org.acme.id $dir/setup.acme.id $dir/org.acme.invited
+sh "$installer" "$@" --org acme --admin bob@example.com >"$out/again" 2>&1 || fail "a run could not go on from one that stopped part way" "$out/again"
+grep -q '^found        the organization acme$' "$out/again" || fail "it did not find the organization it had made" "$out/again"
+[ "$(cat $dir/org.acme.id)" = "$org" ] || fail "it took another organization for acme"
+[ "$(cat $dir/setup.acme.id)" = "$setup" ] || fail "it made a second setup person" "$out/again"
+grep -q '#invite=' "$out/again" || fail "it printed no invite link for the admin it was given" "$out/again"
+ok "a run goes on from one that stopped before it kept what it made"
+
+# A Postgres of the company's own, with a certificate from the company's own authority.
+tls=/etc/harbor-test-db
+mkdir -p $tls
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=Harbor test authority" \
+  -keyout "$out/ca.key" -out $tls/ca.pem 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=owndb -keyout $tls/key.pem -out "$out/db.csr" 2>/dev/null
+printf 'subjectAltName=DNS:owndb\nbasicConstraints=CA:FALSE\n' >"$out/db.ext"
+openssl x509 -req -in "$out/db.csr" -CA $tls/ca.pem -CAkey "$out/ca.key" -CAcreateserial -days 2 -extfile "$out/db.ext" -out $tls/cert.pem 2>/dev/null
+# Postgres reads its key only when it is its own and nobody else's.
+chown 999 $tls/key.pem && chmod 600 $tls/key.pem
+docker run -d --name harbor-test-owndb --network harbor-switchboard --network-alias owndb \
+  -e POSTGRES_PASSWORD=test-only -e POSTGRES_DB=switchboard -v $tls/cert.pem:/tls/cert.pem:ro -v $tls/key.pem:/tls/key.pem:ro \
+  postgres:19 -c ssl=on -c ssl_cert_file=/tls/cert.pem -c ssl_key_file=/tls/key.pem >/dev/null
+tries=0
+until docker exec harbor-test-owndb psql -U postgres -d switchboard -c 'select 1' >/dev/null 2>&1; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 60 ] || fail "the test's own Postgres did not start"
+  sleep 1
+done
+printf 'postgres://postgres:test-only@owndb:5432/switchboard\n' >$tls/url
+
+if sh "$installer" "$@" --database-url-file $tls/url >"$out/untrusted" 2>&1; then
+  fail "it reached a database whose certificate is from an authority nobody named" "$out/untrusted"
+fi
+chmod 600 $tls/ca.pem
+if sh "$installer" "$@" --database-url-file $tls/url --database-ca $tls/ca.pem >"$out/unread" 2>&1; then
+  fail "it took an authority's certificate that the switchboard, which is not root, cannot read" "$out/unread"
+fi
+grep -q 'chmod 644' "$out/unread" || fail "it does not say how to let the switchboard read the certificate" "$out/unread"
+chmod 644 $tls/ca.pem
+sh "$installer" "$@" --database-url-file $tls/url --database-ca $tls/ca.pem >"$out/own" 2>&1 || fail "the run with a database of its own failed" "$out/own"
+grep -q "^DATABASE_URL='postgres://postgres:test-only@owndb:5432/switchboard?sslmode=require'$" $dir/secrets.env ||
+  fail "the database's address was not kept as one that asks for TLS"
+if grep -q -e test-only "$out/own" $dir/compose.yaml; then fail "the database's password was printed, or written into compose.yaml" "$out/own"; fi
+if grep -q '^  db:$' $dir/compose.yaml; then fail "a Postgres is still run here beside the company's own" $dir/compose.yaml; fi
+docker compose -p harbor-switchboard logs switchboard 2>&1 | grep -q 'Postgres is reached over TLS' ||
+  fail "the switchboard does not say it reaches Postgres over TLS"
+[ "$(docker exec harbor-test-owndb psql -U postgres -d switchboard -Atc 'select count(*) from pg_stat_ssl s join pg_stat_activity a using (pid) where s.ssl and a.usename is not null and a.pid <> pg_backend_pid()')" -gt 0 ] ||
+  fail "Postgres itself counts no connection over TLS"
+sh "$installer" "$@" >"$out/own-again" 2>&1 || fail "a second run with a database of its own failed" "$out/own-again"
+grep -q '^changed      nothing$' "$out/own-again" || fail "a second run with a database of its own changed something" "$out/own-again"
+ok "a database of the company's own is reached over TLS, by its own authority's certificate, and no other is run"
+
+printf '%s test switchboard installer checks passed\n' "$n"

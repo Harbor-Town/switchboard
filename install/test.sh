@@ -71,8 +71,10 @@ if [ "${1:-}" = --container ] && ! runuser -u nobody -- unshare -Ur true 2>/dev/
 fi
 
 # Run as CI's machines do, with another user's settings folder named in the environment: the runner's own are used.
-XDG_CONFIG_HOME=/root/.config sh "$installer" >"$out/first" 2>&1 || fail "the install failed" "$out/first"
+# And from a shell that keeps what it makes to itself, as a careful root's does: the user harbor must still run it.
+(umask 077 && XDG_CONFIG_HOME=/root/.config sh "$installer") >"$out/first" 2>&1 || fail "the install failed" "$out/first"
 programs
+runuser -u harbor -- /opt/harbor/bin/runner --version >/dev/null 2>&1 || fail "the user harbor cannot run the runner that root installed under a tight umask"
 grep -q 'the sandbox works for it' "$out/first" || fail "the sandbox was not checked" "$out/first"
 grep -q 'not signed in' "$out/first" || fail "it did not say that nothing is signed in" "$out/first"
 ok "it installs the runner $runner_version and Node $node_version, and the sandbox works for the user harbor"

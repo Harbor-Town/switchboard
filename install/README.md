@@ -83,3 +83,49 @@ is one, an agent answers that its harness is not signed in, and how to give it a
   Linux, Fedora and Rocky Linux. `just install-test debian:13` runs one in a container here.
 - The sign-in that works and the service it starts need a switchboard, and are tested in the lab
   (`infrastructure/lab`), not yet in CI.
+
+# Running a switchboard
+
+One file runs a switchboard on a Linux machine of your own: `switchboard.sh`. It needs Docker with its compose
+plugin, root, and a Postgres of yours (18 or newer) that the machine can reach, such as Amazon RDS. Write the
+database's address in a file, download the installer, read it, and run it:
+
+```sh
+sudo sh switchboard.sh --database-url-file /root/database-url --domain switchboard.example.com \
+  --org acme --admin ann@example.com
+```
+
+It ends with the switchboard answering at `https://switchboard.example.com`, an organization `acme`, and an invite
+for its first admin. Every release from 0.2.5 on has its own among its files, naming that release's image:
+`harbor-install-switchboard-<version>-linux.sh`. `curl -fsSL https://harbor.town/install/switchboard | sh` downloads
+the one the site offers and runs it, passing on whatever it is given.
+
+- It keeps everything in `/opt/harbor-switchboard`, which only root can read: `compose.yaml`, which it writes anew
+  each run, and `secrets.env`: the admin token, made on the machine, and the database's address. Neither is
+  printed.
+- The switchboard is `ghcr.io/harbor-town/switchboard` at the version the file pins.
+- The database is yours, and no run assumes one. `--database-url-file` names a file whose one line is its address,
+  `postgres://user:password@host:5432/database`. It is reached over TLS with its certificate checked
+  (`sslmode=require` is added to an address that names no `sslmode`), by the public authorities or the one in
+  `--database-ca`. For an address at `rds.amazonaws.com`, Amazon's own authorities are downloaded and used.
+  `--database-here` is for trying it out: Postgres in a container on the machine, kept in a Docker volume that
+  nothing backs up.
+- It listens on the machine alone, `127.0.0.1:4600`, in plain HTTP. With `--domain` Caddy serves it over HTTPS:
+  with a certificate from Let's Encrypt, or your own (`--cert`, `--key`) for a name only your network knows, and
+  on one address alone (`--bind`), such as the machine's address on your VPN.
+- `--issuer` and `--audience` name the OpenID Connect issuer your people sign in at. With neither, people join by an
+  invite link. `--ca-bundle` is for an issuer whose certificate is from a CA of your own.
+- `--org` and `--admin` make an organization and invite its first admin. With an issuer they sign in with that
+  email; without one the link is printed once. The person that makes the invite, `setup`, is left with no token.
+  The switchboard is asked what it has first, so a run that stopped part way goes on where it stopped.
+- `--dry-run` prints the plan and changes nothing. A second run keeps every setting and secret, changes only what
+  is said, and says `changed      nothing` when that is nothing. A newer installer run on the same machine starts
+  the newer switchboard, which applies its own changes to the database.
+- `--help` lists every option.
+
+`sh install/test-switchboard.sh` tests it on the machine it runs on, which it changes: a dry run changes nothing,
+bad settings are refused, the switchboard answers, the secrets are root's alone and unprinted, Caddy serves it with
+a certificate given, the invite makes the first admin, and a second run changes nothing. Against a switchboard from
+0.2.6 on it also checks that a run goes on from one that stopped before it kept what it made, and that a Postgres of
+the company's own is reached over TLS by its own authority's certificate.
+`.github/workflows/install.yml` runs it on Ubuntu, x86 and arm.

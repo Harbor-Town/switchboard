@@ -8,9 +8,12 @@ use diesel::sql_types as st;
 use diesel_async::pooled_connection::deadpool::Pool as DeadPool;
 use diesel_async::pooled_connection::{AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::postgres::{self, Tls};
 
 pub type Pool = DeadPool<AsyncPgConnection>;
 
@@ -32,10 +35,15 @@ diesel::define_sql_function! {
     fn sb_member(org: st::Uuid, by: st::Uuid, conversation: st::Uuid, actor: st::Uuid, add: st::Bool) -> st::Record<(st::BigInt, st::Timestamptz)>;
 }
 
-pub fn pool(url: &str, size: usize) -> Result<Pool> {
+pub fn pool(url: &str, tls: &Tls, size: usize) -> Result<Pool> {
     // `Fast` skips the test query on every checkout. A dead connection then shows up as an error on first use.
     let mut cfg = ManagerConfig::default();
     cfg.recycling_method = RecyclingMethod::Fast;
+    let tls = tls.clone();
+    cfg.custom_setup = Box::new(move |url| {
+        let (url, tls) = (url.to_owned(), tls.clone());
+        async move { postgres::connect(&url, &tls).await }.boxed()
+    });
     let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new_with_config(url, cfg);
     Ok(Pool::builder(manager).max_size(size).build()?)
 }
@@ -67,8 +75,8 @@ pub const MIGRATION_TABLE: &str = "CREATE TABLE IF NOT EXISTS _migration (id uui
 /// Each one is recorded with the SHA-256 of what was applied. A database that holds a migration this switchboard does
 /// not have, or one whose file has changed since, is refused: the schema it has is not the one the code expects, and
 /// running on it would fail later, at some query, instead of now.
-pub async fn migrate(url: &str) -> Result<()> {
-    let mut c = AsyncPgConnection::establish(url).await.context("connecting to Postgres")?;
+pub async fn migrate(url: &str, tls: &Tls) -> Result<()> {
+    let mut c = postgres::connect(url, tls).await.context("connecting to Postgres")?;
     c.batch_execute(&format!("SELECT pg_advisory_lock(7306001); {MIGRATION_TABLE}")).await?;
     let hashed: i64 = diesel::sql_query("SELECT count(*) AS n FROM information_schema.columns WHERE table_name = '_migration' AND column_name = 'sha256' AND table_schema = current_schema()")
         .get_result::<Count>(&mut c)
@@ -933,6 +941,17 @@ pub async fn orgs_of(pool: &Pool, email: &str) -> Result<Vec<(Uuid, String, Stri
         .select((organization::id, organization::slug, organization::name))
         .load(&mut c)
         .await
+}
+
+/// The org with this slug, if there is one.
+pub async fn org_named(pool: &Pool, slug: &str) -> Result<Option<(Uuid, String, String)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    organization::table
+        .filter(organization::slug.eq(slug))
+        .select((organization::id, organization::slug, organization::name))
+        .first(&mut c)
+        .await
+        .optional()
 }
 
 /// How signing in to an org as an email went.
@@ -2077,9 +2096,9 @@ pub enum Heard {
 }
 
 /// One connection that only listens for what every instance announces, and reports each announcement.
-pub async fn listen(url: String, heard: tokio::sync::mpsc::UnboundedSender<Heard>) -> Result<()> {
+pub async fn listen(url: String, tls: Tls, heard: tokio::sync::mpsc::UnboundedSender<Heard>) -> Result<()> {
     use futures_util::StreamExt;
-    let mut c = AsyncPgConnection::establish(&url).await?;
+    let mut c = postgres::connect(&url, &tls).await?;
     c.batch_execute("LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner").await?;
     let _ = heard.send(Heard::Listening);
     let mut notes = std::pin::pin!(c.notifications_stream());
@@ -2095,6 +2114,21 @@ pub async fn listen(url: String, heard: tokio::sync::mpsc::UnboundedSender<Heard
         }
     }
     anyhow::bail!("the listen connection closed")
+}
+
+/// Whether this server's connections to Postgres are over TLS, as Postgres itself counts one of them.
+pub async fn over_tls(pool: &Pool) -> QueryResult<bool> {
+    #[derive(QueryableByName)]
+    struct Ssl {
+        #[diesel(sql_type = st::Bool)]
+        ssl: bool,
+    }
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let found: Option<Ssl> = diesel::sql_query("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+        .get_result(&mut c)
+        .await
+        .optional()?;
+    Ok(found.is_some_and(|s| s.ssl))
 }
 
 fn pool_error(e: diesel_async::pooled_connection::deadpool::PoolError) -> diesel::result::Error {

@@ -27,6 +27,22 @@ pub fn config() -> Arc<ClientConfig> {
     CONFIG.clone()
 }
 
+/// The same setting, for a server whose certificate is from an authority the system does not know, such as a
+/// company's own or a cloud database's: the system's certificates are trusted, and these as well.
+pub fn config_trusting(
+    more: Vec<rustls::pki_types::CertificateDer<'static>>,
+) -> Result<Arc<ClientConfig>, rustls::Error> {
+    let provider = config().crypto_provider().clone();
+    let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(more, provider.clone())?;
+    Ok(Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth(),
+    ))
+}
+
 /// An HTTP client with this setting, to set more on before it is built (a timeout, redirects).
 pub fn http() -> reqwest::ClientBuilder {
     reqwest::Client::builder().tls_backend_preconfigured((*config()).clone())

@@ -177,6 +177,42 @@ async fn an_id_token_lists_the_organizations_its_email_is_known_to_and_is_not_sp
     assert!(why.contains("trusts no issuer"), "{why}");
 }
 
+/// Making an organization or a person says a name is taken, but not by which id. Whoever made one and did not hear the
+/// answer, as an installer that was stopped, finds it again by its name.
+#[tokio::test]
+async fn the_admin_finds_an_organization_by_its_slug_and_a_person_by_their_handle() {
+    let acme = Org::new().await;
+    let beta = acme.server.org("beta").await;
+    let admin = acme.server.admin();
+
+    assert_eq!(
+        admin.get("/v1/admin/organizations?slug=beta").await.ok(),
+        json!({"slug": "beta", "organizations": [{"id": beta.id, "slug": "beta", "name": "beta"}]})
+    );
+    assert_eq!(
+        admin.get("/v1/admin/organizations?slug=nobody").await.ok(),
+        json!({"slug": "nobody", "organizations": []})
+    );
+    admin.get("/v1/admin/organizations?slug=Not%20A%20Slug").await.fails(422);
+
+    let made = admin
+        .post(&format!("/v1/admin/orgs/{}/people", beta.id), json!({"handle": "setup", "name": "Setup"}))
+        .await
+        .ok();
+    let found = admin.get(&format!("/v1/admin/orgs/{}/people?handle=setup", beta.id)).await.ok();
+    assert_eq!(found["people"].as_array().map(Vec::len), Some(1), "{found}");
+    assert_eq!(found["people"][0]["id"], made["id"]);
+    assert_eq!(found["people"][0]["role"], "admin");
+    // The same handle in another organization is someone else, or no one.
+    let elsewhere = admin.get(&format!("/v1/admin/orgs/{}/people?handle=setup", acme.id)).await.ok();
+    assert_eq!(elsewhere, json!({"handle": "setup", "people": []}));
+    assert_eq!(admin.get(&format!("/v1/admin/orgs/{}/people", beta.id)).await.fails(422), "say who: ?handle=");
+
+    // Not for a person of an organization, admin of it or not.
+    acme.me.get("/v1/admin/organizations?slug=beta").await.fails(401);
+    beta.me.get(&format!("/v1/admin/orgs/{}/people?handle=setup", beta.id)).await.fails(401);
+}
+
 /// Whoever runs the server can ask the same of any email, with the admin token and nothing of the person's.
 #[tokio::test]
 async fn the_admin_lists_the_organizations_an_email_is_known_to() {
@@ -192,7 +228,12 @@ async fn the_admin_lists_the_organizations_an_email_is_known_to() {
         "however the email is written"
     );
 
-    assert_eq!(acme.server.admin().get("/v1/admin/organizations").await.fails(422), "say whose: ?email=");
+    let which = "say which: ?email= for those an email is known to, or ?slug= for the one of that name";
+    assert_eq!(acme.server.admin().get("/v1/admin/organizations").await.fails(422), which);
+    assert_eq!(
+        acme.server.admin().get("/v1/admin/organizations?email=bob@example.test&slug=beta").await.fails(422),
+        which
+    );
     acme.server.admin().get("/v1/admin/organizations?email=nobody").await.fails(422);
     // Not for a person of an organization, admin of it or not.
     acme.me.get("/v1/admin/organizations?email=bob@example.test").await.fails(401);
@@ -210,6 +251,46 @@ async fn an_id_token_shown_many_times_at_once_gives_one_token() {
     assert_eq!(all.iter().filter(|r| r.status == 200).count(), 1);
     assert_eq!(all.iter().filter(|r| r.status == 401).count(), 9);
     assert_eq!(client(&org, &made).get("/v1/tokens").await.ok()["tokens"].as_array().unwrap().len(), 2);
+}
+
+/// Okta leaves `email_verified` out of an ID token it gives with an access token. A server told to takes such an
+/// email as verified, and still refuses one the token says is not.
+#[tokio::test]
+async fn an_id_token_with_no_word_on_its_email_is_refused_and_told_of_the_setting() {
+    let (issuer, org) = trusting().await;
+    invite(&org.me, "bob@example.test", "member").await;
+    let mut claims = issuer.claims("bob@example.test");
+    claims.as_object_mut().unwrap().remove("email_verified");
+    let refused = sign_in(&org, json!({"id_token": issuer.sign(&claims), "handle": "bob"})).await.fails(401);
+    assert!(refused.contains("does not say its email is verified"), "{refused}");
+    assert!(refused.contains("SB_OIDC_EMAIL_VERIFIED=assumed"), "{refused}");
+}
+
+#[tokio::test]
+async fn an_issuer_that_leaves_the_word_out_is_believed_only_where_the_server_is_told_to() {
+    let issuer = Issuer::start();
+    let oidc = switchboard::OidcConfig {
+        issuer: issuer.url.clone(),
+        audience: AUDIENCE.into(),
+        amr: None,
+        email_assumed: true,
+    };
+    let org = TestServer::trusting(oidc, &[ORIGIN]).await.org("acme").await;
+    invite(&org.me, "bob@example.test", "member").await;
+    let with = |word: Value| {
+        let mut claims = issuer.claims("bob@example.test");
+        claims.as_object_mut().unwrap().insert("email_verified".into(), word);
+        issuer.sign(&claims)
+    };
+
+    let refused = sign_in(&org, json!({"id_token": with(json!(false)), "handle": "bob"})).await.fails(401);
+    assert!(refused.contains("not verified"), "{refused}");
+    let null = sign_in(&org, json!({"id_token": with(Value::Null), "handle": "bob"})).await.fails(401);
+    assert!(null.contains("not verified"), "{null}");
+    let mut claims = issuer.claims("bob@example.test");
+    claims.as_object_mut().unwrap().remove("email_verified");
+    let unsaid = sign_in(&org, json!({"id_token": issuer.sign(&claims), "handle": "bob"})).await.ok();
+    assert_eq!(unsaid["person"]["handle"], "bob");
 }
 
 #[tokio::test]
@@ -241,7 +322,7 @@ async fn an_email_in_two_orgs_says_which_one_it_means() {
 #[case::made_long_ago(json!({"iat": now() - 3600, "exp": now() + 3600}), "too old")]
 #[case::made_who_knows_when(json!({"iat": null}), "too old")]
 #[case::an_unverified_email(json!({"email_verified": false}), "not verified")]
-#[case::no_word_on_the_email(json!({"email_verified": null}), "not verified")]
+#[case::a_null_for_the_verified_email(json!({"email_verified": null}), "not verified")]
 #[case::no_email(json!({"email": null}), "no email")]
 #[case::a_sign_in_that_skipped_the_code(json!({"amr": []}), "`otp`")]
 #[case::a_sign_in_by_another_means(json!({"amr": ["pwd"]}), "`otp`")]
