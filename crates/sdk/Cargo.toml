@@ -10,6 +10,7 @@ publish = false
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 # The system's certificates, and Mozilla's where a system has none (see src/tls.rs).

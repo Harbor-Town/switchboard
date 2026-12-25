@@ -52,11 +52,11 @@ fn folder(name: &str, org: &Org) -> std::path::PathBuf {
 fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags: &[&str]) -> Child {
     let mut all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock", "folder": dir.join("agents")});
     all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
-    std::fs::write(dir.join("runner.json"), all.to_string()).unwrap();
+    std::fs::write(dir.join("runner.toml"), toml::to_string(&all).unwrap()).unwrap();
     std::fs::write(dir.join("runner.token"), format!("{} {}", org.runner.token, org.url())).unwrap();
     Command::new(exe())
         .args(["run", "--config"])
-        .arg(dir.join("runner.json"))
+        .arg(dir.join("runner.toml"))
         .args(flags)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
@@ -69,7 +69,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
 fn config(dir: &std::path::Path, words: &[&str]) -> std::process::Output {
     std::process::Command::new(exe())
         .args(["config", "--config"])
-        .arg(dir.join("runner.json"))
+        .arg(dir.join("runner.toml"))
         .args(words)
         .output()
         .unwrap()
@@ -417,7 +417,7 @@ async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_th
         ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
         format!("cwd {}", dir.join("agents").join("owl").display())
     );
-    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
+    let saved: Value = toml::from_str(&std::fs::read_to_string(dir.join("runner.toml")).unwrap()).unwrap();
     assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents").join("fox")}));
 
     let elsewhere = dir.join("elsewhere");
@@ -452,7 +452,7 @@ async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(
         ask_and_wait(&org, &mut stream, &fox, "hello").await["text"],
         format!("Mock turn 1 (tool {tool}). You said: @me says: hello")
     );
-    let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("runner.json")).unwrap()).unwrap();
+    let saved: Value = toml::from_str(&std::fs::read_to_string(dir.join("runner.toml")).unwrap()).unwrap();
     assert_eq!(
         saved["tools"],
         settings.get("tools").cloned().unwrap_or(json!(true)),

@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn a_runs_flags_lie_over_the_file_and_are_never_saved_to_it() {
         let dir = tmp("over");
-        let file = dir.join("runner.json");
+        let file = dir.join("runner.toml");
         Settings { url: "http://saved".into(), folder: Some(dir.join("agents")), ..Settings::default() }
             .save(&file)
             .unwrap();
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn an_agent_gets_a_folder_of_its_own_that_is_made_and_saved() {
         let dir = tmp("folder");
-        let file = dir.join("runner.json");
+        let file = dir.join("runner.toml");
         let conf = Conf::new(
             Some(file.clone()),
             Settings { folder: Some(dir.join("agents")), ..Settings::default() },
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn a_setting_changed_a_moment_before_an_agent_gets_its_folder_is_kept() {
         let dir = tmp("kept");
-        let file = dir.join("runner.json");
+        let file = dir.join("runner.toml");
         Settings { folder: Some(dir.join("agents")), ..Settings::default() }.save(&file).unwrap();
         let conf = Conf::new(Some(file.clone()), Settings::load(&file).unwrap(), vec![], None).unwrap();
         // Changed from outside, and not yet seen by the runner when it writes the file itself.
@@ -291,17 +291,17 @@ mod tests {
     fn with_one_folder_named_for_the_run_every_agent_works_there_and_nothing_is_saved() {
         let dir = tmp("cwd");
         let conf =
-            Conf::new(Some(dir.join("runner.json")), Settings::default(), vec![], Some(dir.join("here"))).unwrap();
+            Conf::new(Some(dir.join("runner.toml")), Settings::default(), vec![], Some(dir.join("here"))).unwrap();
         assert_eq!(
             (conf.folder("a1", "fox").unwrap(), conf.folder("a2", "owl").unwrap()),
             (dir.join("here"), dir.join("here"))
         );
-        assert!(!dir.join("runner.json").exists());
+        assert!(!dir.join("runner.toml").exists());
     }
 
     #[test]
     fn a_file_changed_on_disk_is_read_again() {
-        let file = tmp("reload").join("runner.json");
+        let file = tmp("reload").join("runner.toml");
         Settings::default().save(&file).unwrap();
         let conf = Conf::new(Some(file.clone()), Settings::load(&file).unwrap(), vec![], None).unwrap();
         assert!(!conf.reload());
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn config_sets_a_setting_and_an_agents_folder() {
-        let file = tmp("command").join("runner.json");
+        let file = tmp("command").join("runner.toml");
         // A whole path on this system: on Windows, one with a drive.
         let work = if cfg!(windows) { r"C:\work" } else { "/work" };
         command(&file, &words("set sandbox off"), false).unwrap();

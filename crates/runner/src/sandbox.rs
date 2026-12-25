@@ -492,12 +492,12 @@ mod tests {
     #[test]
     fn the_seatbelt_profile_hides_the_runners_own_files_last() {
         let token = PathBuf::from("/conf/runner-r1.token");
-        let profile = seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.json"), token], false);
+        let profile = seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.toml"), token], false);
         let lines: Vec<&str> = profile.lines().collect();
         let n = lines.len();
         assert_eq!(
             lines[n - 2],
-            "(deny file-read* file-write* (literal \"/conf/runner.json\") (literal \"/conf/runner.lock\") (regex #\"^/conf/runner\\.tmp[0-9]+$\"))"
+            "(deny file-read* file-write* (literal \"/conf/runner.toml\") (literal \"/conf/runner.lock\") (regex #\"^/conf/runner\\.tmp[0-9]+$\"))"
         );
         assert!(lines[n - 1].contains("(literal \"/conf/runner-r1.token\")"), "{profile}");
         assert!(lines[n - 1].contains("^/conf/runner-r1\\.tmp[0-9]+$"), "{profile}");
@@ -509,9 +509,9 @@ mod tests {
         use harbor_sdk::secret::Kept;
         let file = Kept::File { path: PathBuf::from("/nowhere/runner-r1.token") };
         assert_eq!(
-            own_files(Some(Path::new("/nowhere/runner.json")), &file),
+            own_files(Some(Path::new("/nowhere/runner.toml")), &file),
             [
-                PathBuf::from("/nowhere/runner.json"),
+                PathBuf::from("/nowhere/runner.toml"),
                 PathBuf::from("/nowhere/runner-r1.token"),
                 PathBuf::from("/nowhere/runner-tokens/runner-r1.token")
             ],
@@ -531,7 +531,7 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&tokens).unwrap();
         let (dir, tokens) = (real(&dir), real(&tokens));
-        let conf = dir.join("runner.json");
+        let conf = dir.join("runner.toml");
         let token = tokens.join("runner-r1");
         std::fs::write(&conf, "{}").unwrap();
         std::fs::write(&token, "secret").unwrap();
@@ -584,7 +584,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(dir.join("runner.json"), "{}").unwrap();
+        std::fs::write(dir.join("runner.toml"), "").unwrap();
         std::os::unix::fs::symlink("/nowhere", dir.join("link")).unwrap();
         own_alone(&dir).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
