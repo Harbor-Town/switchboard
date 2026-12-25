@@ -1098,11 +1098,12 @@ pub async fn allow(
                 .await?;
         }
         for (action, id, email) in entries {
-            let (kind, detail) = match id {
-                Some(_) => ("person", json!({"role": "admin", "by": "allowed"})),
-                None => ("email", json!({"role": role})),
+            // A person is named by their handle, which the entry looks up; an email that is nobody's yet, by itself.
+            let (kind, name, detail) = match id {
+                Some(_) => ("person", "", json!({"role": "admin", "by": "allowed"})),
+                None => ("email", email, json!({"role": role})),
             };
-            record(c, Entry { org: Some(org), action, target: Some((kind, id, email)), detail }).await?;
+            record(c, Entry { org: Some(org), action, target: Some((kind, id, name)), detail }).await?;
         }
         Ok(Some(done))
     })
@@ -1278,7 +1279,7 @@ pub async fn sign_in(
                             .get_result(c)
                             .await?;
                         logged(c, seq, now.id, &now).await?;
-                        let target = Some(("person", Some(now.id), email));
+                        let target = Some(("person", Some(now.id), now.handle.as_str()));
                         let detail = json!({"role": "admin", "by": "allowed"});
                         record(c, Entry { org: Some(org), action: "person.role_changed", target, detail }).await?;
                         return Ok(now);
@@ -1299,7 +1300,7 @@ pub async fn sign_in(
                         .await?;
                     accept(c, back.id).await?;
                     logged(c, seq, back.id, &back).await?;
-                    let target = Some(("person", Some(back.id), email));
+                    let target = Some(("person", Some(back.id), back.handle.as_str()));
                     let detail = json!({"role": back.role, "invite": invited.as_ref().map(|i| i.id)});
                     record(c, Entry { org: Some(org), action: "person.came_back", target, detail }).await?;
                     Ok(back)
@@ -1322,7 +1323,7 @@ pub async fn sign_in(
                         .await?;
                     accept(c, made.id).await?;
                     logged(c, seq, made.id, &made).await?;
-                    let target = Some(("person", Some(made.id), email));
+                    let target = Some(("person", Some(made.id), made.handle.as_str()));
                     let detail = json!({"role": made.role, "invite": invited.as_ref().map(|i| i.id)});
                     record(c, Entry { org: Some(org), action: "person.joined", target, detail }).await?;
                     Ok(made)
@@ -1395,6 +1396,9 @@ pub async fn change_person(
                     return Err(Stop::With(PersonChanged::LastAdmin));
                 }
             }
+            // What went with them, for the audit log: their runners, and the codes they had waiting.
+            let mut runners_gone: Vec<(Uuid, String)> = Vec::new();
+            let mut withdrawn = 0;
             let (changed, revoked): (Actor, Vec<Uuid>) = match change {
                 PersonChange::Role(role) => (
                     diesel::update(actor::table.find(id))
@@ -1468,33 +1472,43 @@ pub async fn change_person(
                         .filter(runner::organization_id.eq(org))
                         .filter(runner::owner_id.eq(id))
                         .filter(runner::deleted_at.is_null());
-                    let runners: Vec<Uuid> = diesel::update(theirs)
+                    runners_gone = diesel::update(theirs)
                         .set((runner::deleted_at.eq(diesel::dsl::now), runner::stream.eq(None::<Uuid>)))
-                        .returning(runner::id)
+                        .returning((runner::id, runner::name))
                         .get_results(c)
                         .await?;
-                    for r in runners {
-                        revoked.extend(revoke_tokens_of(c, org, Who::Runner(r)).await?);
-                        announce_runner(c, r).await?;
+                    for (r, _) in &runners_gone {
+                        revoked.extend(revoke_tokens_of(c, org, Who::Runner(*r)).await?);
+                        announce_runner(c, *r).await?;
                     }
                     // And the machines they were adding: a code of theirs is not there to work if they come back.
                     let adding = enrolment::table
                         .filter(enrolment::organization_id.eq(org))
                         .filter(enrolment::owner_id.eq(id))
                         .filter(enrolment::used_at.is_null());
-                    diesel::delete(adding).execute(c).await?;
+                    withdrawn = diesel::delete(adding).execute(c).await?;
                     (gone, revoked)
                 }
             };
             logged(c, seq, by, &changed).await?;
+            let went = json!({
+                "tokens_revoked": revoked.len(),
+                "runners_removed": runners_gone.len(),
+                "enrolments_withdrawn": withdrawn,
+            });
             let (action, detail) = match change {
                 PersonChange::Role(role) => ("person.role_changed", json!({"from": them.role, "to": role})),
-                PersonChange::Remove => ("person.removed", json!({"tokens_revoked": revoked.len()})),
-                PersonChange::Delete => ("person.deleted_account", json!({"tokens_revoked": revoked.len()})),
+                PersonChange::Remove => ("person.removed", went),
+                PersonChange::Delete => ("person.deleted_account", went),
             };
-            // Under the email they had: one who deletes their account has none after.
-            let name = them.email.as_deref().unwrap_or(&them.handle);
-            record(c, Entry { org: Some(org), action, target: Some(("person", Some(id), name)), detail }).await?;
+            let target = Some(("person", Some(id), them.handle.as_str()));
+            record(c, Entry { org: Some(org), action, target, detail }).await?;
+            // Each runner that went with them is written as removed, so whoever follows runners sees it go.
+            for (r, name) in &runners_gone {
+                let target = Some(("runner", Some(*r), name.as_str()));
+                let detail = json!({"with_owner": id});
+                record(c, Entry { org: Some(org), action: "runner.removed", target, detail }).await?;
+            }
             Ok((changed, revoked))
         })
         .await;
@@ -1521,6 +1535,7 @@ pub async fn set_email(
             .filter(actor::kind.eq("person"))
             // Someone removed stays removed: an email given to them afterwards would let an invite bring them back.
             .filter(actor::removed_at.is_null());
+        let before: Option<Option<String>> = them.select(actor::email).for_no_key_update().first(c).await.optional()?;
         let changed: Option<Actor> = diesel::update(them)
             .set(actor::email.eq(email))
             .returning(Actor::as_returning())
@@ -1532,9 +1547,12 @@ pub async fn set_email(
             .bind::<st::Text, _>(org.to_string())
             .execute(c)
             .await?;
-        if let Some(a) = &changed {
+        // Given the email they had, nothing changed, and nothing is written.
+        if let (Some(a), Some(was)) = (&changed, before)
+            && was.as_deref() != email
+        {
             let target = Some(("person", Some(id), a.handle.as_str()));
-            let detail = json!({"email": email});
+            let detail = json!({"from": was, "to": email});
             record(c, Entry { org: Some(org), action: "person.email_changed", target, detail }).await?;
         }
         Ok(changed)
@@ -1572,6 +1590,7 @@ pub async fn update_agent(
                 .filter(actor::id.eq(id))
                 .filter(actor::kind.eq("agent"))
                 .filter(actor::owner_id.eq(owner));
+            let was: Actor = mine.select(Actor::as_select()).for_no_key_update().first(c).await?;
             let changed: Actor = diesel::update(mine)
                 .set((
                     ch.handle.map(|h| actor::handle.eq(h)),
@@ -1585,21 +1604,23 @@ pub async fn update_agent(
                 .get_result(c)
                 .await?;
             logged(c, seq, owner, &changed).await?;
-            // Which things were changed, and where it runs now. What it is told to do is not for this log.
+            // Which things are different now, and where it runs. What it is told to do is not for this log.
             let what: Vec<&str> = [
-                ch.handle.map(|_| "handle"),
-                ch.name.map(|_| "name"),
-                ch.instructions.map(|_| "instructions"),
-                ch.harness.map(|_| "harness"),
-                ch.model.map(|_| "model"),
-                ch.runner.map(|_| "runner"),
+                (was.handle != changed.handle).then_some("handle"),
+                (was.name != changed.name).then_some("name"),
+                (was.instructions != changed.instructions).then_some("instructions"),
+                (was.harness != changed.harness).then_some("harness"),
+                (was.model != changed.model).then_some("model"),
+                (was.runner_id != changed.runner_id).then_some("runner"),
             ]
             .into_iter()
             .flatten()
             .collect();
-            let target = Some(("agent", Some(id), changed.handle.as_str()));
-            let detail = json!({"changed": what, "runner": changed.runner_id});
-            record(c, Entry { org: Some(org), action: "agent.changed", target, detail }).await?;
+            if !what.is_empty() {
+                let target = Some(("agent", Some(id), changed.handle.as_str()));
+                let detail = json!({"changed": what, "runner": changed.runner_id});
+                record(c, Entry { org: Some(org), action: "agent.changed", target, detail }).await?;
+            }
             Ok(changed)
         })
         .await;
@@ -1825,7 +1846,7 @@ pub async fn create_enrolment(
             .filter(enrolment::owner_id.eq(owner))
             .filter(enrolment::name.eq(name))
             .filter(enrolment::used_at.is_null());
-        diesel::delete(earlier).execute(c).await?;
+        let replaced = diesel::delete(earlier).execute(c).await?;
         let made: Enrolment = diesel::insert_into(enrolment::table)
             .values((
                 enrolment::id.eq(Uuid::now_v7()),
@@ -1842,7 +1863,8 @@ pub async fn create_enrolment(
             .get_result(c)
             .await?;
         let target = Some(("enrolment", Some(made.id), name));
-        let detail = json!({"open_to_org": open_to_org, "expires_at": made.expires_at});
+        let detail =
+            json!({"open_to_org": open_to_org, "expires_at": made.expires_at, "replaced_one_waiting": replaced > 0});
         record(c, Entry { org: Some(org), action: "enrolment.made", target, detail }).await?;
         Ok(EnrolmentMade::Made(made))
     })
@@ -2033,6 +2055,9 @@ pub async fn remove_runner(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Ve
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
         let it = runner::table.filter(runner::organization_id.eq(org)).filter(runner::id.eq(id));
+        // Whether it was still there: removing one twice is not written twice.
+        let here: Option<bool> =
+            it.select(runner::deleted_at.is_null()).for_no_key_update().first(c).await.optional()?;
         let removed = diesel::update(it)
             .set((
                 runner::deleted_at.eq(diesel::dsl::sql::<st::Nullable<st::Timestamptz>>("coalesce(deleted_at, now())")),
@@ -2045,9 +2070,11 @@ pub async fn remove_runner(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Ve
         let Some(name) = removed else { return Ok(None) };
         let revoked = revoke_tokens_of(c, org, Who::Runner(id)).await?;
         announce_runner(c, id).await?;
-        let target = Some(("runner", Some(id), name.as_str()));
-        let detail = json!({"tokens_revoked": revoked.len()});
-        record(c, Entry { org: Some(org), action: "runner.removed", target, detail }).await?;
+        if here == Some(true) {
+            let target = Some(("runner", Some(id), name.as_str()));
+            let detail = json!({"tokens_revoked": revoked.len()});
+            record(c, Entry { org: Some(org), action: "runner.removed", target, detail }).await?;
+        }
         Ok(Some(revoked))
     })
     .await
@@ -2085,6 +2112,7 @@ pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<U
     c.transaction(async |c| {
         hold(c, org, who).await?;
         let mut revoked = revoke_tokens_of(c, org, who).await?;
+        let mut withdrawn = 0;
         if let Who::Person(owner) = who {
             let theirs: Vec<Uuid> = runner::table
                 .filter(runner::organization_id.eq(org))
@@ -2102,13 +2130,13 @@ pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<U
                 .filter(enrolment::organization_id.eq(org))
                 .filter(enrolment::owner_id.eq(owner))
                 .filter(enrolment::used_at.is_null());
-            diesel::delete(waiting).execute(c).await?;
+            withdrawn = diesel::delete(waiting).execute(c).await?;
         }
         let (kind, id) = match who {
             Who::Person(a) => ("person", a),
             Who::Runner(r) => ("runner", r),
         };
-        let detail = json!({"tokens_revoked": revoked.len()});
+        let detail = json!({"tokens_revoked": revoked.len(), "enrolments_withdrawn": withdrawn});
         record(c, Entry { org: Some(org), action: "tokens.revoked_all", target: Some((kind, Some(id), "")), detail })
             .await?;
         Ok(revoked)
@@ -2187,6 +2215,8 @@ pub async fn set_asks_paused(
     use organization::{asks_paused_reason as why, asks_paused_since as since};
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
+        let before: (Option<DateTime<Utc>>, Option<String>) =
+            organization::table.find(org).select((since, why)).for_no_key_update().first(c).await?;
         let q = diesel::update(organization::table.find(org));
         let now = if paused {
             q.set((since.eq(diesel::dsl::sql("coalesce(asks_paused_since, now())")), why.eq(reason)))
@@ -2199,9 +2229,12 @@ pub async fn set_asks_paused(
                 .get_result(c)
                 .await?
         };
-        let action = if paused { "org.asks_paused" } else { "org.asks_resumed" };
-        let detail = json!({"reason": reason});
-        record(c, Entry { org: Some(org), action, target: Some(("org", Some(org), "")), detail }).await?;
+        // Resumed when not paused, or paused again for the same reason, nothing changed.
+        if before.0.is_some() != paused || (paused && before.1.as_deref() != reason) {
+            let action = if paused { "org.asks_paused" } else { "org.asks_resumed" };
+            let detail = json!({"reason": reason});
+            record(c, Entry { org: Some(org), action, target: Some(("org", Some(org), "")), detail }).await?;
+        }
         Ok(now)
     })
     .await
@@ -2420,6 +2453,15 @@ pub async fn revoke_token(
 ) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
+        // Whether it still worked: revoking one twice is not written twice.
+        let live: Option<bool> = token::table
+            .filter(token::organization_id.eq(org))
+            .filter(token::id.eq(id))
+            .select(token::revoked_at.is_null())
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional()?;
         let mut q =
             diesel::update(token::table).filter(token::organization_id.eq(org)).filter(token::id.eq(id)).into_boxed();
         match who {
@@ -2437,10 +2479,12 @@ pub async fn revoke_token(
             return Ok(None);
         };
         diesel::sql_query("SELECT pg_notify('sb_token', $1)").bind::<st::Text, _>(id.to_string()).execute(c).await?;
-        let name = token_name(&t);
-        let target = Some(("token", Some(id), name.as_str()));
-        let detail = json!({"for": token_for(&t)});
-        record(c, Entry { org: Some(org), action: "token.revoked", target, detail }).await?;
+        if live == Some(true) {
+            let name = token_name(&t);
+            let target = Some(("token", Some(id), name.as_str()));
+            let detail = json!({"for": token_for(&t)});
+            record(c, Entry { org: Some(org), action: "token.revoked", target, detail }).await?;
+        }
         Ok(Some(t))
     })
     .await

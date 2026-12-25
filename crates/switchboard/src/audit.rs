@@ -77,7 +77,8 @@ pub struct Entry<'a> {
     /// The org it happened in. None for what happened to the server itself.
     pub org: Option<Uuid>,
     pub action: &'a str,
-    /// What it was done to: its kind, its id if it has one, and what it is called now.
+    /// What it was done to: its kind, its id if it has one, and what it is called now. For a person, an agent, a
+    /// runner or an org, an empty name is filled in with its handle, name or slug.
     pub target: Option<(&'a str, Option<Uuid>, &'a str)>,
     pub detail: Value,
 }
@@ -91,9 +92,14 @@ WITH head AS (
 INSERT INTO audit (organization_id, seq, action, outcome, actor_kind, actor_id, actor_name, token_id,
                    target_kind, target_id, target_name, ip, client, request_id, detail)
 SELECT $1, head.seq, $2, $3, $4, $5,
-       coalesce(CASE $4 WHEN 'person' THEN (SELECT coalesce(email, name) FROM actor WHERE id = $5)
+       coalesce(CASE $4 WHEN 'person' THEN (SELECT handle FROM actor WHERE id = $5)
                         WHEN 'runner' THEN (SELECT name FROM runner WHERE id = $5) END, ''),
-       $6, $7, $8, $9, $10::inet, $11, $12, $13
+       $6, $7, $8,
+       coalesce(nullif($9, ''),
+                CASE WHEN $7 IN ('person', 'agent', 'actor') THEN (SELECT handle FROM actor WHERE id = $8)
+                     WHEN $7 = 'runner' THEN (SELECT name FROM runner WHERE id = $8)
+                     WHEN $7 = 'org' THEN (SELECT slug FROM organization WHERE id = $8) END, ''),
+       $10::inet, $11, $12, $13
 FROM head";
 
 async fn write(c: &mut AsyncPgConnection, e: Entry<'_>, outcome: &str) -> Result<(), diesel::result::Error> {

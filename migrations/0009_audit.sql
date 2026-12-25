@@ -50,7 +50,8 @@ CREATE TABLE audit (
     UNIQUE (organization_id, seq)
 );
 
--- An entry is never changed. One is deleted only by what prunes old entries, which says so first.
+-- An entry is never changed, and the table is never emptied. An entry is deleted only by what prunes old ones,
+-- which says so first by setting `sb.audit_prune` to `on` for its transaction. Nothing in the server does yet.
 CREATE FUNCTION sb_audit_kept() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'DELETE' AND current_setting('sb.audit_prune', true) = 'on' THEN
@@ -59,3 +60,16 @@ BEGIN
     RAISE EXCEPTION 'the audit log is only added to' USING ERRCODE = 'restrict_violation';
 END $$;
 CREATE TRIGGER audit_kept BEFORE UPDATE OR DELETE ON audit FOR EACH ROW EXECUTE FUNCTION sb_audit_kept();
+CREATE TRIGGER audit_not_emptied BEFORE TRUNCATE ON audit FOR EACH STATEMENT EXECUTE FUNCTION sb_audit_kept();
+
+-- The numbering only goes up: a number given back would be given out twice, and every change in the org would then
+-- fail on its entry.
+CREATE FUNCTION sb_audit_head_kept() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.id = OLD.id AND NEW.seq > OLD.seq THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'the audit log is only added to' USING ERRCODE = 'restrict_violation';
+END $$;
+CREATE TRIGGER audit_head_kept BEFORE UPDATE OR DELETE ON audit_head FOR EACH ROW EXECUTE FUNCTION sb_audit_head_kept();
+CREATE TRIGGER audit_head_not_emptied BEFORE TRUNCATE ON audit_head FOR EACH STATEMENT EXECUTE FUNCTION sb_audit_kept();

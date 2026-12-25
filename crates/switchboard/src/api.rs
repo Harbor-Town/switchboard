@@ -124,9 +124,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/people/{id}/remove", post(accounts::remove_person))
         .route("/v1/people/{id}/role", put(accounts::set_role))
         .route("/v1/people/{id}/email", put(accounts::set_email))
-        .layer(axum::middleware::from_fn_with_state(app.clone(), caused))
         .layer(cors(&app.allowed_origins))
         .layer(axum::middleware::from_fn_with_state(app.clone(), crate::metrics::count))
+        // Outermost, so that every answer carries its id: one the CORS layer gives on its own too.
+        .layer(axum::middleware::from_fn_with_state(app.clone(), caused))
         .with_state(app)
 }
 
@@ -139,6 +140,8 @@ fn cors(origins: &[String]) -> tower_http::cors::CorsLayer {
         .allow_origin(origins)
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        // So that a page can say which request it was when it asks about one.
+        .expose_headers([header::HeaderName::from_static("x-request-id")])
         .max_age(std::time::Duration::from_secs(600))
 }
 

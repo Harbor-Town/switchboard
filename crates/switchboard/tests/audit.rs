@@ -37,11 +37,61 @@ async fn a_change_is_written_with_who_made_it_and_to_whom() {
 #[tokio::test]
 async fn removing_someone_says_how_many_tokens_went_with_them() {
     let org = Org::new().await;
-    let (_bob, bob) = org.person("bob").await;
+    let (bobs, bob) = org.person("bob").await;
+    let runner = bobs.post("/v1/runners", json!({"name": "bobs-laptop"})).await.ok();
     org.me.post(&format!("/v1/people/{bob}/remove"), json!({})).await.ok();
     let found = entries(&org.me, "person.removed").await;
-    assert_eq!(found[0]["detail"], json!({"tokens_revoked": 1}));
-    assert_eq!(found[0]["target"]["id"], json!(bob));
+    // Their own token and their runner's.
+    assert_eq!(found[0]["detail"], json!({"tokens_revoked": 2, "runners_removed": 1, "enrolments_withdrawn": 0}));
+    assert_eq!(found[0]["target"], json!({"kind": "person", "id": bob, "name": "bob"}));
+    // The runner that went with them is written as removed too.
+    let gone = entries(&org.me, "runner.removed").await;
+    assert_eq!(gone.len(), 1, "{gone:?}");
+    assert_eq!(gone[0]["target"], json!({"kind": "runner", "id": runner["id"], "name": "bobs-laptop"}));
+    assert_eq!(gone[0]["detail"], json!({"with_owner": bob}));
+}
+
+/// Asked to do again what is done already, the server answers as before and writes nothing more.
+#[tokio::test]
+async fn what_changes_nothing_is_not_written() {
+    let org = Org::new().await;
+    let made = org.me.post("/v1/tokens", json!({"label": "laptop"})).await.ok();
+    let id = made["id"].as_str().unwrap();
+    for _ in 0..2 {
+        org.me.post(&format!("/v1/tokens/{id}/revoke"), json!({})).await.ok();
+    }
+    assert_eq!(entries(&org.me, "token.revoked").await.len(), 1);
+
+    let (_, runner) = org.new_runner("spare").await;
+    for _ in 0..2 {
+        org.me.post(&format!("/v1/runners/{runner}/remove"), json!({})).await.ok();
+    }
+    assert_eq!(entries(&org.me, "runner.removed").await.len(), 1);
+
+    let asks = format!("/v1/admin/orgs/{}/asks", org.id);
+    let admin = org.server.admin();
+    admin.post(&asks, json!({"paused": false})).await.ok();
+    assert_eq!(entries(&org.me, "org.asks_resumed").await, Vec::<Value>::new());
+    for _ in 0..2 {
+        admin.post(&asks, json!({"paused": true, "reason": "an upgrade"})).await.ok();
+    }
+    let paused = entries(&org.me, "org.asks_paused").await;
+    assert_eq!(paused.len(), 1, "{paused:?}");
+    assert_eq!(paused[0]["target"], json!({"kind": "org", "id": org.id, "name": "acme"}));
+}
+
+/// An invite's code that no longer works is someone trying a door: the org's log says which invite it was.
+#[tokio::test]
+async fn a_code_that_no_longer_works_is_written_as_refused() {
+    let org = Org::new().await;
+    let invite = org.me.post("/v1/invites", json!({"email": "eve@example.test"})).await.ok();
+    let (id, code) = (invite["id"].as_str().unwrap(), invite["code"].as_str().unwrap());
+    org.me.post(&format!("/v1/invites/{id}/revoke"), json!({})).await.ok();
+    Client::new(org.url(), "").post("/v1/sign-in", json!({"invite": code, "handle": "eve"})).await.fails(401);
+    let refused = entries(&org.me, "sign_in.refused").await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["target"]["name"], "eve@example.test");
+    assert_eq!(refused[0]["detail"], json!({"why": "invite_not_open", "by": "invite", "invite": id}));
 }
 
 /// What the server's admin does to an org is in the org's log, as theirs.
@@ -191,7 +241,15 @@ async fn an_entry_carries_the_id_its_request_was_answered_with() {
 async fn an_entry_is_neither_changed_nor_deleted() {
     let org = Org::new().await;
     let mut c = org.server.pool().get().await.unwrap();
-    for sql in ["UPDATE audit SET actor_name = 'someone else'", "DELETE FROM audit"] {
+    let wrongs = [
+        "UPDATE audit SET actor_name = 'someone else'",
+        "DELETE FROM audit",
+        "TRUNCATE audit",
+        "UPDATE audit_head SET seq = 1",
+        "DELETE FROM audit_head",
+        "TRUNCATE audit_head",
+    ];
+    for sql in wrongs {
         let why = diesel::sql_query(sql).execute(&mut c).await.unwrap_err().to_string();
         assert!(why.contains("the audit log is only added to"), "{sql}: {why}");
     }
