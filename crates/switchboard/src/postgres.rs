@@ -55,8 +55,17 @@ impl Tls {
 
 /// The address as tokio-postgres reads it. It knows no mode past `require`; the two beyond it ask for the checks
 /// this server makes on every TLS connection, so they are `require` here.
+/// Only the setting itself is rewritten: the same letters in a password or in another setting's value are left.
 fn address(url: &str) -> String {
-    url.replace("sslmode=verify-full", "sslmode=require").replace("sslmode=verify-ca", "sslmode=require")
+    url.split_inclusive(['?', '&', ' '])
+        .map(|piece| {
+            let setting = piece.trim_end_matches(['?', '&', ' ']);
+            match setting {
+                "sslmode=verify-full" | "sslmode=verify-ca" => format!("sslmode=require{}", &piece[setting.len()..]),
+                _ => piece.to_owned(),
+            }
+        })
+        .collect()
 }
 
 /// Everything an error says, down to its cause: tokio-postgres's own line stops at "error performing TLS handshake".
@@ -84,12 +93,15 @@ impl MakeTlsConnect<Socket> for Tls {
     type TlsConnect = Connect;
     type Error = InvalidDnsNameError;
 
+    /// A socket on this machine has no name, and tokio-postgres asks with an empty one before it makes any
+    /// connection, whatever the mode. That is no error: such a connection is never offered TLS.
     fn make_tls_connect(&mut self, host: &str) -> Result<Connect, InvalidDnsNameError> {
-        Ok(Connect(TlsConnector::from(self.0.clone()), ServerName::try_from(host.to_owned())?))
+        let name = if host.is_empty() { None } else { Some(ServerName::try_from(host.to_owned())?) };
+        Ok(Connect(TlsConnector::from(self.0.clone()), name))
     }
 }
 
-pub struct Connect(TlsConnector, ServerName<'static>);
+pub struct Connect(TlsConnector, Option<ServerName<'static>>);
 
 impl TlsConnect<Socket> for Connect {
     type Stream = Stream;
@@ -97,7 +109,11 @@ impl TlsConnect<Socket> for Connect {
     type Future = Pin<Box<dyn Future<Output = std::io::Result<Stream>> + Send>>;
 
     fn connect(self, socket: Socket) -> Self::Future {
-        Box::pin(async move { Ok(Stream(self.0.connect(self.1, socket).await?)) })
+        Box::pin(async move {
+            let name =
+                self.1.ok_or_else(|| std::io::Error::other("TLS needs the database's name, and a socket has none"))?;
+            Ok(Stream(self.0.connect(name, socket).await?))
+        })
     }
 }
 
@@ -136,7 +152,9 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::address;
+    use tokio_postgres::tls::MakeTlsConnect;
+
+    use super::{Tls, address};
 
     #[rstest]
     #[case("postgres://u:p@db.example.com/sb?sslmode=verify-full", "postgres://u:p@db.example.com/sb?sslmode=require")]
@@ -144,7 +162,27 @@ mod tests {
     #[case("host=db.example.com sslmode=verify-full", "host=db.example.com sslmode=require")]
     #[case("postgres://u:p@db.example.com/sb?sslmode=disable", "postgres://u:p@db.example.com/sb?sslmode=disable")]
     #[case("postgres://u:p@db.example.com/sb", "postgres://u:p@db.example.com/sb")]
+    #[case(
+        "postgres://u:p@h/sb?sslmode=verify-ca&application_name=a",
+        "postgres://u:p@h/sb?sslmode=require&application_name=a"
+    )]
+    #[case(
+        "postgres://u:p@h/sb?application_name=sslmode=verify-full",
+        "postgres://u:p@h/sb?application_name=sslmode=verify-full"
+    )]
+    #[case(
+        "host=h password=sslmode=verify-full sslmode=verify-ca",
+        "host=h password=sslmode=verify-full sslmode=require"
+    )]
     fn the_modes_that_ask_for_a_checked_certificate_are_read_as_require(#[case] given: &str, #[case] read: &str) {
         assert_eq!(address(given), read);
+    }
+
+    /// tokio-postgres asks for a connector with no name at all when the address is a socket's folder.
+    #[test]
+    fn a_socket_on_this_machine_is_no_error_for_having_no_name() {
+        let mut tls = Tls::system();
+        assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "").is_ok());
+        assert!(MakeTlsConnect::<tokio_postgres::Socket>::make_tls_connect(&mut tls, "db.example.com").is_ok());
     }
 }
