@@ -1,0 +1,25 @@
+[package]
+name = "harbor-bridge"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+# The door the other app's messages come in by.
+axum.workspace = true
+harbor-sdk = { path = "../sdk" }
+# HMAC-SHA256 for what goes to and comes from the other app, checked in constant time.
+aws-lc-rs = "1"
+hex = "0.4"
+
+[dev-dependencies]
+# A real switchboard, as a program the switchboard's `just test` builds: see harbor_sdk::testing.
+harbor-sdk = { path = "../sdk", features = ["testing"] }
+pretty_assertions.workspace = true

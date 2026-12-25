@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+mod bridges;
+pub use bridges::*;
+
 pub type Pool = DeadPool<AsyncPgConnection>;
 
 /// The tables, generated from the migrations by `just schema`.
@@ -50,6 +53,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0005_runner_open_to_org", include_str!("../../../migrations/0005_runner_open_to_org.sql")),
     ("0006_one_persons_runner", include_str!("../../../migrations/0006_one_persons_runner.sql")),
     ("0007_runner_keys_only", include_str!("../../../migrations/0007_runner_keys_only.sql")),
+    ("0008_bridge", include_str!("../../../migrations/0008_bridge.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -1192,6 +1196,8 @@ pub async fn change_person(
                         .filter(enrolment::owner_id.eq(id))
                         .filter(enrolment::used_at.is_null());
                     diesel::delete(adding).execute(c).await?;
+                    // And the accounts they linked on the org's bridges, which could post as them.
+                    bridges::end_links_of(c, org, id).await?;
                     (gone, revoked)
                 }
             };
@@ -1763,6 +1769,8 @@ pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<U
                 .filter(enrolment::owner_id.eq(owner))
                 .filter(enrolment::used_at.is_null());
             diesel::delete(waiting).execute(c).await?;
+            // A link lets a bridge post as them, so whoever held their token may have made one.
+            bridges::end_links_of(c, org, owner).await?;
         }
         Ok(revoked)
     })

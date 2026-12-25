@@ -10,6 +10,7 @@ crates/sdk           what every client shares: retries after a 429, and reading 
 crates/runner        the runner, its ACP client, and `mock-harness`
 crates/harbor-acp    Harbor as an ACP agent, for editors
 crates/bench         `load`, for measuring a running server
+crates/bridge        `harbor-bridge`, which carries direct messages to and from another app
 crates/conformance   `switchboard-conformance`, the protocol's tests, run against any server by URL
 migrations/          the schema and `sb_append`, the one write path
 PROTOCOL.md          the switchboard protocol: every route, event and rule a client relies on

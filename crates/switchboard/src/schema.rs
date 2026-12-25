@@ -20,6 +20,33 @@ diesel::table! {
 }
 
 diesel::table! {
+    bridge (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        name -> Text,
+        token_hash -> Bytea,
+        created_by -> Uuid,
+        created_at -> Timestamptz,
+        removed_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    bridge_link (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        bridge_id -> Uuid,
+        person_id -> Uuid,
+        code_hash -> Bytea,
+        created_at -> Timestamptz,
+        expires_at -> Timestamptz,
+        outside -> Nullable<Text>,
+        linked_at -> Nullable<Timestamptz>,
+        unlinked_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
     conversation (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -160,6 +187,8 @@ diesel::table! {
 }
 
 diesel::joinable!(actor -> organization (organization_id));
+diesel::joinable!(bridge -> organization (organization_id));
+diesel::joinable!(bridge_link -> organization (organization_id));
 diesel::joinable!(conversation -> organization (organization_id));
 diesel::joinable!(enrolment -> organization (organization_id));
 diesel::joinable!(event -> organization (organization_id));
@@ -171,6 +200,8 @@ diesel::joinable!(token -> organization (organization_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     actor,
+    bridge,
+    bridge_link,
     conversation,
     conversation_member,
     enrolment,
