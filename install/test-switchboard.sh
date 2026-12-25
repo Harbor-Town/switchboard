@@ -54,7 +54,12 @@ refused "a word for --email-verified that it does not know" --issuer https://id.
 sh "$installer" --dry-run --database-here --issuer https://id.example.com --audience abc --email-verified assumed >"$out/assumed" 2>&1 || fail "a dry run with --email-verified assumed failed" "$out/assumed"
 grep -q 'taken as verified' "$out/assumed" || fail "the plan does not say emails are taken as verified" "$out/assumed"
 refused "a domain with a space in it" --domain 'sb.example.com evil'
-refused "an organization with no admin" --org acme
+refused "an admin of no organization" --admin ann@example.com
+refused "everyone joining with no issuer to say who they are" --join acme
+refused "a --join that is no organization's name" --issuer https://id.example.com --audience abc --join 'a"b'
+sh "$installer" --dry-run --database-here --issuer https://id.example.com --audience abc --join acme >"$out/join" 2>&1 || fail "a dry run with --join failed" "$out/join"
+grep -q 'everyone it signs in may join acme' "$out/join" || fail "the plan does not say that everyone may join" "$out/join"
+grep -q '^organization acme, with no admin yet$' "$out/join" || fail "the plan does not make the organization everyone joins" "$out/join"
 refused "an admin that is no email" --org acme --admin ann
 refused "an email with a quote in it" --org acme --admin 'a"b@example.com'
 refused "a certificate with no key" --domain sb.example.com --cert /etc/hostname
@@ -145,6 +150,30 @@ grep -q '^found        the organization acme$' "$out/again" || fail "it did not 
 [ "$(cat $dir/setup.acme.id)" = "$setup" ] || fail "it made a second setup person" "$out/again"
 grep -q '#invite=' "$out/again" || fail "it printed no invite link for the admin it was given" "$out/again"
 ok "a run goes on from one that stopped before it kept what it made"
+
+# With an issuer: an organization with no admin, and its admins added later, by a run and by the server's command.
+curl -sS -o "$out/none" -w '%{http_code}' "http://127.0.0.1:4600/v1/admin/orgs/$org/allowed" -H @"$out/admin" >"$out/status"
+if [ "$(cat "$out/status")" = 200 ]; then
+  issuer="--issuer https://id.example.com --audience abc"
+  # shellcheck disable=SC2086  # two options and their values
+  sh "$installer" "$@" $issuer --join later >"$out/later" 2>&1 || fail "a run with no admin failed" "$out/later"
+  grep -q '^made         the organization later$' "$out/later" || fail "the organization everyone joins was not made" "$out/later"
+  grep -q 'switchboard admin add you@example.com --org later' "$out/later" || fail "it does not say how to add an admin" "$out/later"
+  grep -q 'SB_OIDC_JOIN: "later"' $dir/compose.yaml || fail "the switchboard is not told who joins" $dir/compose.yaml
+  sh "$installer" "$@" --org later --admin ann@example.com >"$out/admin1" 2>&1 || fail "an admin could not be added later" "$out/admin1"
+  grep -q '^admin        ann@example.com can sign in, as an admin of later$' "$out/admin1" || fail "the admin was not let in" "$out/admin1"
+  sh "$installer" "$@" --org later --admin ann@example.com >/dev/null 2>&1 || fail "the same admin could not be named again"
+  docker exec harbor-switchboard-switchboard-1 switchboard admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
+  later=$(cat $dir/org.later.id)
+  curl -fsS "http://127.0.0.1:4600/v1/admin/orgs/$later/allowed" -H @"$out/admin" >"$out/listed"
+  [ "$(tr '{' '\n' <"$out/listed" | grep -c '"role":"admin"')" = 2 ] || fail "the two admins are not on the list, once each" "$out/listed"
+  [ ! -e $dir/setup.later.id ] || fail "it made a setup person where none was needed"
+  sh "$installer" "$@" --issuer none >"$out/none" 2>&1 || fail "the issuer could not be taken back" "$out/none"
+  if grep -q SB_OIDC $dir/compose.yaml; then fail "who joins outlived the issuer" $dir/compose.yaml; fi
+  ok "with an issuer an organization needs no admin, and its admins are added later"
+else
+  printf 'skipped  the checks of admins added later: this switchboard is from before them\n'
+fi
 
 # A Postgres of the company's own, with a certificate from the company's own authority.
 tls=/etc/harbor-test-db

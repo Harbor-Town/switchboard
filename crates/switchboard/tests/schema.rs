@@ -32,6 +32,7 @@ async fn every_table_has_a_uuid_id_as_its_primary_key() {
         [
             "_migration",
             "actor",
+            "allowed_email",
             "conversation",
             "conversation_member",
             "enrolment",
@@ -62,6 +63,7 @@ async fn every_row_carries_its_org() {
         with_org,
         [
             "actor",
+            "allowed_email",
             "conversation",
             "conversation_member",
             "enrolment",

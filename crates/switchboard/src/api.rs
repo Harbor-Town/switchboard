@@ -32,7 +32,7 @@
 //!
 //!   GET  /v1/tokens?all=1          every token of my org (an org admin), who can also revoke any of them
 //!
-//!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/sign-in/organizations, /v1/invites, /v1/people
+//!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/sign-in/organizations, /v1/invites, /v1/allowed, /v1/people
 //!
 //!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
 //!
@@ -59,6 +59,7 @@ use uuid::Uuid;
 use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, body, db, hash_token, new_token};
 
 mod accounts;
+pub(crate) use accounts::email;
 
 type Ctx = State<Arc<App>>;
 type Reply = Result<Json<Value>, ApiError>;
@@ -105,6 +106,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/tokens/revoke-all", post(admin_revoke_all_tokens))
         .route("/v1/sign-in", get(accounts::accepts).post(accounts::sign_in))
         .route("/v1/sign-in/organizations", post(accounts::sign_in_organizations))
+        .route("/v1/allowed", get(accounts::allowed).post(accounts::allow))
+        .route("/v1/allowed/remove", post(accounts::disallow))
+        .route("/v1/admin/orgs/{id}/allowed", get(accounts::admin_allowed).post(accounts::admin_allow))
+        .route("/v1/admin/orgs/{id}/allowed/remove", post(accounts::admin_disallow))
         .route("/v1/invites", get(accounts::invites).post(accounts::new_invite))
         .route("/v1/invites/check", post(accounts::check_invite))
         .route("/v1/invites/{id}/revoke", post(accounts::revoke_invite))
@@ -234,7 +239,7 @@ fn group_title(s: &str) -> Result<&str, ApiError> {
 
 /// An org's slug is one DNS label, so it can be the org's name in an address: 1 to 63 of a-z, 0-9 and `-`, with a
 /// letter or a digit at each end. The database holds the same rule.
-fn slug(s: &str) -> Result<&str, ApiError> {
+pub(crate) fn slug(s: &str) -> Result<&str, ApiError> {
     let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     let ok = (1..=63).contains(&s.len())
         && s.bytes().all(|b| edge(b) || b == b'-')
@@ -251,7 +256,7 @@ fn slug(s: &str) -> Result<&str, ApiError> {
 }
 
 /// A name or a title: something to show, and not without end. The database holds the same rule.
-fn name<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
+pub(crate) fn name<'a>(what: &str, s: &'a str) -> Result<&'a str, ApiError> {
     if !s.trim().is_empty() && s.chars().count() <= 100 {
         Ok(s)
     } else {
@@ -1230,7 +1235,7 @@ async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) 
     };
     match (accounts::given(q.email.as_deref())?, q.slug.as_deref()) {
         (Some(email), None) => {
-            let organizations = found(db::orgs_of(&app.pool, &email).await?);
+            let organizations = found(db::orgs_of(&app.pool, &email, app.everyone_joins()).await?);
             Ok(Json(json!({"email": email, "organizations": organizations})))
         }
         (None, Some(named)) => {

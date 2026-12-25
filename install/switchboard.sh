@@ -13,7 +13,7 @@
 #   3. writes compose.yaml there: the switchboard, pinned below to one version, and Caddy in front, when you give a
 #      --domain;
 #   4. starts them, to start again with the machine, and waits until the switchboard answers;
-#   5. with --org and --admin, makes your organization and invites its first admin by email.
+#   5. with --org, makes your organization, and with --admin lets its first admin in by email.
 #
 # The switchboard keeps everything in Postgres (18 or newer), and the database is yours: one your company runs and
 # backs up, such as Amazon RDS, reached over TLS. Make it first and say where it is with --database-url-file. Only
@@ -41,6 +41,9 @@
 #   --email-verified assumed
 #                    take an email as verified when the issuer's token does not say. For a directory of your own
 #                    that leaves it out, as Okta does (--email-verified none: the token must say so)
+#   --join SLUG      let everyone the issuer signs in join this organization, as a member and with no invite, so that
+#                    who may is chosen at the issuer alone. Only for an issuer of your own: at one where anyone can
+#                    have an account, anyone could join. Made if it is not there (--join none: by invite again)
 #   --ca-bundle FILE the certificate authorities the switchboard trusts when it reads the issuer's keys, in place of
 #                    the public ones. For an issuer whose certificate is from your own CA: once this machine trusts
 #                    that CA, its bundle is /etc/ssl/certs/ca-certificates.crt (Debian, Ubuntu) or
@@ -54,9 +57,10 @@
 #                    (--database-ca none: the public ones only)
 #   --database-here  to try it out: run Postgres on this machine, in a container beside the switchboard, kept in a
 #                    Docker volume. Nothing backs it up, and it is lost with the machine
-#   --org SLUG       make an organization: lower-case letters, digits and hyphens, as in acme, and
-#   --admin EMAIL    invite its first admin. With an issuer they sign in with that email; without one this prints
-#                    an invite link once, which lets in whoever opens it first, so send it to them alone
+#   --org SLUG       make an organization: lower-case letters, digits and hyphens, as in acme. It needs no admin yet
+#   --admin EMAIL    with --org: an admin of it, now or on a later run. With an issuer they sign in with that email,
+#                    and are made an admin if they are in it already; without one this prints an invite link once,
+#                    which lets in whoever opens it first, so send it to them alone
 #   --image NAME     another image of the switchboard, such as a candidate's or a copy in your own registry. It is
 #                    not kept: each run starts the version its installer pins unless it is told otherwise, which
 #                    is how a newer installer upgrades a switchboard
@@ -83,15 +87,15 @@ die() {
 }
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
-domain='' cert='' key='' bind='' listen='' url='' issuer='' audience='' amr='' email_verified='' ca='' image=''
+domain='' cert='' key='' bind='' listen='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
 database_file='' database_ca='' database_here=0 org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain | --cert | --key | --bind | --listen | --url | --issuer | --audience | --amr | --email-verified | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
+    --domain | --cert | --key | --bind | --listen | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
         --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --url) url=$2 ;;
-        --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --email-verified) email_verified=$2 ;; --ca-bundle) ca=$2 ;;
+        --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --email-verified) email_verified=$2 ;; --join) join=$2 ;; --ca-bundle) ca=$2 ;;
         --database-url-file) database_file=$2 ;; --database-ca) database_ca=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
       esac
       shift 2
@@ -114,8 +118,13 @@ done
 saved() { sed -n "s/^$1=//p" "$DIR/settings.env" 2>/dev/null || :; }
 # Reading what was saved needs root, as the folder is root's alone. A dry run by anyone else plans a first run.
 domain=${domain:-$(saved DOMAIN)} cert=${cert:-$(saved CERT)} key=${key:-$(saved KEY)} bind=${bind:-$(saved BIND)}
-# Emails were taken as verified on the word of one issuer: that does not pass to another one.
-if [ -n "$issuer" ] && [ "$issuer" != "$(saved ISSUER)" ] && [ -z "$email_verified" ]; then email_verified=none; fi
+# Emails were taken as verified, and everyone let in, on the word of one issuer: that does not pass to another one.
+if [ -n "$issuer" ] && [ "$issuer" != "$(saved ISSUER)" ]; then
+  email_verified=${email_verified:-none} join=${join:-none}
+fi
+# The organization everyone joins is made by the run that names it, unless that run names another to make.
+[ -z "$join" ] || [ "$join" = none ] || org=${org:-$join}
+join=${join:-$(saved JOIN)}
 listen=${listen:-$(saved LISTEN)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
 email_verified=${email_verified:-$(saved EMAIL_VERIFIED)}
@@ -126,7 +135,8 @@ database_ca_given=$database_ca
 database_ca=${database_ca:-$(saved DATABASE_CA)}
 listen=${listen:-127.0.0.1:4600}
 image=${image:-$SWITCHBOARD_IMAGE:$SWITCHBOARD_VERSION}
-[ "$issuer" != none ] || issuer='' audience='' amr='' email_verified=''
+[ "$issuer" != none ] || issuer='' audience='' amr='' email_verified='' join=''
+[ "$join" != none ] || join=''
 [ "$amr" != none ] || amr=''
 [ "$email_verified" != none ] || email_verified=''
 [ "$domain" != none ] || domain='' cert='' key='' bind=''
@@ -185,16 +195,21 @@ else
   [ -z "$audience" ] || die "--audience needs --issuer: both, or neither"
   [ -z "$amr" ] || die "--amr needs --issuer"
   [ -z "$email_verified" ] || die "--email-verified needs --issuer"
+  [ -z "$join" ] || die "--join needs --issuer: it is who that signs in that joins"
 fi
 if [ -n "$cert$key" ]; then
   { [ -n "$cert" ] && [ -n "$key" ]; } || die "--cert and --key go together"
   [ -n "$domain" ] || die "--cert is for the name --domain gives"
 fi
 [ -z "$bind" ] || [ -n "$domain" ] || die "--bind is where Caddy listens, so it needs --domain. Without one, --listen says where the switchboard is"
-if [ -n "$org$admin" ]; then
-  { [ -n "$org" ] && [ -n "$admin" ]; } || die "--org and --admin go together: an organization, and its first admin's email"
-  plain --org "$org" 'a-z0-9-'
-  { [ ${#org} -ge 2 ] && [ ${#org} -le 40 ]; } || die "--org is 2 to 40 characters"
+slug() { # slug <option> <value>
+  plain "$1" "$2" 'a-z0-9-'
+  { [ ${#2} -ge 2 ] && [ ${#2} -le 40 ]; } || die "$1 is 2 to 40 characters"
+}
+[ -z "$org" ] || slug --org "$org"
+[ -z "$join" ] || slug --join "$join"
+if [ -n "$admin" ]; then
+  [ -n "$org" ] || die "--admin needs --org: the organization they are an admin of"
   plain --admin "$admin" 'A-Za-z0-9._%+@-'
   case $admin in ?*@?*.?*) ;; *) die "--admin is an email address" ;; esac
   case $admin in *@*@*) die "--admin is one email address" ;; esac
@@ -220,7 +235,7 @@ fi
 
 # Where people and runners reach it. With neither a name nor an address given, this script does not know.
 if [ -n "$url" ]; then address=$url; elif [ -n "$domain" ]; then address=https://$domain; else address=''; fi
-[ -z "$org" ] || [ -n "$issuer" ] || [ -n "$address" ] ||
+[ -z "$admin" ] || [ -n "$issuer" ] || [ -n "$address" ] ||
   die "--admin is invited by a link, which needs the address they will reach the switchboard at: give --domain, or --url with a proxy of your own"
 
 # Where Caddy, and this script, reach the switchboard on this machine.
@@ -247,11 +262,12 @@ fi
 if [ -n "$issuer" ]; then
   say "sign-in      at $issuer, as the client $audience${amr:+, by $amr}"
   [ -z "$email_verified" ] || say "  emails     taken as verified when the issuer's token does not say"
+  [ -z "$join" ] || say "  joining    everyone it signs in may join $join, as a member"
   [ -z "$ca" ] || say "  trusting   the certificate authorities in $ca"
 else
   say "sign-in      by invite link: no issuer"
 fi
-if [ -n "$org" ]; then say "organization $org, with $admin invited as its admin"; else say "organization none made: --org and --admin make one"; fi
+if [ -n "$org" ]; then say "organization $org, with ${admin:-no admin yet}${admin:+ as an admin}"; else say "organization none made: --org makes one"; fi
 say "kept in      $DIR, which only root can read"
 if [ "$dry_run" = 1 ]; then
   say ""
@@ -346,6 +362,7 @@ ISSUER=$issuer
 AUDIENCE=$audience
 AMR=$amr
 EMAIL_VERIFIED=$email_verified
+JOIN=$join
 CA=$ca
 DATABASE_CA=$database_ca
 DATABASE_HERE=$((1 - own_database))
@@ -372,6 +389,7 @@ COMPOSE
     say "      SB_OIDC_AUDIENCE: \"$audience\""
     [ -z "$amr" ] || say "      SB_OIDC_AMR: \"$amr\""
     [ -z "$email_verified" ] || say "      SB_OIDC_EMAIL_VERIFIED: \"$email_verified\""
+    [ -z "$join" ] || say "      SB_OIDC_JOIN: \"$join\""
   fi
   [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
   [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"
@@ -473,7 +491,7 @@ done
 say "answering    http://$local_address/healthz"
 say "sign-in      $(curl -fsS -m 5 "http://$local_address/v1/sign-in")"
 
-# The organization and its first admin. The switchboard is asked what it has before anything is made, so a run that
+# The organization and its admin. The switchboard is asked what it has before anything is made, so a run that
 # stopped part way goes on from there. Nothing here puts a token on a command line: curl reads each from a file.
 api=http://$local_address
 field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$2" | head -1; }
@@ -504,18 +522,41 @@ if [ -n "$org" ]; then
     asked=0
     id=$(cat "org.$org.id" 2>/dev/null || :)
   fi
-  if [ -s "org.$org.invited" ] && [ "$(cat "org.$org.invited")" = "$admin" ]; then
+  if [ -z "$id" ]; then
+    call admin.header /v1/admin/orgs "{\"slug\":\"$org\",\"name\":\"$org\"}"
+    id=$(field id answer)
+    [ -n "$id" ] || die "the switchboard made the organization but did not say its id"
+    say "made         the organization $org"
+  else
+    say "found        the organization $org"
+  fi
+  printf '%s\n' "$id" >"org.$org.id"
+  # Where an issuer proves whose an email is, the email alone is let in, and nothing is made or sent. A switchboard
+  # from before it could be (404) is given an invite instead, as one with no issuer is.
+  allowed=''
+  if [ -n "$admin" ] && [ -n "$issuer" ]; then
+    status=$(curl -sS -m 20 -o answer -w '%{http_code}' -X POST "$api/v1/admin/orgs/$id/allowed" -H @admin.header \
+      -H 'content-type: application/json' -d "{\"emails\":[\"$admin\"],\"role\":\"admin\"}") || die "could not reach the switchboard at $api"
+    case $status in
+      200) allowed=$(field result answer) ;;
+      404 | 405) ;;
+      *) die "the switchboard refused to let $admin in ($status): $(head -c 300 answer)" ;;
+    esac
+  fi
+  if [ -z "$admin" ]; then
+    [ -n "$issuer" ] && add="docker exec $PROJECT-switchboard-1 switchboard admin add you@example.com --org $org" || add="this again, with --org $org --admin you@example.com"
+    say "admin        none named. To add one, at any time: $add"
+  elif [ -n "$allowed" ]; then
+    case $allowed in
+      allowed) say "admin        $admin can sign in, as an admin of $org" ;;
+      made_admin) say "admin        $admin, who was in $org already, is an admin of it now" ;;
+      *) say "admin        $admin is an admin of $org already" ;;
+    esac
+    [ "$allowed" != allowed ] ||
+      say "             They sign in with that email in the Harbor app: \"Use your own switchboard\", then ${address:-its address}"
+  elif [ -s "org.$org.invited" ] && [ "$(cat "org.$org.invited")" = "$admin" ]; then
     say "kept         $org, with $admin invited already"
   else
-    if [ -z "$id" ]; then
-      call admin.header /v1/admin/orgs "{\"slug\":\"$org\",\"name\":\"$org\"}"
-      id=$(field id answer)
-      [ -n "$id" ] || die "the switchboard made the organization but did not say its id"
-      say "made         the organization $org"
-    else
-      say "found        the organization $org"
-    fi
-    printf '%s\n' "$id" >"org.$org.id"
     # An invite is made by a person of the organization, so its first person is one this script makes and then
     # locks: "setup", whose every token is revoked as soon as the invite is made.
     if [ "$asked" = 1 ]; then

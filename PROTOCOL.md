@@ -453,6 +453,7 @@ These take the server's admin token.
 | `GET /v1/admin/organizations?slug=` | | `{"slug", "organizations": [{"id", "slug", "name"}]}`: the organization of that name, or none. For whoever made one and did not hear its id. |
 | `GET /v1/admin/orgs/{id}/people?handle=` | | `{"handle", "people": [...]}`: the person of the org with that handle, as the directory shows them, or none. Never an agent. |
 | `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
+| `GET /v1/admin/orgs/{id}/allowed`, `POST`, `POST …/allowed/remove` | as `/v1/allowed` | The same for the server's admin: how an org gets its first admin, or another, by email alone. Whoever runs the server can do it there with `switchboard admin add <email> --org <slug>`. |
 | `POST /v1/admin/orgs/{id}/runners` | `name`, `owner` (a person's id), optionally `open_to_org`, `days` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`: a runner that person owns, shared with the org if `open_to_org` is true. 422 without `owner`. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
@@ -563,6 +564,22 @@ service and does not know it exists.
 Where no issuer is trusted the code is the proof, so it is a secret until used. The command line prints it as a link,
 `<switchboard address>/v1/sign-in#invite=<code>`, and a client that is given such a link reads the address and the
 code out of it. The code is after the `#` so that opening the link by mistake sends it nowhere.
+
+### Allowed emails
+
+Where an issuer is trusted, an org can keep a list of emails that may join it. It is an invite with no code and no
+end: nothing is passed on to anyone, and whoever proves such an email at `POST /v1/sign-in` is let in, new or brought
+back, with the role it was allowed with. The email is then off the list, so someone removed later is not let in again
+until they are allowed again.
+
+| Route | Who | Body | Does |
+| --- | --- | --- | --- |
+| `POST /v1/allowed` | an admin | `emails` (1 to 1000), optionally `role` (default `member`) | Allows them. `{"emails": [{"email", "result"}]}`: `allowed`; `made_admin`, for someone in the org already who was a member and is an admin now; or `already_in`. Nobody is made less than they are, so the same list can be sent again and again. 403 where no issuer is trusted. |
+| `GET /v1/allowed` | an admin | | `{"allowed": [{"email", "role", "allowed_by", "created_at"}], "everyone"}`: those who have not joined yet. `allowed_by` is null when it was the server's admin. |
+| `POST /v1/allowed/remove` | an admin | `emails` | Takes them off. `{"removed": [...]}`: those that were on it. Someone who has joined is not touched. |
+
+`everyone` is true for the one org, if any, that the server is set to let everyone join whom the issuer signs in
+(`SB_OIDC_JOIN`). They join as members. Someone an admin removed stays out, until they are invited or allowed again.
 
 ### People
 

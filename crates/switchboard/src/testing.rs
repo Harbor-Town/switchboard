@@ -174,6 +174,7 @@ impl TestServer {
             audience: audience.into(),
             amr: amr.map(Into::into),
             email_assumed: false,
+            everyone_joins: None,
         };
         Self::trusting(oidc, origins).await
     }

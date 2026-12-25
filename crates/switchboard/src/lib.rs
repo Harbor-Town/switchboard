@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod body;
+pub mod commands;
 pub mod db;
 pub mod hub;
 #[cfg(feature = "testing")]
@@ -289,6 +290,11 @@ impl App {
 
     /// An actor of this org was made or changed, here or on another instance: drop the directory, and wake the tail
     /// for the event that says so.
+    /// The slug of the org that everyone the issuer signs in may join, if there is one.
+    pub fn everyone_joins(&self) -> Option<&str> {
+        self.oidc.as_ref()?.cfg.everyone_joins.as_deref()
+    }
+
     pub fn directory_changed(&self, org: Uuid) {
         self.forget_directory(org);
         self.hub.poke(org);

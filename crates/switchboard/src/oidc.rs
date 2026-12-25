@@ -27,6 +27,9 @@ pub struct OidcConfig {
     pub amr: Option<String>,
     /// Whether an email the token says nothing about is taken as verified. One it says is not verified never is.
     pub email_assumed: bool,
+    /// The slug of the org that everyone this issuer signs in may join, as a member, with no invite. The issuer then
+    /// says who is let in: for a company's own directory, where the company chooses who may use Harbor.
+    pub everyone_joins: Option<String>,
 }
 
 /// The issuer's keys are read again no more often than this, however many tokens name a key that is not among them.

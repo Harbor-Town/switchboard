@@ -5,6 +5,8 @@
 //!   POST /v1/invites/check           whether an invite's code is open, and whose it is
 //!   GET  /v1/invites, POST           the org's invites; invite an email (an org admin)
 //!   POST /v1/invites/{id}/revoke     take an invite back
+//!   GET  /v1/allowed, POST           emails that may join by signing in at the issuer; add some (an org admin)
+//!   POST /v1/allowed/remove          take some off
 //!   GET  /v1/people                  the org's people, with what the caller may know of each
 //!   POST /v1/people/{id}/remove      remove a person
 //!   POST /v1/me/delete              delete your own account: removed, signed out everywhere, email forgotten
@@ -28,7 +30,7 @@ fn new_code() -> String {
 
 /// An email as it is stored: lower case. This checks the shape and nothing more; whether it is anyone's is proved
 /// at sign-in. The database holds the same rule.
-fn email(s: &str) -> Result<String, ApiError> {
+pub(crate) fn email(s: &str) -> Result<String, ApiError> {
     let e = s.trim().to_lowercase();
     let ok = e.len() <= 254
         && !e.contains(char::is_whitespace)
@@ -99,7 +101,7 @@ pub(super) async fn sign_in_organizations(State(app): Ctx, Json(b): Json<Proof>)
     };
     let proved = oidc.prove(id_token).await?;
     let organizations: Vec<Value> =
-        db::orgs_of(&app.pool, &proved.email).await?.into_iter().map(organization).collect();
+        db::orgs_of(&app.pool, &proved.email, app.everyone_joins()).await?.into_iter().map(organization).collect();
     Ok(Json(json!({"email": proved.email, "organizations": organizations})))
 }
 
@@ -131,7 +133,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
             let org = match &b.org {
                 Some(org) => id(org)?,
                 None => {
-                    let mut orgs = db::orgs_of(&app.pool, &proved.email).await?;
+                    let mut orgs = db::orgs_of(&app.pool, &proved.email, app.everyone_joins()).await?;
                     match orgs.len() {
                         0 => return Err(not_invited()),
                         1 => orgs.remove(0).0,
@@ -162,7 +164,10 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
     let app2 = app.clone();
     // Run it to the end even if the caller hangs up: an invite is used once, and whoever used it must get in.
     let done = tokio::spawn(async move {
-        let done = db::sign_in(&app2.pool, org, &address, by_invite, new_handle.as_deref(), new_name.as_deref()).await;
+        let everyone = app2.everyone_joins();
+        let done =
+            db::sign_in(&app2.pool, org, &address, by_invite, everyone, new_handle.as_deref(), new_name.as_deref())
+                .await;
         if done.is_ok() {
             app2.directory_changed(org);
         }
@@ -287,6 +292,89 @@ pub(super) async fn revoke_invite(State(app): Ctx, p: Principal, Path(invite): P
         .await?
         .ok_or(ApiError::new(404, format!("no invite that can be revoked has the id {invite}")))?;
     Ok(Json(invited(&i)))
+}
+
+/// The most emails in one request.
+const ALLOWED_MAX: usize = 1000;
+
+#[derive(Deserialize)]
+pub(super) struct Emails {
+    emails: Vec<String>,
+    role: Option<String>,
+}
+
+impl Emails {
+    /// As they are stored, each once.
+    fn read(&self) -> Result<Vec<String>, ApiError> {
+        if self.emails.is_empty() || self.emails.len() > ALLOWED_MAX {
+            return Err(ApiError::new(422, format!("send 1 to {ALLOWED_MAX} `emails`")));
+        }
+        let mut emails = self.emails.iter().map(|e| email(e)).collect::<Result<Vec<_>, _>>()?;
+        emails.sort_unstable();
+        emails.dedup();
+        Ok(emails)
+    }
+}
+
+/// Let emails join `org` with no invite. Only the issuer proves whose an email is, so there must be one.
+async fn allow_in(app: Arc<App>, org: Uuid, by: Option<Uuid>, b: Emails) -> Reply {
+    if app.oidc.is_none() {
+        return Err(ApiError::new(
+            403,
+            "this server trusts no issuer to say whose an email is; make an invite instead",
+        ));
+    }
+    let (emails, role) = (b.read()?, role(b.role.as_deref().unwrap_or("member"))?.to_owned());
+    // Run it to the end even if the caller hangs up, so that who is an admin now is told to everyone.
+    tokio::spawn(async move {
+        let done = db::allow(&app.pool, org, by, &emails, &role).await?;
+        let done = done.ok_or(ApiError::new(404, format!("no org has the id {org}")))?;
+        if done.contains(&db::AllowedAs::MadeAdmin) {
+            app.directory_changed(org);
+        }
+        let done: Vec<Value> = emails.iter().zip(done).map(|(e, d)| json!({"email": e, "result": d})).collect();
+        Ok(Json(json!({"emails": done})))
+    })
+    .await
+    .map_err(|_| ApiError::new(500, "the write was cut short"))?
+}
+
+async fn allowed_in(app: &App, org: Uuid) -> Reply {
+    let (slug, _) = db::org_info(&app.pool, org).await?;
+    let everyone = app.everyone_joins() == Some(slug.as_str());
+    Ok(Json(json!({"allowed": db::allowed(&app.pool, org).await?, "everyone": everyone})))
+}
+
+async fn disallow_in(app: &App, org: Uuid, b: Emails) -> Reply {
+    Ok(Json(json!({"removed": db::disallow(&app.pool, org, &b.read()?).await?})))
+}
+
+pub(super) async fn allow(State(app): Ctx, p: Principal, Json(b): Json<Emails>) -> Reply {
+    let by = org_admin(&app, p).await?.id;
+    allow_in(app, p.org, Some(by), b).await
+}
+
+/// The emails that may join and have not yet, and whether everyone the issuer signs in may.
+pub(super) async fn allowed(State(app): Ctx, p: Principal) -> Reply {
+    org_admin(&app, p).await?;
+    allowed_in(&app, p.org).await
+}
+
+pub(super) async fn disallow(State(app): Ctx, p: Principal, Json(b): Json<Emails>) -> Reply {
+    org_admin(&app, p).await?;
+    disallow_in(&app, p.org, b).await
+}
+
+pub(super) async fn admin_allow(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Emails>) -> Reply {
+    allow_in(app, id(&org)?, None, b).await
+}
+
+pub(super) async fn admin_allowed(State(app): Ctx, _: Admin, Path(org): Path<String>) -> Reply {
+    allowed_in(&app, id(&org)?).await
+}
+
+pub(super) async fn admin_disallow(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Emails>) -> Reply {
+    disallow_in(&app, id(&org)?, b).await
 }
 
 #[derive(Deserialize)]
