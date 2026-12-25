@@ -84,7 +84,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `actor.changed` | yes | | the actor as the directory now shows it, see The directory |
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
 | `delta` | no | the task | `{"text": "..."}`. It carries `conversation` and `actor` (the agent typing) as an event does. |
-| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives, leaves, is removed, is shared with the org or taken back, or says on connecting whether it keeps to API keys, see below |
+| `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives, leaves, is removed, or says on connecting whether it keeps to API keys, see below |
 | `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N, "protocol": 1, "version": "..."}` (see Versions) |
 
 A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
@@ -305,7 +305,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `GET /v1/enrolments` | | `{"enrolments": [...]}`, newest first: the caller's codes that are still waiting, without the codes. |
 | `POST /v1/enrolments/{id}/withdraw` | `{}` | `{"id", "withdrawn": true}`. The code makes nothing from then on. 404 unless it is the caller's and still waiting. |
 | `POST /v1/enrol` | `code` | `{"id", "name", "owner", "open_to_org", "org_slug", "token", "expires_at"}`, as `POST /v1/runners` answers, with the org's slug. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
-| `POST /v1/runners/{id}` | `open_to_org` | The runner, as the listing shows it. For its owner alone, not an admin of the org: 403 for anyone else. `true` shares it with the org and `false` takes it back. 422 for a runner with no owner, which is looked at first. 404 for one that was removed. |
+| `POST /v1/runners/{id}` | `open_to_org` | The runner, as the listing shows it, when `open_to_org` is what it already is. 422 when it is not: a runner is personal or shared from when it is made, and its owner removes it and adds another to change that. For its owner alone, not an admin of the org: 403 for anyone else. 422 for a runner with no owner, which is looked at first. 404 for one that was removed. |
 | `POST /v1/runners/{id}/remove` | `{}` | The runner, with `deleted_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
 
 A name (an org's, a person's, an agent's, a runner's) is 1 to 100 characters and not only spaces. An agent's
@@ -327,10 +327,11 @@ that person's files and logins, so it belongs to one person:
   of theirs, which nobody else can have ask. An agent on any other runner is not the owner,
   whoever owns the agent, and neither is an admin of the org. Nor is an agent whose message names, as `task` or
   `closes`, a turn of its own that somebody else is waiting on.
-- A runner is personal or shared, and its owner says which: `open_to_org`, false unless asked for when the runner
-  is made or the code for one is asked for, and changed later by its owner alone with `POST /v1/runners/{id}`. A
-  personal runner is as above. A shared one takes asks from everyone in the org, and only its owner still puts
-  agents on it.
+- A runner is personal or shared, and its owner says which once: `open_to_org`, false unless asked for when the
+  runner is made or the code for one is asked for, and never changed after. What a runner starts its harnesses on
+  goes by it, so no runner passes from its owner's sign-in to the org's asks or back: its owner removes it and
+  makes another. A personal runner is as above. A shared one takes asks from everyone in the org, and only its
+  owner still puts agents on it.
 - A shared runner runs on API keys alone. What a harness is signed in to on a machine, such as a person's own plan,
   is that person's and not for the rest of an org to spend, so a shared runner starts a harness only on a key its
   owner gave it for that, and its agent answers with why when there is none. The runner is what keeps to this, so
@@ -339,9 +340,8 @@ that person's files and logins, so it belongs to one person:
   before this, or not yet connected) is still asked by its owner alone. The 403 then says so: `@wren runs on a
   runner @ann shares with the org, which has not yet said it runs on API keys alone: it takes asks only from them
   until it is updated and connects`.
-- A runner asks whether it is shared before each turn, and holds to it whatever the server lets through: an ask
-  somebody else made while it was shared, still waiting when its owner takes it back, is answered with why and not
-  run. A runner with no `owner` is the org's and keeps to API keys as a shared one does.
+- A runner reads whether it is shared from `GET /v1/me` as it starts. A runner with no `owner` is the org's and
+  keeps to API keys as a shared one does.
 - A client reads both before anyone types to know whether an agent will take an ask from them: its runner is
   theirs, or is `open_to_org` and `keys_only`, or has no `owner` (a runner from before runners had owners, which
   is the org's).

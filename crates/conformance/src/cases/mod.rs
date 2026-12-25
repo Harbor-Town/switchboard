@@ -113,7 +113,7 @@ cases! {
         an_owner_gives_their_runner_another_token,
         the_admin_makes_a_runner_for_a_person,
         a_persons_runner_takes_asks_only_from_its_owner,
-        an_owner_shares_their_runner_with_the_org_once_it_keeps_to_api_keys,
+        a_runner_made_shared_takes_the_orgs_asks_once_it_keeps_to_api_keys,
         an_agent_asks_a_closed_runner_only_for_its_owner,
     ],
     tokens: [

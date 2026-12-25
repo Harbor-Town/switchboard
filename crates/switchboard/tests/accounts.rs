@@ -819,12 +819,9 @@ async fn a_runner_from_before_that_is_the_orgs_takes_everyones_asks_and_an_open_
     let why = ask(&org.me, &wren["id"]).await.fails(403);
     assert!(why.contains("has not yet said it runs on API keys alone"), "{why}");
     ask(&bob, &wren["id"]).await.ok();
-    let path = format!("/v1/runners/{bobs}");
-    let mut watching = org.me.stream(None).await;
-    assert_eq!(bob.post(&path, json!({"open_to_org": false})).await.ok()["open_to_org"], json!(false));
-    watching.until(|e| e["kind"] == "runner.changed" && e["body"]["id"] == json!(bobs)).await;
-    let why = ask(&org.me, &wren["id"]).await.fails(403);
-    assert!(why.contains("own computer, which takes asks only from them"), "{why}");
+    // Nor does its owner take it back: a runner is as it was made.
+    let why = bob.post(&format!("/v1/runners/{bobs}"), json!({"open_to_org": false})).await.fails(422);
+    assert!(why.contains("from when it is made"), "{why}");
 
     // The org's own: a member fills it and asks what is on it, only an admin removes it, and it is nobody's to close.
     sql(&org, &format!("UPDATE runner SET owner_id = NULL WHERE id = '{}'", org.runner_id)).await;

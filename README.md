@@ -130,9 +130,9 @@ runner logout                                    # revoke the token and forget i
 - **Who may ask.** A runner you sign in is personal: your own machine, so its agents take asks from you alone. A
   message from anyone else that addresses one is refused, though everyone still reads what the agents do.
   `runner login --shared` makes one shared with the org instead, which takes asks from everyone in it and runs on
-  API keys alone, as said under Try it. `harbor runner shared` and `harbor runner personal` change the one `harbor init` made, and
-  a running runner follows without a restart. A runner from before runners had owners is the org's, and runs as
-  a shared one does.
+  API keys alone, as said under Try it, and `harbor init --shared` makes its runner so. A runner stays as it was made: to change
+  one, remove it and sign in another. A runner from before runners had owners is the org's, and runs as a shared
+  one does.
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
   kept (never the token), the harness and model, the switches below, and each agent's folder. It is
   `runner.json` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
@@ -301,7 +301,7 @@ just load --orgs 1 --posters 32 --subs 100 --secs 5
   with 423 and the admin's reason. Replies owed still close their tasks, and nothing about an agent changes.
 - **A person's machine takes asks from that person.** A runner with an owner refuses, with 403, a message from
   anyone else that would open a task for one of its agents. Reading is not limited by this. Every runner a
-  switchboard makes has an owner, who may share it with the org (`open_to_org`). A shared runner takes everyone's
+  switchboard makes has an owner, who may make it shared with the org (`open_to_org`), which is said once as it is made. A shared runner takes everyone's
   asks once it has connected saying it runs on API keys alone (`keys_only`), so a runner from before that, which
   would run on its owner's sign-in, is never asked by anyone else.
 

@@ -5,7 +5,6 @@
 //!                                                                          With an email, also say how that person signs in to the app.
 //!                                                                          The runner is the person's, and takes asks from them alone
 //!                                                                          unless --shared lets everyone in the org ask its agents
-//!   harbor runner shared|personal                                          share that runner with the org, where it runs on API keys alone, or keep it to its owner again
 //!   harbor agent <handle> [--instructions TEXT] [--harness H] [--model M]  make an agent hosted on that runner
 //!   harbor set <handle> [--instructions TEXT] [--harness H] [--model M]    change an agent; an empty harness or model clears it
 //!   harbor rename <handle> <new handle>                                    give an agent a new handle; its id stays
@@ -287,28 +286,6 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        "runner" => {
-            let shared = match args.first().map(String::as_str) {
-                Some("shared") => true,
-                Some("personal") => false,
-                _ => bail!("harbor runner shared|personal"),
-            };
-            // The switchboard takes the runner's id, which the runner's own token can ask for.
-            let me = call(http.get(format!("{url}/v1/me")).bearer_auth(runner_token)).await?;
-            let id = me["runner"].as_str().context("the runner token in .harbor.json is not a runner's")?;
-            let change = http.post(format!("{url}/v1/runners/{id}")).bearer_auth(token);
-            let now = call(change.json(&json!({"open_to_org": shared}))).await?;
-            let name = saved["runner"].as_str().unwrap_or_default();
-            match (shared, now["keys_only"] == true) {
-                (true, true) => println!(
-                    "runner `{name}` is shared: it takes asks from everyone in the org, and runs on API keys alone"
-                ),
-                (true, false) => println!(
-                    "runner `{name}` is shared, and takes asks from everyone in the org once it connects and says it runs on API keys alone: start it, or update it if it is running"
-                ),
-                (false, _) => println!("runner `{name}` now takes asks only from its owner"),
-            }
-        }
         "tokens" => {
             let holder = if take_flag(&mut args, "--runner") { runner_token } else { token };
             let list = call(http.get(format!("{url}/v1/tokens")).bearer_auth(holder)).await?;
@@ -481,7 +458,7 @@ async fn main() -> Result<()> {
             println!("@{handle} is removed from the org; their tokens no longer work");
         }
         _ => bail!(
-            "usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate | runner shared|personal"
+            "usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate"
         ),
     }
     Ok(())

@@ -167,66 +167,64 @@ pub async fn a_persons_runner_takes_asks_only_from_its_owner(t: Target) {
     assert!(read.iter().any(|e| e["body"]["closes"] == json!(task)), "{read:?}");
 }
 
-/// An owner shares their runner with the org, and takes it back. Everyone then asks its agents, but only once the
-/// runner itself has said, opening its stream, that it keeps to API keys (`keys_only`): until it does, and after it
-/// connects again without saying so, it still takes asks from its owner alone.
-pub async fn an_owner_shares_their_runner_with_the_org_once_it_keeps_to_api_keys(t: Target) {
+/// A runner is shared with the org or its owner's alone from when it is made, and that is never changed. Everyone
+/// asks a shared one's agents, but only once the runner itself has said, opening its stream, that it keeps to API
+/// keys (`keys_only`): until it does, and after it connects again without saying so, it takes asks from its owner
+/// alone.
+pub async fn a_runner_made_shared_takes_the_orgs_asks_once_it_keeps_to_api_keys(t: Target) {
     let org = Org::new(&t).await;
     let (ann, _) = org.person("ann").await;
-    let (hers, id) = runner_of(&org, &ann, "hers").await;
+    let made = ann.post("/v1/runners", json!({"name": "hers", "open_to_org": true})).await.ok();
+    assert_eq!((&made["open_to_org"], &made["owner"].is_null()), (&json!(true), &false));
+    let (hers, id) = (org.client(made["token"].as_str().unwrap()), made["id"].as_str().unwrap().to_owned());
     let wren = agent_on(&ann, &id, "wren").await;
     let path = format!("/v1/runners/{id}");
     let ask = async |who: &Client| who.post("/v1/messages", json!({"to": [wren], "text": "hi"})).await;
-    // Who is asking is looked at first: every person the admin makes is an admin of the org, and it is not theirs.
-    org.me.post(&path, json!({"open_to_org": true})).await.fails(403);
-    hers.post(&path, json!({"open_to_org": true})).await.fails(403);
-    org.me.post(&format!("/v1/runners/{}", uuid::Uuid::new_v4()), json!({"open_to_org": true})).await.fails(404);
-    ask(&org.me).await.fails(403);
-
-    let mut watching = org.me.stream(None).await;
-    let changed = async |watching: &mut crate::Stream, open: bool, keys_only: bool| {
-        watching
-            .until(|e| {
-                let it = &e["body"];
-                e["kind"] == "runner.changed" && it["id"] == json!(id) && it["open_to_org"] == open && it["keys_only"] == keys_only
-            })
-            .await
-    };
-    let shared = ann.post(&path, json!({"open_to_org": true})).await.ok();
-    assert_eq!((&shared["id"], &shared["open_to_org"], &shared["keys_only"]), (&json!(id), &json!(true), &json!(false)));
-    changed(&mut watching, true, false).await;
     // Shared, but the runner has not said what it runs on: an older one would run on its owner's sign-in.
     ask(&org.me).await.fails(403);
     ask(&ann).await.ok();
 
+    let mut watching = org.me.stream(None).await;
+    let changed = async |watching: &mut crate::Stream, keys_only: bool| {
+        watching
+            .until(|e| {
+                let it = &e["body"];
+                e["kind"] == "runner.changed" && it["id"] == json!(id) && it["open_to_org"] == true && it["keys_only"] == keys_only
+            })
+            .await
+    };
     let stream = hers.stream_keys_only(None).await;
-    changed(&mut watching, true, true).await;
+    changed(&mut watching, true).await;
     let me = hers.get("/v1/me").await.ok();
     assert_eq!((&me["open_to_org"], &me["keys_only"]), (&json!(true), &json!(true)), "a runner is told it is shared");
     ask(&org.me).await.ok();
     // It is what the runner said when it last connected that holds.
     drop(stream);
     let _plain = hers.stream(None).await;
-    changed(&mut watching, true, false).await;
+    changed(&mut watching, false).await;
     ask(&org.me).await.fails(403);
     let _stream = hers.stream_keys_only(None).await;
-    changed(&mut watching, true, true).await;
+    changed(&mut watching, true).await;
     ask(&org.me).await.ok();
 
-    // Taken back, it is its owner's alone again, whatever it runs on.
-    let kept = ann.post(&path, json!({"open_to_org": false})).await.ok();
-    assert_eq!(kept["open_to_org"], json!(false));
-    changed(&mut watching, false, true).await;
-    ask(&org.me).await.fails(403);
-    ask(&ann).await.ok();
+    // Who is asking is looked at first: every person the admin makes is an admin of the org, and it is not theirs.
+    org.me.post(&path, json!({"open_to_org": false})).await.fails(403);
+    hers.post(&path, json!({"open_to_org": false})).await.fails(403);
+    org.me.post(&format!("/v1/runners/{}", uuid::Uuid::new_v4()), json!({"open_to_org": true})).await.fails(404);
+    // Its owner is given it as it is, and cannot take it back: nor share one that was made their own.
+    assert_eq!(ann.post(&path, json!({"open_to_org": true})).await.ok()["open_to_org"], json!(true));
+    ann.post(&path, json!({"open_to_org": false})).await.fails(422);
+    ask(&org.me).await.ok();
+    let (_, own) = runner_of(&org, &ann, "her own").await;
+    ann.post(&format!("/v1/runners/{own}"), json!({"open_to_org": true})).await.fails(422);
+    assert_eq!(listed(&ann).await.iter().find(|r| r["id"] == json!(own)).unwrap()["open_to_org"], json!(false));
 
-    // A runner can be made shared, by its owner or with a code of theirs.
-    assert_eq!(org.me.post("/v1/runners", json!({"name": "mine", "open_to_org": true})).await.ok()["open_to_org"], json!(true));
+    // A code makes one shared too, and a runner is its owner's alone unless that was asked for.
     assert_eq!(org.me.post("/v1/enrolments", json!({"name": "desk", "open_to_org": true})).await.ok()["open_to_org"], json!(true));
     assert_eq!(org.me.post("/v1/runners", json!({"name": "my own"})).await.ok()["open_to_org"], json!(false));
 
     ann.post(&format!("/v1/runners/{id}/remove"), json!({})).await.ok();
-    ann.post(&path, json!({"open_to_org": false})).await.fails(404);
+    ann.post(&path, json!({"open_to_org": true})).await.fails(404);
 }
 
 pub async fn an_agent_asks_a_closed_runner_only_for_its_owner(t: Target) {

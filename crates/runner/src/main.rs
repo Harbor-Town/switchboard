@@ -37,10 +37,11 @@
 //! keeps it where the runner's token is. A harness with no key runs on what it is signed in to itself on the
 //! machine, such as its owner's Claude plan (see `keys`).
 //!
-//! That is a runner of one person's, whose agents only they ask. One shared with the org (`runner login --shared`,
-//! or the app's switch) is asked by everyone in it, and starts a harness on an API key alone: an agent whose harness
-//! has none says so and runs nothing, and so does one on opencode, or on a command line of the owner's own until
-//! the owner says which key it runs on (`runner config set harness_key`). `probe --shared` tries a harness that way.
+//! That is a runner of one person's, whose agents only they ask. One made shared with the org (`runner login
+//! --shared`, or chosen in the app as it is added) stays so. It is asked by everyone in the org, and starts a
+//! harness on an API key alone: an agent whose harness has none says so and runs nothing, and so does one on
+//! opencode, or on a command line of the owner's own until the owner says which key it runs on (`runner config set
+//! harness_key`). `probe --shared` tries a harness that way.
 //!
 //! A harness runs inside the machine's sandbox (see `sandbox`), where it writes only in its agent's folder and cannot
 //! read the places keys are kept. `--unrestricted`, or `sandbox` off in the settings, runs it as the person who
@@ -469,9 +470,7 @@ async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(),
 /// One task to work: who asked, and what they said.
 struct Job {
     task: String,
-    /// The handle of whoever asked, and their id.
     from: String,
-    asker: String,
     text: String,
     /// The task was already running when this runner started: an earlier run of the runner was working it and ended.
     interrupted: bool,
@@ -487,8 +486,9 @@ struct Setup {
     /// The ids of hosted agents that changed since their session began. Each begins its next turn in a new session,
     /// so new instructions, a new harness or a new model take effect then.
     changed: Arc<Mutex<HashSet<String>>>,
-    /// Whether this runner is shared with the org, as the switchboard last said: it then starts a harness on an API
-    /// key alone (`keys::decide_shared`). A runner with no owner is everyone's, and so is shared.
+    /// Whether this runner is shared with the org, which is settled when a runner is made and read as this one
+    /// starts: it then starts a harness on an API key alone (`keys::decide_shared`). A runner with no owner is
+    /// everyone's, and so is shared.
     shared: Arc<AtomicBool>,
     /// The turns under way, task to agent, for closing them if the runner is stopped.
     running: Arc<Mutex<HashMap<String, String>>>,
@@ -500,40 +500,6 @@ impl Setup {
     fn name(&self, id: &str) -> String {
         self.names.lock().unwrap().get(id).cloned().unwrap_or("someone".into())
     }
-
-    /// Take up whether the runner is shared with the org, as the switchboard says of it (`/v1/me`, or the runner in
-    /// a `runner.changed`), and give it. A runner with no owner is everyone's. A change is said in the log if `say`.
-    /// Each agent begins its next turn in a new session if it changed, since a harness holds what it was started on.
-    fn shares(&self, runner: &Value, say: bool) -> bool {
-        let shared = runner["owner"].is_null() || runner["open_to_org"] == true;
-        if self.shared.swap(shared, Ordering::Relaxed) != shared && say {
-            say!(
-                "runner: {}",
-                match shared {
-                    true => "now shared with the org: its agents are started on API keys alone from their next turn",
-                    false => "now its owner's alone: its agents may run on what is signed in here from their next turn",
-                }
-            );
-        }
-        shared
-    }
-}
-
-/// Whether an ask to a runner that is one person's is that person's: made by them, or by an agent on a runner of
-/// theirs, as the switchboard has it (Runners and their owners in PROTOCOL.md). `me` is what `/v1/me` says of this
-/// runner.
-async fn owners(api: &Client, me: &Value, asker: &str) -> Result<bool> {
-    if me["owner"] == asker {
-        return Ok(true);
-    }
-    let dir = api.get("/v1/directory").await?;
-    let on = dir["actors"].as_array().into_iter().flatten().find(|a| a["id"] == asker).map(|a| a["runner"].clone());
-    let Some(on) = on.filter(|r| !r.is_null()) else { return Ok(false) };
-    if on == me["runner"] {
-        return Ok(true);
-    }
-    let runners = api.get("/v1/runners").await?;
-    Ok(runners["runners"].as_array().into_iter().flatten().any(|r| r["id"] == on && r["owner"] == me["owner"]))
 }
 
 async fn run(api: Client, setup: Setup) -> Result<()> {
@@ -640,10 +606,8 @@ impl Hosted {
     /// changed while the runner was away. After that the stream says what changes.
     async fn learn(&mut self) -> Result<()> {
         let me = self.api.get("/v1/me").await?;
-        let runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
-        // Said in the log when it changed while the runner was away, and not when the runner starts: `run` says it.
-        self.setup.shares(&me, !self.runner.is_empty());
-        self.runner = runner;
+        self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
+        self.setup.shared.store(me["owner"].is_null() || me["open_to_org"] == true, Ordering::Relaxed);
         let renewed = self.setup.renews
             && login::renew(&self.api, &self.setup.conf, &me).await.unwrap_or_else(|e| {
                 say!("runner: its token is close to running out and could not be replaced: {e:#}");
@@ -725,7 +689,6 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             let _ = hosted.queues[id].send(Job {
                 task,
                 from,
-                asker: e["actor"].as_str().unwrap_or_default().to_owned(),
                 text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                 interrupted: t["state"] == "running",
             });
@@ -752,10 +715,6 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         if e["kind"] == "actor.changed" {
             hosted.actor(&e["body"], true);
         }
-        // This runner was shared with the org, or taken back.
-        if e["kind"] == "runner.changed" && e["body"]["id"] == hosted.runner.as_str() {
-            hosted.setup.shares(&e["body"], true);
-        }
         if e["kind"] != "message" {
             continue;
         }
@@ -767,7 +726,6 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
                 let _ = queue.send(Job {
                     task: task.to_owned(),
                     from,
-                    asker: e["actor"].as_str().unwrap_or_default().to_owned(),
                     text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                     interrupted: false,
                 });
@@ -873,20 +831,9 @@ async fn turn(
     // So do a folder or a setting changed since: the session begins again with what holds now.
     let now = setup.conf.now()?;
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
-    // Whether the runner is shared is asked now, and not left to what the stream last said: a frame that was missed
-    // must not leave someone else's ask running on what its owner is signed in to.
-    let me = api.get("/v1/me").await?;
-    let shared = setup.shares(&me, true);
-    // Someone else's ask on a runner that is its owner's alone was made while it was shared, and is not run on what
-    // they are signed in to either.
-    if !shared && !owners(api, &me, &job.asker).await? {
-        return Ok((
-            json!({"as": agent, "closes": job.task, "failed": true, "text": "My runner is no longer shared with the org, so I take asks only from its owner now. Nothing was run."}),
-            "refused, as its owner's alone now,",
-        ));
-    }
-    // And a key kept or removed since, or the runner shared or taken back: a harness holds what it was started with.
-    let whose = keys::Shared { shared, stated: now.harness_key.as_deref() };
+    // And a key kept or removed since, or the key its owner says a command line runs on: a harness holds what it was
+    // started with.
+    let whose = keys::Shared { shared: setup.shared.load(Ordering::Relaxed), stated: now.harness_key.as_deref() };
     let began_with = format!(
         "{cwd:?} {} {} {} {:?} {:?} {whose:?}",
         now.sandbox,

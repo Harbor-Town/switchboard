@@ -1674,26 +1674,6 @@ pub async fn runner_row(
     runner::table.find(id).select(runner_columns(silent)).first(&mut c).await.optional()
 }
 
-/// Say whether anyone in the org may ask the agents this runner hosts, and tell every instance. The caller has
-/// checked that the runner has an owner and that it is the owner who asks. False if the org has no such runner
-/// that has an owner and is not removed.
-pub async fn open_runner(pool: &Pool, org: Uuid, id: Uuid, open_to_org: bool) -> Result<bool, diesel::result::Error> {
-    let mut c = pool.get().await.map_err(pool_error)?;
-    c.transaction(async |c| {
-        let it = runner::table
-            .filter(runner::organization_id.eq(org))
-            .filter(runner::id.eq(id))
-            .filter(runner::owner_id.is_not_null())
-            .filter(runner::deleted_at.is_null());
-        if diesel::update(it).set(runner::open_to_org.eq(open_to_org)).execute(c).await? == 0 {
-            return Ok(false);
-        }
-        announce_runner(c, id).await?;
-        Ok(true)
-    })
-    .await
-}
-
 /// Who may ask the agents each of these runners hosts: the runner, its owner if it has one, whether it is open
 /// to the org, and whether it said it keeps to API keys. A runner that was removed is given as it was left.
 pub async fn runner_asks(

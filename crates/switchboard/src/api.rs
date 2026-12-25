@@ -732,12 +732,16 @@ async fn runs(app: &App, p: Principal, runner: &db::Runner) -> Result<bool, ApiE
 
 #[derive(Deserialize)]
 struct RunnerChange {
-    /// Whether anyone in the org may ask the agents the runner hosts.
+    /// Whether anyone in the org may ask the agents the runner hosts: only what it is already is taken.
     open_to_org: bool,
 }
 
-/// Open a runner of the caller's own to the org's asks, or close it again. Every open client is told, and so is the
-/// runner, which from then on starts a harness on an API key alone, or on its owner's sign-in again.
+/// What changing who may ask a runner is told. Its owner says it once, as the runner is made: what a runner starts
+/// its harnesses on goes by it, so one never passes from its owner's sign-in to the org's asks or back.
+const AS_MADE: &str = "a runner is personal or shared from when it is made: remove it and add another to change that";
+
+/// Say again who may ask a runner of the caller's own. That is settled as the runner is made (`AS_MADE`), so the
+/// runner is given as it is, and a change is refused.
 async fn update_runner(
     State(app): Ctx,
     p: Principal,
@@ -757,11 +761,9 @@ async fn update_runner(
     if p.who != Who::Person(owner) {
         return Err(ApiError::new(403, "only the runner's owner says who may ask its agents"));
     }
-    // One that is so already is left as it is, and nobody is told of a change that did not happen.
-    if it.open_to_org != b.open_to_org && !db::open_runner(&app.pool, p.org, runner, b.open_to_org).await? {
-        return Err(gone());
+    if it.open_to_org != b.open_to_org {
+        return Err(ApiError::new(422, AS_MADE));
     }
-    let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
     Ok(Json(json!(it)))
 }
 
