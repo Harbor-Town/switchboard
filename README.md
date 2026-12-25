@@ -187,6 +187,12 @@ anyone would lock out the admin too. Name the proxy in `SB_TRUSTED_PROXIES` (add
 `172.16.0.0/12`) and each caller is counted as the address the proxy says it heard from in `X-Forwarded-For`. Name
 only proxies that add to that header: from anyone named, the header is believed.
 
+The connection to Postgres is over TLS whenever Postgres offers it, and its certificate is then checked like any
+server's. Add `?sslmode=require` to `DATABASE_URL` for a Postgres on another machine, so that one without TLS is
+refused, and name its authority's certificates in `SB_DATABASE_CA` when the system does not trust them already: RDS
+is signed by Amazon's own, at https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem. See
+`crates/switchboard/src/postgres.rs`.
+
 ## Harbor in an editor
 
 `harbor-acp` makes Harbor an agent in any editor that speaks ACP. The editor starts it and talks ACP on stdio; it

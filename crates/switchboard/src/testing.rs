@@ -14,10 +14,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use diesel_async::{AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::postgres::Tls;
 
 /// What every test server takes as its admin token.
 pub const ADMIN_TOKEN: &str = "test-admin";
@@ -28,7 +30,7 @@ fn postgres() -> String {
 
 async fn admin_connection() -> AsyncPgConnection {
     let url = format!("{}/postgres", postgres());
-    AsyncPgConnection::establish(&url)
+    crate::postgres::connect(&url, &Tls::system())
         .await
         .unwrap_or_else(|e| panic!("tests need Postgres at {url} (start it with `just test-db`): {e}"))
 }
@@ -58,7 +60,7 @@ async fn fresh_database() -> String {
             c.batch_execute(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", old.datname)).await.unwrap();
         }
         c.batch_execute(&format!("CREATE DATABASE {template}")).await.unwrap();
-        crate::db::migrate(&format!("{}/{template}", postgres()))
+        crate::db::migrate(&format!("{}/{template}", postgres()), &Tls::system())
             .await
             .expect("the migrations apply to an empty database");
     }
@@ -133,6 +135,7 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
     let url = format!("http://{}", listener.local_addr().unwrap());
     let cfg = crate::Config {
         database_url: database_url.into(),
+        database_tls: Tls::system(),
         admin_token: ADMIN_TOKEN.into(),
         pool: 8,
         limits,
@@ -208,7 +211,7 @@ impl TestServer {
 
     /// A pool on this server's database, for looking at what was stored.
     pub fn pool(&self) -> crate::db::Pool {
-        crate::db::pool(&self.0.database_url, 2).unwrap()
+        crate::db::pool(&self.0.database_url, &Tls::system(), 2).unwrap()
     }
 
     /// An org with one person, `me`, and one runner, `local`.
