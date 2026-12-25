@@ -614,6 +614,74 @@ A server may be told of web origins whose pages may call it from a browser, and 
 preflights. It allows none unless told. Sign-in is a header and never a cookie, so allowing an origin gives its pages
 nothing a person's token did not already.
 
+## The audit log
+
+Whatever changes who can get in or what they may do is written down: who did it, to what, when, from where, and
+whether it was let. Messages and tasks are not in it: an org's events are their record.
+
+An entry is written with the change it records, in one transaction, so there is no change without its entry. An
+entry is never changed or deleted; the database refuses both.
+
+| Route | Who | Returns |
+| --- | --- | --- |
+| `GET /v1/audit` | an admin of the org | the org's entries |
+| `GET /v1/admin/orgs/{id}/audit` | the server's admin token | that org's entries |
+| `GET /v1/admin/audit` | the server's admin token | the server's own entries: orgs made, admin tokens refused, sign-ins by emails no org knows |
+
+Each takes `after=N` (entries after N, oldest first, which is how a collector follows the log), or `before=N`
+(entries before N, newest first), or neither for the newest. Also `action=` for one action alone, and `limit=`, from
+1 to 1000 (100 if not said). The answer is `{"entries": [...], "more"}`, where `more` says the log goes on past
+this page.
+
+An entry:
+
+```json
+{
+  "seq": 12,
+  "at": "2027-01-04T10:15:00.123456Z",
+  "action": "person.role_changed",
+  "outcome": "ok",
+  "by": {"kind": "person", "id": "…", "name": "ann@example.com", "token": "…"},
+  "target": {"kind": "person", "id": "…", "name": "bob@example.com"},
+  "from": "203.0.113.7",
+  "client": "Harbor/0.3.2",
+  "request": "…",
+  "detail": {"from": "member", "to": "admin"}
+}
+```
+
+- `seq` numbers an org's entries 1, 2, 3 in the order they were committed, with no gaps. The server's own are numbered
+  apart.
+- `outcome` is `ok` if it was done and `refused` if it was asked for and not done.
+- `by.kind` is `person` or `runner` (with the `token` they came with), `server_admin` (whoever holds the admin
+  token), `operator` (a command run on the server's machine) or `nobody` (a caller with no token, as at sign-in).
+- `by.name` and `target.name` are what each was called at the time, so an entry still reads after they are gone.
+- `from` is the caller's address, as the limits count it. `client` is the `User-Agent` it sent. `request` is the id
+  the request was answered with, in the `x-request-id` header that every answer carries.
+- `detail` is what is particular to the action. It never holds a token, a code or anything that was said.
+
+The actions a server writes now. A reader must expect others: new ones are added without a new protocol version.
+
+| Action | Written when | `detail` |
+| --- | --- | --- |
+| `org.made` | an org is made (in the server's log and the org's) | `name` |
+| `org.asks_paused`, `org.asks_resumed` | asks to agents are paused or resumed | `reason` |
+| `person.added` | the server's admin adds a person | `role`, `email` |
+| `person.joined`, `person.came_back` | someone signs in for the first time, or again after being removed | `role`, `invite` |
+| `person.role_changed` | a role changes | `from`, `to`; or `role`, `by: "allowed"` for an email allowed as an admin's |
+| `person.email_changed` | a person's email is set or cleared | `email` |
+| `person.removed`, `person.deleted_account` | an admin removes someone, or they delete their account | `tokens_revoked` |
+| `sign_in.refused` | a proved email is turned away | `why`, `by` |
+| `invite.made`, `invite.revoked` | | `role`, `expires_at`, `replaced_one_waiting` |
+| `allowed.added`, `allowed.removed` | an email is put on or taken off the allowed list | `role` |
+| `token.made`, `token.revoked` | | `for`, `expires_at` |
+| `tokens.revoked_all` | every token of a holder is revoked at once | `tokens_revoked` |
+| `runner.added`, `runner.removed` | | `owner`, `open_to_org`; `tokens_revoked` |
+| `enrolment.made`, `enrolment.used`, `enrolment.withdrawn` | a code for adding a machine | `open_to_org`, `expires_at`; `runner`, `owner` |
+| `agent.made`, `agent.changed` | | `owner`, `runner`, `harness`, `model`; `changed` (which fields, never the instructions) and `runner` |
+| `conversation.member_added`, `conversation.member_removed` | who is in a group changes; the target is the actor | `conversation` |
+| `server_admin.refused` | a wrong admin token is sent (in the server's log) | `method`, `path` |
+
 ## Limits
 
 A server may refuse a request with 429 and `Retry-After` (seconds). It does so before it reads the request, so
@@ -702,6 +770,8 @@ runner    POST /v1/messages {"as": "F", "closes": "T", "stopped": true, "text": 
 - A removed person's tokens stop with the removal, on every instance, and an invite's code works once.
 - A person's email reaches only that person and the admins of their org.
 - A change of members, its `member.changed` event and the stops it asks for commit together, at one place in the order.
+- A change the audit log records and its entry commit together, an org's entries commit in `seq` order with no gaps,
+  and no entry is changed or deleted.
 
 ## Not in version 1
 
