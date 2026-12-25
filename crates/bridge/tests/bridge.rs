@@ -370,9 +370,14 @@ async fn what_an_app_will_not_send_again_is_held_until_harbor_takes_it_or_the_ac
         let nowhere = nowhere.clone();
         async move { nowhere.run().await }
     });
-    nowhere.take(said("t7", "dig a hole"));
+    // What was written after it is given up on with it, and it is told once.
+    for (id, text) in [("t7", "dig a hole"), ("t8", "a deep one"), ("t9", "by noon")] {
+        nowhere.take(said(id, text));
+    }
     match nowhere.adapter().next(PATIENCE).await {
-        Sent::Said { to, agent: None, text } if to == "U1" => assert!(text.contains("\"dig a hole\""), "{text}"),
+        Sent::Said { to, agent: None, text } if to == "U1" => {
+            assert!(text.contains("\"dig a hole\", nor did the 2 you wrote after it"), "{text}");
+        }
         other => panic!("expected to be told, got {other:?}"),
     }
     run.abort();

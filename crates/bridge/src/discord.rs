@@ -45,6 +45,12 @@ const OPEN_WITHIN: Duration = Duration::from_secs(20);
 /// How many times in a row the address a session is to be picked up at may fail before the general one is used.
 const ELSEWHERE_AFTER: u32 = 3;
 
+/// How many times in a row Discord may be asked for a session and end the connection instead, before the session is
+/// given up for a new one.
+const GONE_AFTER: u32 = 5;
+
+const NOT_TAKEN: &str = "Discord does not take the bot's token";
+
 /// "You are opening direct messages too fast."
 const TOO_FAST: i64 = 40003;
 
@@ -69,6 +75,36 @@ struct Session {
     id: String,
     url: String,
     seq: Option<i64>,
+}
+
+/// A call of the HTTP API that Discord did not do.
+struct Undone {
+    /// None when Discord could not be reached.
+    status: Option<u16>,
+    code: Option<i64>,
+    after: Option<Duration>,
+    why: String,
+}
+
+impl From<Undone> for Failed {
+    fn from(undone: Undone) -> Self {
+        let Undone { status, code, after, why } = undone;
+        match status {
+            // A token it does not take can be put right while the message waits.
+            None | Some(200..=299 | 401 | 429 | 500..=599) => Failed::Later { after, why },
+            _ if code == Some(TOO_FAST) => Failed::Later { after, why },
+            _ => Failed::Never(why),
+        }
+    }
+}
+
+/// How far a connection to the Gateway got.
+#[derive(Default)]
+struct Got {
+    /// Discord was asked for the session there was.
+    asked: bool,
+    /// Discord said the session is on, a new one or the one there was.
+    on: bool,
 }
 
 /// Why a connection to the Gateway ended.
@@ -104,8 +140,7 @@ impl Discord {
         method: reqwest::Method,
         path: &str,
         body: Option<Value>,
-    ) -> Result<Value, Failed> {
-        let later = |after, why| Failed::Later { after, why };
+    ) -> Result<Value, Undone> {
         let mut asked = self
             .http
             .request(method, format!("{}{path}", self.api))
@@ -114,31 +149,35 @@ impl Discord {
             Some(body) => asked.json(&body),
             None => asked.header("content-length", "0"),
         };
-        let answer = asked
-            .send()
-            .await
-            .map_err(|e| later(None, format!("Discord could not be reached to {what}: {}", e.without_url())))?;
+        let answer = asked.send().await.map_err(|e| Undone {
+            status: None,
+            code: None,
+            after: None,
+            why: format!("Discord could not be reached to {what}: {}", e.without_url()),
+        })?;
         let status = answer.status().as_u16();
         let header = answer.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse::<f64>().ok());
         let said = answer.text().await.map(|t| serde_json::from_str::<Value>(&t).unwrap_or_default());
         if (200..300).contains(&status) {
-            return said.map_err(|e| later(None, format!("Discord's answer to {what} was cut off: {e}")));
+            return said.map_err(|e| Undone {
+                status: Some(status),
+                code: None,
+                after: None,
+                why: format!("Discord's answer to {what} was cut off: {e}"),
+            });
         }
         let said = said.unwrap_or_default();
-        let why = format!(
-            "Discord answered {status} to {what}: {} (code {})",
-            said["message"].as_str().unwrap_or("no reason given"),
-            said["code"]
-        );
-        // The body has it to the millisecond, the header rounded up.
-        let after =
-            said["retry_after"].as_f64().or(header).and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
-        match status {
-            // A token it does not take can be put right while the message waits.
-            401 | 429 | 500..=599 => Err(later(after, why)),
-            _ if said["code"] == TOO_FAST => Err(later(after, why)),
-            _ => Err(Failed::Never(why)),
-        }
+        Err(Undone {
+            status: Some(status),
+            code: said["code"].as_i64(),
+            // The body has it to the millisecond, the header rounded up.
+            after: said["retry_after"].as_f64().or(header).and_then(|s| Duration::try_from_secs_f64(s).ok()),
+            why: format!(
+                "Discord answered {status} to {what}: {} (code {})",
+                said["message"].as_str().unwrap_or("no reason given"),
+                said["code"]
+            ),
+        })
     }
 
     /// The direct message with `user`: the one they wrote in, or the one Discord opens.
@@ -157,10 +196,11 @@ impl Discord {
 
     /// Where the Gateway is, and whether a session may be started now. Starting more than Discord allows in a day
     /// has it take the bot's token back, so this is asked before each.
-    async fn door(&self) -> Result<Door, Failed> {
+    async fn door(&self) -> Result<Door, Undone> {
         let said = self.call("find the Gateway", reqwest::Method::GET, "/gateway/bot", None).await?;
         let Some(url) = said["url"].as_str() else {
-            return Err(Failed::Later { after: None, why: "Discord did not say where its Gateway is".into() });
+            let why = "Discord did not say where its Gateway is".into();
+            return Err(Undone { status: None, code: None, after: None, why });
         };
         let limit = &said["session_start_limit"];
         let closed_for =
@@ -168,9 +208,14 @@ impl Discord {
         Ok(Door { url: url.to_owned(), closed_for })
     }
 
-    /// Whether Discord takes the bot's token: a program asks this once as it starts, to find out then.
+    /// Whether Discord takes the bot's token: a program asks this once as it starts, to find out then. `Never` is
+    /// that it does not; `Later` is that it could not say.
     pub async fn sign_in(&self) -> Result<(), Failed> {
-        self.door().await.map(|_| ())
+        match self.door().await {
+            Ok(_) => Ok(()),
+            Err(undone) if undone.status == Some(401) => Err(Failed::Never(undone.why)),
+            Err(undone) => Err(Failed::Later { after: undone.after, why: undone.why }),
+        }
     }
 }
 
@@ -188,7 +233,8 @@ impl Adapter for Discord {
         };
         let body = json!({"content": content, "allowed_mentions": {"parse": []}});
         let path = format!("/channels/{}/messages", in_a_query(&channel));
-        self.call("send a message", reqwest::Method::POST, &path, Some(body)).await.map(|_| ())
+        self.call("send a message", reqwest::Method::POST, &path, Some(body)).await?;
+        Ok(())
     }
 
     async fn working(&self, _to: &str, _agent: &Agent, asked_in: Option<&str>) -> Result<(), Failed> {
@@ -200,18 +246,22 @@ impl Adapter for Discord {
             in_a_query(message),
             in_a_query("👀")
         );
-        self.call("mark a message", reqwest::Method::PUT, &path, None).await.map(|_| ())
+        self.call("mark a message", reqwest::Method::PUT, &path, None).await?;
+        Ok(())
     }
 }
 
 /// Plain text as Discord shows it unchanged: what it reads as markup is written as it asks.
 fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut starts_a_line = true;
     for c in text.chars() {
-        if matches!(c, '\\' | '*' | '_' | '~' | '`' | '|') {
+        let anywhere = matches!(c, '\\' | '*' | '_' | '~' | '`' | '|' | '[' | '<');
+        if anywhere || (starts_a_line && matches!(c, '#' | '>' | '-')) {
             out.push('\\');
         }
         out.push(c);
+        starts_a_line = c == '\n' || (starts_a_line && c.is_whitespace());
     }
     out
 }
@@ -238,9 +288,11 @@ pub async fn listen(bridge: Arc<Bridge<Discord>>) -> String {
     let first_wait = bridge.settings.again_after;
     let mut wait = first_wait;
     let mut session: Option<Session> = None;
-    // How many connections in a row ended before Discord said the session was on.
-    let mut failures = 0;
+    // How many connections in a row ended before Discord said the session was on, and how many of those it had
+    // been asked for the session on.
+    let (mut failures, mut unanswered) = (0, 0);
     loop {
+        let mut at_least = Duration::ZERO;
         let url = match &session {
             Some(session) if failures < ELSEWHERE_AFTER => Ok(session.url.clone()),
             _ => match discord.door().await {
@@ -250,39 +302,48 @@ pub async fn listen(bridge: Arc<Bridge<Discord>>) -> String {
                     continue;
                 }
                 Ok(door) => Ok(door.url),
-                Err(Failed::Later { why, .. } | Failed::Never(why)) => Err(why),
+                Err(undone) if undone.status == Some(401) => return NOT_TAKEN.into(),
+                Err(undone) => {
+                    at_least = undone.after.unwrap_or_default();
+                    Err(undone.why)
+                }
             },
         };
-        let mut on = false;
+        let mut got = Got::default();
         let ended = match url {
-            Ok(url) => connected(&bridge, &url, &mut session, &mut on).await,
+            Ok(url) => connected(&bridge, &url, &mut session, &mut got).await,
             Err(why) => Ended::Lost(why),
         };
-        if on {
-            (wait, failures) = (first_wait, 0);
+        if got.on {
+            (wait, failures, unanswered) = (first_wait, 0, 0);
         } else {
             failures += 1;
+            unanswered += u32::from(got.asked);
+            if unanswered >= GONE_AFTER {
+                eprintln!("harbor-bridge: Discord does not give the session back; starting another");
+                (session, unanswered) = (None, 0);
+            }
         }
         match ended {
             Ended::Refused(why) => return why,
-            Ended::Again if on => {}
+            Ended::Again if got.on => {}
             Ended::Again => tokio::time::sleep(wait).await,
             Ended::Lost(why) => {
                 eprintln!("harbor-bridge: the connection to Discord ended: {why}");
-                tokio::time::sleep(wait).await;
+                tokio::time::sleep(wait.max(at_least)).await;
             }
         }
-        if !on {
+        if !got.on {
             wait = (wait * 2).min(LONGEST_WAIT);
         }
     }
 }
 
 /// One connection to the Gateway, from hello until it ends. `session` is picked up if there is one, and is left as
-/// what can be picked up next. `on` is set once Discord says the session is on.
+/// what can be picked up next, and `got` as how far it got.
 ///
 /// The connection is dropped without a goodbye, which leaves the session there to pick up.
-async fn connected(bridge: &Bridge<Discord>, url: &str, session: &mut Option<Session>, on: &mut bool) -> Ended {
+async fn connected(bridge: &Bridge<Discord>, url: &str, session: &mut Option<Session>, got: &mut Got) -> Ended {
     let lost = |why: &dyn std::fmt::Display| Ended::Lost(why.to_string());
     let discord = bridge.adapter();
     let url = format!("{}/?v=10&encoding=json", url.trim_end_matches('/'));
@@ -331,6 +392,7 @@ async fn connected(bridge: &Bridge<Discord>, url: &str, session: &mut Option<Ses
                 beat = Instant::now() + each.mul_f64(part());
                 let who = match session {
                     Some(s) => {
+                        got.asked = true;
                         json!({"op": 6, "d": {"token": discord.token, "session_id": s.id, "seq": s.seq}})
                     }
                     None => json!({"op": 2, "d": {
@@ -357,7 +419,7 @@ async fn connected(bridge: &Bridge<Discord>, url: &str, session: &mut Option<Ses
                 if data != true {
                     *session = None;
                 }
-                *on = false;
+                got.on = false;
                 return lost(&"Discord does not have the session");
             }
             Some(0) => {
@@ -369,10 +431,10 @@ async fn connected(bridge: &Bridge<Discord>, url: &str, session: &mut Option<Ses
                             url,
                             seq: None,
                         });
-                        *on = true;
+                        got.on = true;
                         eprintln!("harbor-bridge: Discord is sending what people write to the bot");
                     }
-                    Some("RESUMED") => *on = true,
+                    Some("RESUMED") => got.on = true,
                     Some("MESSAGE_CREATE") => {
                         if let Some(said) = written(data) {
                             if let Some((channel, _)) = said.id.split_once(':') {
@@ -401,7 +463,7 @@ fn heartbeat(session: &Option<Session>) -> Message {
 fn closed(code: u16, why: &str, session: &mut Option<Session>) -> Ended {
     let said = format!("Discord closed it: {why} ({code})");
     match code {
-        4004 => Ended::Refused("Discord does not take the bot's token".into()),
+        4004 => Ended::Refused(NOT_TAKEN.into()),
         4010..=4014 => Ended::Refused(said),
         // The place in the session is wrong, or it ran out: only a new one will do.
         4007 | 4009 => {
@@ -450,6 +512,7 @@ mod tests {
 
     #[test]
     fn the_bridges_own_words_are_shown_as_they_are() {
-        assert_eq!(escaped("@my_fox: *no* `code` <x>"), r"@my\_fox: \*no\* \`code\` <x>");
+        assert_eq!(escaped("@my_fox: *no* `code` <x>"), r"@my\_fox: \*no\* \`code\` \<x>");
+        assert_eq!(escaped("# a - b\n - [c](d) > e"), "\\# a - b\n \\- \\[c](d) > e");
     }
 }

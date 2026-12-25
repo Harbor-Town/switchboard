@@ -230,8 +230,8 @@ impl<A: Adapter> Bridge<A> {
     }
 
     /// Take something an account wrote, for an app that will not deliver it again. `run` hears it, and hears it again
-    /// until Harbor takes it or it was tried as often as `Settings` says; the account is told if it was given up
-    /// on. What one account writes is said in the order it wrote it, and no account waits on another. It is held in
+    /// until Harbor takes it or it was tried as often as `Settings` says. Then it is given up on, with what the
+    /// account wrote after it, and the account is told. What one account writes is said in the order it wrote it, and no account waits on another. It is held in
     /// memory: what a bridge has not said when it stops is lost.
     pub fn take(&self, said: Said) {
         // Its other end is this bridge's own, so it is always there to take it.
@@ -253,20 +253,32 @@ impl<A: Adapter> Bridge<A> {
                         saying.push(self.hear_through(said));
                     }
                 },
-                Some(account) = saying.next() => match behind.get_mut(&account).and_then(VecDeque::pop_front) {
-                    Some(said) => saying.push(self.hear_through(said)),
-                    None => drop(behind.remove(&account)),
-                },
+                Some((said, there)) = saying.next() => {
+                    let next = behind.get_mut(&said.from).and_then(|behind| match there {
+                        true => behind.pop_front(),
+                        false => None,
+                    });
+                    if let Some(next) = next {
+                        saying.push(self.hear_through(next));
+                        continue;
+                    }
+                    // Nothing more, or it was given up on, and with it what came after: that would be tried as long
+                    // again, and get there without what it follows.
+                    let lost = behind.remove(&said.from).unwrap_or_default().len();
+                    if !there {
+                        let _ = self.notices.send((said.from.clone(), not_there(&said.text, lost)));
+                    }
+                }
             }
         }
     }
 
-    /// Hear one message until Harbor takes it, or give up and tell the account. Gives back the account.
-    async fn hear_through(&self, said: Said) -> String {
+    /// Hear one message until Harbor takes it. Gives it back, with whether it did.
+    async fn hear_through(&self, said: Said) -> (Said, bool) {
         let mut wait = self.settings.again_after;
         for tried in 1..=self.settings.tries.max(1) {
             match self.heard(&said).await {
-                Ok(()) => return said.from,
+                Ok(()) => return (said, true),
                 Err(e) => eprintln!("harbor-bridge: a message from {} was not taken (try {tried}): {e}", said.from),
             }
             if tried < self.settings.tries {
@@ -274,12 +286,7 @@ impl<A: Adapter> Bridge<A> {
                 wait = (wait * 2).min(LONGEST_WAIT);
             }
         }
-        let shown: String = said.text.chars().take(100).collect();
-        let _ = self.notices.send((
-            said.from.clone(),
-            format!("Harbor could not be reached, and this did not get there: \"{shown}\". Send it again later."),
-        ));
-        said.from
+        (said, false)
     }
 
     async fn link(&self, account: &str, code: &str) -> Result<Option<String>, Error> {
@@ -500,6 +507,19 @@ fn is_code(word: &str) -> bool {
 fn known<T: serde::de::DeserializeOwned>(answer: Value) -> Result<T, Error> {
     serde_json::from_value(answer)
         .map_err(|e| Error::Status(502, format!("the switchboard's answer was not understood: {e}")))
+}
+
+/// What an account is told of a message that was given up on, with `after` more behind it.
+fn not_there(text: &str, after: usize) -> String {
+    let mut shown: String = text.chars().take(100).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    let after = match after {
+        0 => String::new(),
+        n => format!(", nor did the {n} you wrote after it"),
+    };
+    format!("Harbor could not be reached, and this did not get there: \"{shown}\"{after}. Send it again later.")
 }
 
 /// A person's agents, as a line for them to read.

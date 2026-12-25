@@ -84,7 +84,9 @@ async fn main() -> anyhow::Result<()> {
         let app = Slack::new(&secret("SLACK_BOT_TOKEN")?);
         let team = match app.sign_in().await {
             Ok(team) => team,
-            Err(Failed::Later { why, .. } | Failed::Never(why)) => bail!("SLACK_BOT_TOKEN was not taken: {why}"),
+            Err(Failed::Later { why, .. } | Failed::Never(why)) => {
+                bail!("Slack did not say which workspace SLACK_BOT_TOKEN is of: {why}")
+            }
         };
         let signing = Signing::new(secret("SLACK_SIGNING_SECRET")?.as_bytes(), system_clock());
         let bridge = Arc::new(Bridge::new(&url, &token, app, state, Settings::default()));
@@ -93,8 +95,11 @@ async fn main() -> anyhow::Result<()> {
     }
     if discord {
         let app = Discord::new(&secret("DISCORD_BOT_TOKEN")?);
-        if let Err(Failed::Later { why, .. } | Failed::Never(why)) = app.sign_in().await {
-            bail!("DISCORD_BOT_TOKEN was not taken: {why}");
+        match app.sign_in().await {
+            Ok(()) => {}
+            Err(Failed::Never(why)) => bail!("DISCORD_BOT_TOKEN was not taken: {why}"),
+            // Discord could not say. It is asked again for as long as it takes.
+            Err(Failed::Later { why, .. }) => eprintln!("harbor-bridge: {why}"),
         }
         let bridge = Arc::new(Bridge::new(&url, &token, app, state, Settings::default()));
         eprintln!("harbor-bridge: carrying {url} to Discord");

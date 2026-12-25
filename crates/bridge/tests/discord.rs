@@ -56,7 +56,8 @@ impl Stub {
                 let (status, said) = if uri.path() == "/gateway/bot" {
                     let limit = limits.lock().unwrap().pop_front();
                     let limit = limit.unwrap_or_else(|| json!({"remaining": 999, "reset_after": 1}));
-                    (200, json!({"url": at, "shards": 1, "session_start_limit": limit}))
+                    let status = if limit == "not taken" { 401 } else { 200 };
+                    (status, json!({"url": at, "shards": 1, "session_start_limit": limit}))
                 } else {
                     let _ = sent.send((format!("{method} {}", uri.path()), serde_json::from_str(&body).unwrap_or_default()));
                     let done = match uri.path() {
@@ -175,7 +176,7 @@ async fn a_person_writes_to_their_agent_from_discord_and_reads_what_it_says() {
     let mut gateway = stub.session("s1").await;
 
     gateway.wrote(2, "3", "70", "hello").await;
-    assert!(stub.posted("500").await.ends_with("link <code>"), "an account no one linked is told how to");
+    assert!(stub.posted("500").await.ends_with(r"link \<code>"), "an account no one linked is told how to");
     let code = org.me.post(&format!("/v1/bridges/{}/links", on.chat.id), json!({})).await.ok()["code"].clone();
     gateway.wrote(3, "3", "71", &format!("link {}", code.as_str().unwrap())).await;
     assert!(stub.posted("500").await.contains("@fox"));
@@ -217,10 +218,11 @@ async fn a_lost_connection_is_picked_up_where_it_was() {
     gateway.dropped().await;
 
     // The next goes quiet: a heartbeat that is not answered is the last it is trusted with.
+    // What it sent before that is not asked for again.
     let mut gateway = stub.connection().await;
-    gateway.says(hello(1)).await;
-    assert_eq!(gateway.hears().await, picked_up(2));
     gateway.wrote(3, "3", "71", "two").await;
+    gateway.says(hello(1)).await;
+    assert_eq!(gateway.hears().await, picked_up(3));
     gateway.dropped().await;
 
     // The next is closed in a way that can be come back from.
@@ -240,7 +242,17 @@ async fn a_lost_connection_is_picked_up_where_it_was() {
 
     // And so does one whose session ran out.
     gateway.closes(4009).await;
-    stub.session("s3").await;
+    let mut gateway = stub.session("s3").await;
+
+    // One that Discord neither gives back nor says is gone is asked for five times, and then let go.
+    for _ in 0..5 {
+        gateway.closes(4000).await;
+        gateway = stub.connection().await;
+        gateway.says(hello(SELDOM)).await;
+        assert_eq!(gateway.hears().await["d"]["session_id"], "s3");
+    }
+    gateway.closes(4000).await;
+    stub.session("s4").await;
 }
 
 #[tokio::test]
@@ -263,6 +275,14 @@ async fn a_token_discord_does_not_take_stops_the_bridge() {
     gateway.says(json!({"op": 10, "d": {"heartbeat_interval": SELDOM}})).await;
     gateway.hears().await;
     gateway.closes(4004).await;
+    let why = tokio::time::timeout(PATIENCE, &mut on.listening).await.expect("it stopped").unwrap();
+    assert!(why.contains("token"), "{why}");
+
+    // And so does one that is no longer taken when the bridge asks where to connect.
+    on.listening = tokio::spawn(listen(on.chat.bridge.clone()));
+    let gateway = stub.session("s1").await;
+    stub.limits.lock().unwrap().push_back(json!("not taken"));
+    gateway.closes(4009).await;
     let why = tokio::time::timeout(PATIENCE, &mut on.listening).await.expect("it stopped").unwrap();
     assert!(why.contains("token"), "{why}");
 }

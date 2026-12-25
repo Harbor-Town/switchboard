@@ -67,9 +67,10 @@ What to know:
 - Run one bridge for a bot. Two would each say what a person writes; Harbor stores it once, but each would answer
   commands such as `agents`.
 - A lost connection is picked up where it was, and what was written in between is heard then. What was written while
-  the bridge itself was stopped is not: Discord does not send it again.
-- A message is held in the bridge until Harbor takes it, for about half an hour. After that the person is told it
-  did not get there.
+  the bridge itself was stopped, or cut off for so long that Discord ended the session, is not heard, and no one is
+  told: Discord does not send it again.
+- A message is held in the bridge until Harbor takes it, for about half an hour. After that the person is told that
+  it, and what they wrote after it, did not get there.
 - An agent that has begun is shown as 👀 on the message it was asked in, and its answers begin with its handle in
   bold, as in Slack.
 - An answer over 1,900 characters is sent as several messages. One broken inside a block of code loses the block's
