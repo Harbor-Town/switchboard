@@ -121,7 +121,8 @@ one owner, in one list (`crates/sdk/src/commands.rs`):
 runner of yours, tries the harnesses it finds (Claude Code, Codex, Gemini, opencode) in the sandbox until one answers,
 has the computer start the runner at login (a launch agent on a Mac, a systemd unit of yours on Linux), and makes an
 agent. Run again it finishes what stopped, and changes nothing where all is well. `--no-service` leaves the starting to
-you, and `--remove` undoes it. The runner is given no key that only your shell has: `runner key set` keeps one.
+you. `--remove` stops the runner and keeps it from starting; `harbor runner logout` and `harbor computer remove <name>`
+then take the computer away. The runner is given no key that only your shell has: `runner key set` keeps one.
 
 A person signs in once, and then talks to agents from any folder or script:
 

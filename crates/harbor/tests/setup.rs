@@ -65,8 +65,9 @@ async fn a_new_computer_gets_an_agent_that_answers_and_asking_again_makes_no_sec
     let org = server.org("acme").await;
     let dir = signed_in(&org);
     let args = ["setup", "--harness", "mock", "--computer", "laptop", "--agent", "@scout", "--no-service"];
-    for _ in 0..2 {
-        let (ok, said) = harbor(dir.path(), &args).await;
+    // The second time nothing is named, and what was chosen stays.
+    for args in [&args[..], &["setup", "--no-service"]] {
+        let (ok, said) = harbor(dir.path(), args).await;
         assert!(ok && said.contains("mock answers") && said.contains("harbor chat scout"), "{said}");
         assert_eq!(on_it(&org, "laptop").await, (1, vec!["scout".to_owned()]));
     }
@@ -85,4 +86,20 @@ async fn a_harness_that_does_not_answer_makes_no_agent_and_says_why() {
     let (ok, said) = harbor(dir.path(), &args).await;
     assert!(!ok && said.contains("nothing here answered") && said.contains("/nowhere/harness:"), "{said}");
     assert_eq!(on_it(&org, "laptop").await, (1, vec![]));
+}
+
+/// A runner taken away is not started over and over: launchd is told by a clean end, and systemd by a 77.
+#[tokio::test]
+async fn a_runner_that_was_removed_ends_as_whoever_keeps_it_up_understands() {
+    let server = TestServer::start().await;
+    let org = server.org("acme").await;
+    let dir = signed_in(&org);
+    let (ok, said) = harbor(dir.path(), &["setup", "--harness", "mock", "--computer", "laptop", "--no-service"]).await;
+    assert!(ok, "{said}");
+    let (ok, said) = harbor(dir.path(), &["computer", "remove", "laptop"]).await;
+    assert!(ok, "{said}");
+    for (args, code) in [(&["run"][..], 77), (&["run", "--refused-is-done"], 0)] {
+        let out = at(&runner_program(), dir.path(), args).output().await.unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 }

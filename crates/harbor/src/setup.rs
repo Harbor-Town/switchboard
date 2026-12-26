@@ -106,13 +106,18 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
         }
         return remove();
     }
-    let (harness, agent, computer) =
-        (take(&mut args, "--harness"), take(&mut args, "--agent"), take(&mut args, "--computer"));
-    let no_service = take_flag(&mut args, "--no-service");
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
         return Ok(());
     }
+    for flag in ["--harness", "--agent", "--computer"] {
+        let after = args.iter().position(|a| a == flag).map(|i| args.get(i + 1));
+        if after.is_some_and(|value| value.is_none_or(|v| v.is_empty() || v.starts_with('-'))) {
+            bail!("{flag} is to be followed by a name\n{USAGE}");
+        }
+    }
+    let [harness, agent, computer] = ["--harness", "--agent", "--computer"].map(|flag| take(&mut args, flag));
+    let no_service = take_flag(&mut args, "--no-service");
     let runner = runner.context("there is no runner beside this command. To install it: https://harbor.town/docs")?;
     if run(Command::new("id").arg("-u"))?.trim() == "0" {
         bail!(
@@ -122,18 +127,25 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
     can_run_agents(&runner)?;
 
     step("Signing in");
-    if seat::signed_in()?.is_none() || !args.is_empty() {
-        seat::login(args).await?;
+    // It says so where they are signed in already, and signs them in anew, in the same place, where that has ended.
+    if !args.iter().any(|a| a == "--url")
+        && let Some(before) = seat::signed_in().unwrap_or_default()
+    {
+        let mut again = |flag: &str, value: &Value| {
+            if let Some(value) = value.as_str().filter(|_| !args.iter().any(|a| a == flag)) {
+                args.extend([flag.to_owned(), value.to_owned()]);
+            }
+        };
+        again("--org", &before["org"]);
+        if !before["url"].as_str().is_some_and(harbor_sdk::signin::is_harbors) {
+            again("--url", &before["url"]);
+        }
     }
+    seat::login(args).await?;
     let me = seat::signed_in()?.context("you are not signed in")?;
     let text = |key: &str| me[key].as_str().unwrap_or_default();
     let api = Client::new(text("url"), text("person_token"), None);
     let who = api.get("/v1/me").await.map_err(explained)?;
-    println!(
-        "@{} in {}",
-        who["person"]["handle"].as_str().context("this is not a person's token")?,
-        shown(who["org_name"].as_str().unwrap_or("?"))
-    );
 
     step("This computer");
     let (id, shared) = this_computer(&api, &runner, &who, computer).await?;
@@ -147,16 +159,26 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
         println!("Not asked to. Start it with: harbor runner run");
     } else if connected && !ours() {
         println!("Something runs it here already, such as the Harbor app, so nothing was added");
+    } else if connected && keeps_on(&runner) {
+        // Starting it again would end the turns it is in the middle of.
+        println!("It is connected, and starts when you sign in to this computer");
     } else {
-        keep_running(&runner)?;
-        wait_until_here(&api, &id).await?;
-        println!("It is connected, and starts again when you sign in to this computer");
+        let file = write_service(&runner)?;
+        stop()?;
+        // The one that was stopped is not to be taken for the one about to start.
+        wait_until(&api, &id, false, Duration::from_secs(10)).await?;
+        start(&file)?;
+        if !wait_until(&api, &id, true, Duration::from_secs(45)).await? {
+            bail!("the runner was started and has not connected. It says why in: {}", log_line()?);
+        }
+        println!("It is connected, and starts when you sign in to this computer");
     }
 
     step("Your agent");
-    let handle = first_agent(&api, &id, agent).await?;
+    let (handle, its_own) = first_agent(&api, &id, agent).await?;
     println!(
-        "@{handle} lives here, on {harness}. Talk to it:\n\n  harbor chat {handle}\n\nor ask it one thing, from anywhere you are signed in:\n\n  harbor ask {handle} \"what can you do?\""
+        "@{handle} lives here, on {}. Talk to it:\n\n  harbor chat {handle}\n\nor ask it one thing, from anywhere you are signed in:\n\n  harbor ask {handle} \"what can you do?\"",
+        its_own.unwrap_or(harness)
     );
     Ok(())
 }
@@ -215,7 +237,11 @@ async fn this_computer(api: &Client, runner: &Path, who: &Value, name: Option<St
             bail!("this computer is someone else's in {org}. `harbor runner logout` first, to make it yours");
         }
         println!("{} is a computer of yours", shown(&text(&it["name"])));
-        return Ok((id, it["open_to_org"] == true));
+        if name.is_some_and(|n| it["name"] != n.as_str()) {
+            println!("It has that name already, and keeps it");
+        }
+        // One that is nobody's is everyone's to ask, and is run as one that is shared.
+        return Ok((id, it["owner"].is_null() || it["open_to_org"] == true));
     }
     let taken = |name: &str| all.iter().any(|r| r["name"] == name);
     // One asked for by name is not quietly called something else.
@@ -259,7 +285,9 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
     let home = home()?;
     let kept = run(as_service(runner).args(["key", "list", "--json"])).unwrap_or_default();
     // What was chosen before is asked first, so running this again does not change it.
-    let before = Settings::load(&settings::default_file()).map(|s| s.harness).unwrap_or_default();
+    let settings = Settings::load(&settings::default_file()).unwrap_or_default();
+    let before = settings.harness;
+    let named_one = named.is_some();
     let mut candidates: Vec<String> = match named {
         Some(name) => vec![name],
         None => HARNESSES
@@ -268,6 +296,10 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
             .map(|(name, ..)| (*name).to_owned())
             .collect(),
     };
+    // Claude is what the settings name when nobody chose, so by itself that is no sign of it here.
+    if !named_one && before != Settings::default().harness && !candidates.contains(&before) {
+        candidates.push(before.clone());
+    }
     candidates.sort_by_key(|c| *c != before);
     if candidates.is_empty() {
         bail!(
@@ -290,12 +322,20 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
             .args(["probe", &name, "--sandbox", "--timeout", "240"])
             // As one everyone asks is run: on an API key and nothing else.
             .args(shared.then_some("--shared"))
+            // The model chosen for it is part of what is to answer. One chosen for another harness is not its.
+            .args(settings.model.iter().filter(|_| name == before).flat_map(|m| ["--model", m]))
             .current_dir(folder.path())
             .stdin(Stdio::null())
             .output()
             .context("could not start the runner")?;
         if tried.status.success() {
-            run(as_service(runner).args(["config", "set", "harness", &name]))?;
+            if name != before {
+                run(as_service(runner).args(["config", "set", "harness", &name]))?;
+                if let Some(model) = &settings.model {
+                    run(as_service(runner).args(["config", "set", "model", ""]))?;
+                    println!("The model {} was {before}'s, so {name} is left to choose its own", shown(model));
+                }
+            }
             println!("{name} answers");
             return Ok(name);
         }
@@ -329,8 +369,8 @@ fn keeps(listed: &str, harness: &str) -> bool {
         .any(|h| h["harness"] == harness && h["kept"].as_array().is_some_and(|kept| !kept.is_empty()))
 }
 
-/// The agent that lives here, made if there is none.
-async fn first_agent(api: &Client, runner: &str, named: Option<String>) -> Result<String> {
+/// The agent that lives here, made if there is none: its handle, and the harness it names for itself, if it does.
+async fn first_agent(api: &Client, runner: &str, named: Option<String>) -> Result<(String, Option<String>)> {
     let dir = api.get("/v1/directory").await.map_err(explained)?;
     let actors = dir["actors"].as_array().cloned().unwrap_or_default();
     let named = named.map(|n| n.trim_start_matches('@').to_owned());
@@ -338,7 +378,7 @@ async fn first_agent(api: &Client, runner: &str, named: Option<String>) -> Resul
     let mut living =
         actors.iter().filter(|a| a["kind"] == "agent" && a["runner"] == runner && a["removed_at"].is_null());
     if let Some(it) = living.find(|a| named.as_ref().is_none_or(|n| handle(a) == *n)) {
-        return Ok(handle(it));
+        return Ok((handle(it), it["harness"].as_str().map(shown)));
     }
     let taken = |h: &str| actors.iter().any(|a| a["handle"] == h);
     let handle = match named {
@@ -353,19 +393,19 @@ async fn first_agent(api: &Client, runner: &str, named: Option<String>) -> Resul
     };
     let agent = json!({"handle": handle, "name": handle, "runner": runner, "instructions": ""});
     api.post("/v1/agents", &agent).await.map_err(explained)?;
-    Ok(handle)
+    Ok((handle, None))
 }
 
-/// Wait for the runner to connect, once it was started.
-async fn wait_until_here(api: &Client, id: &str) -> Result<()> {
+/// Wait for the runner to be connected, or not to be. False if it did not come to that in time.
+async fn wait_until(api: &Client, id: &str, connected: bool, most: Duration) -> Result<bool> {
     let since = Instant::now();
-    while !here(api, id).await? {
-        if since.elapsed() > Duration::from_secs(45) {
-            bail!("the runner was started and has not connected. It says why in: {}", log_line()?);
+    while here(api, id).await? != connected {
+        if since.elapsed() > most {
+            return Ok(false);
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    Ok(())
+    Ok(true)
 }
 
 const LABEL: &str = "town.harbor.runner";
@@ -374,17 +414,35 @@ const UNIT: &str = "harbor-runner.service";
 /// The file that has this computer start the runner: a launch agent on a Mac, a user's unit of systemd on Linux.
 fn service_file() -> Result<PathBuf> {
     let home = home()?;
-    Ok(if cfg!(target_os = "macos") {
-        home.join("Library/LaunchAgents").join(format!("{LABEL}.plist"))
-    } else {
-        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-        config.unwrap_or_else(|| home.join(".config")).join("systemd/user").join(UNIT)
-    })
+    if cfg!(target_os = "macos") {
+        return Ok(home.join("Library/LaunchAgents").join(format!("{LABEL}.plist")));
+    }
+    // Where systemd looks, which it settled as they signed in: a variable this shell alone has does not move it.
+    let its = run(Command::new("systemctl").args(["--user", "show-environment"])).unwrap_or_default();
+    let config = its.lines().find_map(|l| l.strip_prefix("XDG_CONFIG_HOME=")).filter(|p| p.starts_with('/'));
+    Ok(config.map_or_else(|| home.join(".config"), PathBuf::from).join("systemd/user").join(UNIT))
 }
 
 /// Whether the runner here is one this command keeps running.
 fn ours() -> bool {
     service_file().is_ok_and(|f| f.is_file())
+}
+
+/// Whether the service there is starts this runner, and still finds what an agent needs. What else this shell has is
+/// not looked at: another terminal's path is another, and the one the service has is as good.
+fn keeps_on(runner: &Path) -> bool {
+    let Ok(text) = service_file().and_then(|f| Ok(std::fs::read_to_string(f)?)) else { return false };
+    let config = settings::default_file();
+    let (starts, path) = if cfg!(target_os = "macos") {
+        (program_line(runner, &config), between(&text, "<key>PATH</key><string>", "</string>").replace("&amp;", "&"))
+    } else {
+        (exec_line(runner, &config), between(&text, "Environment=\"PATH=", "\"\n").replace("%%", "%"))
+    };
+    text.contains(&starts) && std::env::split_paths(&path).any(|dir| dir.join("npx").is_file())
+}
+
+fn between<'a>(text: &'a str, before: &str, after: &str) -> &'a str {
+    text.split_once(before).and_then(|(_, rest)| rest.split_once(after)).map_or("", |(it, _)| it)
 }
 
 fn log_file() -> Result<PathBuf> {
@@ -399,23 +457,47 @@ fn log_line() -> Result<String> {
     })
 }
 
-// The settings are named, or a `.harbor.json` in the folder it is started in would make it a developer's runner.
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Inside double quotes systemd reads a backslash, a quote and a percent sign as its own.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
+}
+
+// In both the settings are named, or a `.harbor.json` in the folder it is started in would make it a developer's runner.
+
+/// What launchd starts. It can tell a clean end from another and no more, so the runner is to end cleanly when its
+/// sign-in is refused: starting it again changes nothing until it is signed in anew.
+fn program_line(runner: &Path, config: &Path) -> String {
+    let [runner, config] = [runner, config].map(|p| xml(&p.to_string_lossy()));
+    format!(
+        "<key>ProgramArguments</key><array><string>{runner}</string><string>run</string><string>--config</string><string>{config}</string><string>--refused-is-done</string></array>"
+    )
+}
+
+/// What systemd starts. In a command a dollar sign is its own too.
+fn exec_line(runner: &Path, config: &Path) -> String {
+    let [runner, config] = [runner, config].map(|p| quoted(&p.to_string_lossy()).replace('$', "$$"));
+    format!("ExecStart={runner} run --config {config}\n")
+}
+
 fn plist(runner: &Path, config: &Path, env: &[(String, String)], log: &Path) -> String {
-    let xml = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let vars: String =
         env.iter().map(|(k, v)| format!("    <key>{}</key><string>{}</string>\n", xml(k), xml(v))).collect();
-    let [runner, config, log] = [runner, config, log].map(|p| xml(&p.to_string_lossy()));
+    let (starts, log) = (program_line(runner, config), xml(&log.to_string_lossy()));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{LABEL}</string>
-  <key>ProgramArguments</key><array><string>{runner}</string><string>run</string><string>--config</string><string>{config}</string></array>
+  {starts}
   <key>EnvironmentVariables</key><dict>
 {vars}  </dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>{log}</string>
@@ -427,13 +509,10 @@ fn plist(runner: &Path, config: &Path, env: &[(String, String)], log: &Path) -> 
 }
 
 fn unit(runner: &Path, config: &Path, env: &[(String, String)]) -> String {
-    // Inside double quotes systemd reads a backslash, a quote and a percent sign as its own.
-    let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"));
     let vars: String = env.iter().map(|(k, v)| format!("Environment={}\n", quoted(&format!("{k}={v}")))).collect();
-    // In a command a dollar sign is one too.
-    let [runner, config] = [runner, config].map(|p| quoted(&p.to_string_lossy()).replace('$', "$$"));
+    let starts = exec_line(runner, config);
     format!(
-        "[Unit]\nDescription=Harbor runner\n\n[Service]\n{vars}ExecStart={runner} run --config {config}\nRestart=always\nRestartSec=5\n# Its sign-in was refused: starting it again changes nothing until it is signed in anew.\nRestartPreventExitStatus=77\n# Without this, one harness out of memory takes the runner and every other agent's turn with it.\nOOMPolicy=continue\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=Harbor runner\n\n[Service]\n{vars}{starts}Restart=always\nRestartSec=5\n# Its sign-in was refused: starting it again changes nothing until it is signed in anew.\nRestartPreventExitStatus=77\n# Without this, one harness out of memory takes the runner and every other agent's turn with it.\nOOMPolicy=continue\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 
@@ -449,53 +528,65 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
     options.open(file)?.write_all(text.as_bytes())
 }
 
-/// Have this computer start the runner now and whenever the person signs in to it.
-fn keep_running(runner: &Path) -> Result<()> {
-    let file = service_file()?;
-    if environment().iter().any(|(_, v)| v.contains(['\n', '\r'])) {
+/// Write what has this computer start the runner, and give where it is.
+fn write_service(runner: &Path) -> Result<PathBuf> {
+    let env = environment();
+    if env.iter().any(|(_, v)| v.contains(['\n', '\r'])) {
         bail!("a variable of this shell has a line break in it, which a service cannot be given");
     }
     let mac = cfg!(target_os = "macos");
-    let text = if mac {
-        let log = log_file()?;
-        std::fs::create_dir_all(log.parent().context("the log's folder")?)?;
-        plist(runner, &settings::default_file(), &environment(), &log)
-    } else {
-        unit(runner, &settings::default_file(), &environment())
-    };
     if !mac && run(Command::new("systemctl").args(["--user", "show-environment"])).is_err() {
         bail!(
             "this computer has no systemd for you to start the runner with. Start it yourself with `harbor runner run`, and give --no-service here"
         );
     }
-    let same = std::fs::read_to_string(&file).is_ok_and(|was| was == text);
-    if !same {
-        std::fs::create_dir_all(file.parent().context("the service's folder")?)?;
-        write(&file, &text).with_context(|| format!("could not write {}", file.display()))?;
+    let config = settings::default_file();
+    let text = if mac {
+        let log = log_file()?;
+        std::fs::create_dir_all(log.parent().context("the log's folder")?)?;
+        plist(runner, &config, &env, &log)
+    } else {
+        unit(runner, &config, &env)
+    };
+    let file = service_file()?;
+    std::fs::create_dir_all(file.parent().context("the service's folder")?)?;
+    write(&file, &text).with_context(|| format!("could not write {}", file.display()))?;
+    Ok(file)
+}
+
+/// The person's own part of launchd.
+fn domain() -> Result<String> {
+    Ok(format!("gui/{}", run(Command::new("id").arg("-u"))?.trim()))
+}
+
+/// Stop the runner this computer keeps running, if it does.
+fn stop() -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let job = format!("{}/{LABEL}", domain()?);
+        if run(Command::new("launchctl").args(["print", &job])).is_ok() {
+            run(Command::new("launchctl").args(["bootout", &job]))?;
+        }
+    } else {
+        run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
+        run(Command::new("systemctl").args(["--user", "stop", UNIT]))?;
     }
-    if mac {
-        let domain = format!("gui/{}", run(Command::new("id").arg("-u"))?.trim());
-        let loaded = run(Command::new("launchctl").arg("print").arg(format!("{domain}/{LABEL}"))).is_ok();
-        if same && loaded {
-            return Ok(());
-        }
-        if loaded {
-            let _ = run(Command::new("launchctl").arg("bootout").arg(format!("{domain}/{LABEL}")));
-        }
+    Ok(())
+}
+
+/// Start it now, and whenever the person signs in to this computer.
+fn start(file: &Path) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let domain = domain()?;
         // One that was just taken out is still going for a moment, and is refused until it has gone.
         let since = Instant::now();
-        while let Err(e) = run(Command::new("launchctl").arg("bootstrap").arg(&domain).arg(&file)) {
+        while let Err(e) = run(Command::new("launchctl").arg("bootstrap").arg(&domain).arg(file)) {
             if since.elapsed() > Duration::from_secs(15) {
                 return Err(e.context("macOS would not start the runner"));
             }
             std::thread::sleep(Duration::from_millis(500));
         }
     } else {
-        run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
-        run(Command::new("systemctl").args(["--user", "enable", "-q", UNIT]))?;
-        // A start ends the turns that are running, so what is as it was is left alone.
-        let what = if same { "start" } else { "restart" };
-        run(Command::new("systemctl").args(["--user", what, UNIT]))?;
+        run(Command::new("systemctl").args(["--user", "enable", "-q", "--now", UNIT]))?;
         // Without this it stops when they sign out, as on a server reached by ssh.
         if run(Command::new("loginctl").arg("enable-linger")).is_err() {
             println!(
@@ -512,13 +603,9 @@ fn remove() -> Result<()> {
     if !file.is_file() {
         bail!("`harbor setup` keeps no runner running here");
     }
-    if cfg!(target_os = "macos") {
-        let target = format!("gui/{}/{LABEL}", run(Command::new("id").arg("-u"))?.trim());
-        if run(Command::new("launchctl").args(["print", &target])).is_ok() {
-            run(Command::new("launchctl").args(["bootout", &target]))?;
-        }
-    } else {
-        run(Command::new("systemctl").args(["--user", "disable", "--now", "-q", UNIT]))?;
+    stop()?;
+    if !cfg!(target_os = "macos") {
+        run(Command::new("systemctl").args(["--user", "disable", "-q", UNIT]))?;
     }
     std::fs::remove_file(&file).with_context(|| format!("could not remove {}", file.display()))?;
     println!(
