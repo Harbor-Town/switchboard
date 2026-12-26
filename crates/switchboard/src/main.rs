@@ -38,6 +38,13 @@
 //!   SB_LOG            `json`: each line the server logs is one JSON object, with `timestamp`, `level` and `message`.
 //!                     A request the server failed is logged with its `request_id`. For a log collector. (default:
 //!                     `text`, a line for a person to read). RUST_LOG says how much is logged, as `info` or `debug`
+//!   SB_AUDIT_STDOUT   `on`: every entry of the audit log is also printed, one JSON object a line with `target` as
+//!                     `audit`, for a log collector that reads the server's output (default: off)
+//!   SB_AUDIT_WEBHOOK  an address every entry of the audit log is posted to, as a JSON array of the same objects, in
+//!                     order and until it takes them (default: none). For a company's own SIEM or log service
+//!   SB_AUDIT_WEBHOOK_HEADERS  headers sent with each post, one `Name: value` a line, such as the key it asks for
+//!   SB_AUDIT_KEEP     audit entries older than this are deleted, once every place above has them: `400d` (default:
+//!                     all are kept)
 //!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
 
 use switchboard::limit::{Limits, Net, Rate};
@@ -115,6 +122,28 @@ async fn main() -> anyhow::Result<()> {
         },
         // Listened on only by a server: a command run beside one must not ask for its address.
         metrics: None,
+        audit: switchboard::audit_out::Out {
+            stdout: match set("SB_AUDIT_STDOUT").as_deref().map(str::trim) {
+                None | Some("off") => false,
+                Some("on") => true,
+                Some(other) => anyhow::bail!("SB_AUDIT_STDOUT: `{other}` is neither `on` nor `off`"),
+            },
+            webhook: match (set("SB_AUDIT_WEBHOOK"), set("SB_AUDIT_WEBHOOK_HEADERS")) {
+                (Some(url), headers) => Some(
+                    switchboard::audit_out::Webhook::parse(&url, headers.as_deref()).map_err(|e| anyhow::anyhow!(e))?,
+                ),
+                (None, Some(_)) => anyhow::bail!(
+                    "SB_AUDIT_WEBHOOK_HEADERS is about the address the audit log is posted to: set SB_AUDIT_WEBHOOK \
+                     too, or unset it"
+                ),
+                (None, None) => None,
+            },
+            keep: set("SB_AUDIT_KEEP")
+                .map(|s| switchboard::audit_out::keep(&s))
+                .transpose()
+                .map_err(|e| anyhow::anyhow!(e))?,
+            ..Default::default()
+        },
         admin_token: env("SB_ADMIN_TOKEN", "dev-admin"),
         pool: env("SB_POOL", "16").parse()?,
         limits: Limits {
@@ -128,7 +157,11 @@ async fn main() -> anyhow::Result<()> {
         },
     };
     if !args.is_empty() {
-        println!("{}", switchboard::commands::run(args, &cfg).await?);
+        // An export of nothing prints nothing, not an empty line.
+        let said = switchboard::commands::run(args, &cfg).await?;
+        if !said.is_empty() {
+            println!("{said}");
+        }
         return Ok(());
     }
     let address = env("SB_LISTEN", "127.0.0.1:4600");

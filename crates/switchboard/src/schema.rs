@@ -61,6 +61,15 @@ diesel::table! {
 }
 
 diesel::table! {
+    audit_sent (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        sink -> Text,
+        seq -> Int8,
+    }
+}
+
+diesel::table! {
     conversation (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -224,6 +233,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     allowed_email,
     audit,
     audit_head,
+    audit_sent,
     conversation,
     conversation_member,
     enrolment,

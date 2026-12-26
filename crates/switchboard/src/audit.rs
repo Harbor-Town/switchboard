@@ -159,6 +159,10 @@ pub async fn refused(pool: &Pool, e: Entry<'_>) {
 /// An entry as it is read.
 #[derive(QueryableByName)]
 struct Row {
+    #[diesel(sql_type = st::Uuid)]
+    id: Uuid,
+    #[diesel(sql_type = st::Uuid)]
+    organization_id: Uuid,
     #[diesel(sql_type = st::BigInt)]
     seq: i64,
     #[diesel(sql_type = st::Timestamptz)]
@@ -208,6 +212,84 @@ impl Row {
     }
 }
 
+impl Row {
+    /// An entry as it is sent out of the server (src/audit_out.rs): a line shaped as the server's JSON log lines
+    /// are, so whatever reads those reads this, with the entry under `audit`. There it also has its own id, which
+    /// is the same however often it is sent, and its org, null for the server's own.
+    fn line(self) -> (i64, Value) {
+        let (id, org, seq) = (self.id, self.organization_id, self.seq);
+        let (at, action) = (self.at, self.action.clone());
+        let mut entry = self.json();
+        entry["id"] = json!(id);
+        entry["org"] = if org.is_nil() { Value::Null } else { json!(org) };
+        let line = json!({
+            "timestamp": at,
+            "level": "INFO",
+            "target": "audit",
+            "service": "switchboard",
+            "message": action,
+            "audit": entry,
+        });
+        (seq, line)
+    }
+}
+
+const COLUMNS: &str = "id, organization_id, seq, at, action, outcome, actor_kind, actor_id, actor_name, token_id, \
+                       target_kind, target_id, target_name, host(ip) AS ip, client, request_id, detail";
+
+/// An org's entries after `seq`, oldest first, each with its number and as the line it is sent out as.
+pub async fn lines_after(
+    c: &mut AsyncPgConnection,
+    org: Uuid,
+    seq: i64,
+    limit: i64,
+) -> Result<Vec<(i64, Value)>, diesel::result::Error> {
+    let rows: Vec<Row> = diesel::sql_query(format!(
+        "SELECT {COLUMNS} FROM audit WHERE organization_id = $1 AND seq > $2 ORDER BY seq LIMIT $3"
+    ))
+    .bind::<st::Uuid, _>(org)
+    .bind::<st::BigInt, _>(seq)
+    .bind::<st::BigInt, _>(limit)
+    .load(c)
+    .await?;
+    Ok(rows.into_iter().map(Row::line).collect())
+}
+
+/// How many entries an export reads at a time.
+const EXPORT_PAGE: i64 = 1000;
+
+/// Every org's entries and the server's own, as the lines they are sent out as: all that are kept, or those of one
+/// day (UTC). In each org's order, one org after another. Each is handed to `each` as it is read, a page at a time,
+/// so that a long log is never held whole.
+pub async fn export(
+    pool: &Pool,
+    day: Option<chrono::NaiveDate>,
+    mut each: impl FnMut(Value),
+) -> Result<(), diesel::result::Error> {
+    let mut c = pool.get().await.map_err(crate::db::pool_error)?;
+    let mut after: Option<(Uuid, i64)> = None;
+    loop {
+        let rows: Vec<Row> = diesel::sql_query(format!(
+            "SELECT {COLUMNS} FROM audit WHERE ($1::date IS NULL OR (at >= $1::date::timestamp AT TIME ZONE 'UTC' \
+             AND at < ($1::date + 1)::timestamp AT TIME ZONE 'UTC')) \
+             AND ($2::uuid IS NULL OR (organization_id, seq) > ($2, $3)) ORDER BY organization_id, seq LIMIT $4"
+        ))
+        .bind::<st::Nullable<st::Date>, _>(day)
+        .bind::<st::Nullable<st::Uuid>, _>(after.map(|(org, _)| org))
+        .bind::<st::Nullable<st::BigInt>, _>(after.map(|(_, seq)| seq))
+        .bind::<st::BigInt, _>(EXPORT_PAGE)
+        .load(&mut c)
+        .await?;
+        let Some(last) = rows.last() else { return Ok(()) };
+        after = Some((last.organization_id, last.seq));
+        let full = rows.len() as i64 == EXPORT_PAGE;
+        rows.into_iter().for_each(|row| each(row.line().1));
+        if !full {
+            return Ok(());
+        }
+    }
+}
+
 /// Which entries to read.
 pub enum Page {
     /// The newest, or the newest before this one: for reading back through the log.
@@ -229,9 +311,7 @@ pub async fn read(
         Page::After(seq) => ("seq > $2 ORDER BY seq", seq),
     };
     let sql = format!(
-        "SELECT seq, at, action, outcome, actor_kind, actor_id, actor_name, token_id, target_kind, target_id, \
-                target_name, host(ip) AS ip, client, request_id, detail \
-         FROM audit WHERE organization_id = $1 AND ($3::text IS NULL OR action = $3) AND {which} LIMIT $4"
+        "SELECT {COLUMNS} FROM audit WHERE organization_id = $1 AND ($3::text IS NULL OR action = $3) AND {which} LIMIT $4"
     );
     let mut c = pool.get().await.map_err(crate::db::pool_error)?;
     let rows: Vec<Row> = diesel::sql_query(sql)

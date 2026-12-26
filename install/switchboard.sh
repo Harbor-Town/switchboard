@@ -39,6 +39,18 @@
 #   --log json       the switchboard logs one JSON object a line, for a log collector such as Datadog's or Fluent
 #                    Bit to read from Docker (docker logs). Each has timestamp, level and message, and what a request
 #                    caused has its request_id (--log text: lines for a person to read, which is the default)
+#   --audit-stdout on   every entry of the audit log (who was let in, invited, removed, given a role) is also
+#                    printed, one JSON object a line with "target":"audit", for a log collector that reads the
+#                    switchboard's output from Docker (--audit-stdout off: not printed, which is the default)
+#   --audit-webhook URL   every entry of the audit log is posted to URL, as a JSON array, in order and until it is
+#                    taken: for your SIEM or log service, such as Datadog's or Splunk's intake. Put no key in
+#                    URL, which is kept with the settings (--audit-webhook none: posted nowhere). The header
+#                    kept for one URL is let go when another is given
+#   --audit-webhook-header-file FILE   the header URL asks for, such as its key: FILE holds it on one line, as
+#                    DD-API-KEY: abc123 or Authorization: Bearer abc123. It is read once and kept with the
+#                    secrets, so delete FILE after
+#   --audit-keep 400d   audit entries older than this many days are deleted, once everywhere above has them
+#                    (--audit-keep forever: none is deleted, which is the default)
 #   --url URL        with a proxy of your own in front: the https:// address people and runners reach it at, for the
 #                    links and the lines this prints (default: https://NAME of --domain)
 #   --issuer URL     the OpenID Connect issuer your people sign in at, as its tokens name it, and
@@ -94,14 +106,15 @@ die() {
 }
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
-domain='' cert='' key='' bind='' listen='' metrics='' log='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
+domain='' cert='' key='' bind='' listen='' metrics='' log='' audit_stdout='' audit_webhook='' audit_header_file='' audit_keep='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
 database_file='' database_ca='' database_here=0 org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain | --cert | --key | --bind | --listen | --metrics | --log | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
+    --domain | --cert | --key | --bind | --listen | --metrics | --log | --audit-stdout | --audit-webhook | --audit-webhook-header-file | --audit-keep | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
         --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --metrics) metrics=$2 ;; --log) log=$2 ;; --url) url=$2 ;;
+        --audit-stdout) audit_stdout=$2 ;; --audit-webhook) audit_webhook=$2 ;; --audit-webhook-header-file) audit_header_file=$2 ;; --audit-keep) audit_keep=$2 ;;
         --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --email-verified) email_verified=$2 ;; --join) join=$2 ;; --ca-bundle) ca=$2 ;;
         --database-url-file) database_file=$2 ;; --database-ca) database_ca=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
       esac
@@ -140,6 +153,10 @@ listen=${listen:-$(saved LISTEN)} metrics=${metrics:-$(saved METRICS)} issuer=${
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
 email_verified=${email_verified:-$(saved EMAIL_VERIFIED)}
 log=${log:-$(saved LOG)}
+audit_stdout=${audit_stdout:-$(saved AUDIT_STDOUT)} audit_keep=${audit_keep:-$(saved AUDIT_KEEP)}
+# A header is the key one address asked for: it does not pass to another.
+audit_webhook_was=$(saved AUDIT_WEBHOOK)
+audit_webhook=${audit_webhook:-$audit_webhook_was}
 [ -z "$database_ca" ] || [ "$database_here" = 0 ] || die "--database-ca is for a database of your own, not for --database-here"
 # What this run was given is told from what an earlier one kept: a new address at RDS takes Amazon's unless this
 # run names another.
@@ -158,6 +175,10 @@ if [ "$cert" = none ] || [ "$key" = none ]; then cert='' key=''; fi
 [ "$metrics" != none ] || metrics=''
 [ "$log" != text ] || log=''
 case $log in '' | json) ;; *) die "--log takes json, or text" ;; esac
+[ "$audit_stdout" != off ] || audit_stdout=''
+case $audit_stdout in '' | on) ;; *) die "--audit-stdout takes on, or off" ;; esac
+[ "$audit_webhook" != none ] || audit_webhook=''
+[ "$audit_keep" != forever ] || audit_keep=''
 [ "$ca" != none ] || ca=''
 # Told none, Amazon's is not fetched either.
 database_ca_refused=0
@@ -197,6 +218,21 @@ plain --image "$image" 'A-Za-z0-9._/:@-'
   case $url in https://?*) ;; *) die "--url is the https:// address people reach the switchboard at" ;; esac
   plain --url "$url" 'A-Za-z0-9.:/-'
   url=${url%/}
+}
+[ -z "$audit_webhook" ] || {
+  case $audit_webhook in https://?* | http://?*) ;; *) die "--audit-webhook is the http:// or https:// address the audit log is posted to" ;; esac
+  # What follows a ? is kept too, as Datadog's ?ddsource=switchboard: a key belongs in the header, not here.
+  plain --audit-webhook "$audit_webhook" 'A-Za-z0-9._~:/=?&%-'
+}
+[ -z "$audit_header_file" ] || {
+  [ -n "$audit_webhook" ] || die "--audit-webhook-header-file is the header for --audit-webhook: give that too"
+  file --audit-webhook-header-file "$audit_header_file"
+}
+[ -z "$audit_keep" ] || {
+  days=${audit_keep%d}
+  case $audit_keep in *d) ;; *) days='' ;; esac
+  case $days in '' | *[!0-9]* | 0* | ??????*) die "--audit-keep is a number of days, written like 400d, or forever" ;; esac
+  [ "$days" -le 36500 ] || die "--audit-keep is at most 36500d: forever keeps them all"
 }
 [ -z "$cert" ] || file --cert "$cert"
 [ -z "$key" ] || file --key "$key"
@@ -270,6 +306,10 @@ say "switchboard  $image"
 say "  listens    $listen, in plain HTTP"
 [ -z "$metrics" ] || say "  metrics    http://$metrics/metrics, with no token: for your monitoring alone"
 [ -z "$log" ] || say "  logs       one JSON object a line, for a log collector"
+[ -z "$audit_stdout" ] || say "  audit log  printed too, one JSON object a line, for a log collector"
+[ -z "$audit_webhook" ] || say "  audit log  posted to $audit_webhook${audit_header_file:+, with the header in $audit_header_file}"
+audit_sent=$audit_stdout$audit_webhook
+[ -z "$audit_keep" ] || say "  audit log  entries older than $audit_keep are deleted${audit_sent:+, once sent}"
 if [ "$own_database" = 1 ]; then
   say "database     yours, named in ${database_file:-$DIR/secrets.env}, over TLS unless its address says otherwise"
   [ -z "$database_ca" ] || say "  trusting   the certificate authority in $database_ca"
@@ -352,6 +392,25 @@ if [ -n "$database_file" ]; then
   say "kept         your database's address, in $DIR/secrets.env: delete $database_file now"
   database_url=''
 fi
+# The header the audit log's address asks for is a key, so it is kept here. One for another address is let go.
+if [ -n "$audit_header_file" ]; then
+  audit_header=$(sed -n '1p' "$audit_header_file" | tr -d '\r')
+  case $audit_header in ?*:*) ;; *) die "--audit-webhook-header-file: the first line of $audit_header_file is not a header, as in DD-API-KEY: abc123" ;; esac
+  # It is kept between single quotes, where Docker reads every character as itself.
+  case $audit_header in *"'"*) die "--audit-webhook-header-file: the header has a quote in it, which cannot be kept" ;; esac
+  { grep -v '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env || :; printf "SB_AUDIT_WEBHOOK_HEADERS='%s'\n" "$audit_header"; } >secrets.env.new
+  chmod 600 secrets.env.new
+  mv secrets.env.new secrets.env
+  say "kept         the header for the audit log's address, in $DIR/secrets.env: delete $audit_header_file now"
+  audit_header=''
+# Only when an address was kept and is no longer the one: with none kept, the header is from a run that stopped
+# before it kept the address, and whoever gave it was told to delete its file.
+elif [ -n "$audit_webhook_was" ] && [ "$audit_webhook" != "$audit_webhook_was" ] && grep -q '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env; then
+  grep -v '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env >secrets.env.new || :
+  chmod 600 secrets.env.new
+  mv secrets.env.new secrets.env
+  say "let go       the header kept for the audit log's last address"
+fi
 if [ "$own_database" = 1 ]; then
   # Amazon signs RDS's certificates with an authority of its own, which no machine trusts until it is told to.
   # Asked of the address that is kept, on every run: one that stopped after keeping it goes on from here, with the
@@ -396,6 +455,9 @@ BIND=$bind
 LISTEN=$listen
 METRICS=$metrics
 LOG=$log
+AUDIT_STDOUT=$audit_stdout
+AUDIT_WEBHOOK=$audit_webhook
+AUDIT_KEEP=$audit_keep
 URL=$url
 ISSUER=$issuer
 AUDIENCE=$audience
@@ -432,6 +494,10 @@ COMPOSE
   fi
   [ -z "$metrics" ] || say "      SB_METRICS: \"0.0.0.0:4601\""
   [ -z "$log" ] || say "      SB_LOG: \"$log\""
+  [ -z "$audit_stdout" ] || say "      SB_AUDIT_STDOUT: \"on\""
+  [ -z "$audit_webhook" ] || say "      SB_AUDIT_WEBHOOK: \"$audit_webhook\""
+  [ -z "$audit_webhook" ] || ! grep -q '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env || say "      SB_AUDIT_WEBHOOK_HEADERS: \${SB_AUDIT_WEBHOOK_HEADERS:?}"
+  [ -z "$audit_keep" ] || say "      SB_AUDIT_KEEP: \"$audit_keep\""
   [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
   [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"
   [ -z "$ca$database_ca" ] || say "    volumes:"
@@ -539,6 +605,14 @@ if [ -n "$metrics" ]; then
   curl -fsS -m 5 "http://$metrics_address/metrics" 2>/dev/null | grep -q '^sb_build_info' ||
     die "this switchboard ($image) does not serve metrics on $metrics: it is from before them. Use a newer installer, or give --metrics none"
   say "metrics      http://$metrics/metrics"
+fi
+# An older switchboard reads none of the audit settings and says nothing of it: it is asked for what only one that
+# knows them can do.
+if [ -n "$audit_stdout$audit_webhook$audit_keep" ]; then
+  docker compose exec -T switchboard switchboard audit export --day 1970-01-01 >/dev/null 2>&1 ||
+    die "this switchboard ($image) does not send its audit log anywhere: it is from before that. Use a newer installer, or give --audit-stdout off --audit-webhook none --audit-keep forever"
+  [ -z "$audit_stdout" ] || say "audit log    printed with the logs, as lines whose target is audit"
+  [ -z "$audit_webhook" ] || say "audit log    posted to $audit_webhook"
 fi
 say "sign-in      $(curl -fsS -m 5 "http://$local_address/v1/sign-in")"
 

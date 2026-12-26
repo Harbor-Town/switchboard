@@ -15,6 +15,7 @@ switchboard org add <slug> [--name <name>]     make an org, if it is not there
 switchboard admin add <email>... --org <slug>  let them sign in to the org as an admin; whoever is in it is made one
 switchboard member add <email>... --org <slug> let them sign in to the org as a member
     --bring-back                               and those among them who were removed from it, too
+switchboard audit export [--day <yyyy-mm-dd>]  print the audit log, one JSON object a line: all of it, or one day's (UTC)
 switchboard --version";
 
 fn said(e: ApiError) -> anyhow::Error {
@@ -35,12 +36,34 @@ fn take(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
 /// Do what these arguments ask. Gives what to print.
 pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
     let (org, name) = (take(&mut args, "--org")?, take(&mut args, "--name")?);
+    let day = take(&mut args, "--day")?;
     let bring_back = args.iter().position(|a| a == "--bring-back").map(|i| args.remove(i)).is_some();
     if let Some(unknown) = args.iter().find(|a| a.starts_with('-')) {
         bail!("no option {unknown}\n\n{USAGE}");
     }
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let pool = db::pool(&cfg.database_url, &cfg.database_tls, 1)?;
+    if let Some(day) = &day {
+        anyhow::ensure!(words == ["audit", "export"], "--day is for `switchboard audit export`\n\n{USAGE}");
+        anyhow::ensure!(
+            day.parse::<chrono::NaiveDate>().is_ok(),
+            "--day: `{day}` is not a day, written like 2026-01-31"
+        );
+    }
+    if words == ["audit", "export"] && org.is_none() && name.is_none() && !bring_back {
+        // Printed as it is read: a log of years is not held whole to be printed at the end.
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let mut printed = Ok(());
+        crate::audit::export(&pool, day.and_then(|d| d.parse().ok()), |line| {
+            if printed.is_ok() {
+                printed = writeln!(out, "{line}");
+            }
+        })
+        .await?;
+        printed.and_then(|()| out.flush())?;
+        return Ok(String::new());
+    }
     match (words.as_slice(), org) {
         (["org", "add", slug], None) if !bring_back => {
             let slug = api::slug(slug).map_err(said)?;
