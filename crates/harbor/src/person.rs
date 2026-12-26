@@ -1,4 +1,4 @@
-//! `harbor`, a small command-line client for a switchboard, for trying things by hand.
+//! What a person does with `harbor` themself, through the switchboard's API, with the tokens in `.harbor.json`.
 //!
 //!   harbor init [--org demo] [--person me] [--email E] [--url http://127.0.0.1:4600] [--days N] [--shared]
 //!                                                                          make an org, a person and a runner; save .harbor.json.
@@ -98,9 +98,9 @@ async fn invite(
     })
 }
 
+/// Do what these arguments ask: the first is one of a person's words in `harbor_sdk::commands`.
 #[tokio::main]
-async fn main() -> Result<()> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+pub async fn run(mut args: Vec<String>) -> Result<()> {
     let http = harbor_sdk::tls::client();
     let cmd = if args.is_empty() { String::new() } else { args.remove(0) };
 
@@ -457,9 +457,30 @@ async fn main() -> Result<()> {
             call(http.post(format!("{url}/v1/people/{id}/remove")).bearer_auth(token).json(&json!({}))).await?;
             println!("@{handle} is removed from the org; their tokens no longer work");
         }
-        _ => bail!(
-            "usage: harbor init | invite <email> | invites | people | role <handle> <role> | remove <handle> | agent <handle> | set <handle> | rename <handle> <new> | send <handle> <text...> | stop <task> | tail | get <path> | tokens | token new | token revoke <id> | rotate"
-        ),
+        _ => bail!("there is no command `{cmd}`. `harbor help` lists them"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use harbor_sdk::commands::{Owner, of};
+
+    /// The words matched on above and a person's words in the list are the same ones: a word in one alone would be
+    /// listed and do nothing, or be written and never reached.
+    #[test]
+    fn every_word_of_a_persons_is_done_here_and_no_other() {
+        let source = include_str!("person.rs").split("#[cfg(test)]").next().unwrap();
+        let mut done: Vec<&str> = source
+            .lines()
+            .filter_map(|l| l.strip_prefix("        \"").or_else(|| l.strip_prefix("    if cmd == \"")))
+            .filter(|l| l.contains("=>") || l.ends_with("\" {"))
+            .filter_map(|l| l.split('"').next())
+            .collect();
+        done.sort_unstable();
+        done.dedup();
+        let mut listed: Vec<_> = of(Owner::Person).collect();
+        listed.sort_unstable();
+        assert_eq!(done, listed);
+    }
 }

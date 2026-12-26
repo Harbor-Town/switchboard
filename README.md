@@ -5,7 +5,8 @@ events come down over a WebSocket, every event has a number that only goes up wi
 all of it.
 
 ```
-crates/switchboard   the server, and `harbor`, a small command-line client
+crates/switchboard   the server
+crates/harbor        `harbor`, the one command for all of it on a machine (see The command harbor)
 crates/sdk           what every client shares: retries after a 429, and reading a rotated token again
 crates/runner        the runner, its ACP client, and `mock-harness`
 crates/harbor-acp    Harbor as an ACP agent, for editors
@@ -104,6 +105,22 @@ a harness's tool permission requests; started with `--no-tools` it rejects them.
 
 A runner that is stopped in the middle of a turn does not run that turn again when it returns. It closes the task
 with a reply that says it was cut short.
+
+## The command harbor
+
+`harbor` is one program, whichever installer put it on a Linux machine: the runner's or the switchboard's. (On Windows it
+is in the runner's download, and the installer does not put it on the machine yet.) A word after it has
+one owner, in one list (`crates/sdk/src/commands.rs`):
+
+- `harbor runner ...` is handed to the runner on the machine, as in `harbor runner config`. `runner` works as before.
+- `harbor org`, `admin`, `member`, `audit` and `telemetry` are handed to the switchboard on the machine, in its
+  container.
+- Everything else a person does themself, through the switchboard's API.
+
+What is not installed says so. Both installers keep the program at `/opt/harbor-command/harbor`, apart from both, with a
+link to it in `/usr/local/bin`; the newer of the two versions stays, and another program called `harbor` is left alone.
+Tests hold all of this: that no word has two owners (`cargo nextest run -p harbor -p harbor-sdk`), what the installers
+do about each other (`install/test-command.sh`), and both on one machine, on every candidate (`install/test-both.sh`).
 
 ## A runner on a machine of your own
 

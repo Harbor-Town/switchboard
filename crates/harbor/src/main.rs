@@ -1,0 +1,119 @@
+//! `harbor`: the one command for everything of Harbor's on a machine, whichever of its installers put it there.
+//!
+//! A word after it has one owner (`harbor_sdk::commands`). A person's is done here (`person`). `harbor runner ...` is
+//! handed to the runner on this machine, and the switchboard's own commands to the switchboard on this machine, in its
+//! container; each is run in this program's place, so its output, its questions and its exit code are its own.
+//! Where the one a word is for is not installed, it says so and how to have it.
+
+mod person;
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{Result, bail};
+use harbor_sdk::commands::{Owner, owner};
+
+/// Where the switchboard's installer keeps what it made. Only root can look inside, but anyone can see it is there.
+const SWITCHBOARD: &str = "/opt/harbor-switchboard";
+/// Where the runner's installer puts the runner.
+const RUNNER: &str = "/opt/harbor/bin";
+/// The switchboard's container, as its installer names it.
+const CONTAINER: &str = "harbor-switchboard-switchboard-1";
+
+const USAGE: &str = "\
+harbor <command>
+
+You and your organization, from a folder with a .harbor.json (`harbor init` makes one):
+  harbor send <agent> <text...>              ask an agent, and watch it work until it replies
+  harbor stop <task>                         ask an agent to stop
+  harbor agent <handle>                      make an agent on this folder's runner
+  harbor set <handle>, rename <old> <new>    change an agent
+  harbor people, role, remove                the people in your organization
+  harbor invite <email>, invites             let someone in, and who was
+  harbor tokens, token new|revoke, rotate    the tokens you are signed in with
+  harbor tail, get <path>                    the organization's events as they happen, and any API path
+
+The runner on this machine, which hosts agents:
+  harbor runner login|logout|run|config|key|sign-in|probe
+
+The switchboard on this machine, for whoever runs the server (with sudo):
+  harbor org add <slug> [--name <name>]      make an organization
+  harbor admin|member add <email>... --org <slug> [--bring-back]
+                                             let them in; --bring-back, those who were removed too
+  harbor audit export [--day <yyyy-mm-dd>]   print the audit log
+  harbor telemetry show|forget               the usage report
+
+  harbor --version";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = run(args) {
+        eprintln!("harbor: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(args: Vec<String>) -> Result<()> {
+    let Some(word) = args.first().map(String::as_str) else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    match word {
+        "help" | "--help" | "-h" => println!("{USAGE}"),
+        "version" | "--version" => println!("harbor {} (protocol {})", harbor_sdk::VERSION, harbor_sdk::PROTOCOL),
+        _ => match owner(word) {
+            Some(Owner::Person) => return person::run(args),
+            Some(Owner::Runner) => {
+                let Some(program) = runner() else {
+                    bail!(
+                        "there is no runner on this machine. To host agents here: https://harbor.town/docs. On a Mac it comes with the Harbor app"
+                    );
+                };
+                return become_(Command::new(program).args(&args[1..]));
+            }
+            Some(Owner::Switchboard) => {
+                if !folder("HARBOR_SWITCHBOARD_DIR", SWITCHBOARD).is_dir() {
+                    bail!(
+                        "`harbor {word}` is for the server a switchboard runs on, and there is none on this machine. To run one: https://harbor.town/docs/switchboard"
+                    );
+                }
+                // It has one help for all its commands.
+                let help = args.iter().any(|a| a == "--help" || a == "-h");
+                let args = if help { vec!["--help".into()] } else { args };
+                return become_(Command::new("docker").args(["exec", CONTAINER, "switchboard"]).args(args));
+            }
+            None => bail!("there is no command `{word}`. `harbor help` lists them"),
+        },
+    }
+    Ok(())
+}
+
+/// One of the folders below, or the one a test names in its place.
+fn folder(variable: &str, installed: &str) -> PathBuf {
+    std::env::var_os(variable).map_or_else(|| installed.into(), PathBuf::from)
+}
+
+/// The runner on this machine: the one beside this program, as in its download, else where its installer puts it.
+/// Never one only found on the path: another program may be called `runner`, and this may be root's.
+fn runner() -> Option<PathBuf> {
+    let name = format!("runner{}", std::env::consts::EXE_SUFFIX);
+    let beside = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).map(|e| e.with_file_name(&name));
+    beside.into_iter().chain([folder("HARBOR_RUNNER_DIR", RUNNER).join(&name)]).find(|p| p.is_file())
+}
+
+/// Run a program in this one's place.
+fn become_(command: &mut Command) -> Result<()> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Comes back only when it could not start.
+        Err(anyhow::Error::from(command.exec()).context(format!("could not start {name}")))
+    }
+    #[cfg(not(unix))]
+    {
+        use anyhow::Context;
+        let ended = command.status().with_context(|| format!("could not start {name}"))?;
+        std::process::exit(ended.code().unwrap_or(1));
+    }
+}

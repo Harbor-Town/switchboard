@@ -16,7 +16,7 @@
 #   3. writes compose.yaml there: the switchboard, pinned below to one version, and Caddy in front, when you give a
 #      --domain;
 #   4. starts them, to start again with the machine, and waits until the switchboard answers;
-#   5. puts the command harbor in /usr/local/bin, which runs the switchboard's own commands in its
+#   5. puts the command harbor in /usr/local/bin, which hands the switchboard's own commands to its
 #      container, as in `harbor admin add ann@example.com --org acme`;
 #   6. with --org, makes your organization, and with --admin lets its first admin in by email.
 #
@@ -113,7 +113,6 @@ CADDY_IMAGE=caddy:2
 # Where it goes.
 DIR=/opt/harbor-switchboard
 PROJECT=harbor-switchboard
-COMMAND=/usr/local/bin/harbor
 
 say() { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -121,6 +120,62 @@ die() {
   printf 'switchboard.sh: %s\n' "$*" >&2
   exit 1
 }
+
+# == The command harbor. These lines are the same in install.sh and switchboard.sh, and test-command.sh holds them to
+# it: either installer may be the first on a machine, or the only one. It is one program for both, in a folder of its
+# own, so that taking one of the two off the machine leaves the other its command.
+HARBOR=/opt/harbor-command/harbor
+COMMAND=/usr/local/bin/harbor
+# harbors_own <path>: whether it is Harbor's: the program, a link to it or to its link, even one that leads nowhere
+# now, or the short script switchboard.sh writes where the program does not run.
+harbors_own() {
+  [ "$1" = "$HARBOR" ] || [ "$(readlink -f "$1" 2>/dev/null)" = "$HARBOR" ] && return
+  case $(readlink "$1" 2>/dev/null) in "$HARBOR" | "$COMMAND") return ;; esac
+  grep -q "^# Written by Harbor's installer (switchboard.sh)" "$1" 2>/dev/null
+}
+# another_harbor: another program by that name, where the command goes or where this shell finds it, which the command
+# could come before. One only on somebody else's PATH is not seen from here.
+another_harbor() {
+  for found in "$COMMAND" "$(command -v harbor 2>/dev/null || :)"; do
+    if [ -e "$found" ] || [ -L "$found" ]; then
+      harbors_own "$found" || { printf '%s' "$found" && return; }
+    fi
+  done
+}
+# version_of <program>: what it says it is, or nothing.
+version_of() { "$1" --version 2>/dev/null | sed -n '1s/^harbor \([0-9][^ ]*\).*/\1/p'; }
+# put_harbor <file>: keep this one, unless a newer one is there: the other installer may be ahead of this one.
+put_harbor() {
+  (umask 022 && mkdir -p "${HARBOR%/*}" && cp "$1" "$HARBOR.new" && chmod 755 "$HARBOR.new") 2>/dev/null || return 1
+  new=$(version_of "$HARBOR.new") has=$(version_of "$HARBOR")
+  if [ -z "$new" ]; then
+    rm -f "$HARBOR.new"
+    return 1
+  elif [ -n "$has" ] && [ "$has" != "$new" ] && [ "$(printf '%s\n' "$has" "$new" | sort -V | tail -n 1)" = "$has" ]; then
+    rm -f "$HARBOR.new"
+    say "command      harbor $has is here already and newer than $new, so it stays"
+  else
+    mv -f "$HARBOR.new" "$HARBOR"
+  fi
+}
+# link_harbor: have it found by its name, and leave in $command what to type for it.
+link_harbor() {
+  command=$HARBOR
+  theirs=$(another_harbor)
+  if [ -n "$theirs" ]; then
+    say "left alone   $theirs, which is another program: Harbor's is $HARBOR"
+    return
+  fi
+  # A system whose /usr is read-only goes without the short name.
+  if [ "$(readlink "$COMMAND" 2>/dev/null)" != "$HARBOR" ] &&
+    ! { (umask 022 && mkdir -p "${COMMAND%/*}") && ln -sf "$HARBOR" "$COMMAND"; } 2>/dev/null; then
+    say "went without $COMMAND, which cannot be written here: use $HARBOR"
+    return
+  fi
+  # Where sudo does not look in /usr/local/bin (Fedora, Amazon Linux), the whole path is what works.
+  case ":$PATH:" in *":${COMMAND%/*}:"*) command=harbor ;; *) command=$COMMAND ;; esac
+}
+# == The end of the lines that are the same.
 
 # What this needs of the machine, asked before anything is changed.
 ready() {
@@ -515,13 +570,9 @@ fi
 [ -z "$admin" ] || [ -n "$issuer" ] || [ -n "$invite_address" ] ||
   die "--admin is invited by a link, which needs the address they will reach the switchboard at: give --domain, or --url with a proxy of your own"
 
-# Another program by the command's name is left alone: one where the command goes, or one this shell finds, which the
-# command could come before. One only on somebody else's PATH is not seen from here.
-theirs=''
-for found in "$COMMAND" "$(command -v "${COMMAND##*/}" 2>/dev/null || :)"; do
-  [ -e "$found" ] || continue
-  grep -q "^# Written by Harbor's installer (switchboard.sh)" "$found" 2>/dev/null || theirs=$found
-done
+theirs=$(another_harbor)
+planned=${theirs:+"$HARBOR, as $theirs is another program,"}
+planned=${planned:-$COMMAND,}
 
 step "The plan"
 say "machine      $(uname -m), $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
@@ -565,11 +616,7 @@ else
 fi
 if [ -n "$org" ]; then say "organization $org, with ${admin:-no admin yet}${admin:+ as an admin}"; else say "organization none made: --org makes one"; fi
 say "kept in      $DIR, which only root can read"
-if [ -n "$theirs" ]; then
-  say "command      none: $theirs is another program. docker exec $PROJECT-switchboard-1 switchboard is the same"
-else
-  say "command      $COMMAND, to add admins and more from this machine"
-fi
+say "command      $planned to add admins and more from this machine"
 if [ "$guided" = 1 ]; then
   say ""
   say "The same without the questions, for a script or another machine:"
@@ -860,31 +907,33 @@ until curl -fsS -m 5 "http://$local_address/healthz" >/dev/null 2>&1; do
   sleep 2
 done
 say "answering    http://$local_address/healthz"
-# The switchboard's own commands, under a short name, unless it is another program's.
-if [ -n "$theirs" ]; then
-  command="docker exec $PROJECT-switchboard-1 switchboard"
-  say "left alone   $theirs, which this did not write: use $command"
+# The command harbor is in the switchboard's image from 0.4.2 on. Where there is none that starts on this machine (an
+# older image, or a C library older than it needs), a short script by that name does for the switchboard's own.
+if docker cp "$PROJECT-switchboard-1:/usr/local/bin/harbor" harbor.new >/dev/null 2>&1 && put_harbor harbor.new; then
+  link_harbor
+elif [ -n "$(version_of "$HARBOR")" ]; then
+  link_harbor
 else
+  command="docker exec $PROJECT-switchboard-1 switchboard"
   # With no words of its own the program is the server, and one runs in there already.
-  cat >command.new <<SHORT
+  cat >harbor.new <<SHORT
 #!/bin/sh
 # Written by Harbor's installer (switchboard.sh), which writes it anew each run. It runs one of the switchboard's
 # own commands in its container: harbor --help lists them.
 [ \$# -gt 0 ] || set -- --help
 exec docker exec $PROJECT-switchboard-1 switchboard "\$@"
 SHORT
-  chmod 755 command.new
-  # Where sudo does not look in /usr/local/bin (Fedora, Amazon Linux), the whole path is what works.
-  case ":$PATH:" in *":${COMMAND%/*}:"*) command=${COMMAND##*/} ;; *) command=$COMMAND ;; esac
-  if cmp -s command.new "$COMMAND" 2>/dev/null; then rm command.new; else
-    # A system whose /usr is read-only goes without: the switchboard runs all the same.
-    { { [ -d "${COMMAND%/*}" ] || (umask 022 && mkdir -p "${COMMAND%/*}"); } && mv command.new "$COMMAND"; } 2>/dev/null || {
-      rm -f command.new
-      command="docker exec $PROJECT-switchboard-1 switchboard"
-      say "went without $COMMAND, which cannot be written here: use $command"
-    }
+  chmod 755 harbor.new
+  if [ -n "$theirs" ]; then
+    say "left alone   $theirs, which is another program: use $command"
+  elif cmp -s harbor.new "$COMMAND" ||
+    { { [ -d "${COMMAND%/*}" ] || (umask 022 && mkdir -p "${COMMAND%/*}"); } && mv -f harbor.new "$COMMAND"; } 2>/dev/null; then
+    case ":$PATH:" in *":${COMMAND%/*}:"*) command=harbor ;; *) command=$COMMAND ;; esac
+  else
+    say "went without $COMMAND, which cannot be written here: use $command"
   fi
 fi
+rm -f harbor.new
 if [ -n "$metrics" ]; then
   case $metrics in 0.0.0.0:* | '[::]':*) metrics_address=127.0.0.1:$metrics_port ;; *) metrics_address=$metrics ;; esac
   curl -fsS -m 5 "http://$metrics_address/metrics" 2>/dev/null | grep -q '^sb_build_info' ||
