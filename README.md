@@ -418,6 +418,8 @@ just test     # cargo nextest run --workspace, after starting `just test-db`: Po
               # in which each test makes a database of its own
 ```
 
+On Linux those of `harbor setup` run an agent in the sandbox, so bubblewrap must be installed and allowed to start.
+
 The protocol's own tests are in `crates/conformance`, and talk to a server only over HTTP and the stream. `just test`
 runs them against this server. To check any other server that says it implements `PROTOCOL.md`:
 

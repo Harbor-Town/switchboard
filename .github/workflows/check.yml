@@ -74,4 +74,12 @@ jobs:
           # The key the one job before the split saved under, so this, the slow job, starts from main's cache.
           shared-key: check
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The sandbox agents run in, which `harbor setup` is tested with. Ubuntu keeps it from starting until it has a
+      # profile, which install/install.sh gives it on a person's machine.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y bubblewrap
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          bwrap --ro-bind / / --dev /dev --proc /proc true
       - run: just test
