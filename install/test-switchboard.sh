@@ -53,6 +53,9 @@ refused "emails taken as verified with no issuer to say them" --email-verified a
 refused "a word for --email-verified that it does not know" --issuer https://id.example.com --audience abc --email-verified yes
 sh "$installer" --dry-run --database-here --issuer https://id.example.com --audience abc --email-verified assumed >"$out/assumed" 2>&1 || fail "a dry run with --email-verified assumed failed" "$out/assumed"
 grep -q 'taken as verified' "$out/assumed" || fail "the plan does not say emails are taken as verified" "$out/assumed"
+refused "a word for --log that it does not know" --log xml
+sh "$installer" --dry-run --database-here --log json >"$out/log" 2>&1 || fail "a dry run with --log json failed" "$out/log"
+grep -q 'one JSON object a line' "$out/log" || fail "the plan does not say the logs are JSON" "$out/log"
 refused "a domain with a space in it" --domain 'sb.example.com evil'
 refused "an admin of no organization" --admin ann@example.com
 refused "everyone joining with no issuer to say who they are" --join acme

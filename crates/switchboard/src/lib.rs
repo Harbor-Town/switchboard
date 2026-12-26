@@ -497,6 +497,10 @@ impl App {
 /// How long `serve` waits to hear announcements before it gives up and serves nothing.
 const LISTEN_WITHIN: Duration = Duration::from_secs(30);
 
+/// How often the connection that hears announcements is asked whether it still does (see `db::Probe`). One that
+/// died without a word is made again within twice this.
+const LISTEN_PROBE: Duration = Duration::from_secs(10);
+
 pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Result<()> {
     db::migrate(&cfg.database_url, &cfg.database_tls).await?;
     let pool = db::pool(&cfg.database_url, &cfg.database_tls, cfg.pool)?;
@@ -529,7 +533,9 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     tokio::spawn(async move {
         loop {
             let listening = &listening_app.metrics.listening;
-            if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone(), listening).await {
+            let heard = || listening_app.metrics.heard();
+            let probe = db::Probe { pool: &listening_app.pool, every: LISTEN_PROBE, heard: &heard };
+            if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone(), listening, probe).await {
                 tracing::warn!("listen: {e}; reconnecting");
             }
             listening.send_replace(false);

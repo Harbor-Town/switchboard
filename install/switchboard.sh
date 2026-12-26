@@ -36,6 +36,9 @@
 #                    http://ADDRESS:PORT/metrics in the text Prometheus reads: requests, streams, the database.
 #                    It needs no token and names no person or message. Give it an address only your monitoring
 #                    reaches, such as 127.0.0.1:4601, and never one open to the internet (--metrics none: not served)
+#   --log json       the switchboard logs one JSON object a line, for a log collector such as Datadog's or Fluent
+#                    Bit to read from Docker (docker logs). Each has timestamp, level and message, and what a request
+#                    caused has its request_id (--log text: lines for a person to read, which is the default)
 #   --url URL        with a proxy of your own in front: the https:// address people and runners reach it at, for the
 #                    links and the lines this prints (default: https://NAME of --domain)
 #   --issuer URL     the OpenID Connect issuer your people sign in at, as its tokens name it, and
@@ -91,14 +94,14 @@ die() {
 }
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
-domain='' cert='' key='' bind='' listen='' metrics='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
+domain='' cert='' key='' bind='' listen='' metrics='' log='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
 database_file='' database_ca='' database_here=0 org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain | --cert | --key | --bind | --listen | --metrics | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
+    --domain | --cert | --key | --bind | --listen | --metrics | --log | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
-        --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --metrics) metrics=$2 ;; --url) url=$2 ;;
+        --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --metrics) metrics=$2 ;; --log) log=$2 ;; --url) url=$2 ;;
         --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --email-verified) email_verified=$2 ;; --join) join=$2 ;; --ca-bundle) ca=$2 ;;
         --database-url-file) database_file=$2 ;; --database-ca) database_ca=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
       esac
@@ -136,6 +139,7 @@ join=${join:-$(saved JOIN)}
 listen=${listen:-$(saved LISTEN)} metrics=${metrics:-$(saved METRICS)} issuer=${issuer:-$(saved ISSUER)} audience=${audience:-$(saved AUDIENCE)}
 amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
 email_verified=${email_verified:-$(saved EMAIL_VERIFIED)}
+log=${log:-$(saved LOG)}
 [ -z "$database_ca" ] || [ "$database_here" = 0 ] || die "--database-ca is for a database of your own, not for --database-here"
 # What this run was given is told from what an earlier one kept: a new address at RDS takes Amazon's unless this
 # run names another.
@@ -152,6 +156,8 @@ if [ "$cert" = none ] || [ "$key" = none ]; then cert='' key=''; fi
 [ "$bind" != none ] || bind=''
 [ "$url" != none ] || url=''
 [ "$metrics" != none ] || metrics=''
+[ "$log" != text ] || log=''
+case $log in '' | json) ;; *) die "--log takes json, or text" ;; esac
 [ "$ca" != none ] || ca=''
 # Told none, Amazon's is not fetched either.
 database_ca_refused=0
@@ -263,6 +269,7 @@ say "machine      $(uname -m), $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\
 say "switchboard  $image"
 say "  listens    $listen, in plain HTTP"
 [ -z "$metrics" ] || say "  metrics    http://$metrics/metrics, with no token: for your monitoring alone"
+[ -z "$log" ] || say "  logs       one JSON object a line, for a log collector"
 if [ "$own_database" = 1 ]; then
   say "database     yours, named in ${database_file:-$DIR/secrets.env}, over TLS unless its address says otherwise"
   [ -z "$database_ca" ] || say "  trusting   the certificate authority in $database_ca"
@@ -388,6 +395,7 @@ KEY=$key
 BIND=$bind
 LISTEN=$listen
 METRICS=$metrics
+LOG=$log
 URL=$url
 ISSUER=$issuer
 AUDIENCE=$audience
@@ -423,6 +431,7 @@ COMPOSE
     [ -z "$join" ] || say "      SB_OIDC_JOIN: \"$join\""
   fi
   [ -z "$metrics" ] || say "      SB_METRICS: \"0.0.0.0:4601\""
+  [ -z "$log" ] || say "      SB_LOG: \"$log\""
   [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
   [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"
   [ -z "$ca$database_ca" ] || say "    volumes:"

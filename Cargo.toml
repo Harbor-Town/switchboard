@@ -19,7 +19,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # rustls on aws-lc-rs, with the certificates the system trusts. aws-lc-rs has ML-KEM, so every connection offers
 # X25519MLKEM768 first (rustls's prefer-post-quantum, below); ring, which reqwest 0.12 used, has no ML-KEM.
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }

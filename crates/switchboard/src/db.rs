@@ -329,6 +329,35 @@ pub async fn append(pool: &Pool, a: Append) -> Result<Event, diesel::result::Err
     })
 }
 
+/// When a task was opened and when its turn started, if it has: for saying how long it waited and ran. The start is
+/// looked for among the events of the task's own conversation since it was opened, which are few.
+pub async fn task_times(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+) -> Result<Option<(DateTime<Utc>, Option<DateTime<Utc>>)>, diesel::result::Error> {
+    #[derive(QueryableByName)]
+    struct Times {
+        #[diesel(sql_type = st::Timestamptz)]
+        opened: DateTime<Utc>,
+        #[diesel(sql_type = st::Nullable<st::Timestamptz>)]
+        started: Option<DateTime<Utc>>,
+    }
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let found: Option<Times> = diesel::sql_query(
+        "SELECT t.created_at AS opened, (SELECT e.created_at FROM event e WHERE e.organization_id = t.organization_id \
+         AND e.conversation_id = t.conversation_id AND e.seq > t.opened_seq AND e.seq <= COALESCE(t.closed_seq, e.seq) \
+         AND e.task_id = t.id AND e.kind = 'task.started' ORDER BY e.seq LIMIT 1) AS started \
+         FROM task t WHERE t.organization_id = $1 AND t.id = $2",
+    )
+    .bind::<st::Uuid, _>(org)
+    .bind::<st::Uuid, _>(id)
+    .get_result(&mut c)
+    .await
+    .optional()?;
+    Ok(found.map(|t| (t.opened, t.started)))
+}
+
 /// An event as the org's tail reads it, with what a connection needs to decide whether it may send it on.
 pub struct Tailed {
     pub event: Event,
@@ -2974,25 +3003,70 @@ pub async fn listen(
     tls: Tls,
     heard: tokio::sync::mpsc::UnboundedSender<Heard>,
     up: &tokio::sync::watch::Sender<bool>,
+    probe: Probe<'_>,
 ) -> Result<()> {
     use futures_util::StreamExt;
     let mut c = postgres::connect(&url, &tls).await?;
-    c.batch_execute("LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner").await?;
+    c.batch_execute("LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner; LISTEN sb_probe").await?;
     up.send_replace(true);
+    (probe.heard)();
     let _ = heard.send(Heard::Listening);
     let mut notes = std::pin::pin!(c.notifications_stream());
-    while let Some(note) = notes.next().await {
-        let note = note?;
-        if let Ok(id) = note.payload.parse() {
-            let _ = heard.send(match note.channel.as_str() {
-                "sb_directory" => Heard::Directory(id),
-                "sb_token" => Heard::Token(id),
-                "sb_runner" => Heard::Runner(id),
-                _ => Heard::Event(id),
-            });
+    // Every instance hears every probe, and each knows its own by this.
+    let mine = Uuid::now_v7().to_string();
+    let mut tick = tokio::time::interval(probe.every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Set while a probe was announced and nothing has been heard since.
+    let mut unheard = false;
+    loop {
+        tokio::select! {
+            note = notes.next() => {
+                let Some(note) = note else { break };
+                let note = note?;
+                // Anything heard says the connection is alive, whoever announced it.
+                unheard = false;
+                (probe.heard)();
+                if note.channel == "sb_probe" {
+                    continue;
+                }
+                if let Ok(id) = note.payload.parse() {
+                    let _ = heard.send(match note.channel.as_str() {
+                        "sb_directory" => Heard::Directory(id),
+                        "sb_token" => Heard::Token(id),
+                        "sb_runner" => Heard::Runner(id),
+                        _ => Heard::Event(id),
+                    });
+                }
+            }
+            _ = tick.tick() => {
+                if unheard {
+                    anyhow::bail!(
+                        "the listen connection did not hear what was announced to it {} seconds ago",
+                        probe.every.as_secs_f32()
+                    );
+                }
+                // A probe that could not be announced says nothing about this connection: the database is busy or
+                // away, which the pool's own numbers show.
+                let announced = async {
+                    let mut c = probe.pool.get().await.ok()?;
+                    diesel::sql_query("SELECT pg_notify('sb_probe', $1)").bind::<st::Text, _>(&mine).execute(&mut c).await.ok()
+                };
+                unheard = tokio::time::timeout(probe.every, announced).await.ok().flatten().is_some();
+            }
         }
     }
     anyhow::bail!("the listen connection closed")
+}
+
+/// How the listening connection is found out when it dies without a word, as when a load balancer drops it or the
+/// database fails over: nothing would ever be read from it again, and nothing would say so. Every `every`, something
+/// is announced on another connection, and the listening one is given until the next time to have heard anything at
+/// all. If it has not, it is dropped, and whoever called `listen` makes it again.
+pub struct Probe<'a> {
+    pub pool: &'a Pool,
+    pub every: std::time::Duration,
+    /// Called each time the connection hears anything.
+    pub heard: &'a (dyn Fn() + Sync),
 }
 
 /// Whether this server's connections to Postgres are over TLS, as Postgres itself counts one of them.
