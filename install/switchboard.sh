@@ -13,7 +13,9 @@
 #   3. writes compose.yaml there: the switchboard, pinned below to one version, and Caddy in front, when you give a
 #      --domain;
 #   4. starts them, to start again with the machine, and waits until the switchboard answers;
-#   5. with --org, makes your organization, and with --admin lets its first admin in by email.
+#   5. puts the command harbor-switchboard in /usr/local/bin, which runs the switchboard's own commands in its
+#      container, as in `harbor-switchboard admin add ann@example.com --org acme`;
+#   6. with --org, makes your organization, and with --admin lets its first admin in by email.
 #
 # The switchboard keeps everything in Postgres (18 or newer), and the database is yours: one your company runs and
 # backs up, such as Amazon RDS, reached over TLS. Make it first and say where it is with --database-url-file. Only
@@ -41,7 +43,7 @@
 #                    caused has its request_id (--log text: lines for a person to read, which is the default)
 #   --telemetry on   once a day the switchboard sends its makers a usage report: its version, its system and a
 #                    few rough counts (6-20 people), under a random id. Never a name, an email, a message or an
-#                    address. `docker compose exec switchboard switchboard telemetry show` prints it
+#                    address. `harbor-switchboard telemetry show` prints it
 #                    (--telemetry off: nothing is sent, which is the default)
 #   --audit-stdout on   every entry of the audit log (who was let in, invited, removed, given a role) is also
 #                    printed, one JSON object a line with "target":"audit", for a log collector that reads the
@@ -85,15 +87,19 @@
 #   --admin EMAIL    with --org: an admin of it, now or on a later run. --org can be left out once this machine has
 #                    made one organization and no other. With an issuer they sign in with that email,
 #                    and are made an admin if they are in it already; without one this prints an invite link once,
-#                    which lets in whoever opens it first, so send it to them alone
+#                    which lets in whoever opens it first, so send it to them alone. The link needs the address
+#                    of --domain or --url; with --database-here and neither, it is for this machine alone
 #   --image NAME     another image of the switchboard, such as a candidate's or a copy in your own registry. It is
 #                    not kept: each run starts the version its installer pins unless it is told otherwise, which
 #                    is how a newer installer upgrades a switchboard
 #   --dry-run        print the plan and stop
 set -eu
 
-# What is run. Only install/pins.sh changes the first line: a release's own installer names that release.
-SWITCHBOARD_VERSION=0.2.3
+# What is run. Only install/pins.sh changes the first line: a release's own installer names that release. The second
+# is filled in as a release is built: the candidate it was, whose image is the release's own under another tag, and
+# is what there is to run until the release is out.
+SWITCHBOARD_VERSION=0.4.0
+SWITCHBOARD_CANDIDATE=
 SWITCHBOARD_IMAGE=ghcr.io/harbor-town/switchboard
 # For --database-here. Not the newest: what is tried out here is moved to a database of the company's own by a
 # backup read into it, which Postgres promises only into the same version or a newer one, and RDS's newest is 18.
@@ -103,6 +109,7 @@ CADDY_IMAGE=caddy:2
 # Where it goes.
 DIR=/opt/harbor-switchboard
 PROJECT=harbor-switchboard
+COMMAND=/usr/local/bin/harbor-switchboard
 
 say() { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -170,6 +177,7 @@ audit_webhook=${audit_webhook:-$audit_webhook_was}
 database_ca_given=$database_ca
 database_ca=${database_ca:-$(saved DATABASE_CA)}
 listen=${listen:-127.0.0.1:4600}
+image_given=$image
 image=${image:-$SWITCHBOARD_IMAGE:$SWITCHBOARD_VERSION}
 [ "$issuer" != none ] || issuer='' audience='' amr='' email_verified='' join=''
 [ "$join" != none ] || join=''
@@ -319,15 +327,23 @@ fi
 
 # Where people and runners reach it. With neither a name nor an address given, this script does not know.
 if [ -n "$url" ]; then address=$url; elif [ -n "$domain" ]; then address=https://$domain; else address=''; fi
-[ -z "$admin" ] || [ -n "$issuer" ] || [ -n "$address" ] ||
-  die "--admin is invited by a link, which needs the address they will reach the switchboard at: give --domain, or --url with a proxy of your own"
-
 # Where Caddy, and this script, reach the switchboard on this machine.
 case $listen in 0.0.0.0:* | '[::]':*) local_address=127.0.0.1:$port ;; *) local_address=$listen ;; esac
+
+# What an invite's link opens. One that is being tried out may have no address yet: its link is then for the Harbor
+# app on this machine, or one that reaches it through a tunnel. The app takes plain HTTP from the loopback alone.
+invite_address=$address invite_here=0
+if [ -z "$address" ] && [ "$own_database" = 0 ]; then
+  case $local_address in 127.*) invite_address=http://$local_address invite_here=1 ;; esac
+fi
+[ -z "$admin" ] || [ -n "$issuer" ] || [ -n "$invite_address" ] ||
+  die "--admin is invited by a link, which needs the address they will reach the switchboard at: give --domain, or --url with a proxy of your own"
 
 step "The plan"
 say "machine      $(uname -m), $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
 say "switchboard  $image"
+[ -n "$image_given" ] || [ -z "$SWITCHBOARD_CANDIDATE" ] ||
+  say "             or its candidate $SWITCHBOARD_CANDIDATE, the same image, while $SWITCHBOARD_VERSION is not released"
 say "  listens    $listen, in plain HTTP"
 [ -z "$metrics" ] || say "  metrics    http://$metrics/metrics, with no token: for your monitoring alone"
 [ -z "$log" ] || say "  logs       one JSON object a line, for a log collector"
@@ -363,6 +379,7 @@ else
 fi
 if [ -n "$org" ]; then say "organization $org, with ${admin:-no admin yet}${admin:+ as an admin}"; else say "organization none made: --org makes one"; fi
 say "kept in      $DIR, which only root can read"
+say "command      $COMMAND, to add admins and more from this machine"
 if [ "$dry_run" = 1 ]; then
   say ""
   say "A dry run: nothing was changed."
@@ -374,6 +391,17 @@ command -v docker >/dev/null 2>&1 || die "this needs Docker. Install it first (h
 docker compose version >/dev/null 2>&1 || die "this needs Docker's compose plugin (\`docker compose\`). Docker's own packages have it; on Debian and Ubuntu's, install docker-compose-v2"
 docker info >/dev/null 2>&1 || die "Docker is installed but not running: start it (systemctl start docker), then run this again"
 command -v curl >/dev/null 2>&1 || die "this needs curl"
+# A candidate's installer is the release's, from before there is one. Only when the registry itself says that there is
+# no such image: one that cannot be reached or is busy says nothing of whether the version is out.
+missing() {
+  ! docker image inspect "$1" >/dev/null 2>&1 || return 1
+  if asked=$(docker manifest inspect "$1" 2>&1 >/dev/null); then return 1; fi
+  case $asked in *"no such manifest"* | *"manifest unknown"* | *"not found"*) ;; *) return 1 ;; esac
+}
+if [ -z "$image_given" ] && [ -n "$SWITCHBOARD_CANDIDATE" ] && missing "$image"; then
+  image=$SWITCHBOARD_IMAGE:$SWITCHBOARD_CANDIDATE
+  say "not out yet  $SWITCHBOARD_VERSION is not released: this runs its candidate, $image"
+fi
 # Asked before anything is written: a port something else holds would stop the switchboard that is running now, as
 # Docker makes its container again to add the port and cannot start it. Curl ends with 7 when nothing listens.
 if [ -n "$metrics" ] && [ "$metrics" != "$(saved METRICS)" ]; then
@@ -631,6 +659,31 @@ until curl -fsS -m 5 "http://$local_address/healthz" >/dev/null 2>&1; do
   sleep 2
 done
 say "answering    http://$local_address/healthz"
+# The switchboard's own commands, under a short name. A file of that name that is not this script's is left alone.
+if [ -e "$COMMAND" ] && ! grep -q "^# Written by Harbor's installer" "$COMMAND" 2>/dev/null; then
+  command="docker exec $PROJECT-switchboard-1 switchboard"
+  say "left alone   $COMMAND, which this did not write: use $command"
+else
+  # With no words of its own the program is the server, and one runs in there already.
+  cat >command.new <<SHORT
+#!/bin/sh
+# Written by Harbor's installer (switchboard.sh), which writes it anew each run. It runs one of the switchboard's
+# own commands in its container: harbor-switchboard --help lists them.
+[ \$# -gt 0 ] || set -- --help
+exec docker exec $PROJECT-switchboard-1 switchboard "\$@"
+SHORT
+  chmod 755 command.new
+  # Where sudo does not look in /usr/local/bin (Fedora, Amazon Linux), the whole path is what works.
+  case ":$PATH:" in *":${COMMAND%/*}:"*) command=${COMMAND##*/} ;; *) command=$COMMAND ;; esac
+  if cmp -s command.new "$COMMAND" 2>/dev/null; then rm command.new; else
+    # A system whose /usr is read-only goes without: the switchboard runs all the same.
+    { { [ -d "${COMMAND%/*}" ] || (umask 022 && mkdir -p "${COMMAND%/*}"); } && mv command.new "$COMMAND"; } 2>/dev/null || {
+      rm -f command.new
+      command="docker exec $PROJECT-switchboard-1 switchboard"
+      say "went without $COMMAND, which cannot be written here: use $command"
+    }
+  fi
+fi
 if [ -n "$metrics" ]; then
   case $metrics in 0.0.0.0:* | '[::]':*) metrics_address=127.0.0.1:$metrics_port ;; *) metrics_address=$metrics ;; esac
   curl -fsS -m 5 "http://$metrics_address/metrics" 2>/dev/null | grep -q '^sb_build_info' ||
@@ -649,7 +702,7 @@ fi
 if [ -n "$telemetry" ]; then
   curl -fsS -m 5 "http://$local_address/v1/version" 2>/dev/null | grep -q '"telemetry":true' ||
     die "this switchboard ($image) sends no usage reports: it is from before them. Use a newer installer, or give --telemetry off"
-  say "usage        a report a day; read it with: docker compose exec switchboard switchboard telemetry show"
+  say "usage        a report a day; read it with: $command telemetry show"
 fi
 say "sign-in      $(curl -fsS -m 5 "http://$local_address/v1/sign-in")"
 
@@ -715,19 +768,22 @@ if [ -n "$org" ]; then
       *) die "the switchboard refused to let $admin in ($status): $(head -c 300 answer)" ;;
     esac
   fi
+  # An invite for this machine alone is not the one for the address it is given later: that run makes another.
+  invited=$admin
+  [ "$invite_here" = 0 ] || invited="$admin on this machine"
   if [ -z "$admin" ]; then
-    [ "$keeps_list" = 1 ] && add="docker exec $PROJECT-switchboard-1 switchboard admin add you@example.com --org $org" || add="this again, with --org $org --admin you@example.com"
+    [ "$keeps_list" = 1 ] && add="$command admin add you@example.com --org $org" || add="this again, with --org $org --admin you@example.com"
     say "admin        none named. To add one, at any time: $add"
   elif [ -n "$allowed" ]; then
     case $allowed in
       allowed) say "admin        $admin can sign in, as an admin of $org" ;;
-      removed) die "$admin was removed from $org. To let them back in: docker exec $PROJECT-switchboard-1 switchboard admin add $admin --org $org --bring-back" ;;
+      removed) die "$admin was removed from $org. To let them back in: $command admin add $admin --org $org --bring-back" ;;
       made_admin) say "admin        $admin, who was in $org already, is an admin of it now" ;;
       *) say "admin        $admin is an admin of $org already" ;;
     esac
     [ "$allowed" != allowed ] ||
       say "             They sign in with that email in the Harbor app: \"Use your own switchboard\", then ${address:-its address}"
-  elif [ -s "org.$org.invited" ] && [ "$(cat "org.$org.invited")" = "$admin" ]; then
+  elif [ -s "org.$org.invited" ] && [ "$(cat "org.$org.invited")" = "$invited" ]; then
     say "kept         $org, with $admin invited already"
   else
     # An invite is made by a person of the organization, so its first person is one this script makes and then
@@ -753,7 +809,7 @@ if [ -n "$org" ]; then
     code=$(field code answer)
     [ -n "$code" ] || die "the switchboard made the invite but gave no code"
     call admin.header "/v1/admin/orgs/$id/tokens/revoke-all" "{\"person\":\"$setup\"}"
-    printf '%s\n' "$admin" >"org.$org.invited"
+    printf '%s\n' "$invited" >"org.$org.invited"
     say "invited      $admin, as an admin of $org, for 7 days"
     if [ -n "$issuer" ]; then
       say "             They sign in with that email in the Harbor app: \"Use your own switchboard\", then ${address:-its address}"
@@ -761,7 +817,12 @@ if [ -n "$org" ]; then
       say "             Send them this link, and nobody else: whoever opens it first in the Harbor app is the admin."
       say "             It works once and is not shown again."
       say ""
-      say "  $address/v1/sign-in#invite=$code"
+      say "  $invite_address/v1/sign-in#invite=$code"
+      [ "$invite_here" = 0 ] || {
+        say ""
+        say "             The link is for this machine alone. To open it on another, first run there and leave open:"
+        say "             ssh -L $local_address:$local_address <this machine>"
+      }
     fi
     code=''
   fi
@@ -779,4 +840,5 @@ fi
 say "  files      $DIR (compose.yaml, and the secrets in secrets.env)"
 say "  logs       docker compose -p $PROJECT logs -f switchboard"
 [ -z "$metrics" ] || say "  metrics    http://$metrics/metrics"
+say "  commands   $command --help"
 say "  a runner   on each machine agents run on:  curl -fsSL https://harbor.town/install | sh -s -- --url ${address:-https://its.address}"

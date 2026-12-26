@@ -255,6 +255,8 @@ pub async fn login(
         let what = if given == Given::Code { "code" } else { "token" };
         let read = std::io::read_to_string(std::io::stdin())
             .with_context(|| format!("could not read the {what} from standard input"))?
+            // Windows PowerShell can begin what it pipes with a byte-order mark, which `trim` keeps.
+            .trim_start_matches('\u{feff}')
             .trim()
             .to_owned();
         if read.is_empty() {

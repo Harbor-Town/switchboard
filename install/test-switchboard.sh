@@ -91,7 +91,9 @@ refused "an admin that is no email" --org acme --admin ann
 refused "an email with a quote in it" --org acme --admin 'a"b@example.com'
 refused "a certificate with no key" --domain sb.example.com --cert /etc/hostname
 refused "an address to bind with no domain" --bind 127.0.0.1
-refused "an invite link with no address to put in it" --org acme --admin ann@example.com
+if sh "$installer" --dry-run --database-url-file /root/database-url --org acme --admin ann@example.com >"$out/refused" 2>&1; then fail "it took an invite link with no address to put in it" "$out/refused"; fi
+refused "an invite link only another machine could open, over plain HTTP" --listen 10.0.0.5:4600 --org acme --admin ann@example.com
+sh "$installer" --dry-run --database-here --org acme --admin ann@example.com >"$out/trial" 2>&1 || fail "one being tried out needed an address for its admin" "$out/trial"
 refused "an option it does not know" --token abc
 refused "a --listen with a space in it" --listen "foo bar:4600"
 refused "a --listen that names two addresses" --listen '127.0.0.1:4600", "0.0.0.0:22'
@@ -153,6 +155,36 @@ tr '{' '\n' <"$out/tokens" | grep "$setup" >"$out/setup-tokens" || fail "the swi
 if grep -q '"revoked_at":null' "$out/setup-tokens"; then fail "the setup person still has a working token" "$out/setup-tokens"; fi
 ok "the person that made the invite has no working token left"
 
+# The release's installer before the release: its version has no image, and its candidate's is one that is there.
+if [ $# = 0 ]; then
+  runs=$(sed -n 's|^ *image: .*/switchboard:\(.*\)$|\1|p' $dir/compose.yaml)
+  sed "s/^SWITCHBOARD_VERSION=.*/SWITCHBOARD_VERSION=0.0.0-none/; s/^SWITCHBOARD_CANDIDATE=.*/SWITCHBOARD_CANDIDATE=$runs/" "$installer" >"$out/candidate.sh"
+  sh "$out/candidate.sh" >"$out/candidate" 2>&1 || fail "a candidate's installer did not run its candidate" "$out/candidate"
+  grep -q '^not out yet  0.0.0-none is not released' "$out/candidate" || fail "it does not say it runs a candidate" "$out/candidate"
+  grep -q '^changed      nothing$' "$out/candidate" || fail "it ran something other than the candidate" "$out/candidate"
+  ok "a candidate's installer runs the candidate until the version is released"
+fi
+
+short=/usr/local/bin/harbor-switchboard
+[ "$(stat -c %a $short)" = 755 ] || fail "the short command is not there for everyone to run"
+$short >"$out/short" 2>&1 || fail "the short command with no words failed" "$out/short"
+grep -q '^switchboard admin add' "$out/short" || fail "the short command with no words does not list the commands" "$out/short"
+$short org add acme >"$out/short" 2>&1 || fail "the short command failed" "$out/short"
+grep -q '^acme is there already$' "$out/short" || fail "the short command did not reach the switchboard" "$out/short"
+if $short no such command >"$out/short" 2>&1; then fail "the short command hides that a command failed" "$out/short"; fi
+printf '#!/bin/sh\necho theirs\n' >$short
+sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run beside someone else's command failed" "$out/theirs"
+[ "$($short)" = theirs ] || fail "it wrote over a command that is not its own"
+grep -q 'use docker exec harbor-switchboard-switchboard-1 switchboard' "$out/theirs" || fail "it does not say what to use in its place" "$out/theirs"
+rm $short
+mount --bind /usr/local/bin /usr/local/bin && mount -o remount,bind,ro /usr/local/bin
+sh "$installer" "$@" >"$out/theirs" 2>&1 || { umount -l /usr/local/bin; fail "it stopped where the command cannot be written" "$out/theirs"; }
+umount -l /usr/local/bin
+grep -q '^went without /usr/local/bin/harbor-switchboard' "$out/theirs" || fail "it does not say it went without the command" "$out/theirs"
+sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run that puts the command back failed" "$out/theirs"
+[ -x $short ] || fail "the command was not put back"
+ok "harbor-switchboard runs the switchboard's own commands, and one that is not the installer's is left alone"
+
 sh "$installer" "$@" >"$out/second" 2>&1 || fail "a second run failed" "$out/second"
 grep -q '^changed      nothing$' "$out/second" || fail "a second run, with nothing given, changed something" "$out/second"
 grep -q 'invited already' "$out/second" && fail "a second run with no --org spoke of the organization" "$out/second"
@@ -160,6 +192,13 @@ grep -q 'https://sb.test.internal' "$out/second" || fail "a second run forgot th
 grep -q '^database     postgres:' "$out/second" || fail "a second run forgot where the database is" "$out/second"
 [ "$(sed -n 's/^SB_ADMIN_TOKEN=//p' $dir/secrets.env)" = "$token" ] || fail "a second run made new secrets"
 ok "a second run keeps every setting and secret, and changes nothing"
+
+sh "$installer" "$@" --domain none --org acme --admin zoe@example.com >"$out/here" 2>&1 || fail "an admin could not be invited with no address" "$out/here"
+grep -q '^  http://127.0.0.1:4600/v1/sign-in#invite=' "$out/here" || fail "the invite's link is not for this machine" "$out/here"
+sh "$installer" "$@" --domain sb.test.internal --cert /etc/harbor-test-tls/cert.pem --key /etc/harbor-test-tls/key.pem --bind 127.0.0.1 --org acme --admin zoe@example.com >"$out/there" 2>&1 || fail "an admin could not be invited again at the new address" "$out/there"
+grep -q '^  https://sb.test.internal/v1/sign-in#invite=' "$out/there" || fail "the invite for this machine stood in for the one at the address" "$out/there"
+printf 'ann@example.com\n' >$dir/org.acme.invited
+ok "a trial's invite is for that machine, and one for the address follows once there is one"
 
 sh "$installer" "$@" --org acme --admin ann@example.com >"$out/third" 2>&1 || fail "a run that names the same organization failed" "$out/third"
 grep -q 'invited already' "$out/third" || fail "the same organization and admin were made again" "$out/third"
@@ -194,12 +233,12 @@ if [ "$(cat "$out/status")" = 200 ]; then
   # shellcheck disable=SC2086  # two options and their values
   sh "$installer" "$@" $issuer --join later >"$out/later" 2>&1 || fail "a run with no admin failed" "$out/later"
   grep -q '^made         the organization later$' "$out/later" || fail "the organization everyone joins was not made" "$out/later"
-  grep -q 'switchboard admin add you@example.com --org later' "$out/later" || fail "it does not say how to add an admin" "$out/later"
+  grep -q 'harbor-switchboard admin add you@example.com --org later' "$out/later" || fail "it does not say how to add an admin" "$out/later"
   grep -q 'SB_OIDC_JOIN: "later"' $dir/compose.yaml || fail "the switchboard is not told who joins" $dir/compose.yaml
   sh "$installer" "$@" --org later --admin ann@example.com >"$out/admin1" 2>&1 || fail "an admin could not be added later" "$out/admin1"
   grep -q '^admin        ann@example.com can sign in, as an admin of later$' "$out/admin1" || fail "the admin was not let in" "$out/admin1"
   sh "$installer" "$@" --org later --admin ann@example.com >/dev/null 2>&1 || fail "the same admin could not be named again"
-  docker exec harbor-switchboard-switchboard-1 switchboard admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
+  harbor-switchboard admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
   later=$(cat $dir/org.later.id)
   if sh "$installer" "$@" --admin cy@example.com >"$out/which" 2>&1; then fail "an admin was added with two organizations to choose from" "$out/which"; fi
   grep -q 'has made acme, later, so say which' "$out/which" || fail "it does not name the organizations to choose from" "$out/which"

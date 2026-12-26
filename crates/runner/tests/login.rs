@@ -259,6 +259,8 @@ async fn a_code_on_stdin_makes_the_machine_a_runner_of_whoever_asked() {
     assert!(!again.join("runner.toml").exists(), "nothing is saved");
     let (ok, said) = ran(runner(&again, &["login", "--url", org.url(), "--code-stdin"]), Some("")).await;
     assert!(!ok && said.contains("no code came on standard input"), "{said}");
+    let marked = ran(runner(&again, &["login", "--url", org.url(), "--code-stdin"]), Some("\u{feff}\r\n")).await;
+    assert!(!marked.0 && marked.1.contains("no code came on standard input"), "{}", marked.1);
     // The runner's name was said when the code was asked for, so it is not said again here.
     let named = ["login", "--url", org.url(), "--code-stdin", "--name", "another"];
     let (ok, said) = ran(runner(&again, &named), Some(code)).await;

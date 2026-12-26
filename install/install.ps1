@@ -62,8 +62,8 @@ $ProgressPreference = 'SilentlyContinue'
 
 # What is installed. Only install/pins.sh changes these lines, and `pins.sh --check` compares them with the lists
 # their publishers serve.
-$RunnerVersion = '0.2.3'
-$RunnerSha256 = 'e5e98dcd390e2a5a6a56c3eae861074b0f3829921610457e9cf6b2bd37ed18fe'
+$RunnerVersion = '0.4.0'
+$RunnerSha256 = 'f4e46203b042141682e3e4a2f05ccf623ac23235a9db626ddf9045046094ee76'
 $NodeVersion = '22.12.0'
 $NodeSha256 = '2b8f2256382f97ad51e29ff71f702961af466c4616393f767455501e6aece9b8'
 $RunnerFrom = 'https://dl.harbor.town/harbor'
@@ -279,7 +279,15 @@ try {
     elseif ($Given) {
         # By standard input, so that a code is on no command line but the one this was started with.
         $how = if ($Given -eq 'TokenStdin') { '--token-stdin' } else { '--code-stdin' }
-        $(if ($Given -eq 'Code') { $Code } else { [Console]::In.ReadToEnd() }) | & $RunnerExe login --url $Url $how
+        # Where the console speaks UTF-8, Windows PowerShell begins what it pipes to a program with a byte-order mark,
+        # and runners up to 0.4.0 take that for the first character of the code. What is piped to this can begin with
+        # one too.
+        $what = if ($Given -eq 'Code') { $Code } else { [Console]::In.ReadToEnd().TrimStart([char]0xFEFF).Trim() }
+        $speaks = [Console]::InputEncoding
+        if ($speaks.GetPreamble().Length) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false }
+        try { $what | & $RunnerExe login --url $Url $how } finally {
+            if ($speaks.GetPreamble().Length) { [Console]::InputEncoding = $speaks }
+        }
         if ($LASTEXITCODE -ne 0) { Die "the sign-in failed ($LASTEXITCODE)" }
         $script:Changed = $true
     }

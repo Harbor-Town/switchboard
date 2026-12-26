@@ -135,7 +135,7 @@ is why they are behind a collector here, or read the lines from standard output.
 same lines. Under the installer's layout:
 
 ```sh
-docker exec harbor-switchboard-switchboard-1 switchboard audit export --day "$(date -u -d yesterday +%F)" >audit.jsonl
+sudo harbor-switchboard audit export --day "$(date -u -d yesterday +%F)" >audit.jsonl
 ```
 
 Kept in a bucket with S3 Object Lock, or any store that cannot be rewritten, that is a copy even an admin of the
