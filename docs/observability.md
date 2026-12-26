@@ -66,14 +66,15 @@ On Kubernetes the same two go on the pod as annotations (`ad.datadoghq.com/switc
 - `dashboard.json`: whether it is well, requests, agents' tasks, streams, the database and the audit log, for one
   host or all. In Datadog make a new dashboard, open its settings menu, choose "Import dashboard JSON" and paste it.
 - `monitors/`: one file for each thing worth waking someone for: the database away, instances that do not hear each
-  other, requests waiting for the database, failures, an audit log that is not arriving, and tasks that no runner
-  starts. In Monitors, New Monitor, choose "Import" and paste one. They notify nobody until you add a name such as
+  other, requests waiting for the database, failures, an audit log that is not arriving, tasks that no runner
+  starts, and tasks that wait long for one. In Monitors, New Monitor, choose "Import" and paste one. They notify nobody until you add a name such as
   `@slack-ops` to the message, and the thresholds are a start: set yours.
 
-Or with an API key and an application key, from this folder:
+Or with an API key and an application key, from this folder. `site` is your Datadog site's API, such as
+`api.datadoghq.eu` or `api.us5.datadoghq.com`:
 
 ```sh
-site=api.datadoghq.com # yours: api.datadoghq.eu, api.us5.datadoghq.com
+site=api.datadoghq.com
 post() { curl -fsS "https://$site/api/v1/$1" -H "DD-API-KEY: $DD_API_KEY" -H "DD-APPLICATION-KEY: $DD_APP_KEY" -H 'content-type: application/json' -d @"$2" >/dev/null; }
 post dashboard datadog/dashboard.json
 for monitor in datadog/monitors/*.json; do post monitor "$monitor"; done

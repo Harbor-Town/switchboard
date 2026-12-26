@@ -199,7 +199,7 @@
           },
           {
             "definition": {
-              "title": "People here",
+              "title": "People's streams open",
               "type": "query_value",
               "autoscale": true,
               "precision": 0,
@@ -215,7 +215,7 @@
                     {
                       "data_source": "metrics",
                       "name": "a",
-                      "query": "sum:harbor.sb_streams_open{$host}",
+                      "query": "sum:harbor.sb_streams_open{$host,who:person}",
                       "aggregator": "last"
                     }
                   ]
@@ -262,6 +262,12 @@
             }
           }
         ]
+      },
+      "layout": {
+        "x": 0,
+        "y": 0,
+        "width": 12,
+        "height": 3
       }
     },
     {
@@ -373,6 +379,12 @@
             }
           }
         ]
+      },
+      "layout": {
+        "x": 0,
+        "y": 3,
+        "width": 12,
+        "height": 3
       }
     },
     {
@@ -509,6 +521,12 @@
             }
           }
         ]
+      },
+      "layout": {
+        "x": 0,
+        "y": 6,
+        "width": 12,
+        "height": 3
       }
     },
     {
@@ -624,6 +642,12 @@
             }
           }
         ]
+      },
+      "layout": {
+        "x": 0,
+        "y": 9,
+        "width": 12,
+        "height": 3
       }
     },
     {
@@ -730,6 +754,12 @@
             }
           }
         ]
+      },
+      "layout": {
+        "x": 0,
+        "y": 12,
+        "width": 12,
+        "height": 3
       }
     }
   ]

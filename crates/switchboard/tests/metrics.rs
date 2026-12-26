@@ -189,8 +189,11 @@ async fn the_datadog_dashboard_and_monitors_ask_for_what_is_served() {
                 Some(_) => panic!("{}: {name} is no name the Agent gives", file.display()),
             };
             assert!(text.contains(&served), "{}: {name} is asked for, and nothing says `{served}`", file.display());
-            let by = rest.split_once("} by {").filter(|(scope, _)| !scope.contains('}'));
-            if let Some(label) = by.map(|(_, by)| by.split('}').next().unwrap()).filter(|label| *label != "host") {
+            let (scope, after) = rest.split_once('}').expect("a scope ends");
+            let by = after.strip_prefix(" by {").and_then(|by| by.split('}').next());
+            // `$host` and `host` are the Agent's own, and `*` is everything.
+            let filters = scope.split(',').filter_map(|f| f.split_once(':')).map(|(label, _)| label);
+            for label in filters.chain(by).filter(|label| *label != "host") {
                 let metric = served.split(' ').nth(2).unwrap();
                 let labelled = |l: &str| l.starts_with(metric) && l.contains(&format!("{label}=\""));
                 assert!(text.lines().any(labelled), "{}: {name} has no label {label}", file.display());
