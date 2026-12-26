@@ -2,6 +2,8 @@
 //! machine, as the tools it runs need to, but it can write only in its own folder, in temporary folders and where
 //! its harness keeps its own state, and it cannot read the places keys are kept: SSH private keys, cloud
 //! credentials, browser profiles, and Harbor's own files. The network is left open: a harness talks to its model.
+//! What would start a program outside the sandbox for it is closed: a Mac's `open` and Apple events, the person's
+//! session bus on Linux (`systemd-run --user`), and the sockets of Docker and tmux.
 //!
 //! Which sandbox depends on the machine:
 //!
@@ -375,12 +377,44 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool) -> String {
         // and the agent holding the keys can still be asked to sign with them.
         format!("(deny file-read* file-write* (regex #\"{ssh}/id_[^/]*$\"))"),
         format!("(allow file-read* (regex #\"{ssh}/id_[^/]*\\.pub$\"))"),
+        // What is asked to start a program starts it outside: `open` would run an app the agent wrote, and an Apple
+        // event would have Terminal run a line. launchd refuses whoever is in a sandbox by itself.
+        "(deny lsopen)".to_owned(),
+        "(deny appleevent-send)".to_owned(),
+        // So would Docker, which mounts any folder it is asked to, and a tmux of the person's, by typing into it.
+        r##"(deny network-outbound (regex #"/(docker|podman[^/]*)\.sock$") (regex #"^/private/tmp/tmux-[0-9]+/"))"##
+            .to_owned(),
     ]
     .into_iter()
     // Last, so that they are hidden even in a folder the agent may write.
     .chain(own)
     .collect::<Vec<_>>()
     .join("\n")
+}
+
+/// What hides, on Linux, the sockets of whatever would start a program outside the sandbox when asked: all of the
+/// sessions' own (`/run/user`, where the bus and systemd are), and those of Docker and the like. `run` is `/run`.
+///
+/// Two things kept there are shown again: the SSH agent's socket, which an agent may ask to sign with, and where fnm
+/// puts the node of a shell.
+fn no_way_out(run: &Path, ssh_agent: Option<&Path>) -> Vec<String> {
+    let text = |p: &Path| p.to_string_lossy().into_owned();
+    let mut args = Vec::new();
+    let users = run.join("user");
+    if users.is_dir() {
+        args.extend(["--tmpfs".to_owned(), text(&users)]);
+        let nodes = std::fs::read_dir(&users).into_iter().flatten().flatten().map(|e| e.path().join("fnm_multishells"));
+        let ssh_agent = ssh_agent.filter(|s| s.starts_with(&users)).map(Path::to_owned);
+        for shown in nodes.filter(|n| n.is_dir()).chain(ssh_agent) {
+            args.extend(["--ro-bind-try".to_owned(), text(&shown), text(&shown)]);
+        }
+    }
+    for socket in ["docker.sock", "podman/podman.sock", "containerd/containerd.sock"].map(|s| run.join(s)) {
+        if socket.exists() {
+            args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), text(&socket)]);
+        }
+    }
+    args
 }
 
 /// The bubblewrap command line, up to the command it runs.
@@ -428,6 +462,7 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf]) -> Vec<String> {
             args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), text(&secret)]);
         }
     }
+    args.extend(no_way_out(Path::new("/run"), std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from).as_deref()));
     // Its own process ids, so that nothing inside can signal what is outside, and ended with the runner.
     args.extend(["--unshare-pid", "--die-with-parent", "--chdir"].map(str::to_owned));
     args.push(text(&folder));
@@ -467,6 +502,78 @@ mod tests {
         assert!(said.contains("Operation not permitted"), "{said}");
     }
 
+    /// `open` runs what an agent wrote outside its sandbox, so it is refused. The app here would write a file that the
+    /// sandbox does not let it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_an_agent_wrote_is_not_opened_outside_the_sandbox() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Way out.app/Contents");
+        std::fs::create_dir_all(app.join("MacOS")).unwrap();
+        let program = app.join("MacOS/out");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let info = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>out</string><key>CFBundleIdentifier</key><string>town.harbor.test.out</string><key>LSBackgroundOnly</key><true/></dict></plist>";
+        std::fs::write(app.join("Info.plist"), info).unwrap();
+        let profile = seatbelt(dir.path(), &[], false);
+        let out = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/usr/bin/open", "-g"])
+            .arg(app.parent().unwrap())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "it was opened: {out:?}");
+    }
+
+    /// Docker's socket is refused by its name, wherever it is; another is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_seatbelt_sandbox_reaches_no_docker() {
+        // Short: a socket's path has little room.
+        let dir = tempfile::Builder::new().prefix("hb").tempdir_in("/private/tmp").unwrap();
+        let profile = seatbelt(dir.path(), &[], false);
+        let reaches = |name: &str| {
+            let socket = dir.path().join(name);
+            let _listening = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            // Nothing answers, so a curl that got through gives up waiting (28), and one that did not says so (7).
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/usr/bin/curl", "-s", "-m", "1", "http://d/", "--unix-socket"])
+                .arg(&socket)
+                .output()
+                .unwrap();
+            out.status.code()
+        };
+        assert_eq!(["docker.sock", "podman-machine.sock", "other.sock"].map(reaches), [Some(7), Some(7), Some(28)]);
+    }
+
+    #[test]
+    fn bubblewrap_hides_what_would_start_a_program_outside() {
+        let run = tempfile::tempdir().unwrap();
+        let run = run.path();
+        let text = |p: &str| run.join(p).to_string_lossy().into_owned();
+        assert_eq!(no_way_out(run, None), Vec::<String>::new());
+        std::fs::create_dir_all(run.join("user/1000/fnm_multishells")).unwrap();
+        std::fs::write(run.join("docker.sock"), "").unwrap();
+        let (users, node, docker) = (text("user"), text("user/1000/fnm_multishells"), text("docker.sock"));
+        let ssh = text("user/1000/keyring/ssh");
+        let want = [
+            "--tmpfs",
+            &users,
+            "--ro-bind-try",
+            &node,
+            &node,
+            "--ro-bind-try",
+            &ssh,
+            &ssh,
+            "--ro-bind",
+            "/dev/null",
+            &docker,
+        ];
+        assert_eq!(no_way_out(run, Some(Path::new(&ssh))), want);
+        // One kept elsewhere is where it was, and needs no showing.
+        assert!(!no_way_out(run, Some(Path::new("/tmp/ssh"))).contains(&"/tmp/ssh".to_owned()));
+    }
+
     /// Only a harness that runs on its owner's plan may write the login keychain, where that sign-in is kept.
     #[test]
     fn the_seatbelt_profile_opens_the_keychain_only_to_a_harness_on_its_owners_plan() {
@@ -490,7 +597,7 @@ mod tests {
         );
         assert!(lines[n - 1].contains("(literal \"/conf/runner-r1.token\")"), "{profile}");
         assert!(lines[n - 1].contains("^/conf/runner-r1\\.tmp[0-9]+$"), "{profile}");
-        assert!(seatbelt(Path::new("/work"), &[], false).lines().last().unwrap().contains(".pub$"));
+        assert!(seatbelt(Path::new("/work"), &[], false).lines().last().unwrap().contains("network-outbound"));
     }
 
     #[test]
