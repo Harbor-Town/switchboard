@@ -199,8 +199,6 @@ runner logout                                    # revoke the token and forget i
   instead (see the `Dockerfile`): the container is the sandbox, and inside it the runner is root while agents are
   another user, so the runner's settings and token in `/data` are not an agent's to read or change. A machine with none of these runs no agent until
   `runner config set sandbox off` or `--unrestricted` says it may run as you. Windows has no sandbox yet.
-  It also closes what would start a program outside it when asked: `open` and Apple events on a Mac, your session's
-  and the system's bus on Linux, and the sockets of Docker, Podman, tmux and screen. An agent that is to use Docker needs a runner without it.
   A harness that sandboxes its own commands (Codex does, and Claude Code can) cannot start a second sandbox inside
   the Mac one: turn the harness's own off, or run that runner unrestricted. `runner probe <harness> --sandbox` tries
   a harness inside the sandbox.
