@@ -55,6 +55,14 @@ if (-not ((Get-Content -Raw "$out\tampered") -match 'is not the file this')) { F
 if (Test-Path "$prefix\node") { Fail 'a Node with another SHA-256 was left on the machine' }
 Ok 'a download with another SHA-256 is refused and nothing of it is kept'
 
+# The machine's Path as it is kept, with a variable in it, which is to be there still when harbor's folder is added: by the next
+# run, which gets as far as the programs.
+$environment = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($environment, $true)
+$before = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames').TrimEnd(';') + ';%SystemRoot%\harbor-test'
+$key.SetValue('Path', $before, 'ExpandString')
+$key.Close()
+
 # Any user can make a folder in C:\ProgramData: one that is not the system's or the administrators' is not taken.
 $settings = Join-Path $env:ProgramData 'Harbor'
 New-Item -ItemType Directory -Path $settings | Out-Null
@@ -63,13 +71,6 @@ if (Install $installer "$out\planted") { Fail 'a settings folder that belongs to
 if (-not ((Get-Content -Raw "$out\planted") -match 'belongs to neither')) { Fail 'it failed, but not for the folder' "$out\planted" }
 Remove-Item -Recurse -Force $settings
 Ok 'a settings folder that someone else made is refused'
-
-# The machine's Path as it is kept, with a variable in it, which is to be there still when harbor's folder is added.
-$environment = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($environment, $true)
-$before = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames').TrimEnd(';') + ';%SystemRoot%\harbor-test'
-$key.SetValue('Path', $before, 'ExpandString')
-$key.Close()
 
 if (-not (Install $installer "$out\first")) { Fail 'the install failed' "$out\first" }
 $runner = "$prefix\bin\runner.exe"
