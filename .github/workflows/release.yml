@@ -357,13 +357,15 @@ jobs:
   # The installer a customer will run, on a fresh machine, with the image that was just pushed: as the release's own is
   # before the release, when only the candidate's image is there.
   installer:
-    name: the switchboard's installer (${{ matrix.machine }})
+    name: the switchboard's installer (${{ matrix.machine }}, ${{ matrix.test }})
     if: github.event_name == 'push'
     needs: [version, image]
     strategy:
       fail-fast: false
       matrix:
         machine: [ubuntu-24.04, ubuntu-24.04-arm]
+        # Each changes the machine it runs on, so each has its own.
+        test: [sh install/test-switchboard.sh, python3 install/test-guide.py]
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 15
     env:
@@ -375,7 +377,7 @@ jobs:
           persist-credentials: false
       - run: |
           sed -i "s|^SWITCHBOARD_VERSION=.*|SWITCHBOARD_VERSION=$VERSION|; s|^SWITCHBOARD_CANDIDATE=.*|SWITCHBOARD_CANDIDATE=$IMAGE|" install/switchboard.sh
-          sudo sh install/test-switchboard.sh
+          sudo ${{ matrix.test }}
 
   publish:
     name: the candidate's release

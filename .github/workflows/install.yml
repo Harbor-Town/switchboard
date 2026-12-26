@@ -93,6 +93,25 @@ jobs:
           sh install/pins.sh "${tag#v}"
       - run: sudo sh install/test-switchboard.sh
 
+  # The questions the same installer asks when it is given nothing, answered at a terminal as a person would, from the
+  # first to a switchboard that answers.
+  guided:
+    name: guided switchboard on ubuntu-24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pin the newest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          sh install/pins.sh "${tag#v}"
+      - run: sudo python3 install/test-guide.py
+
   containers:
     name: ${{ matrix.image }}
     strategy:

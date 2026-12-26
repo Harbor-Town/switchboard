@@ -95,6 +95,10 @@ sudo sh switchboard.sh --database-url-file /root/database-url --domain switchboa
   --org acme --admin ann@example.com
 ```
 
+With no options, at a terminal, it asks instead: whether this is a trial or for a team, the name, the database, how
+people sign in, the organization and its first admin. It checks each answer, shows the plan, changes nothing until you
+say yes, and prints the options that say the same. `--guide` asks on a machine that has a switchboard already.
+
 It ends with the switchboard answering at `https://switchboard.example.com`, an organization `acme`, and an invite
 for its first admin. Every release from 0.3.0 on has its own among its files, naming that release's image:
 `harbor-install-switchboard-<version>-linux.sh`. A release candidate's runs the candidate's image until the version
@@ -216,4 +220,5 @@ bad settings are refused, the switchboard answers, the secrets are root's alone 
 a certificate given, the invite makes the first admin, and a second run changes nothing. Against a switchboard from
 0.2.6 on it also checks that an organization can have its admins added later, that a run goes on from one that stopped before it kept what it made, and that a Postgres of
 the company's own is reached over TLS by its own authority's certificate.
-`.github/workflows/install.yml` runs it on Ubuntu, x86 and arm.
+`install/test-guide.py` answers the questions at a terminal, on a fresh machine too.
+`.github/workflows/install.yml` runs both on Ubuntu, and `release.yml` runs them on each candidate, x86 and arm.
