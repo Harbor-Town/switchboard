@@ -117,6 +117,13 @@ one owner, in one list (`crates/sdk/src/commands.rs`):
   container.
 - Everything else a person does themself, through the switchboard's API.
 
+`harbor setup` makes a computer a home for an agent, on a Mac or Linux, in one go. It signs you in, makes the computer a
+runner of yours, tries the harnesses it finds (Claude Code, Codex, Gemini, opencode) in the sandbox until one answers,
+has the computer start the runner at login (a launch agent on a Mac, a systemd unit of yours on Linux), and makes an
+agent. Run again it finishes what stopped, and changes nothing where all is well. `--no-service` leaves the starting to
+you. `--remove` stops the runner and keeps it from starting; `harbor runner logout` and `harbor computer remove <name>`
+then take the computer away. The runner is given no key that only your shell has: `runner key set` keeps one.
+
 A person signs in once, and then talks to agents from any folder or script:
 
 ```sh
@@ -410,6 +417,8 @@ that starts it in another folder needs no token in its own settings. For Zed, in
 just test     # cargo nextest run --workspace, after starting `just test-db`: Postgres in memory on 127.0.0.1:54330,
               # in which each test makes a database of its own
 ```
+
+On Linux those of `harbor setup` run an agent in the sandbox, so bubblewrap must be installed and allowed to start.
 
 The protocol's own tests are in `crates/conformance`, and talk to a server only over HTTP and the stream. `just test`
 runs them against this server. To check any other server that says it implements `PROTOCOL.md`:

@@ -3,7 +3,7 @@
 //! the harness says. When someone asks for a task to stop, it cancels that turn, or drops it if it has not begun.
 //!
 //!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
-//!                 [--no-keep-awake] [--parent-pipe]
+//!                 [--no-keep-awake] [--parent-pipe] [--refused-is-done]
 //!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
 //!   runner login  --url URL [--org SLUG] [--name NAME] [--shared] [--no-browser]
 //!                 [--token-stdin | --code-stdin] [--config FILE]
@@ -51,6 +51,9 @@
 //! the runner does: on SIGTERM, SIGINT or SIGHUP, and with `--parent-pipe` when the program that started the runner
 //! closes the runner's standard input or goes away. A turn cut short that way is closed as failed, so no one is left
 //! waiting. Only one copy of a runner runs on a machine, and on a Mac the machine is kept awake while a task runs.
+//!
+//! A runner whose sign-in is refused for good ends with code 77, so that whoever keeps it up stops trying. launchd can
+//! tell only a clean end from another, so for it `--refused-is-done` makes that one clean.
 //!
 //! A turn's reply closes its task, so the runner keeps trying to post it for `CLOSE_FOR`: through a switchboard that
 //! is busy, restarting or out of reach, and through a refused token while a new one may be saved. The reply carries a
@@ -175,6 +178,7 @@ async fn main() -> Result<()> {
         Some("key") => keys::command(&args.0[1..], json),
         Some("run") => {
             let parent_pipe = args.flag("--parent-pipe");
+            let refused_is_done = args.flag("--refused-is-done");
             let (conf, api, renews) = start(&mut args, config, cwd, std::env::var("HARBOR_RUNNER_TOKEN").ok())?;
             let setup = Setup {
                 renews,
@@ -199,7 +203,7 @@ async fn main() -> Result<()> {
             {
                 // Said apart from every other ending, so that whoever keeps this runner up (the app) stops trying.
                 say!("runner: {e:#}");
-                std::process::exit(REFUSED);
+                std::process::exit(if refused_is_done { 0 } else { REFUSED });
             }
             ended
         }
