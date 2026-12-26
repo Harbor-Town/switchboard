@@ -503,7 +503,7 @@ impl App {
     }
 }
 
-/// How long `serve` waits to hear announcements before it gives up and serves nothing.
+/// How long `serve` waits to hear announcements before it gives up, having answered nobody. Only metrics are served meanwhile.
 const LISTEN_WITHIN: Duration = Duration::from_secs(30);
 
 /// How often the connection that hears announcements is asked whether it still does (see `db::Probe`). One that
@@ -590,21 +590,6 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         }
     });
 
-    // Nothing is served until this instance hears what is announced. A runner's arrival is pushed only when it is
-    // heard, and never again: one that arrived before then would be here and no stream would have been told.
-    //
-    // It is not waited for without end: a server that holds its port and answers nothing looks up and is not. One
-    // that cannot hear would serve tokens that were revoked elsewhere, so it stops and says why instead.
-    match tokio::time::timeout(LISTEN_WITHIN, listening).await {
-        Ok(heard) => heard.map_err(|_| anyhow::anyhow!("what listens for announcements stopped before it began"))?,
-        Err(_) => anyhow::bail!(
-            "no connection to the database for hearing announcements within {} seconds (is it out of connections?); nothing was served",
-            LISTEN_WITHIN.as_secs()
-        ),
-    }
-    tracing::info!("hearing announcements; serving");
-    audit_out::start(&app, cfg.audit);
-    telemetry::start(&app, cfg.telemetry, about);
     if let Some(listener) = cfg.metrics {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -616,9 +601,23 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
             }
         });
     }
-    // Nobody is answered until this instance hears the others: what one announced before then would be lost to it,
-    // such as a runner that arrived. Metrics are served already, and say it is not listening yet.
-    let _ = app.metrics.listening.subscribe().wait_for(|up| *up).await;
+
+    // Nobody is answered until this instance hears what is announced. A runner's arrival is pushed only when it is
+    // heard, and never again: one that arrived before then would be here and no stream would have been told. Metrics
+    // are served already, and say it is not listening yet.
+    //
+    // It is not waited for without end: a server that holds its port and answers nothing looks up and is not. One
+    // that cannot hear would serve tokens that were revoked elsewhere, so it stops and says why instead.
+    match tokio::time::timeout(LISTEN_WITHIN, listening).await {
+        Ok(heard) => heard.map_err(|_| anyhow::anyhow!("what listens for announcements stopped before it began"))?,
+        Err(_) => anyhow::bail!(
+            "no connection to the database for hearing announcements within {} seconds (is it out of connections?); no request was answered",
+            LISTEN_WITHIN.as_secs()
+        ),
+    }
+    tracing::info!("hearing announcements; serving");
+    audit_out::start(&app, cfg.audit);
+    telemetry::start(&app, cfg.telemetry, about);
     // The caller's address is kept with each request, for limiting wrong admin tokens.
     axum::serve(listener, api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())

@@ -1783,9 +1783,18 @@ async fn stream(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let open = app.open_stream(p.who)?;
+    // All of this comes before the stream is answered as open. Whoever opened it takes it that whatever happens from
+    // then on comes down it, so where it starts is settled first, and so is hearing of its token's end.
+    let revoked = app.revoked.subscribe();
+    // Looked at again now that a revoke would be heard: one between the first look and here was not.
+    let p = app.check(&p.hash).await?;
+    // Subscribed before the seq is read, so nothing falls between the two.
+    let live = app.hub.org(p.org).await?.tx.subscribe();
+    let now = db::org_seq(&app.pool, p.org).await?;
+    let start = Start { revoked, live, now };
     Ok(ws.on_upgrade(move |socket| async move {
         let stream = Uuid::now_v7();
-        if let Err(e) = pump(socket, app.clone(), p, q.after, q.keys_only, stream).await {
+        if let Err(e) = pump(socket, app.clone(), p, start, q.after, q.keys_only, stream).await {
             tracing::debug!("stream ended: {e}");
         }
         // However it ended, a runner whose stream this was is gone, unless it has opened another since.
@@ -1796,6 +1805,16 @@ async fn stream(
         }
         drop(open);
     }))
+}
+
+/// Where a stream starts, settled before whoever opened it is told that it is open.
+struct Start {
+    /// Every token revoked since before this stream's own was last looked at.
+    revoked: tokio::sync::broadcast::Receiver<Uuid>,
+    /// What the org's channel has carried since before `now`.
+    live: tokio::sync::broadcast::Receiver<crate::hub::Frame>,
+    /// The org's seq.
+    now: i64,
 }
 
 /// One connection: say hello, send everything stored after `after` that the caller may read, then send what the
@@ -1810,15 +1829,12 @@ async fn pump(
     socket: WebSocket,
     app: Arc<App>,
     p: Principal,
+    Start { mut revoked, mut live, now }: Start,
     after: Option<i64>,
     keys_only: bool,
     stream: Uuid,
 ) -> anyhow::Result<()> {
     let (mut out, mut inp) = socket.split();
-    // Subscribe before reading the backlog, so nothing falls between the two.
-    let hub = app.hub.org(p.org).await?;
-    let mut live = hub.tx.subscribe();
-    let now = db::org_seq(&app.pool, p.org).await?;
     let mut last = after.unwrap_or(now);
     // Before hello, so that a runner that has heard hello is already here to anyone who asks.
     if let Who::Runner(id) = p.who {
@@ -1838,7 +1854,6 @@ async fn pump(
     let mut heard = tokio::time::Instant::now();
     // Whether anything has come in since the last ping: only then is the runner seen again.
     let mut answered = false;
-    let mut revoked = app.revoked.subscribe();
     let left = |p: &Principal| (p.good_until - Utc::now()).to_std().unwrap_or_default();
     let expires = tokio::time::sleep(left(&p));
     tokio::pin!(expires);

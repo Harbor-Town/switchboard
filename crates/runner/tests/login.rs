@@ -43,11 +43,13 @@ fn settings(dir: &Path) -> Value {
     toml::from_str(&std::fs::read_to_string(dir.join("runner.toml")).unwrap()).unwrap()
 }
 
-/// Run to the end, giving whether it succeeded and everything it printed.
+/// Run to the end, giving whether it succeeded and everything it printed. One that turns its words down ends without
+/// reading its input, and may have before it is written: what it said is what matters then, not the closed pipe.
 async fn ran(mut cmd: Command, stdin: Option<&str>) -> (bool, String) {
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut pipe = child.stdin.take().unwrap();
-    pipe.write_all(stdin.unwrap_or_default().as_bytes()).await.unwrap();
+    let wrote = pipe.write_all(stdin.unwrap_or_default().as_bytes()).await;
+    assert!(wrote.as_ref().err().is_none_or(|e| e.kind() == std::io::ErrorKind::BrokenPipe), "{wrote:?}");
     drop(pipe);
     let out = child.wait_with_output().await.unwrap();
     (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))

@@ -720,7 +720,21 @@ impl Hosted {
 async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, last: &mut Option<i64>) -> Result<()> {
     // Said with the stream: the switchboard lets others ask a shared runner's agents only while it has said this.
     let mut ws = api.stream_keys_only(*last).await?;
-    // The stream is open, so nothing from here on is missed. Now read what changed while this runner was away.
+    // `hello` says where the stream starts, and nothing after it is missed. A switchboard before 0.3.1 may start it a
+    // moment after it opens, so what is read below, for what came while this runner was away, waits for `hello`.
+    loop {
+        let frame = ws.next().await.context("the switchboard closed the stream")??;
+        if let Some(refused) = harbor_sdk::refused(&frame) {
+            return Err(refused.into());
+        }
+        let Some(e) = frame.to_text().ok().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
+        if e["kind"] == "hello" {
+            // Where to carry on from if this stream drops before it brings anything. One that is resuming keeps its
+            // own place: what it missed has yet to come.
+            *last = last.or(e["seq"].as_i64());
+            break;
+        }
+    }
     hosted.learn().await?;
     if std::mem::take(&mut hosted.waiting) {
         say!("runner: signed in again");
@@ -735,13 +749,15 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             if !t["stop_seq"].is_null() {
                 stops.send_modify(|s| _ = s.insert(task.clone()));
             }
-            if !seen.insert(task.clone()) {
+            if seen.contains(&task) {
                 continue;
             }
             let opened = t["opened_seq"].as_i64().unwrap_or(0);
             let events = api.get(&format!("/v1/events?after={}&limit=1", opened - 1)).await?;
             let e = &events["events"][0];
             let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
+            // Only now that it can be worked: one whose message could not be read is read again at the next connect.
+            seen.insert(task.clone());
             let _ = hosted.queues[id].send(Job {
                 task,
                 from,

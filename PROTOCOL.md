@@ -276,7 +276,7 @@ A tool's output is never in a step. It stays on the runner's machine.
 | `GET /v1/events?conversation=<id>&before=N&limit=L` | One conversation's events, in order: the newest `L` with `seq` below `N`. Without `before`, those above `after` as for the whole log. |
 | `GET /v1/stream?after=N` | WebSocket. `hello`, then every stored event above `N` that the caller may read, then those as they happen. A runner adds `keys_only=true` to say what it keeps to while shared, see Runners and their owners. |
 
-Without `after`, a stream starts from now. `hello.seq` is the org's latest `seq` at connect. The server pings every
+Without `after`, a stream starts from now, which is settled before the server answers that it is open (from 0.3.1; before, a moment later). `hello.seq` is the org's latest `seq` at connect. The server pings every
 10 seconds and closes a stream that has answered nothing for 25 seconds, not even a ping. A WebSocket library answers
 pings by itself, as long as the client keeps reading. The rule for a client that must not miss anything: **open the stream, wait for `hello`, then post.** To
 resume after a drop, reconnect with `after` set to the last `seq` received. A client is sent only what it may read (see Who reads what), so the
