@@ -2,13 +2,13 @@
 //! org's order, and one that was not taken is sent again.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
-use switchboard::audit_out::{Out, Sink, Webhook, pass, prune};
+use switchboard::audit_out::{Out, Sink, Webhook, pass, prune, send};
 use switchboard::testing::{Org, PATIENCE, TestServer};
 use tokio::sync::{Notify, mpsc};
 
@@ -23,6 +23,8 @@ struct Place {
     arrived: Arc<Notify>,
     /// While held, a post that arrived is not answered.
     hold: Arc<tokio::sync::Mutex<()>>,
+    /// While set, a post with the server's own entries in it is told they are not wanted.
+    no_to_the_servers_own: Arc<AtomicBool>,
 }
 
 impl Place {
@@ -31,11 +33,16 @@ impl Place {
         let (refuse, arrived) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
         let hold = Arc::new(tokio::sync::Mutex::new(()));
         let (refusing, arriving, holding) = (refuse.clone(), arrived.clone(), hold.clone());
+        let no_to_the_servers_own = Arc::new(AtomicBool::new(false));
+        let picky = no_to_the_servers_own.clone();
         let take = async move |headers: axum::http::HeaderMap, axum::Json(entries): axum::Json<Vec<Value>>| {
             arriving.notify_one();
             let _held = holding.lock().await;
             if refusing.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            }
+            if picky.load(Ordering::SeqCst) && entries.iter().any(|line| line["audit"]["org"].is_null()) {
+                return axum::http::StatusCode::UNPROCESSABLE_ENTITY;
             }
             let key = headers.get("x-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
             let _ = tx.send((key, entries));
@@ -43,14 +50,21 @@ impl Place {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/in", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            axum::serve(listener, axum::Router::new().route("/in", axum::routing::post(take))).await.unwrap()
-        });
-        Self { url, posts, refuse, arrived, hold }
+        // An address that has moved, as one does to a sign-in page: what it points at answers anyone.
+        let app = axum::Router::new()
+            .route("/in", axum::routing::post(take))
+            .route("/moved", axum::routing::post(async || axum::response::Redirect::to("/elsewhere")))
+            .route("/elsewhere", axum::routing::get(async || "sign in"));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { url, posts, refuse, arrived, hold, no_to_the_servers_own }
     }
 
     fn sink(&self) -> Sink {
-        let webhook = Webhook::parse(&self.url, Some("X-Key: s3cret\nX-Other: 1")).unwrap();
+        self.sink_at(&self.url)
+    }
+
+    fn sink_at(&self, url: &str) -> Sink {
+        let webhook = Webhook::parse(url, Some("X-Key: s3cret\nX-Other: 1")).unwrap();
         Out { webhook: Some(webhook), ..Out::default() }.sinks().remove(0)
     }
 
@@ -165,6 +179,90 @@ async fn two_instances_do_not_send_the_same_entries_at_once() {
     assert_eq!(ids.len(), taken.len());
 }
 
+#[tokio::test]
+async fn an_address_that_points_elsewhere_has_taken_nothing() {
+    let mut place = Place::open().await;
+    let org = Org::new().await;
+    let pool = org.server.pool();
+    let moved = place.sink_at(&place.url.replace("/in", "/moved"));
+    let refused = pass(&pool, &moved).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("it answered 303"), "{refused:#}");
+    // Nothing was taken as sent: asked again, it is all still to send.
+    pass(&pool, &moved).await.unwrap_err();
+    assert!(place.taken().is_empty());
+}
+
+#[tokio::test]
+async fn another_address_is_sent_the_whole_log() {
+    let mut place = Place::open().await;
+    let org = Org::new().await;
+    org.person("bob").await;
+    let pool = org.server.pool();
+    let first = place.sink();
+    let all = pass(&pool, &first).await.unwrap();
+    assert!(all > 0 && place.taken().len() as u64 == all);
+
+    // The same place under another address has none of it, as far as the server knows.
+    let second = place.sink_at(&format!("{}?source=harbor", place.url));
+    assert_ne!(first.key(), second.key());
+    assert_eq!(pass(&pool, &second).await.unwrap(), all);
+    assert_eq!(place.taken().len() as u64, all);
+    // And the first is where it was.
+    assert_eq!(pass(&pool, &place.sink()).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn entries_a_place_says_no_to_do_not_keep_another_orgs_back() {
+    let mut place = Place::open().await;
+    let org = Org::new().await;
+    org.person("bob").await;
+    let (pool, sink) = (org.server.pool(), place.sink());
+    let wanted = log_of(&org).await;
+
+    // The server's own entries are sent first, and are told no. The org's are sent all the same, and counted.
+    place.no_to_the_servers_own.store(true, Ordering::SeqCst);
+    let passed = send(&pool, &sink).await;
+    let why = format!("{:#}", passed.failed.expect("some were not taken"));
+    assert!(why.contains("it answered 422") && why.contains("00000000-0000-0000-0000-000000000000"), "{why}");
+    assert_eq!(passed.sent as usize, wanted.len());
+    let ours: Vec<_> = place.taken().iter().map(said).collect();
+    assert_eq!(ours, wanted);
+
+    // Once they are wanted, they are what is left to send.
+    place.no_to_the_servers_own.store(false, Ordering::SeqCst);
+    assert!(pass(&pool, &sink).await.unwrap() > 0);
+    assert!(place.taken().iter().all(|line| line["audit"]["org"].is_null()));
+    assert_eq!(pass(&pool, &sink).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn what_was_pruned_before_a_place_was_named_is_not_waited_for() {
+    let mut place = Place::open().await;
+    let org = Org::new().await;
+    let (pool, sink) = (org.server.pool(), place.sink());
+    // With nowhere to send them, entries go by age alone.
+    assert!(prune(&pool, Duration::ZERO, &[]).await.unwrap() > 0);
+
+    assert_eq!(pass(&pool, &sink).await.unwrap(), 0);
+    assert!(place.taken().is_empty());
+    let mut c = pool.get().await.unwrap();
+    let behind: Count = diesel::sql_query(
+        "SELECT count(*) AS n FROM audit_head h LEFT JOIN audit_sent s ON s.organization_id = h.id AND s.sink = $1 \
+         WHERE h.seq > coalesce(s.seq, 0)",
+    )
+    .bind::<diesel::sql_types::Text, _>(sink.key())
+    .get_result(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(behind.n, 0);
+    drop(c);
+
+    // What is written after is sent as ever.
+    org.person("bob").await;
+    assert!(pass(&pool, &sink).await.unwrap() > 0);
+    assert!(place.taken().iter().any(|line| line["audit"]["org"] == json!(org.id)));
+}
+
 #[derive(diesel::QueryableByName)]
 struct Count {
     #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -187,14 +285,14 @@ async fn old_entries_are_pruned_only_once_every_place_has_them() {
     // Kept a day: nothing here is that old.
     assert_eq!(prune(&pool, Duration::from_secs(86_400), &[]).await.unwrap(), 0);
     // Old enough, but the place it is sent to has none of it.
-    assert_eq!(prune(&pool, Duration::ZERO, &["webhook"]).await.unwrap(), 0);
+    assert_eq!(prune(&pool, Duration::ZERO, &[sink.key().to_owned()]).await.unwrap(), 0);
     assert_eq!(kept().await, all);
 
     assert_eq!(pass(&pool, &sink).await.unwrap() as i64, all);
     // What was written since is not the place's yet, and stays.
     org.person("cy").await;
     let newer = log_of(&org).await.len() - before.len();
-    assert_eq!(prune(&pool, Duration::ZERO, &["webhook"]).await.unwrap() as i64, all);
+    assert_eq!(prune(&pool, Duration::ZERO, &[sink.key().to_owned()]).await.unwrap() as i64, all);
     assert_eq!(kept().await as usize, newer);
     assert_eq!(place.taken().len() as i64, all);
 

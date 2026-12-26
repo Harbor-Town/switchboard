@@ -109,7 +109,8 @@ pipeline or index filter of `@target:audit`; in the Collector, a `filter` or `ro
 
 **Straight to an intake.** `SB_AUDIT_WEBHOOK` (the installer's `--audit-webhook` and
 `--audit-webhook-header-file`) posts entries as a JSON array, and posts the same ones again until a 2xx answer
-takes them, so an intake that was down misses nothing. The switchboard must be able to reach the address.
+takes them, so an intake that was down misses nothing. The switchboard must be able to reach the address. Change
+the address, even what follows its `?`, and the new one is sent the whole log again.
 
 | To | `SB_AUDIT_WEBHOOK` | `SB_AUDIT_WEBHOOK_HEADERS` |
 | --- | --- | --- |

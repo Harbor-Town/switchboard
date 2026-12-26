@@ -403,7 +403,9 @@ if [ -n "$audit_header_file" ]; then
   mv secrets.env.new secrets.env
   say "kept         the header for the audit log's address, in $DIR/secrets.env: delete $audit_header_file now"
   audit_header=''
-elif [ "$audit_webhook" != "$audit_webhook_was" ] && grep -q '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env; then
+# Only when an address was kept and is no longer the one: with none kept, the header is from a run that stopped
+# before it kept the address, and whoever gave it was told to delete its file.
+elif [ -n "$audit_webhook_was" ] && [ "$audit_webhook" != "$audit_webhook_was" ] && grep -q '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env; then
   grep -v '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env >secrets.env.new || :
   chmod 600 secrets.env.new
   mv secrets.env.new secrets.env
@@ -494,7 +496,7 @@ COMPOSE
   [ -z "$log" ] || say "      SB_LOG: \"$log\""
   [ -z "$audit_stdout" ] || say "      SB_AUDIT_STDOUT: \"on\""
   [ -z "$audit_webhook" ] || say "      SB_AUDIT_WEBHOOK: \"$audit_webhook\""
-  ! grep -q '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env || say "      SB_AUDIT_WEBHOOK_HEADERS: \${SB_AUDIT_WEBHOOK_HEADERS:?}"
+  [ -z "$audit_webhook" ] || ! grep -q '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env || say "      SB_AUDIT_WEBHOOK_HEADERS: \${SB_AUDIT_WEBHOOK_HEADERS:?}"
   [ -z "$audit_keep" ] || say "      SB_AUDIT_KEEP: \"$audit_keep\""
   [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
   [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"

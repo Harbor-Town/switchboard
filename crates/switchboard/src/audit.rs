@@ -255,18 +255,39 @@ pub async fn lines_after(
     Ok(rows.into_iter().map(Row::line).collect())
 }
 
+/// How many entries an export reads at a time.
+const EXPORT_PAGE: i64 = 1000;
+
 /// Every org's entries and the server's own, as the lines they are sent out as: all that are kept, or those of one
-/// day (UTC). In each org's order, one org after another.
-pub async fn export(pool: &Pool, day: Option<chrono::NaiveDate>) -> Result<Vec<Value>, diesel::result::Error> {
+/// day (UTC). In each org's order, one org after another. Each is handed to `each` as it is read, a page at a time,
+/// so that a long log is never held whole.
+pub async fn export(
+    pool: &Pool,
+    day: Option<chrono::NaiveDate>,
+    mut each: impl FnMut(Value),
+) -> Result<(), diesel::result::Error> {
     let mut c = pool.get().await.map_err(crate::db::pool_error)?;
-    let rows: Vec<Row> = diesel::sql_query(format!(
-        "SELECT {COLUMNS} FROM audit WHERE $1::date IS NULL OR (at >= $1::date::timestamp AT TIME ZONE 'UTC' \
-         AND at < ($1::date + 1)::timestamp AT TIME ZONE 'UTC') ORDER BY organization_id, seq"
-    ))
-    .bind::<st::Nullable<st::Date>, _>(day)
-    .load(&mut c)
-    .await?;
-    Ok(rows.into_iter().map(|row| row.line().1).collect())
+    let mut after: Option<(Uuid, i64)> = None;
+    loop {
+        let rows: Vec<Row> = diesel::sql_query(format!(
+            "SELECT {COLUMNS} FROM audit WHERE ($1::date IS NULL OR (at >= $1::date::timestamp AT TIME ZONE 'UTC' \
+             AND at < ($1::date + 1)::timestamp AT TIME ZONE 'UTC')) \
+             AND ($2::uuid IS NULL OR (organization_id, seq) > ($2, $3)) ORDER BY organization_id, seq LIMIT $4"
+        ))
+        .bind::<st::Nullable<st::Date>, _>(day)
+        .bind::<st::Nullable<st::Uuid>, _>(after.map(|(org, _)| org))
+        .bind::<st::Nullable<st::BigInt>, _>(after.map(|(_, seq)| seq))
+        .bind::<st::BigInt, _>(EXPORT_PAGE)
+        .load(&mut c)
+        .await?;
+        let Some(last) = rows.last() else { return Ok(()) };
+        after = Some((last.organization_id, last.seq));
+        let full = rows.len() as i64 == EXPORT_PAGE;
+        rows.into_iter().for_each(|row| each(row.line().1));
+        if !full {
+            return Ok(());
+        }
+    }
 }
 
 /// Which entries to read.

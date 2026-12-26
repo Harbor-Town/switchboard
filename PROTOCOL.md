@@ -784,7 +784,9 @@ record and its retention. Nothing is sent until it is asked for:
 - `SB_AUDIT_WEBHOOK=https://…` posts entries to that address as a JSON array of the same objects, at most 200 in a
   post, with `content-type: application/json` and the headers in `SB_AUDIT_WEBHOOK_HEADERS` (one `Name: value` a
   line: the key the address asks for). Any 2xx answer takes them. Anything else, or no answer in fifteen seconds, and
-  the same entries are posted again, after two seconds at first and up to a minute apart, until they are taken.
+  the same entries are posted again, after two seconds at first and up to a minute apart, until they are taken. A
+  redirect is not followed and takes nothing. After a 4xx the other orgs' entries are still posted on that pass;
+  after anything else the pass ends there.
 - `switchboard audit export [--day 2027-01-04]`, run on the server's machine, prints the same lines for every org,
   for all time or for one UTC day: for a file kept somewhere that cannot be changed.
 
@@ -817,8 +819,10 @@ What is sent for an entry, by all three:
 `audit` is the entry as the routes above return it, with two more fields: `org`, the org's id, or null for the
 server's own entries, and `id`, which is the entry's own and never changes.
 
-- Each org's entries are sent in `seq` order, and a place is sent the whole log from its first entry when it is first
-  named. Orgs are sent apart, so entries of two orgs may arrive in either order.
+- Each org's entries are sent in `seq` order, and a place is sent the whole log that is kept when it is first
+  named. Another address is another place, even one that differs only after the `?`: it is sent the whole log, and
+  the address before it is no longer waited for. Orgs are sent apart, so entries of two orgs may arrive in either
+  order.
 - An entry is sent at least once. One is sent again when the place took a post and the server could not write that
   down, which is rare: a receiver that must have each once drops an `audit.id` it has seen.
 - How far each place has been sent is kept in the database, so a restart, an upgrade or another instance goes on

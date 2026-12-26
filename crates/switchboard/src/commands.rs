@@ -6,7 +6,6 @@
 //! From elsewhere, such as CI, the same is `POST /v1/admin/orgs` and `POST /v1/admin/orgs/{id}/allowed`.
 
 use anyhow::{Result, anyhow, bail};
-use serde_json::Value;
 
 use crate::{ApiError, Config, api, db};
 
@@ -52,8 +51,18 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
         );
     }
     if words == ["audit", "export"] && org.is_none() && name.is_none() && !bring_back {
-        let lines = crate::audit::export(&pool, day.and_then(|d| d.parse().ok())).await?;
-        return Ok(lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"));
+        // Printed as it is read: a log of years is not held whole to be printed at the end.
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let mut printed = Ok(());
+        crate::audit::export(&pool, day.and_then(|d| d.parse().ok()), |line| {
+            if printed.is_ok() {
+                printed = writeln!(out, "{line}");
+            }
+        })
+        .await?;
+        printed.and_then(|()| out.flush())?;
+        return Ok(String::new());
     }
     match (words.as_slice(), org) {
         (["org", "add", slug], None) if !bring_back => {
