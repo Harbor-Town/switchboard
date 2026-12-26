@@ -279,10 +279,15 @@ try {
     elseif ($Given) {
         # By standard input, so that a code is on no command line but the one this was started with.
         $how = if ($Given -eq 'TokenStdin') { '--token-stdin' } else { '--code-stdin' }
-        # What is piped to PowerShell can begin with a byte-order mark, which is no part of a code and would reach the
-        # runner as a character of it.
-        $piped = if ($Given -ne 'Code') { [Console]::In.ReadToEnd().TrimStart([char]0xFEFF).Trim() }
-        $(if ($Given -eq 'Code') { $Code } else { $piped }) | & $RunnerExe login --url $Url $how
+        # Where the console speaks UTF-8, Windows PowerShell begins what it pipes to a program with a byte-order mark,
+        # and runners up to 0.4.0 take that for the first character of the code. What is piped to this can begin with
+        # one too.
+        $what = if ($Given -eq 'Code') { $Code } else { [Console]::In.ReadToEnd().TrimStart([char]0xFEFF).Trim() }
+        $speaks = [Console]::InputEncoding
+        if ($speaks.GetPreamble().Length) { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false }
+        try { $what | & $RunnerExe login --url $Url $how } finally {
+            if ($speaks.GetPreamble().Length) { [Console]::InputEncoding = $speaks }
+        }
         if ($LASTEXITCODE -ne 0) { Die "the sign-in failed ($LASTEXITCODE)" }
         $script:Changed = $true
     }
