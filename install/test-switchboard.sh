@@ -165,7 +165,7 @@ if [ $# = 0 ]; then
   ok "a candidate's installer runs the candidate until the version is released"
 fi
 
-short=/usr/local/bin/harbor-switchboard
+short=/usr/local/bin/harbor
 [ "$(stat -c %a $short)" = 755 ] || fail "the short command is not there for everyone to run"
 $short >"$out/short" 2>&1 || fail "the short command with no words failed" "$out/short"
 grep -q '^switchboard admin add' "$out/short" || fail "the short command with no words does not list the commands" "$out/short"
@@ -176,14 +176,20 @@ printf '#!/bin/sh\necho theirs\n' >$short
 sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run beside someone else's command failed" "$out/theirs"
 [ "$($short)" = theirs ] || fail "it wrote over a command that is not its own"
 grep -q 'use docker exec harbor-switchboard-switchboard-1 switchboard' "$out/theirs" || fail "it does not say what to use in its place" "$out/theirs"
-rm $short
+mv $short /usr/bin/harbor
+sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run beside someone else's command elsewhere failed" "$out/theirs"
+[ ! -e $short ] || fail "it put its command before another of that name"
+grep -q '^left alone   /usr/bin/harbor,' "$out/theirs" || fail "it does not say whose command it left alone" "$out/theirs"
+sh "$installer" --dry-run >"$out/theirs" 2>&1 || fail "a dry run beside someone else's command failed" "$out/theirs"
+grep -q '^command      none: /usr/bin/harbor is another program' "$out/theirs" || fail "the plan promises a command it will not make" "$out/theirs"
+rm /usr/bin/harbor
 mount --bind /usr/local/bin /usr/local/bin && mount -o remount,bind,ro /usr/local/bin
 sh "$installer" "$@" >"$out/theirs" 2>&1 || { umount -l /usr/local/bin; fail "it stopped where the command cannot be written" "$out/theirs"; }
 umount -l /usr/local/bin
-grep -q '^went without /usr/local/bin/harbor-switchboard' "$out/theirs" || fail "it does not say it went without the command" "$out/theirs"
+grep -q '^went without /usr/local/bin/harbor,' "$out/theirs" || fail "it does not say it went without the command" "$out/theirs"
 sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run that puts the command back failed" "$out/theirs"
 [ -x $short ] || fail "the command was not put back"
-ok "harbor-switchboard runs the switchboard's own commands, and one that is not the installer's is left alone"
+ok "harbor runs the switchboard's own commands, and one that is not the installer's is left alone"
 
 sh "$installer" "$@" >"$out/second" 2>&1 || fail "a second run failed" "$out/second"
 grep -q '^changed      nothing$' "$out/second" || fail "a second run, with nothing given, changed something" "$out/second"
@@ -233,12 +239,12 @@ if [ "$(cat "$out/status")" = 200 ]; then
   # shellcheck disable=SC2086  # two options and their values
   sh "$installer" "$@" $issuer --join later >"$out/later" 2>&1 || fail "a run with no admin failed" "$out/later"
   grep -q '^made         the organization later$' "$out/later" || fail "the organization everyone joins was not made" "$out/later"
-  grep -q 'harbor-switchboard admin add you@example.com --org later' "$out/later" || fail "it does not say how to add an admin" "$out/later"
+  grep -q 'harbor admin add you@example.com --org later' "$out/later" || fail "it does not say how to add an admin" "$out/later"
   grep -q 'SB_OIDC_JOIN: "later"' $dir/compose.yaml || fail "the switchboard is not told who joins" $dir/compose.yaml
   sh "$installer" "$@" --org later --admin ann@example.com >"$out/admin1" 2>&1 || fail "an admin could not be added later" "$out/admin1"
   grep -q '^admin        ann@example.com can sign in, as an admin of later$' "$out/admin1" || fail "the admin was not let in" "$out/admin1"
   sh "$installer" "$@" --org later --admin ann@example.com >/dev/null 2>&1 || fail "the same admin could not be named again"
-  harbor-switchboard admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
+  harbor admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
   later=$(cat $dir/org.later.id)
   if sh "$installer" "$@" --admin cy@example.com >"$out/which" 2>&1; then fail "an admin was added with two organizations to choose from" "$out/which"; fi
   grep -q 'has made acme, later, so say which' "$out/which" || fail "it does not name the organizations to choose from" "$out/which"
