@@ -163,6 +163,11 @@ fn method(m: &axum::http::Method) -> &'static str {
 }
 
 impl Metrics {
+    /// Whether Postgres answers within two seconds, for a scrape and for `/readyz`.
+    pub async fn database_answers(&self) -> bool {
+        tokio::time::timeout(DATABASE_WAIT, self.ping()).await.unwrap_or(false)
+    }
+
     /// Whether Postgres answers on the scrape's own connection, which is made on the first scrape and again after
     /// any that failed. It is put back only once it has answered, so one a scrape gave up on is never asked again.
     async fn ping(&self) -> bool {
@@ -409,7 +414,7 @@ pub async fn render(app: &App) -> String {
     );
     one(&mut out, "sb_db_waiting", "gauge", "Requests waiting for a connection to Postgres.", pool.waiting);
     let start = Instant::now();
-    let up = tokio::time::timeout(DATABASE_WAIT, app.metrics.ping()).await.unwrap_or(false);
+    let up = app.metrics.database_answers().await;
     one(
         &mut out,
         "sb_db_up",

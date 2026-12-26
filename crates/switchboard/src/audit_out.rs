@@ -207,21 +207,37 @@ pub struct Passed {
     pub sent: u64,
     /// Why some were not taken, if any were not: the first reason met.
     pub failed: Option<anyhow::Error>,
+    /// Why the pass could not go on, if it was the database and not the place: the log could not be read, or how
+    /// far the place has got could not be kept.
+    pub database: Option<anyhow::Error>,
+}
+
+/// Why a pass ended early.
+enum Stopped {
+    Database(anyhow::Error),
+    /// The place did not answer, or is not well.
+    Away(String),
+}
+
+impl From<diesel::result::Error> for Stopped {
+    fn from(e: diesel::result::Error) -> Self {
+        Stopped::Database(e.into())
+    }
 }
 
 /// Send one place everything it has not taken, at most a batch for each org. Gives how many entries it took, or
 /// why some were not: what was handed over before that stays taken.
 pub async fn pass(pool: &Pool, sink: &Sink) -> anyhow::Result<u64> {
     let passed = send(pool, sink).await;
-    passed.failed.map_or(Ok(passed.sent), Err)
+    passed.database.or(passed.failed).map_or(Ok(passed.sent), Err)
 }
 
 /// As `pass`, with what was taken said beside what was not.
 pub async fn send(pool: &Pool, sink: &Sink) -> Passed {
-    let mut passed = Passed { sent: 0, failed: None };
+    let mut passed = Passed { sent: 0, failed: None, database: None };
     let mut c = match pool.get().await {
         Ok(c) => c,
-        Err(e) => return Passed { failed: Some(e.into()), ..passed },
+        Err(e) => return Passed { database: Some(e.into()), ..passed },
     };
     // One instance sends to a place at a time. The lock is the connection's and not a transaction's, so that no
     // transaction is open while the place is waited for: a database that ends idle transactions would end that one
@@ -235,23 +251,27 @@ pub async fn send(pool: &Pool, sink: &Sink) -> Passed {
     match mine {
         Ok(Flag { it: true }) => {}
         Ok(Flag { it: false }) => return passed,
-        Err(e) => return Passed { failed: Some(e.into()), ..passed },
+        Err(e) => return Passed { database: Some(e.into()), ..passed },
     }
-    if let Err(e) = send_locked(&mut c, sink, &mut passed).await {
-        passed.failed.get_or_insert(e);
+    match send_locked(&mut c, sink, &mut passed).await {
+        Ok(()) => {}
+        Err(Stopped::Database(e)) => passed.database = Some(e),
+        Err(Stopped::Away(why)) => {
+            passed.failed.get_or_insert_with(|| anyhow::anyhow!(why));
+        }
     }
     let unlocked = diesel::sql_query(format!("SELECT pg_advisory_unlock({lock}) AS it"))
         .bind::<st::Text, _>(sink.key())
         .execute(&mut c)
         .await;
     if let Err(e) = unlocked {
-        passed.failed.get_or_insert(e.into());
+        passed.database.get_or_insert(e.into());
     }
     passed
 }
 
 /// The sending itself, by the one instance that holds the place's lock. An error ends the pass.
-async fn send_locked(c: &mut AsyncPgConnection, sink: &Sink, passed: &mut Passed) -> anyhow::Result<()> {
+async fn send_locked(c: &mut AsyncPgConnection, sink: &Sink, passed: &mut Passed) -> Result<(), Stopped> {
     // How far the place has got is read only once the lock is held. Every entry up to an org's `head` was committed
     // before this was read, as an org's entries commit in order.
     let behind: Vec<Behind> = diesel::sql_query(
@@ -276,7 +296,7 @@ async fn send_locked(c: &mut AsyncPgConnection, sink: &Sink, passed: &mut Passed
                     });
                     continue;
                 }
-                Err(Refused::Away(why)) => anyhow::bail!(why),
+                Err(Refused::Away(why)) => return Err(Stopped::Away(why)),
             }
         }
         diesel::sql_query(
@@ -348,8 +368,8 @@ pub fn start(app: &Arc<App>, out: Out) {
                 counted.sent.fetch_add(passed.sent, Ordering::Relaxed);
                 // A place that fails is tried again after as long as a pass waits, and then less and less often.
                 let mut pause = wait;
-                match passed.failed {
-                    None => {
+                match (passed.failed, passed.database) {
+                    (None, None) => {
                         if wait > out.every {
                             tracing::info!("the audit log is sent to {} again", sink.name());
                         }
@@ -357,11 +377,20 @@ pub fn start(app: &Arc<App>, out: Out) {
                         pause = wait;
                     }
                     // It is said each time, and less often the longer it lasts.
-                    Some(e) => {
+                    (Some(e), _) => {
                         counted.failed.fetch_add(1, Ordering::Relaxed);
                         wait = (wait * 2).min(TRY_AGAIN_WITHIN);
                         tracing::warn!(
                             "the audit log could not be sent to {}: {e:#}; trying again in {} seconds",
+                            sink.name(),
+                            pause.as_secs()
+                        );
+                    }
+                    // The database, not the place: waited out the same way, and not counted against the place.
+                    (None, Some(e)) => {
+                        wait = (wait * 2).min(TRY_AGAIN_WITHIN);
+                        tracing::warn!(
+                            "the audit log could not be read for {}: {e:#}; trying again in {} seconds",
                             sink.name(),
                             pause.as_secs()
                         );

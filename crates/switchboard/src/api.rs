@@ -69,9 +69,21 @@ pub(crate) use accounts::email;
 type Ctx = State<Arc<App>>;
 type Reply = Result<Json<Value>, ApiError>;
 
+/// Whether this instance can do its work, which `/healthz` does not say: 503 while Postgres does not answer, for a
+/// load balancer or a readiness probe to send requests elsewhere until it does. It asks on the connection the
+/// metrics keep, not one of the pool's, so a busy instance is not taken for a broken one.
+async fn ready(State(app): Ctx) -> (StatusCode, &'static str) {
+    if app.metrics.database_answers().await {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "the database does not answer")
+    }
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
         .route("/v1/version", get(version))
         .route("/v1/me", get(me))
         .route("/v1/me/delete", post(accounts::delete_me))

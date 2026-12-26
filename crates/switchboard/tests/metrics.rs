@@ -58,6 +58,21 @@ async fn the_database_the_listener_and_the_build_are_reported() {
 }
 
 #[tokio::test]
+async fn a_server_whose_database_is_away_is_alive_and_not_ready() {
+    let server = TestServer::start().await;
+    let status = async |path: &str| reqwest::get(format!("{}{path}", server.url())).await.unwrap().status().as_u16();
+    assert_eq!(status("/readyz").await, 200);
+
+    server.database_away().await;
+    assert_eq!(status("/readyz").await, 503);
+    assert_eq!(status("/healthz").await, 200, "the process answers, which is all this one says");
+    assert_eq!(value(&server.metrics().await, "sb_db_up "), 0.0);
+
+    server.database_back().await;
+    assert_eq!(status("/readyz").await, 200);
+}
+
+#[tokio::test]
 async fn an_open_stream_is_counted_while_it_is_open() {
     let server = TestServer::start().await;
     let org = server.org("acme").await;
