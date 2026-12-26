@@ -46,6 +46,7 @@ async fn every_table_has_a_uuid_id_as_its_primary_key() {
             "runner",
             "spent_sign_in",
             "task",
+            "telemetry",
             "token"
         ]
     );

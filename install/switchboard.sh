@@ -39,6 +39,10 @@
 #   --log json       the switchboard logs one JSON object a line, for a log collector such as Datadog's or Fluent
 #                    Bit to read from Docker (docker logs). Each has timestamp, level and message, and what a request
 #                    caused has its request_id (--log text: lines for a person to read, which is the default)
+#   --telemetry on   once a day the switchboard sends its makers a usage report: its version, its system and a
+#                    few rough counts (6-20 people), under a random id. Never a name, an email, a message or an
+#                    address. `docker compose exec switchboard switchboard telemetry show` prints it
+#                    (--telemetry off: nothing is sent, which is the default)
 #   --audit-stdout on   every entry of the audit log (who was let in, invited, removed, given a role) is also
 #                    printed, one JSON object a line with "target":"audit", for a log collector that reads the
 #                    switchboard's output from Docker (--audit-stdout off: not printed, which is the default)
@@ -106,15 +110,15 @@ die() {
 }
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
-domain='' cert='' key='' bind='' listen='' metrics='' log='' audit_stdout='' audit_webhook='' audit_header_file='' audit_keep='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
+domain='' cert='' key='' bind='' listen='' metrics='' log='' audit_stdout='' audit_webhook='' audit_header_file='' audit_keep='' telemetry='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
 database_file='' database_ca='' database_here=0 org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain | --cert | --key | --bind | --listen | --metrics | --log | --audit-stdout | --audit-webhook | --audit-webhook-header-file | --audit-keep | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
+    --domain | --cert | --key | --bind | --listen | --metrics | --log | --audit-stdout | --audit-webhook | --audit-webhook-header-file | --audit-keep | --telemetry | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
         --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --metrics) metrics=$2 ;; --log) log=$2 ;; --url) url=$2 ;;
-        --audit-stdout) audit_stdout=$2 ;; --audit-webhook) audit_webhook=$2 ;; --audit-webhook-header-file) audit_header_file=$2 ;; --audit-keep) audit_keep=$2 ;;
+        --audit-stdout) audit_stdout=$2 ;; --audit-webhook) audit_webhook=$2 ;; --audit-webhook-header-file) audit_header_file=$2 ;; --audit-keep) audit_keep=$2 ;; --telemetry) telemetry=$2 ;;
         --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --email-verified) email_verified=$2 ;; --join) join=$2 ;; --ca-bundle) ca=$2 ;;
         --database-url-file) database_file=$2 ;; --database-ca) database_ca=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
       esac
@@ -154,6 +158,7 @@ amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
 email_verified=${email_verified:-$(saved EMAIL_VERIFIED)}
 log=${log:-$(saved LOG)}
 audit_stdout=${audit_stdout:-$(saved AUDIT_STDOUT)} audit_keep=${audit_keep:-$(saved AUDIT_KEEP)}
+telemetry=${telemetry:-$(saved TELEMETRY)}
 # A header is the key one address asked for: it does not pass to another.
 audit_webhook_was=$(saved AUDIT_WEBHOOK)
 audit_webhook=${audit_webhook:-$audit_webhook_was}
@@ -178,6 +183,8 @@ case $log in '' | json) ;; *) die "--log takes json, or text" ;; esac
 [ "$audit_stdout" != off ] || audit_stdout=''
 case $audit_stdout in '' | on) ;; *) die "--audit-stdout takes on, or off" ;; esac
 [ "$audit_webhook" != none ] || audit_webhook=''
+[ "$telemetry" != off ] || telemetry=''
+case $telemetry in '' | on) ;; *) die "--telemetry takes on, or off" ;; esac
 [ "$audit_keep" != forever ] || audit_keep=''
 [ "$ca" != none ] || ca=''
 # Told none, Amazon's is not fetched either.
@@ -310,6 +317,7 @@ say "  listens    $listen, in plain HTTP"
 [ -z "$audit_webhook" ] || say "  audit log  posted to $audit_webhook${audit_header_file:+, with the header in $audit_header_file}"
 audit_sent=$audit_stdout$audit_webhook
 [ -z "$audit_keep" ] || say "  audit log  entries older than $audit_keep are deleted${audit_sent:+, once sent}"
+[ -z "$telemetry" ] || say "  usage      a report a day to its makers: version, system and rough counts, under a random id; no names"
 if [ "$own_database" = 1 ]; then
   say "database     yours, named in ${database_file:-$DIR/secrets.env}, over TLS unless its address says otherwise"
   [ -z "$database_ca" ] || say "  trusting   the certificate authority in $database_ca"
@@ -458,6 +466,7 @@ LOG=$log
 AUDIT_STDOUT=$audit_stdout
 AUDIT_WEBHOOK=$audit_webhook
 AUDIT_KEEP=$audit_keep
+TELEMETRY=$telemetry
 URL=$url
 ISSUER=$issuer
 AUDIENCE=$audience
@@ -498,6 +507,7 @@ COMPOSE
   [ -z "$audit_webhook" ] || say "      SB_AUDIT_WEBHOOK: \"$audit_webhook\""
   [ -z "$audit_webhook" ] || ! grep -q '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env || say "      SB_AUDIT_WEBHOOK_HEADERS: \${SB_AUDIT_WEBHOOK_HEADERS:?}"
   [ -z "$audit_keep" ] || say "      SB_AUDIT_KEEP: \"$audit_keep\""
+  [ -z "$telemetry" ] || say "      SB_TELEMETRY: \"on\""
   [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
   [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"
   [ -z "$ca$database_ca" ] || say "    volumes:"
@@ -613,6 +623,12 @@ if [ -n "$audit_stdout$audit_webhook$audit_keep" ]; then
     die "this switchboard ($image) does not send its audit log anywhere: it is from before that. Use a newer installer, or give --audit-stdout off --audit-webhook none --audit-keep forever"
   [ -z "$audit_stdout" ] || say "audit log    printed with the logs, as lines whose target is audit"
   [ -z "$audit_webhook" ] || say "audit log    posted to $audit_webhook"
+fi
+# The same of usage reports: only a switchboard that sends them says so when asked.
+if [ -n "$telemetry" ]; then
+  curl -fsS -m 5 "http://$local_address/v1/version" 2>/dev/null | grep -q '"telemetry":true' ||
+    die "this switchboard ($image) sends no usage reports: it is from before them. Use a newer installer, or give --telemetry off"
+  say "usage        a report a day; read it with: docker compose exec switchboard switchboard telemetry show"
 fi
 say "sign-in      $(curl -fsS -m 5 "http://$local_address/v1/sign-in")"
 

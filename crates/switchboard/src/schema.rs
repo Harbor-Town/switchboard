@@ -203,6 +203,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    telemetry (id) {
+        id -> Uuid,
+        single -> Bool,
+        sent_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
     token (id) {
         id -> Uuid,
         hash -> Bytea,
@@ -244,5 +252,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     runner,
     spent_sign_in,
     task,
+    telemetry,
     token,
 );

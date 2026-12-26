@@ -135,6 +135,9 @@ the one the site offers and runs it, passing on whatever it is given.
   `--audit-webhook-header-file FILE` gives the header it asks for, such as `DD-API-KEY: …` on FILE's one line: it is
   kept with the secrets, so delete FILE after. `--audit-keep 400d` deletes entries older than that once they are
   sent. `off`, `none` and `forever` take each back. docs/observability.md has the addresses for Datadog and others.
+- `--telemetry on` has the switchboard send its makers one usage report a day: version, system and rough counts,
+  under a random id, and never a name, an email or a message. It is off unless you give it, and `--telemetry off`
+  stops it. `docker compose exec switchboard switchboard telemetry show` prints the report (docs/telemetry.md).
 - `--dry-run` prints the plan and changes nothing. A second run keeps every setting and secret, changes only what
   is said, and says `changed      nothing` when that is nothing. A newer installer run on the same machine starts
   the newer switchboard, which applies its own changes to the database.

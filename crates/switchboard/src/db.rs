@@ -63,6 +63,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0009_audit", include_str!("../../../migrations/0009_audit.sql")),
     ("0010_proof", include_str!("../../../migrations/0010_proof.sql")),
     ("0011_audit_sent", include_str!("../../../migrations/0011_audit_sent.sql")),
+    ("0012_telemetry", include_str!("../../../migrations/0012_telemetry.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {

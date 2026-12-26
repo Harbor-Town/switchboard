@@ -15,6 +15,7 @@ pub mod oidc;
 pub mod postgres;
 pub mod schema;
 #[cfg(feature = "testing")]
+pub mod telemetry;
 pub mod testing;
 
 use std::collections::HashMap;
@@ -49,6 +50,8 @@ pub struct Config {
     pub metrics: Option<std::net::TcpListener>,
     /// Where the audit log is sent, and how long it is kept (src/audit_out.rs). Nowhere and for good by default.
     pub audit: audit_out::Out,
+    /// Whether a usage report goes to the server's makers once a day (src/telemetry.rs). Off by default.
+    pub telemetry: telemetry::Usage,
 }
 
 /// Who is calling. A token belongs to one org, and to either a person or a runner.
@@ -79,6 +82,8 @@ pub struct App {
     /// The issuer this server trusts, if it is set to trust one.
     pub oidc: Option<oidc::Oidc>,
     pub allowed_origins: Vec<String>,
+    /// Whether this server sends usage reports (src/telemetry.rs). Anyone may ask: `GET /v1/version` says.
+    pub telemetry: bool,
     /// What is counted for whoever runs this server (src/metrics.rs).
     pub metrics: metrics::Metrics,
     tokens: Mutex<HashMap<[u8; 32], (Principal, Instant)>>,
@@ -476,6 +481,7 @@ impl App {
             admin_token,
             oidc: None,
             allowed_origins: Vec::new(),
+            telemetry: false,
             metrics: metrics::Metrics::default(),
             tokens: Mutex::default(),
             forgotten: AtomicU64::new(0),
@@ -522,9 +528,11 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
             tracing::warn!("SB_OIDC_JOIN: there is no org {slug} yet, so nobody can join it");
         }
     }
+    let about = telemetry::About::of(&cfg);
     let mut app = App::new(pool, cfg.pool, cfg.admin_token, cfg.limits);
     app.oidc = cfg.oidc.map(oidc::Oidc::new);
     app.allowed_origins = cfg.allowed_origins;
+    app.telemetry = cfg.telemetry.on;
     app.metrics.database = Some((cfg.database_url.clone(), cfg.database_tls.clone()));
     let app = Arc::new(app);
 
@@ -596,6 +604,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     }
     tracing::info!("hearing announcements; serving");
     audit_out::start(&app, cfg.audit);
+    telemetry::start(&app, cfg.telemetry, about);
     if let Some(listener) = cfg.metrics {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;

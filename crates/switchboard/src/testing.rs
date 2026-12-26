@@ -99,6 +99,7 @@ struct Accounts {
     oidc: Option<crate::OidcConfig>,
     origins: Vec<String>,
     audit: crate::audit_out::Out,
+    telemetry: crate::telemetry::Usage,
 }
 
 /// One running switchboard: how to stop it, and the thread its runtime is on.
@@ -148,6 +149,7 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
         allowed_origins: accounts.origins,
         metrics: Some(metrics),
         audit: accounts.audit,
+        telemetry: accounts.telemetry,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
@@ -203,6 +205,11 @@ impl TestServer {
     /// A server that sends its audit log out as this says.
     pub async fn sending_audit(audit: crate::audit_out::Out) -> Self {
         Self::with(crate::limit::Limits::off(), Accounts { audit, ..Accounts::default() }).await
+    }
+
+    /// A server that sends usage reports as this says.
+    pub async fn reporting_usage(telemetry: crate::telemetry::Usage) -> Self {
+        Self::with(crate::limit::Limits::off(), Accounts { telemetry, ..Accounts::default() }).await
     }
 
     async fn with(limits: crate::limit::Limits, accounts: Accounts) -> Self {
