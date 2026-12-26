@@ -257,7 +257,7 @@ fn store(name: &str) -> Kept {
 }
 
 fn load(name: &str) -> Result<Option<String>> {
-    if crate::sandbox::inside() {
+    if harbor_sdk::secret::inside() {
         bail!("a runner started inside the agents' sandbox reads no kept key");
     }
     Ok(store(name).load()?)

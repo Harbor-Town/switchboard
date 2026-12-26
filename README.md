@@ -117,6 +117,24 @@ one owner, in one list (`crates/sdk/src/commands.rs`):
   container.
 - Everything else a person does themself, through the switchboard's API.
 
+A person signs in once, and then talks to agents from any folder or script:
+
+```sh
+harbor login                                  # hosted Harbor, signing up on the way where that is open
+harbor login --url https://sb.example         # a switchboard of your own; also how an invite link is used
+harbor agents                                 # who there is to ask, and what each is doing
+harbor ask fox "what changed this week?"      # prints the answer and nothing else; ends with 0 only if there was one
+git diff | harbor ask fox "review this"       # what is piped in goes with the question
+harbor ask --json fox "..."                   # the reply as the switchboard has it; --no-wait prints the task's id
+harbor chat fox                               # one thing after another; Ctrl-C stops the agent, Ctrl-D leaves
+```
+
+The token is kept in the keychain on a Mac or Windows and elsewhere in a file only its owner can read; `harbor logout`
+revokes it. A build server signs in to nothing: it sets `HARBOR_URL` and `HARBOR_TOKEN` (`harbor token new --label ci`).
+An agent in the runner's sandbox cannot use its person's sign-in by running `harbor`. For someone signed in, a folder's
+`.harbor.json` is used only with `--here` straight after the command (`harbor send --here fox hello`), since a folder
+can come from anyone.
+
 What is not installed says so. Both installers keep the program at `/opt/harbor-command/harbor`, apart from both, with a
 link to it in `/usr/local/bin`; the newer of the two versions stays, and another program called `harbor` is left alone.
 Tests hold all of this: that no word has two owners (`cargo nextest run -p harbor -p harbor-sdk`), what the installers

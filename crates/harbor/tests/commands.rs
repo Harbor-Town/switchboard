@@ -43,6 +43,7 @@ impl Machine {
             // Never the sign-in, or the keychain, of whoever runs the tests.
             .env("HARBOR_HOME", at.join("home"))
             .env("HARBOR_TOKEN_STORE", "file")
+            .env_remove("HARBOR_TOKEN")
             .env("HARBOR_SWITCHBOARD_DIR", at.join("switchboard"))
             .env("HARBOR_RUNNER_DIR", at.join("runner"))
             .output()

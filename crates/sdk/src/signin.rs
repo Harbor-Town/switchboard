@@ -26,7 +26,36 @@ pub struct For {
 pub async fn answer(r: reqwest::RequestBuilder, whom: &str) -> Result<(u16, Value)> {
     let a = r.send().await.with_context(|| format!("could not reach {whom}"))?;
     let status = a.status().as_u16();
-    Ok((status, a.json().await.unwrap_or(Value::Null)))
+    Ok((status, plain(a.json().await.unwrap_or(Value::Null))))
+}
+
+/// An answer whose words can be shown in a terminal.
+fn plain(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(crate::shown(&s)),
+        Value::Array(all) => Value::Array(all.into_iter().map(plain).collect()),
+        Value::Object(all) => Value::Object(all.into_iter().map(|(k, v)| (k, plain(v))).collect()),
+        v => v,
+    }
+}
+
+/// Whether this address is hosted Harbor's own.
+fn is_harbors(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_owned()))
+        .is_some_and(|h| h == "harbor.town" || h.ends_with(".harbor.town"))
+}
+
+/// Refuse a switchboard that is not hosted Harbor's and sends people to sign in at hosted Harbor. The ID token that
+/// comes back goes to the switchboard that asked, and hosted Harbor's would let it in there as whoever signed in.
+fn meant_for(switchboard: &str, places: &[&str]) -> Result<()> {
+    if places.iter().any(|p| is_harbors(p)) && !(is_harbors(switchboard) && switchboard.starts_with("https://")) {
+        bail!(
+            "{switchboard} asked you to sign in with your account on harbor.town, which is not its to ask for: it could then sign in there as you. Nothing was sent. Leave out --url to sign in to Harbor itself"
+        );
+    }
+    Ok(())
 }
 
 fn open_in_browser(url: &str) {
@@ -34,7 +63,7 @@ fn open_in_browser(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || url
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || (cfg!(target_os = "windows") && "\"&|<>^".contains(c)))
+            .any(|c| c.is_whitespace() || c.is_control() || (cfg!(target_os = "windows") && "\"&|<>^%".contains(c)))
     {
         return;
     }
@@ -79,6 +108,7 @@ pub async fn who(http: &reqwest::Client, url: &str, no_browser: bool, purpose: &
             "the sign-in service at {issuer} does not sign people in from a terminal ({status}, and no device authorization endpoint)"
         );
     };
+    meant_for(url, &[issuer, device, token])?;
     let (status, asked) = answer(
         http.post(device).form(&[("client_id", client_id), ("scope", "openid email profile")]),
         "the sign-in service",
@@ -93,6 +123,7 @@ pub async fn who(http: &reqwest::Client, url: &str, no_browser: bool, purpose: &
         );
     };
     let whole = asked["verification_uri_complete"].as_str().unwrap_or(page);
+    meant_for(url, &[page, whole])?;
     println!(
         "{}, open\n\n  {whole}\n\nin a browser, on this machine or any other, and check that it shows the code\n\n  {user_code}\n",
         purpose.what
@@ -199,5 +230,33 @@ pub async fn sign_in(
             }
             _ => return Ok(Answer::Refused(status, a["error"].as_str().unwrap_or_default().to_owned())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::hosted("https://switchboard.harbor.town", "https://id.harbor.town", true)]
+    #[case::ones_own("https://sb.example", "https://id.example", true)]
+    #[case::someone_elses_asking_for_harbors("https://sb.example", "https://id.harbor.town", false)]
+    #[case::however_it_is_written("https://sb.example", "https://ID.Harbor.Town./device", false)]
+    #[case::one_that_only_looks_it("https://harbor.town.evil.test", "https://id.harbor.town", false)]
+    #[case::one_anyone_on_the_way_can_be("http://switchboard.harbor.town", "https://id.harbor.town", false)]
+    fn a_switchboard_asks_for_a_sign_in_that_is_its_to_ask_for(
+        #[case] switchboard: &str,
+        #[case] place: &str,
+        #[case] good: bool,
+    ) {
+        assert_eq!(meant_for(switchboard, &["https://other.example", place]).is_ok(), good);
+    }
+
+    #[test]
+    fn what_a_server_says_does_nothing_to_the_terminal() {
+        let said = plain(json!({"orgs": [{"name": "a\u{1b}]0;t\u{7}b\r\n\tc\u{9b}31m", "n": 1}]}));
+        assert_eq!(said, json!({"orgs": [{"name": "a]0;tb\n\tc31m", "n": 1}]}));
     }
 }

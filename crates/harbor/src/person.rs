@@ -30,6 +30,7 @@ use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use harbor_sdk::shown;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -105,6 +106,12 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     let http = harbor_sdk::tls::client();
     let cmd = if args.is_empty() { String::new() } else { args.remove(0) };
 
+    // Straight after the word and nowhere else, so what is typed for an agent is never taken for it.
+    let here = args.first().is_some_and(|a| a == "--here");
+    if here {
+        args.remove(0);
+    }
+
     if cmd == "init" {
         let url = take(&mut args, "--url").unwrap_or("http://127.0.0.1:4600".into());
         let org = take(&mut args, "--org").unwrap_or("demo".into());
@@ -158,19 +165,19 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
         return crate::seat::logout().await;
     }
     if cmd == "whoami" {
-        return crate::seat::whoami().await;
+        return crate::seat::whoami(here).await;
     }
     if cmd == "agents" {
-        return crate::talk::agents(args).await;
+        return crate::talk::agents(args, here).await;
     }
     if cmd == "ask" {
-        return crate::talk::ask(args).await;
+        return crate::talk::ask(args, here).await;
     }
     if cmd == "chat" {
-        return crate::talk::chat(args).await;
+        return crate::talk::chat(args, here).await;
     }
 
-    let (saved, from_folder) = crate::seat::seat()?;
+    let (saved, from_folder) = crate::seat::seat(here)?;
     if !from_folder && args.iter().any(|a| a == "--runner") && (cmd == "tokens" || cmd == "token") {
         bail!(
             "--runner is for the runner in a folder's .harbor.json. `harbor runner` looks after the one on this machine"
@@ -310,9 +317,9 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
                     Some("task.stop") => {
                         println!("{}#{} asked to stop", if std::mem::take(&mut typed) { "\n" } else { "" }, e["seq"])
                     }
-                    Some("step") => println!("#{} step {}", e["seq"], e["body"]),
+                    Some("step") => println!("#{} step {}", e["seq"], shown(&e["body"].to_string())),
                     Some("delta") => {
-                        print!("{}", e["body"]["text"].as_str().unwrap_or_default());
+                        print!("{}", shown(e["body"]["text"].as_str().unwrap_or_default()));
                         std::io::stdout().flush()?;
                         typed = true;
                     }
@@ -324,7 +331,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
                             "#{} @{handle}{}: {}",
                             e["seq"],
                             if e["body"]["stopped"] == true { " (stopped)" } else { "" },
-                            e["body"]["text"].as_str().unwrap_or_default()
+                            shown(e["body"]["text"].as_str().unwrap_or_default())
                         );
                         break;
                     }
@@ -365,9 +372,8 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
                 // A token made here is for somewhere else, so it is shown once. Nothing keeps it.
                 println!("{}", t["token"].as_str().unwrap_or_default());
                 eprintln!(
-                    "token {} for @{}, good until {}; it is not saved anywhere",
+                    "token {}, good until {}; it is not saved anywhere. A script uses it with HARBOR_TOKEN set to it and HARBOR_URL to {url}",
                     t["id"].as_str().unwrap_or_default(),
-                    saved["person"].as_str().unwrap_or_default(),
                     day(&t["expires_at"])
                 );
             }

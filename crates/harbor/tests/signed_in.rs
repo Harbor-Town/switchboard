@@ -23,6 +23,8 @@ fn harbor(dir: &Path, args: &[&str]) -> Command {
         .env("HARBOR_TOKEN_STORE", "file")
         // Nothing here may reach the real one.
         .env("HARBOR_SITE", "http://127.0.0.1:1")
+        .env_remove("HARBOR_URL")
+        .env_remove("HARBOR_TOKEN")
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -162,6 +164,9 @@ async fn an_invite_link_signs_someone_in_where_there_is_no_issuer() {
     let org = Org::new().await;
     let made = org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
     let dir = tempfile::tempdir().unwrap();
+    let elsewhere = format!("https://elsewhere.example/v1/sign-in#invite={}\n", made["code"].as_str().unwrap());
+    let (code, _, err) = run(harbor(dir.path(), &["login", "--url", org.url()]), &elsewhere).await;
+    assert!(code == Some(1) && err.contains("that invite is for https://elsewhere.example"), "{err}");
     let typed = format!("{}/v1/sign-in#invite={}\nbob\n", org.url(), made["code"].as_str().unwrap());
     let (code, said, err) = run(harbor(dir.path(), &["login", "--url", org.url()]), &typed).await;
     assert!(code == Some(0) && said.contains("Signed in as @bob"), "{said}{err}");
@@ -264,13 +269,22 @@ async fn ask_prints_the_answer_and_nothing_else() {
     assert_eq!((code, out.as_str(), err.as_str()), (Some(0), "It looks fine.\n", ""));
     assert_eq!(asked.await.unwrap(), "is this --json ok?", "what follows the agent's words is theirs");
 
-    // What is piped in is the text, or stands where the text says so.
+    // What is piped in is the text, or goes with it.
     let asked = answering(&org, &fox, &[], answer.clone()).await;
     assert_eq!(run(harbor(dir, &["ask", "fox"]), "a diff\n").await.0, Some(0));
     assert_eq!(asked.await.unwrap(), "a diff\n");
     let asked = answering(&org, &fox, &[], answer.clone()).await;
-    assert_eq!(run(harbor(dir, &["ask", "fox", "review", "this", "-"]), "a diff\n").await.0, Some(0));
+    assert_eq!(run(harbor(dir, &["ask", "fox", "review", "this"]), "a diff\n").await.0, Some(0));
     assert_eq!(asked.await.unwrap(), "review this\n\na diff\n");
+
+    // A pipe left open with nothing in it, as some scripts have, does not hold the question up for ever.
+    let asked = answering(&org, &fox, &[], answer.clone()).await;
+    let mut child = harbor(dir, &["ask", "fox", "still there?"]).stdin(Stdio::piped()).spawn().unwrap();
+    let held = child.stdin.take();
+    assert_eq!(asked.await.unwrap(), "still there?");
+    let out = child.wait_with_output().await.unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("nothing came from the pipe"));
+    drop(held);
 
     let _asked = answering(&org, &fox, &[], answer).await;
     let (_, out, _) = run(harbor(dir, &["ask", "--json", "fox", "again"]), "").await;
@@ -352,25 +366,92 @@ async fn a_chat_asks_line_after_line() {
     assert!(child.wait().await.unwrap().success());
 }
 
-/// A folder is anyone's, so what is typed in it goes where the person signed in and nowhere else.
+/// A folder is anyone's, so what is typed in it goes where the person signed in, whatever a file there says. Not even
+/// to another organization at the same address, whose token anyone can put in a file.
 #[tokio::test]
-async fn a_folder_cannot_send_what_is_typed_somewhere_else() {
+async fn a_folder_does_not_say_where_what_is_typed_goes() {
+    let server = TestServer::start().await;
+    let (mine, theirs) = (server.org("mine").await, server.org("theirs").await);
+    mine.agent("fox").await;
+    theirs.agent("fox").await;
+    let dir = signed_in(&mine);
+    let dir = dir.path();
+    std::fs::write(dir.join(".harbor.json"), json!({"url": theirs.url(), "person_token": theirs.me.token}).to_string())
+        .unwrap();
+    let ask = ["ask", "--no-wait", "fox", "secret"];
+    let (code, task, err) = run(harbor(dir, &ask), "").await;
+    assert!(code == Some(0) && err.contains("is not used"), "{err}");
+    assert_eq!(mine.task(task.trim()).await["state"], "open");
+    let (code, who, _) = run(harbor(dir, &["whoami", "--here"]), "").await;
+    assert_eq!((code, who), (Some(0), format!("@me in theirs, at {}\n", theirs.url())), "asked for, it is used");
+
+    // Signed in nowhere, it is used, and that is said.
+    run(harbor(dir, &["logout"]), "").await;
+    let (_, who, err) = run(harbor(dir, &["whoami"]), "").await;
+    assert!(who.contains("in theirs") && err.contains("as this folder's .harbor.json says"), "{who}{err}");
+}
+
+/// A script or a build server signs in to nothing: it is handed a token.
+#[tokio::test]
+async fn a_token_in_a_variable_is_enough() {
     let org = Org::new().await;
     org.agent("fox").await;
-    let dir = signed_in(&org);
-    let dir = dir.path();
-    let folders = |url: &str| {
-        std::fs::write(dir.join(".harbor.json"), json!({"url": url, "person_token": org.me.token}).to_string())
-            .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let with = |url: Option<&str>| {
+        let mut c = harbor(dir.path(), &["whoami"]);
+        c.env("HARBOR_TOKEN", &org.me.token);
+        if let Some(url) = url {
+            c.env("HARBOR_URL", url);
+        }
+        c
     };
-    folders("https://elsewhere.example");
-    for args in [&["ask", "fox", "secret"][..], &["send", "fox", "secret"], &["agents"], &["people"]] {
-        let (code, _, err) = run(harbor(dir, args), "").await;
-        assert!(code == Some(1) && err.contains("is for https://elsewhere.example"), "{args:?}: {err}");
+    let (_, who, err) = run(with(Some(org.url())), "").await;
+    assert_eq!(
+        who,
+        format!("@me in {}, at {}\n", org.me.get("/v1/me").await.ok()["org_name"].as_str().unwrap(), org.url()),
+        "{err}"
+    );
+    assert!(run(with(None), "").await.2.contains("set HARBOR_URL too"));
+    assert!(!dir.path().join("home").exists(), "nothing is kept");
+}
+
+/// The Mac's keychain gives a program what that program kept, wherever it runs. So an agent that runs `harbor` in its
+/// sandbox, with a folder of settings it made itself, is refused before the keychain is asked.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_agent_is_not_given_its_persons_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("person.json"), json!({"url": "http://127.0.0.1:1"}).to_string()).unwrap();
+    // What tells a program it is in the sandbox, which the runner's own tests hold the whole profile to.
+    let profile = format!("(version 1)(allow default)(deny file-read* (subpath \"{}\"))", harbor_sdk::secret::INSIDE);
+    for args in [&["whoami"][..], &["token", "new"], &["login"], &["logout"]] {
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.args(["-p", &profile, env!("CARGO_BIN_EXE_harbor")])
+            .args(args)
+            .env("HARBOR_HOME", &home)
+            .env("HARBOR_SITE", "http://127.0.0.1:1")
+            .env_remove("HARBOR_TOKEN_STORE")
+            .env_remove("HARBOR_TOKEN")
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (code, said, err) = run(c, "").await;
+        assert!(code == Some(1) && err.contains("inside the agents' sandbox"), "{args:?}: {said}{err}");
     }
-    folders(org.url());
-    let (code, _, err) = run(harbor(dir, &["agents"]), "").await;
-    assert!(code == Some(0) && err.contains("as this folder's"), "{err}");
+}
+
+/// `person.json` lost, there is still a token to revoke and forget.
+#[tokio::test]
+async fn signing_out_forgets_the_token_whatever_else_is_gone() {
+    let org = Org::new().await;
+    let dir = signed_in(&org);
+    std::fs::remove_file(dir.path().join("home/person.json")).unwrap();
+    let (code, said, err) = run(harbor(dir.path(), &["logout"]), "").await;
+    assert_eq!((code, said.as_str()), (Some(0), "Signed out.\n"), "{err}");
+    assert_eq!(org.me.get("/v1/me").await.status, 401);
+    assert_eq!(run(harbor(dir.path(), &["logout"]), "").await.0, Some(1));
 }
 
 /// The words that came before `harbor login` work with it, in any folder.

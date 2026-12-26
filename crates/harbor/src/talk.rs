@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use harbor_sdk::{Client, Error, Stream};
+use harbor_sdk::{Client, Error, Stream, shown};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -17,13 +17,11 @@ use crate::seat::{client, explained};
 /// A stream says something at least this often, so one silent for longer is gone without having said so.
 const SILENCE: Duration = Duration::from_secs(75);
 
-const ASK: &str = "harbor ask [--json] [--no-wait] <agent> <text...>\n       what is piped in is the text when there is none, and stands where the text says -";
+const ASK: &str = "harbor ask [--json] [--no-wait] <agent> <text...>\n       what is piped in goes with the text, or is the text when there is none";
 
-/// What an agent wrote, for a terminal: without the characters that would do something to it. An agent repeats what it
-/// read, and what it read can be anyone's.
-fn shown(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
-}
+/// How long what is piped in may keep a question waiting before it has said anything. A script can leave a pipe open
+/// that nothing will ever write to.
+const PIPE: Duration = Duration::from_secs(3);
 
 struct Agent {
     id: String,
@@ -219,8 +217,41 @@ async fn send(api: &Client, to: &Agent, text: &str) -> Result<Task> {
     Ok(Task { id: id.to_owned(), seq: sent["seq"].as_i64().unwrap_or_default() })
 }
 
+/// All that is piped in. With `asked`, there is a question without it: a pipe that says nothing at first, or that cannot
+/// be read, is then gone without, and that is said.
+fn piped(asked: bool) -> Result<String> {
+    let (tell, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        let mut first = [0u8; 1];
+        let begun = input.read(&mut first);
+        let more = matches!(begun, Ok(1));
+        let _ = tell.send(None);
+        let mut all = if more { first.to_vec() } else { Vec::new() };
+        let read = match begun {
+            Ok(1) => input.read_to_end(&mut all).map(|_| all),
+            Ok(_) => Ok(all),
+            Err(e) => Err(e),
+        };
+        let _ = tell.send(Some(read));
+    });
+    if asked && heard.recv_timeout(PIPE).is_err() {
+        eprintln!("(nothing came from the pipe, so the question goes without it)");
+        return Ok(String::new());
+    }
+    let read = heard.iter().flatten().next().context("could not read what was piped in")?;
+    match read {
+        Ok(all) => String::from_utf8(all).context("what was piped in is not text"),
+        Err(e) if asked => {
+            eprintln!("(what was piped in could not be read, so the question goes without it: {e})");
+            Ok(String::new())
+        }
+        Err(e) => Err(e).context("could not read what was piped in"),
+    }
+}
+
 /// `harbor ask`: ask an agent, wait, and print its answer.
-pub async fn ask(args: Vec<String>) -> Result<()> {
+pub async fn ask(args: Vec<String>, here: bool) -> Result<()> {
     let (mut as_json, mut no_wait, mut handle) = (false, false, None);
     let mut rest = args.into_iter().peekable();
     // Flags come before the text. All of that is the agent's to read, whatever it looks like.
@@ -235,25 +266,15 @@ pub async fn ask(args: Vec<String>) -> Result<()> {
     }
     let handle = handle.context(ASK)?;
     let words: Vec<String> = rest.collect();
-    let piped = || {
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text).context("could not read what was piped in")?;
-        Ok::<_, anyhow::Error>(text)
-    };
-    let api = client()?;
-    let text = if words.is_empty() {
-        if std::io::stdin().is_terminal() {
-            bail!("{ASK}");
-        }
-        piped()?
-    } else if words.iter().any(|w| w == "-") {
-        let input = piped()?;
-        let around = |w: &[String]| w.join(" ");
-        let at = words.iter().position(|w| w == "-").unwrap_or_default();
-        let parts = [around(&words[..at]), input, around(&words[at + 1..])];
-        parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n")
-    } else {
-        words.join(" ")
+    let api = client(here)?;
+    let input = if std::io::stdin().is_terminal() { String::new() } else { piped(!words.is_empty())? };
+    if words.is_empty() && std::io::stdin().is_terminal() {
+        bail!("{ASK}");
+    }
+    let text = match (words.is_empty(), input.trim().is_empty()) {
+        (true, _) => input,
+        (false, true) => words.join(" "),
+        (false, false) => format!("{}\n\n{input}", words.join(" ")),
     };
     if text.trim().is_empty() {
         bail!("there is nothing to ask: the text is empty");
@@ -270,7 +291,8 @@ pub async fn ask(args: Vec<String>) -> Result<()> {
     let (body, failed) = (&reply["body"], reply["body"]["failed"] == true);
     let said = body["text"].as_str().unwrap_or_default();
     if as_json {
-        println!("{reply}");
+        let line = reply.to_string();
+        println!("{}", if terminal { shown(&line) } else { line });
     } else if !terminal && !failed {
         println!("{}", said.trim_end());
     }
@@ -285,9 +307,9 @@ pub async fn ask(args: Vec<String>) -> Result<()> {
 }
 
 /// `harbor chat`: ask an agent one thing after another. The agent has what was said before, here or in the app.
-pub async fn chat(args: Vec<String>) -> Result<()> {
+pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
     let [handle] = args.as_slice() else { bail!("harbor chat <agent>") };
-    let api = client()?;
+    let api = client(here)?;
     let to = agent(&api, handle).await?;
     let terminal = std::io::stdin().is_terminal();
     if terminal {
@@ -342,11 +364,11 @@ pub async fn chat(args: Vec<String>) -> Result<()> {
 }
 
 /// `harbor agents`: who can be asked, and what each is doing.
-pub async fn agents(args: Vec<String>) -> Result<()> {
+pub async fn agents(args: Vec<String>, here: bool) -> Result<()> {
     if !args.is_empty() {
         bail!("harbor agents takes nothing after it");
     }
-    let api = client()?;
+    let api = client(here)?;
     let dir = api.get("/v1/directory").await.map_err(explained)?;
     let runners = api.get("/v1/runners").await.map_err(explained)?;
     let tasks = api.get("/v1/tasks").await.map_err(explained)?;
@@ -379,14 +401,4 @@ pub async fn agents(args: Vec<String>) -> Result<()> {
         println!("{}", format!("{handle:<a$}  {doing:<b$}  {on:<c$}  {harness}").trim_end());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shown;
-
-    #[test]
-    fn what_an_agent_writes_does_nothing_to_the_terminal() {
-        assert_eq!(shown("a\u{1b}]0;title\u{7}b\r\n\tc\u{9b}31m"), "a]0;titleb\n\tc31m");
-    }
 }

@@ -37,6 +37,18 @@ pub fn has_keychain() -> bool {
         && std::env::var("HARBOR_TOKEN_STORE").as_deref() != Ok("file")
 }
 
+/// An empty folder every Mac has and no harness needs, which the runner's Seatbelt profile refuses to read: how
+/// a program tells that it was started inside the sandbox, by an agent (`inside`). Not from the environment, which an
+/// agent sets as it likes, and not a path where nothing is, which is answered "not found" before the sandbox is asked.
+pub const INSIDE: &str = "/private/var/empty";
+
+/// Whether this program runs inside the sandbox agents are kept in. On a Mac the keychain answers the
+/// program that kept an item wherever it runs, so a `runner` or a `harbor` started by an agent must not read one for it.
+/// Elsewhere what is kept is in files, which the sandbox hides.
+pub fn inside() -> bool {
+    std::fs::metadata(INSIDE).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 /// The place for a token called `name` on this machine: the keychain where there is one, else a file in `dir`.
 pub fn place(name: &str, dir: &Path) -> Kept {
     if has_keychain() {
@@ -170,6 +182,10 @@ impl Kept {
     /// The token kept here, if there is one.
     pub fn load(&self) -> io::Result<Option<String>> {
         match self {
+            // An agent would otherwise be given its person's token by running the program that kept it.
+            Kept::Keychain { .. } if inside() => {
+                Err(other("this was started inside the agents' sandbox, where nothing in the keychain is read"))
+            }
             Kept::Keychain { item } => keychain::load(item),
             Kept::File { path } => match std::fs::read_to_string(path) {
                 Ok(token) => Ok(Some(token.trim().to_owned()).filter(|t| !t.is_empty())),

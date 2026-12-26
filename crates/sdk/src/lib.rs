@@ -124,6 +124,12 @@ async fn send_up_to(r: reqwest::RequestBuilder, tries: u32) -> Result<Value, Err
     }
 }
 
+/// Text from a server or an agent, for a terminal: without the characters that would do something to it. An agent
+/// repeats what it read, and what it read can be anyone's; an organization is called what its admin likes.
+pub fn shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
 /// The saved file, or nothing if it is missing or not JSON.
 pub fn read_saved(file: &Path) -> Value {
     std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)

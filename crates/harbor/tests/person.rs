@@ -31,11 +31,15 @@ async fn harbor(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
         .env("SB_ADMIN_TOKEN", "test-admin")
         .env("HARBOR_HOME", dir.join("home"))
         .env("HARBOR_TOKEN_STORE", "file")
+        .env_remove("HARBOR_TOKEN")
         .current_dir(dir)
         .output()
         .await
         .expect("harbor runs");
-    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    let err = String::from_utf8_lossy(&out.stderr);
+    // Whose sign-in it used, which it says every time.
+    let err: String = err.split_inclusive('\n').filter(|l| !l.starts_with("(as this folder's")).collect();
+    (out.status.success(), format!("{}{err}", String::from_utf8_lossy(&out.stdout)))
 }
 
 /// Run a `harbor` command that must succeed. Gives what it printed.

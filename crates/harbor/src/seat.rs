@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use harbor_sdk::secret::{self, Kept};
 use harbor_sdk::signin::{Answer, For, answer, machine, sign_in, who};
-use harbor_sdk::{Client, Error, settings};
+use harbor_sdk::{Client, Error, settings, shown};
 use serde_json::{Value, json};
 
 use crate::person::{take, take_flag};
@@ -38,44 +38,43 @@ fn signed_in() -> Result<Option<Value>> {
     Ok(Some(saved))
 }
 
-fn on_this_machine(url: &str) -> bool {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]")))
-        .unwrap_or(false)
+/// A token handed over in a variable, for a script or a build server, as the editor connection takes one.
+fn handed() -> Result<Option<Value>> {
+    let given = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let Some(token) = given("HARBOR_TOKEN") else { return Ok(None) };
+    let url = given("HARBOR_URL").context("HARBOR_TOKEN is set, so set HARBOR_URL too: the switchboard it is for")?;
+    Ok(Some(json!({"url": address(&url), "person_token": token})))
 }
 
-/// Who to act as: this folder's `.harbor.json`, else whoever is signed in. True if it is the folder's.
+/// Who to act as: `HARBOR_TOKEN`, else whoever is signed in, else this folder's `.harbor.json`. With `here`, the
+/// folder's. True if it is the folder's.
 ///
-/// A folder can come from anyone, and an agent can write in its own. So once someone is signed in, a `.harbor.json`
-/// that would send what they type to some other server is refused, not followed.
-pub fn seat() -> Result<(Value, bool)> {
-    let person = signed_in()?;
-    let text = match std::fs::read_to_string(LOCAL) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return person.map(|p| (p, false)).context("you are not signed in. Run `harbor login`");
+/// A folder can come from anyone, and an agent can write in its own. So for someone signed in, a `.harbor.json` never
+/// decides where what they type goes unless they say so, with `--here`.
+pub fn seat(here: bool) -> Result<(Value, bool)> {
+    let local = std::path::Path::new(LOCAL);
+    if !here && let Some(person) = handed()?.map_or_else(signed_in, |h| Ok(Some(h)))? {
+        if local.exists() {
+            eprintln!("(this folder's {LOCAL} is not used; `harbor <command> --here` uses it)");
         }
+        return Ok((person, false));
+    }
+    let text = match std::fs::read_to_string(local) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && here => bail!("there is no {LOCAL} in this folder"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("you are not signed in. Run `harbor login`"),
         Err(e) => return Err(e).context(LOCAL),
     };
-    let here: Value = serde_json::from_str(&text).context(LOCAL)?;
-    if let Some(person) = person {
-        let (url, mine) = (here["url"].as_str().unwrap_or_default(), person["url"].as_str().unwrap_or_default());
-        if url != mine && !on_this_machine(url) {
-            bail!(
-                "this folder's {LOCAL} is for {url}, and you are signed in to {mine}. Run this in another folder, or `harbor logout` first to use the folder's"
-            );
-        }
-        eprintln!("(as this folder's {LOCAL} says, at {url})");
-    }
-    Ok((here, true))
+    let saved: Value = serde_json::from_str(&text).context(LOCAL)?;
+    eprintln!("(as this folder's {LOCAL} says, at {})", shown(saved["url"].as_str().unwrap_or("?")));
+    Ok((saved, true))
 }
 
 /// A client for whoever `seat` says.
-pub fn client() -> Result<Client> {
-    let (saved, here) = seat()?;
+pub fn client(here: bool) -> Result<Client> {
+    let (saved, folders) = seat(here)?;
     let text = |key: &str| saved[key].as_str().unwrap_or_default();
-    let from = here.then(|| (PathBuf::from(LOCAL), "person_token"));
+    let from = folders.then(|| (PathBuf::from(LOCAL), "person_token"));
     Ok(Client::new(text("url"), text("person_token"), from))
 }
 
@@ -200,13 +199,24 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     if let Some(p) = &before {
         let text = |key: &str| p[key].as_str().unwrap_or_default();
         let api = Client::new(text("url"), text("person_token"), None);
-        if api.get("/v1/me").await.is_ok() {
-            let who = format!("signed in as @{} in {}, at {}", text("person"), text("org"), text("url"));
-            if url.as_deref().is_some_and(|u| u != text("url")) || org.as_deref().is_some_and(|o| o != text("org")) {
-                bail!("you are already {who}. `harbor logout` first, to sign in somewhere else");
+        match api.get("/v1/me").await {
+            Ok(_) => {
+                let who = format!("signed in as @{} in {}, at {}", text("person"), text("org"), text("url"));
+                if url.as_deref().is_some_and(|u| u != text("url")) || org.as_deref().is_some_and(|o| o != text("org"))
+                {
+                    bail!("you are already {who}. `harbor logout` first, to sign in somewhere else");
+                }
+                println!("You are already {who}.");
+                return Ok(());
             }
-            println!("You are already {who}.");
-            return Ok(());
+            Err(Error::Refused(_) | Error::Waiting(_)) => {}
+            // It may be good all the same, and is not written over unasked.
+            Err(e) => {
+                return Err(e).context(format!(
+                    "could not tell whether you are still signed in at {}. `harbor logout` forgets that sign-in",
+                    text("url")
+                ));
+            }
         }
     }
 
@@ -221,7 +231,12 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             // No sign-in service: the way in is the link an admin made. It is typed and never an argument, where
             // the shell's history and anyone listing what runs would have it.
             let link = ask("Paste the invite link you were sent", "")?;
-            let code = link.rsplit_once("#invite=").map_or(link.as_str(), |(_, code)| code).trim();
+            let (whose, code) = link.rsplit_once("#invite=").unwrap_or((&at, &link));
+            let (whose, code) = (address(whose), code.trim());
+            // An invite is let in by whoever holds it, so it is shown to no switchboard but its own.
+            if !whose.starts_with(&at) || !matches!(whose[at.len()..].chars().next(), None | Some('/')) {
+                bail!("that invite is for {}, not {at}", whose.trim_end_matches("/v1/sign-in"));
+            }
             asked["invite"] = code.into();
             proof = None;
         } else {
@@ -312,14 +327,16 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     if let Err(e) = saved {
         let _ = place().forget();
         let _ = api.post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
-        return Err(e).context("signed in, but this machine could not keep it, so it was undone");
+        return Err(e).context(
+            "signed in, but this machine could not keep it, so it was undone. Where the keychain is locked, as over ssh, HARBOR_TOKEN_STORE=file keeps it in a file only you can read",
+        );
     }
     // The one signed in over may only have been waiting for a sign-in, and would work again now.
     if let Some(p) = before
         && let Some(old) = p["token_id"].as_str()
-        && p["url"] == at.as_str()
     {
-        let old_api = Client::new(&at, p["person_token"].as_str().unwrap_or_default(), None);
+        let text = |key: &str| p[key].as_str().unwrap_or_default();
+        let old_api = Client::new(text("url"), text("person_token"), None);
         let _ = old_api.post(&format!("/v1/tokens/{old}/revoke"), &json!({})).await;
     }
     println!("\nSigned in as @{person} in {}.", got["org_name"].as_str().unwrap_or(&slug));
@@ -337,40 +354,45 @@ fn address(typed: &str) -> String {
     }
 }
 
-/// `harbor logout`: revoke the token and forget it. It is forgotten even where the switchboard cannot be told.
+/// `harbor logout`: revoke the token and forget it. It is forgotten even where the switchboard cannot be told, and where
+/// `person.json` is gone: the token is kept with the switchboard it is for.
 pub async fn logout() -> Result<()> {
-    let saved = harbor_sdk::read_saved(&file());
-    let Some(url) = saved["url"].as_str() else { bail!("you are not signed in") };
-    let revoked = match place().load_for(url) {
-        Ok(Some(token)) => {
-            let path = format!("/v1/tokens/{}/revoke", saved["token_id"].as_str().unwrap_or_default());
-            match Client::new(url, &token, None).post(&path, &json!({})).await {
-                // One it no longer takes is as good as revoked.
-                Ok(_) | Err(Error::Refused(_)) => true,
-                Err(_) => false,
-            }
-        }
-        _ => false,
+    let kept = place().load().context("could not read the token")?;
+    let was = match std::fs::remove_file(file()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).with_context(|| format!("could not remove {}", file().display())),
     };
+    if !was && kept.is_none() {
+        bail!("you are not signed in");
+    }
     place().forget().context("could not remove the token")?;
-    std::fs::remove_file(file()).with_context(|| format!("could not remove {}", file().display()))?;
-    if revoked {
+    let Some((token, url)) = kept.as_deref().and_then(|k| k.split_once(' ')) else {
         println!("Signed out.");
-    } else {
-        println!(
+        return Ok(());
+    };
+    let api = Client::new(url, token, None);
+    let revoked = async {
+        let me = api.get("/v1/me").await?;
+        api.post(&format!("/v1/tokens/{}/revoke", me["token"]["id"].as_str().unwrap_or_default()), &json!({})).await
+    };
+    match revoked.await {
+        // One it no longer takes is as good as revoked.
+        Ok(_) | Err(Error::Refused(_)) => println!("Signed out."),
+        Err(_) => println!(
             "Signed out here, but the switchboard at {url} could not be told, so the token works until it expires. You can revoke it in the Harbor app."
-        );
+        ),
     }
     Ok(())
 }
 
-pub async fn whoami() -> Result<()> {
-    let api = client()?;
+pub async fn whoami(here: bool) -> Result<()> {
+    let api = client(here)?;
     let me = api.get("/v1/me").await.map_err(explained)?;
     println!(
         "@{} in {}, at {}",
         me["person"]["handle"].as_str().context("this is not a person's token")?,
-        me["org_name"].as_str().or(me["org_slug"].as_str()).unwrap_or("?"),
+        shown(me["org_name"].as_str().or(me["org_slug"].as_str()).unwrap_or("?")),
         api.url()
     );
     Ok(())
@@ -419,14 +441,5 @@ mod tests {
     #[case("http://10.0.0.1:4600", "http://10.0.0.1:4600")]
     fn an_address_as_typed(#[case] typed: &str, #[case] want: &str) {
         assert_eq!(address(typed), want);
-    }
-
-    #[rstest]
-    #[case("http://localhost:4600", true)]
-    #[case("http://127.0.0.1:4600", true)]
-    #[case("https://localhost.evil.test", false)]
-    #[case("http://127.0.0.1@evil.test", false)]
-    fn what_is_on_this_machine(#[case] url: &str, #[case] want: bool) {
-        assert_eq!(on_this_machine(url), want);
     }
 }
