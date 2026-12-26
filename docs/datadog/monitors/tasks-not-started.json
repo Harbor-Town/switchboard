@@ -1,0 +1,17 @@
+{
+  "name": "Harbor switchboard: no runner starts what agents are asked",
+  "type": "query alert",
+  "query": "sum(last_15m):default_zero(sum:harbor.sb_tasks_opened.count{*}.as_count()) - default_zero(sum:harbor.sb_tasks_started.count{*}.as_count()) > 5",
+  "message": "Over fifteen minutes, more than five tasks were opened that no runner started. The runners are away: look at the machines agents run on.\n\nWhat each metric says: https://github.com/Harbor-Town/switchboard#watching-a-switchboard",
+  "tags": [
+    "service:switchboard"
+  ],
+  "options": {
+    "thresholds": {
+      "critical": 5
+    },
+    "notify_no_data": false,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

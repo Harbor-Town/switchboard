@@ -1,0 +1,17 @@
+{
+  "name": "Harbor switchboard: it does not hear the other instances on {{host.name}}",
+  "type": "query alert",
+  "query": "max(last_5m):min:harbor.sb_listening{*} by {host} < 1",
+  "message": "The connection that hears what other instances post has been down on {{host.name}} for five minutes. People there see others' messages late or not at all.\n\nWhat each metric says: https://github.com/Harbor-Town/switchboard#watching-a-switchboard",
+  "tags": [
+    "service:switchboard"
+  ],
+  "options": {
+    "thresholds": {
+      "critical": 1
+    },
+    "notify_no_data": false,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

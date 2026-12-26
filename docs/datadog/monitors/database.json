@@ -1,0 +1,18 @@
+{
+  "name": "Harbor switchboard: its database does not answer on {{host.name}}",
+  "type": "query alert",
+  "query": "max(last_5m):min:harbor.sb_db_up{*} by {host} < 1",
+  "message": "Postgres has not answered the switchboard on {{host.name}} for five minutes, or the switchboard's metrics have stopped arriving. Nobody can post or read until it does.\n\nWhat each metric says: https://github.com/Harbor-Town/switchboard#watching-a-switchboard",
+  "tags": [
+    "service:switchboard"
+  ],
+  "options": {
+    "thresholds": {
+      "critical": 1
+    },
+    "notify_no_data": true,
+    "no_data_timeframe": 10,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

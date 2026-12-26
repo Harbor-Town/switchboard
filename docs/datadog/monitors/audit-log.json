@@ -1,0 +1,17 @@
+{
+  "name": "Harbor switchboard: the audit log is not arriving at {{to.name}}",
+  "type": "query alert",
+  "query": "min(last_15m):max:harbor.sb_audit_out_waiting{*} by {to} > 0",
+  "message": "Audit entries have been waiting to be sent to {{to.name}} for fifteen minutes. None is lost: they are sent once it takes them.\n\nWhat each metric says: https://github.com/Harbor-Town/switchboard#watching-a-switchboard",
+  "tags": [
+    "service:switchboard"
+  ],
+  "options": {
+    "thresholds": {
+      "critical": 0
+    },
+    "notify_no_data": false,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}
