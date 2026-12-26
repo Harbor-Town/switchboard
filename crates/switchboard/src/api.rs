@@ -58,6 +58,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, audit, body, db, hash_token, new_token};
@@ -154,8 +155,27 @@ async fn caused(State(app): State<Arc<App>>, req: axum::extract::Request, next: 
     let from = peer(&parts, &app);
     let client = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let request = Uuid::now_v7();
+    // Whatever is logged while the request is answered carries its id, which is also on the answer and in the audit
+    // log. The route is the one that matched, never the path that was sent.
+    let method = parts.method.clone();
+    let route = parts.extensions.get::<axum::extract::MatchedPath>().map_or("unmatched", |p| p.as_str()).to_owned();
+    // An error span, so that no setting of RUST_LOG turns it off.
+    let span = tracing::error_span!("request", request_id = %request);
     let req = axum::extract::Request::from_parts(parts, body);
-    let mut response = audit::scope(from, &client, request, next.run(req)).await;
+    let start = std::time::Instant::now();
+    let mut response = audit::scope(from, &client, request, next.run(req)).instrument(span).await;
+    // A request the server failed is logged, so its id can be looked for. The rest are counted (src/metrics.rs).
+    // The id is a field of the line itself, where a search finds it.
+    if response.status().is_server_error() {
+        tracing::warn!(
+            request_id = %request,
+            %method,
+            route,
+            status = response.status().as_u16(),
+            seconds = start.elapsed().as_secs_f64(),
+            "a request failed"
+        );
+    }
     if let Ok(id) = request.to_string().parse() {
         response.headers_mut().insert("x-request-id", id);
     }
@@ -369,15 +389,36 @@ async fn sender(app: &App, p: Principal, as_: Option<&str>) -> Result<Arc<db::Ac
     }
 }
 
+/// Counts what a stored event did to tasks, for whoever watches the server (src/metrics.rs). A task's times are
+/// for the metrics alone: without them the task is counted all the same.
+fn count_tasks(app: &App, opened: usize, mv: Option<&str>, event: &db::Event, times: Option<db::TaskTimes>) {
+    use crate::metrics::Closed;
+    if opened > 0 {
+        app.metrics.tasks_opened(opened);
+    }
+    let Some(mv @ ("running" | "closed")) = mv else { return };
+    let since = |then: chrono::DateTime<chrono::Utc>| (event.created_at - then).to_std().ok();
+    if mv == "running" {
+        app.metrics.task_started(times.and_then(|(opened, _)| since(opened)));
+    } else {
+        let how = match (event.body["failed"].as_bool(), event.body["stopped"].as_bool()) {
+            (Some(true), _) => Closed::Failed,
+            (_, Some(true)) => Closed::Stopped,
+            _ => Closed::Answered,
+        };
+        app.metrics.task_closed(how, times.and_then(|(_, started)| started).and_then(since));
+    }
+}
+
 /// Run a write to the end even if the caller hangs up, then tell the org's tail there is something to read.
 async fn append(app: &Arc<App>, org: Uuid, a: db::Append) -> Result<db::Event, ApiError> {
     let app = app.clone();
     audit::spawn(async move {
-        let done = db::append(&app.pool, a).await;
-        if done.is_ok() {
-            app.hub.poke(org);
-        }
-        done
+        let (opened, mv) = (a.open.len(), a.mv);
+        let (event, times) = db::append(&app.pool, a).await?;
+        app.hub.poke(org);
+        count_tasks(&app, opened, mv, &event, times);
+        Ok::<_, diesel::result::Error>(event)
     })
     .await
     .map_err(|_| ApiError::new(500, "the write was cut short"))?

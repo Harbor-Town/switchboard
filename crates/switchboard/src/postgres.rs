@@ -82,9 +82,16 @@ fn whole(e: &dyn std::error::Error) -> String {
 
 /// A connection to the Postgres at this address.
 pub async fn connect(url: &str, tls: &Tls) -> diesel::ConnectionResult<AsyncPgConnection> {
-    let (client, connection) = tokio_postgres::connect(&address(url), tls.clone())
-        .await
-        .map_err(|e| ConnectionError::BadConnection(whole(&e)))?;
+    let mut config: tokio_postgres::Config =
+        address(url).parse().map_err(|e: tokio_postgres::Error| ConnectionError::BadConnection(whole(&e)))?;
+    // A connection that dies without a word, as when a load balancer drops it or the database fails over, is found
+    // out in under a minute. The system's own wait is about two hours.
+    config
+        .keepalives_idle(std::time::Duration::from_secs(30))
+        .keepalives_interval(std::time::Duration::from_secs(10))
+        .keepalives_retries(3);
+    let (client, connection) =
+        config.connect(tls.clone()).await.map_err(|e| ConnectionError::BadConnection(whole(&e)))?;
     AsyncPgConnection::try_from_client_and_connection(client, connection).await
 }
 

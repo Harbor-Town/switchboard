@@ -220,15 +220,28 @@ route it matched (`/v1/tasks/{id}`), never the path that was sent. Each instance
 | `sb_streams_open{who}` | Streams open now, people's and runners'. `sb_streams_opened_total` counts every one opened. |
 | `sb_streams_behind_total` | Times a stream read too slowly and went back to the database for what it missed. |
 | `sb_orgs_live` | Orgs with a stream open on this instance now. |
-| `sb_listening`, `sb_listens_total` | Whether the connection that hears the other instances is up, and how often it was made. |
+| `sb_listening`, `sb_listens_total`, `sb_listen_heard_timestamp_seconds` | Whether the connection that hears the other instances is up, how often it was made, and when it last heard anything. It is asked every ten seconds, and one that does not hear is made again. |
+| `sb_tasks_opened_total`, `sb_tasks_started_total`, `sb_tasks_closed_total{outcome}` | Tasks: an agent was asked, a runner started the turn, and the reply came, as `answered`, `stopped` or `failed`. |
+| `sb_task_wait_seconds`, `sb_task_run_seconds` | How long a task waited for a runner to start it, and how long its turn took, as histograms. |
 | `sb_db_up`, `sb_db_ping_seconds` | Whether Postgres answered this scrape within two seconds, and how fast, on a connection kept for scrapes: one more than `SB_POOL`. A busy pool shows in `sb_db_waiting`, not here. |
 | `sb_db_connections{state}`, `sb_db_waiting` | The pool: `max`, `open` and `idle` connections, and requests waiting for one. |
 | `sb_build_info{version,protocol}`, `process_start_time_seconds` | What is running, and since when. |
 
 Worth an alert: `sb_db_up == 0`; `sb_listening == 0` for a minute (what other instances post is not reaching this
 one's streams); `sb_db_waiting > 0` for minutes (raise `SB_POOL`, or the database is slow); any steady rate of 5xx;
-and the 99th percentile of `sb_http_request_seconds` for `POST /v1/messages` above a second. `GET /healthz` says only
-that the process answers, and is what a load balancer asks.
+the 99th percentile of `sb_http_request_seconds` for `POST /v1/messages` above a second; a rising share of
+`sb_tasks_closed_total{outcome="failed"}`; and `sb_task_wait_seconds` growing, which is runners that are away or
+have too much to do. `GET /healthz` says only that the process answers, and is what a load balancer asks.
+
+`SB_LOG=json` (the installer's `--log json`) makes each line the server logs one JSON object, for a log collector:
+`timestamp`, `level`, `message` and `target`. A request the server failed is logged as `a request failed` with its
+`request_id`, `method`, `route`, `status` and `seconds`; the `request_id` is the `x-request-id` the request was
+answered with and the `request_id` of what it wrote in the audit log. Whatever else is logged while a request is
+answered has the same id as `span.request_id`. `RUST_LOG=debug` logs more.
+
+The metric names and labels above, and the fields of a JSON log line, are kept from one version to the next as the
+protocol is: your dashboards and alerts are built on them. [docs/observability.md](docs/observability.md) has the
+settings for Datadog, Prometheus and Grafana, and the OpenTelemetry Collector.
 
 ## Asking the identity provider again
 

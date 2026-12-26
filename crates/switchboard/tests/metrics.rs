@@ -1,7 +1,8 @@
 //! What whoever runs a switchboard can watch at `/metrics` (src/metrics.rs).
 
 use pretty_assertions::assert_eq;
-use switchboard::testing::TestServer;
+use serde_json::json;
+use switchboard::testing::{Org, TestServer};
 
 /// The value of the one line of `text` that starts with `line`.
 fn value(text: &str, line: &str) -> f64 {
@@ -84,4 +85,60 @@ async fn metrics_are_not_served_where_people_reach_the_server() {
     let server = TestServer::start().await;
     let answer = reqwest::get(format!("{}/metrics", server.url())).await.unwrap();
     assert_eq!(answer.status(), 404);
+}
+
+/// Four tasks: one answered, one stopped, one failed, and one closed before any turn started.
+#[tokio::test]
+async fn tasks_are_counted_as_they_open_start_and_close() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut tasks = Vec::new();
+    for text in ["one", "two", "three", "four"] {
+        tasks.push(org.ask(&fox, text).await);
+    }
+    for task in &tasks[..3] {
+        org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
+    }
+    let close = async |task: &str, flag: Option<&str>| {
+        let mut reply = json!({"as": fox, "closes": task, "text": "so far"});
+        if let Some(flag) = flag {
+            reply[flag] = json!(true);
+        }
+        org.runner.post("/v1/messages", reply).await.ok();
+    };
+    close(&tasks[0], None).await;
+    close(&tasks[1], Some("stopped")).await;
+    close(&tasks[2], Some("failed")).await;
+    close(&tasks[3], Some("failed")).await;
+
+    let text = org.server.metrics().await;
+    assert_eq!(value(&text, "sb_tasks_opened_total "), 4.0);
+    assert_eq!(value(&text, "sb_tasks_started_total "), 3.0);
+    assert_eq!(value(&text, r#"sb_tasks_closed_total{outcome="answered"}"#), 1.0);
+    assert_eq!(value(&text, r#"sb_tasks_closed_total{outcome="stopped"}"#), 1.0);
+    assert_eq!(value(&text, r#"sb_tasks_closed_total{outcome="failed"}"#), 2.0);
+    assert_eq!(value(&text, "sb_task_wait_seconds_count "), 3.0, "a task waits until its turn starts");
+    assert_eq!(value(&text, r#"sb_task_wait_seconds_bucket{le="+Inf"}"#), 3.0);
+    assert_eq!(value(&text, "sb_task_run_seconds_count "), 3.0, "a turn that never started did not run");
+    assert!(value(&text, "sb_task_run_seconds_sum ") < 60.0, "a turn here takes a moment");
+    assert!(!text.contains(&fox) && !tasks.iter().any(|t| text.contains(t)), "no agent or task is named");
+}
+
+/// A message that fails to be stored opens nothing, and a retry under the same key is one task, not two.
+#[tokio::test]
+async fn a_task_is_counted_once_however_often_its_message_is_sent() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let ask = json!({"to": [fox], "text": "once", "idempotency_key": "k1"});
+    org.me.post("/v1/messages", ask.clone()).await.ok();
+    org.me.post("/v1/messages", ask).await.ok();
+    assert_eq!(value(&org.server.metrics().await, "sb_tasks_opened_total "), 1.0);
+}
+
+#[tokio::test]
+async fn when_the_listening_connection_last_heard_anything_is_reported() {
+    let server = TestServer::start().await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let heard = value(&server.metrics().await, "sb_listen_heard_timestamp_seconds ");
+    assert!((now - 60.0..=now + 60.0).contains(&heard), "heard at {heard}, and it is {now}");
 }

@@ -193,3 +193,90 @@ async fn an_invite_on_a_server_with_an_issuer_prints_the_code_a_mailing_service_
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Start `switchboard` beside a test server's database with `SB_LOG` set so, and give the first line it logs. A
+/// second value is what it printed if it stopped instead.
+async fn first_log_line(log: &str) -> Result<String, String> {
+    use tokio::io::AsyncBufReadExt;
+    let org = Org::new().await;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_switchboard"))
+        .env("DATABASE_URL", org.server.database_url())
+        .env("SB_LISTEN", "127.0.0.1:0")
+        .env("SB_LOG", log)
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env_remove("SB_METRICS")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("switchboard runs");
+    let mut lines = tokio::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    match tokio::time::timeout(switchboard::testing::PATIENCE, lines.next_line()).await.expect("it says something") {
+        Ok(Some(line)) => Ok(line),
+        _ => {
+            let out = server.wait_with_output().await.unwrap();
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_server_logs_json_when_asked_and_a_line_to_read_when_not() {
+    let line = first_log_line("json").await.unwrap();
+    let logged: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
+    assert_eq!(logged["level"], "INFO");
+    assert!(logged["timestamp"].is_string(), "{line}");
+    assert!(logged["message"].as_str().is_some_and(|m| m.contains("listening on")), "{line}");
+
+    let line = first_log_line("text").await.unwrap();
+    assert!(serde_json::from_str::<Value>(&line).is_err() && line.contains("listening on"), "{line}");
+
+    let refused = first_log_line("xml").await.unwrap_err();
+    assert!(refused.contains("SB_LOG: `xml` is neither `text` nor `json`"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_request_the_server_failed_is_logged_with_the_id_it_was_answered_with() {
+    use diesel_async::SimpleAsyncConnection;
+    use tokio::io::AsyncBufReadExt;
+    let org = Org::new().await;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_switchboard"))
+        .env("DATABASE_URL", org.server.database_url())
+        .env("SB_LISTEN", "127.0.0.1:0")
+        .env("SB_LOG", "json")
+        .env("RUST_LOG", "info")
+        .env_remove("SB_METRICS")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("switchboard runs");
+    let mut lines = tokio::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut next = async || -> Value {
+        let line = tokio::time::timeout(switchboard::testing::PATIENCE, lines.next_line()).await;
+        serde_json::from_str(&line.expect("it says something").unwrap().expect("a line")).expect("JSON")
+    };
+    let said = next().await;
+    let url = said["message"].as_str().unwrap().split("listening on ").nth(1).expect("its address").to_owned();
+
+    // A database with a table gone is the server's failure and not the caller's.
+    let (person, _) = org.person("ada").await;
+    org.server.pool().get().await.unwrap().batch_execute("ALTER TABLE conversation RENAME TO gone").await.unwrap();
+    let asked = reqwest::Client::new().get(format!("{url}/v1/conversations")).bearer_auth(&person.token);
+    let answer = asked.send().await.unwrap();
+    assert_eq!(answer.status(), 500);
+    let id = answer.headers()["x-request-id"].to_str().unwrap().to_owned();
+
+    let failed = loop {
+        let line = next().await;
+        if line["message"] == "a request failed" {
+            break line;
+        }
+    };
+    assert_eq!(failed["request_id"], id, "{failed}");
+    assert_eq!(failed["level"], "WARN");
+    assert_eq!(failed["method"], "GET");
+    assert_eq!(failed["route"], "/v1/conversations");
+    assert_eq!(failed["status"], 500);
+    assert!(failed["seconds"].is_number(), "{failed}");
+}

@@ -27,12 +27,66 @@ const BOUNDS: [f64; 11] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5
 /// How long a scrape waits for the database to answer before it says the database is not there.
 const DATABASE_WAIT: Duration = Duration::from_secs(2);
 
-/// How long requests of one kind took: how many fell under each bound, and their sum.
-#[derive(Default)]
-struct Times {
-    under: [u64; BOUNDS.len()],
+/// The upper bounds of how long a task waited or ran, in seconds: a turn is seconds to an hour, not milliseconds.
+const TASK_BOUNDS: [f64; 9] = [1.0, 5.0, 15.0, 30.0, 60.0, 300.0, 900.0, 3600.0, 14400.0];
+
+/// How long things of one kind took: how many fell under each bound, and their sum.
+struct Times<const N: usize = { BOUNDS.len() }> {
+    under: [u64; N],
     count: u64,
     seconds: f64,
+}
+
+impl<const N: usize> Default for Times<N> {
+    fn default() -> Self {
+        Self { under: [0; N], count: 0, seconds: 0.0 }
+    }
+}
+
+impl<const N: usize> Times<N> {
+    fn took(&mut self, bounds: [f64; N], seconds: f64) {
+        for (under, bound) in self.under.iter_mut().zip(bounds) {
+            if seconds <= bound {
+                *under += 1;
+            }
+        }
+        self.count += 1;
+        self.seconds += seconds;
+    }
+
+    /// The histogram's lines under `name`, with `labels` on each: either empty or ending in a comma.
+    fn write(&self, out: &mut String, name: &str, labels: &str, bounds: [f64; N]) {
+        for (under, bound) in self.under.iter().zip(bounds) {
+            let _ = writeln!(out, "{name}_bucket{{{labels}le=\"{bound}\"}} {under}");
+        }
+        let _ = writeln!(out, "{name}_bucket{{{labels}le=\"+Inf\"}} {}", self.count);
+        let bare = labels.trim_end_matches(',');
+        let bare = if bare.is_empty() { String::new() } else { format!("{{{bare}}}") };
+        let _ = writeln!(out, "{name}_sum{bare} {}", self.seconds);
+        let _ = writeln!(out, "{name}_count{bare} {}", self.count);
+    }
+}
+
+/// How a task was closed, as its reply says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closed {
+    Answered,
+    Stopped,
+    Failed,
+}
+
+/// Tasks this instance was asked to open, start and close. An instance counts what it was asked itself, so the
+/// instances' numbers add up to the server's.
+#[derive(Default)]
+struct Tasks {
+    opened: u64,
+    started: u64,
+    /// Answered, stopped, failed.
+    closed: [u64; 3],
+    /// From a task being opened to its turn starting: how long it waited for a runner.
+    waited: Times<{ TASK_BOUNDS.len() }>,
+    /// From a turn starting to its reply.
+    ran: Times<{ TASK_BOUNDS.len() }>,
 }
 
 #[derive(Default)]
@@ -47,6 +101,10 @@ pub struct Metrics {
     /// When this process started, in seconds since 1970.
     started: f64,
     requests: Mutex<Requests>,
+    tasks: Mutex<Tasks>,
+    /// When the connection that hears the other instances last heard anything, its own probe included, in seconds
+    /// since 1970. 0 until it has.
+    pub heard_at: AtomicU64,
     /// Streams that have been opened, ever. How many are open now is counted where they are limited.
     pub streams_opened: AtomicU64,
     /// Times a stream read too slowly to keep up and went back to the database for what it missed.
@@ -65,6 +123,8 @@ impl Default for Metrics {
         Self {
             started: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
             requests: Mutex::default(),
+            tasks: Mutex::default(),
+            heard_at: AtomicU64::new(0),
             streams_opened: AtomicU64::new(0),
             streams_behind: AtomicU64::new(0),
             listening: tokio::sync::watch::Sender::new(false),
@@ -112,14 +172,36 @@ impl Metrics {
         let seconds = took.as_secs_f64();
         let mut r = self.requests.lock().unwrap();
         *r.answered.entry((method, route.to_owned(), status)).or_default() += 1;
-        let t = r.took.entry((method, route.to_owned())).or_default();
-        for (under, bound) in t.under.iter_mut().zip(BOUNDS) {
-            if seconds <= bound {
-                *under += 1;
-            }
+        r.took.entry((method, route.to_owned())).or_default().took(BOUNDS, seconds);
+    }
+
+    /// Tasks were opened by a message.
+    pub fn tasks_opened(&self, n: usize) {
+        self.tasks.lock().unwrap().opened += n as u64;
+    }
+
+    /// A task's turn started, this long after the task was opened.
+    pub fn task_started(&self, waited: Option<Duration>) {
+        let mut t = self.tasks.lock().unwrap();
+        t.started += 1;
+        if let Some(waited) = waited {
+            t.waited.took(TASK_BOUNDS, waited.as_secs_f64());
         }
-        t.count += 1;
-        t.seconds += seconds;
+    }
+
+    /// A task was closed. `ran` is how long its turn took, for a task whose turn started.
+    pub fn task_closed(&self, how: Closed, ran: Option<Duration>) {
+        let mut t = self.tasks.lock().unwrap();
+        t.closed[how as usize] += 1;
+        if let Some(ran) = ran {
+            t.ran.took(TASK_BOUNDS, ran.as_secs_f64());
+        }
+    }
+
+    /// The connection that hears the other instances heard something just now.
+    pub fn heard(&self) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.heard_at.store(now, Ordering::Relaxed);
     }
 }
 
@@ -204,14 +286,33 @@ pub async fn render(app: &App) -> String {
         }
         head(&mut out, "sb_http_request_seconds", "histogram", "How long an answer took, by method and route.");
         for ((method, route), t) in &r.took {
-            let labels = format!("method=\"{method}\",route=\"{route}\"");
-            for (under, bound) in t.under.iter().zip(BOUNDS) {
-                let _ = writeln!(out, "sb_http_request_seconds_bucket{{{labels},le=\"{bound}\"}} {under}");
-            }
-            let _ = writeln!(out, "sb_http_request_seconds_bucket{{{labels},le=\"+Inf\"}} {}", t.count);
-            let _ = writeln!(out, "sb_http_request_seconds_sum{{{labels}}} {}", t.seconds);
-            let _ = writeln!(out, "sb_http_request_seconds_count{{{labels}}} {}", t.count);
+            let labels = format!("method=\"{method}\",route=\"{route}\",");
+            t.write(&mut out, "sb_http_request_seconds", &labels, BOUNDS);
         }
+    }
+
+    {
+        let t = app.metrics.tasks.lock().unwrap();
+        one(&mut out, "sb_tasks_opened_total", "counter", "Tasks opened: an agent was asked something.", t.opened);
+        one(&mut out, "sb_tasks_started_total", "counter", "Tasks whose turn a runner started.", t.started);
+        head(
+            &mut out,
+            "sb_tasks_closed_total",
+            "counter",
+            "Tasks closed, by how: answered, stopped by someone, or failed.",
+        );
+        for (how, n) in ["answered", "stopped", "failed"].iter().zip(t.closed) {
+            let _ = writeln!(out, "sb_tasks_closed_total{{outcome=\"{how}\"}} {n}");
+        }
+        head(
+            &mut out,
+            "sb_task_wait_seconds",
+            "histogram",
+            "How long a task waited from being opened until a runner started its turn.",
+        );
+        t.waited.write(&mut out, "sb_task_wait_seconds", "", TASK_BOUNDS);
+        head(&mut out, "sb_task_run_seconds", "histogram", "How long a turn took, from its start to its reply.");
+        t.ran.write(&mut out, "sb_task_run_seconds", "", TASK_BOUNDS);
     }
 
     let (people, runners) = app.streams_open();
@@ -245,6 +346,13 @@ pub async fn render(app: &App) -> String {
         "counter",
         "Times that connection has been made. More than 1 means it was lost and made again.",
         app.metrics.listens.load(Ordering::Relaxed),
+    );
+    one(
+        &mut out,
+        "sb_listen_heard_timestamp_seconds",
+        "gauge",
+        "When that connection last heard anything, in seconds since 1970. The server asks it every few seconds, so one that falls behind the clock is dead and about to be made again.",
+        app.metrics.heard_at.load(Ordering::Relaxed),
     );
 
     let pool = app.pool.status();
