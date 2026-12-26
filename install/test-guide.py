@@ -79,6 +79,14 @@ class Terminal:
                 break
         return os.waitstatus_to_exitcode(os.waitpid(self.pid, 0)[1])
 
+    def goes_away(self, limit=60):
+        """Close the terminal under it, as a lost connection does: it is sent a hangup, and its reads fail."""
+        signal.signal(signal.SIGALRM, lambda *_: fail("it outlived its terminal", self.screen))
+        signal.alarm(limit)
+        os.close(self.fd)
+        os.waitpid(self.pid, 0)
+        signal.alarm(0)
+
 
 def untouched(what):
     if os.path.exists(DIR):
@@ -147,7 +155,8 @@ ok("for AWS it says what to make there, and stops")
 
 t = Terminal(*(["--guide", *IMAGE] if IMAGE else []))
 t.expect("Where will it run?")
-os.write(t.fd, b"\x03")
+# The Enter after it is for a Ctrl-C that lands just before the shell starts to read, which it acts on after the read.
+os.write(t.fd, b"\x03\n")
 if t.ends() == 0:
     fail("Ctrl-C was taken as an answer", t.screen)
 untouched("Ctrl-C")
@@ -180,8 +189,7 @@ t.answer("Can the internet reach", "")
 t.answer("Where is the database?", "")
 t.answer("(not shown)", SECRET)
 t.expect("How do people sign in?")
-os.kill(t.pid, signal.SIGHUP)
-t.ends()
+t.goes_away()
 if subprocess.run(["grep", "-rlq", "hunter2", "/tmp"]).returncode == 0:
     fail("a terminal that went away left the database's address behind")
 t = Terminal("--guide", "--domain", "sb.example.com")
