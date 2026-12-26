@@ -177,10 +177,11 @@ struct Site {
     server: TestServer,
     open: bool,
     made: Mutex<Vec<Value>>,
+    mailed: Mutex<Vec<Value>>,
 }
 
 async fn site(server: &TestServer, open: bool) -> (String, Arc<Site>) {
-    let it = Arc::new(Site { server: server.clone(), open, made: Mutex::default() });
+    let it = Arc::new(Site { server: server.clone(), open, made: Mutex::default(), mailed: Mutex::default() });
     let app = Router::new()
         .route(
             "/api/config",
@@ -211,6 +212,13 @@ async fn site(server: &TestServer, open: bool) -> (String, Arc<Site>) {
                 (axum::http::StatusCode::OK, Json(org))
             }),
         )
+        .route(
+            "/api/invites",
+            post(|State(s): State<Arc<Site>>, Json(asked): Json<Value>| async move {
+                s.mailed.lock().unwrap().push(asked);
+                Json(json!({"mailed": true}))
+            }),
+        )
         .with_state(it.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -222,7 +230,7 @@ async fn site(server: &TestServer, open: bool) -> (String, Arc<Site>) {
 async fn someone_new_to_harbor_makes_their_organization() {
     let server = TestServer::with_oidc().await;
     server.org("acme").await;
-    let (url, _site) = site(&server, true).await;
+    let (url, site) = site(&server, true).await;
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let to_site = |args: &[&str]| {
@@ -236,6 +244,12 @@ async fn someone_new_to_harbor_makes_their_organization() {
     assert_eq!(code, Some(0), "{said}{err}");
     assert!(said.contains("you are signed up") && said.contains("Signed in as @new in Acme"), "{said}");
     assert_eq!((&kept(dir)["org"], &kept(dir)["url"]), (&json!("acme-2"), &json!(server.url())));
+
+    // Who they invite is mailed by the site, as from the app.
+    let (_, said, err) = run(to_site(&["invite", "bob@example.test"]), "").await;
+    assert!(said.contains("they are mailed how to join"), "{said}{err}");
+    let mailed = site.mailed.lock().unwrap().clone();
+    assert!(mailed[0]["organization"] == "acme-2" && mailed[0]["code"].as_str().unwrap().starts_with("harbor_i_"));
 
     // Next time there is one, and nothing is asked.
     run(to_site(&["logout"]), "").await;
@@ -508,4 +522,117 @@ async fn an_agent_is_made_on_a_runner_of_ones_own() {
     assert!(err.contains("--runner") && err.contains("local") && err.contains("desk"), "{err}");
     assert!(make(&["agent", "owl", "--runner", "desk"]).await.1.contains("on runner `desk`"));
     assert!(make(&["rotate"]).await.2.contains("harbor logout"));
+}
+
+#[tokio::test]
+async fn a_group_is_made_spoken_in_read_and_left() {
+    let org = Org::new().await;
+    let (fox, _owl) = (org.agent("fox").await, org.agent("owl").await);
+    let (bob, _) = org.person("bob").await;
+    let dir = signed_in(&org);
+    let dir = dir.path();
+    let go = |args: &'static [&'static str]| run(harbor(dir, args), "");
+
+    assert_eq!(go(&["group", "new", "launch", "@fox", "bob"]).await.1, "made group launch\n");
+    // A slip in one name changes nothing.
+    assert!(go(&["group", "add", "launch", "owl", "nobody"]).await.2.contains("no one here is called @nobody"));
+    let (_, said, _) = go(&["groups"]).await;
+    assert!(said.starts_with("launch  ") && said.contains("@bob") && !said.contains("@owl"), "{said}");
+    assert_eq!(go(&["group", "add", "launch", "owl"]).await.1, "@owl is in launch\n");
+    assert_eq!(go(&["group", "remove", "launch", "owl"]).await.1, "@owl is out of launch\n");
+
+    // Only those named are asked, and an ask can be waited for there too.
+    let (code, _, err) = go(&["say", "launch", "good", "morning"]).await;
+    assert_eq!((code, err.as_str()), (Some(0), ""), "nobody was asked");
+    let (_, _, err) = go(&["say", "launch", "@fox,", "look?"]).await;
+    assert!(err.contains("@fox is asked"), "{err}");
+    let _turn = answering(&org, &fox, &[], json!({"text": "Done."})).await;
+    let (code, said, err) = go(&["ask", "--in", "launch", "fox", "now"]).await;
+    assert_eq!((code, said.as_str()), (Some(0), "Done.\n"), "{err}");
+
+    let (_, said, _) = go(&["log", "launch", "--last", "2"]).await;
+    let lines: Vec<_> = said.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!((lines.len(), lines[1], lines[3]), (4, "now", "Done."), "{said}");
+    assert!(lines[2].starts_with("@fox · "), "{said}");
+    let read_by_bob = bob.get("/v1/conversations").await.ok();
+    assert_eq!(read_by_bob["conversations"][0]["title"], "launch", "it was said where Bob reads it");
+
+    assert_eq!(go(&["group", "leave", "launch"]).await.1, "you left launch\n");
+    assert!(go(&["groups"]).await.2.contains("You are in no groups"));
+}
+
+#[tokio::test]
+async fn what_was_said_between_two_is_read_past_a_turn_of_many_steps() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let dir = dir.path();
+    assert!(run(harbor(dir, &["log", "fox"]), "").await.2.contains("nothing was said with @fox"));
+    let task = org.ask(&fox, "first").await;
+    org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
+    for _ in 0..210 {
+        let step = json!({"as": fox, "step": {"type": "tool_call_update", "id": "1", "status": "completed"}});
+        org.runner.post(&format!("/v1/tasks/{task}/steps"), step).await.ok();
+    }
+    org.runner.post("/v1/messages", json!({"as": fox, "closes": task, "text": "last"})).await.ok();
+    let (_, said, _) = run(harbor(dir, &["log", "@fox", "--json"]), "").await;
+    let texts: Vec<_> =
+        said.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["body"]["text"].clone()).collect();
+    assert_eq!(texts, ["first", "last"]);
+}
+
+#[tokio::test]
+async fn an_agent_is_stopped_by_its_name() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let tasks = [org.ask(&fox, "one").await, org.ask(&fox, "two").await];
+    let (code, said, err) = run(harbor(dir.path(), &["stop", "fox"]), "").await;
+    assert_eq!((code, said.lines().count()), (Some(0), 2), "{said}{err}");
+    for task in tasks {
+        assert!(!org.task(&task).await["stop_seq"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn a_computer_is_added_by_a_line_and_removed() {
+    let org = Org::new().await;
+    org.agent("fox").await;
+    let dir = signed_in(&org);
+    let dir = dir.path();
+    let go = |args: &'static [&'static str]| run(harbor(dir, args), "");
+    let (_, line, err) = go(&["computer", "add", "shed"]).await;
+    let code = line.split_whitespace().find(|w| w.starts_with("harbor_e_")).unwrap_or_else(|| panic!("{line}{err}"));
+    assert!(line.contains(&format!("| sh -s -- --url {} --code {code}", org.url())), "{line}");
+    let (_, said, _) = go(&["computers"]).await;
+    assert!(said.contains("local  away  @me") && said.contains("@fox") && said.contains("shed  waiting"), "{said}");
+
+    Caller::new(org.url(), "").post("/v1/enrol", json!({"code": code})).await.ok();
+    assert!(go(&["computers"]).await.1.contains("shed  away  @me  no agents"));
+    assert_eq!(go(&["computer", "remove", "shed"]).await.0, Some(0));
+    assert!(!go(&["computers"]).await.1.contains("shed"));
+    // One that has not come yet is taken back.
+    let (_, made, _) = go(&["computer", "add", "barn", "--json"]).await;
+    let made: Value = serde_json::from_str(&made).unwrap();
+    assert_eq!(go(&["computer", "remove", "barn"]).await.0, Some(0));
+    assert_eq!(Caller::new(org.url(), "").post("/v1/enrol", json!({"code": made["code"]})).await.status, 404);
+}
+
+#[tokio::test]
+async fn an_account_is_deleted_only_once_its_name_is_typed() {
+    let org = Org::new().await;
+    let (bob, _) = org.person("bob").await;
+    let dir = signed_in(&org);
+    let home = dir.path().join("home");
+    std::fs::write(home.join("person.json"), json!({"url": org.url(), "org": "acme", "person": "bob"}).to_string())
+        .unwrap();
+    std::fs::write(home.join("person-cli.token"), format!("{} {}", bob.token, org.url())).unwrap();
+    let delete = |typed: &'static str| run(harbor(dir.path(), &["account", "delete"]), typed);
+    let (code, _, err) = delete("yes\n").await;
+    assert!(code == Some(1) && err.contains("nothing was deleted"), "{err}");
+    bob.get("/v1/me").await.ok();
+    let (code, said, err) = delete("bob\n").await;
+    assert!(code == Some(0) && said.ends_with("Deleted.\n"), "{said}{err}");
+    assert_eq!(bob.get("/v1/me").await.status, 401);
+    assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
 }

@@ -18,7 +18,7 @@ use crate::seat::{client, explained};
 /// A stream says something at least this often, so one silent for longer is gone without having said so.
 const SILENCE: Duration = Duration::from_secs(75);
 
-const ASK: &str = "harbor ask [--json] [--no-wait] [--no-input] <agent> <text...>\n       what is piped in goes with the text, or is the text when there is none";
+const ASK: &str = "harbor ask [--json] [--no-wait] [--no-input] [--in <group>] <agent> <text...>\n       what is piped in goes with the text, or is the text when there is none";
 
 /// How long what is piped in may keep a question waiting before that is said.
 const PIPE: Duration = Duration::from_secs(3);
@@ -135,10 +135,10 @@ fn interrupts() -> Result<Interrupts> {
 
 /// Ask an agent, and wait for its reply: the message event that closes the task. Ctrl-C asks the agent to stop, and a
 /// second one leaves it to its work.
-async fn turn(api: &Client, to: &Agent, text: &str, show: &Show, ctrl_c: &mut Interrupts) -> Result<Value> {
+async fn turn(api: &Client, to: &Agent, said: &Said<'_>, show: &Show, ctrl_c: &mut Interrupts) -> Result<Value> {
     // Open before the message is sent, so nothing about the turn can be missed.
     let mut ws = api.stream(None).await.map_err(explained)?;
-    let task = send(api, to, text).await?;
+    let task = send(api, to, said).await?;
     let mut last = task.seq;
     if show.doing
         && let Some(r) = runner(api, &to.runner).await
@@ -234,8 +234,18 @@ struct Task {
     seq: i64,
 }
 
-async fn send(api: &Client, to: &Agent, text: &str) -> Result<Task> {
-    let sent = api.post("/v1/messages", &json!({"to": [to.id], "text": text})).await.map_err(explained)?;
+/// What is asked, and in which group if not between the two.
+struct Said<'a> {
+    text: &'a str,
+    group: Option<&'a Value>,
+}
+
+async fn send(api: &Client, to: &Agent, said: &Said<'_>) -> Result<Task> {
+    let mut body = json!({"to": [to.id], "text": said.text});
+    if let Some(group) = said.group {
+        body["conversation"] = group["id"].clone();
+    }
+    let sent = api.post("/v1/messages", &body).await.map_err(explained)?;
     let id = sent["body"]["opens"][0]["task"].as_str().context("the switchboard opened no task for that")?;
     Ok(Task { id: id.to_owned(), seq: sent["seq"].as_i64().unwrap_or_default() })
 }
@@ -255,27 +265,11 @@ fn piped() -> Result<String> {
     String::from_utf8(read.context("could not read what was piped in")?).context("what was piped in is not text")
 }
 
-/// `harbor ask`: ask an agent, wait, and print its answer.
-pub async fn ask(args: Vec<String>, here: bool) -> Result<()> {
-    let (mut as_json, mut no_wait, mut no_input, mut handle) = (false, false, false, None);
-    let mut rest = args.into_iter().peekable();
-    // Flags come before the text. All of that is the agent's to read, whatever it looks like.
-    while let Some(arg) = rest.next_if(|a| handle.is_none() || a.starts_with("--")) {
-        match arg.as_str() {
-            "--json" => as_json = true,
-            "--no-wait" => no_wait = true,
-            "--no-input" => no_input = true,
-            "--" => break,
-            flag if flag.starts_with('-') => bail!("harbor ask has no {flag}. It is\n       {ASK}"),
-            _ => handle = Some(arg),
-        }
-    }
-    let handle = handle.context(ASK)?;
-    let words: Vec<String> = rest.collect();
-    let api = client(here)?;
+/// What a command is to send: its words, with what is piped in after them, or that alone. None if there is neither.
+pub fn text_of(words: Vec<String>, no_input: bool) -> Result<Option<String>> {
     let no_input = no_input || std::io::stdin().is_terminal();
     if words.is_empty() && no_input {
-        bail!("{ASK}");
+        return Ok(None);
     }
     let input = if no_input { String::new() } else { piped()? };
     let text = match (words.is_empty(), input.trim().is_empty()) {
@@ -284,17 +278,45 @@ pub async fn ask(args: Vec<String>, here: bool) -> Result<()> {
         (false, false) => format!("{}\n\n{input}", words.join(" ")),
     };
     if text.trim().is_empty() {
-        bail!("there is nothing to ask: the text is empty");
+        bail!("there is nothing to send: the text is empty");
     }
+    Ok(Some(text))
+}
+
+/// `harbor ask`: ask an agent, wait, and print its answer.
+pub async fn ask(args: Vec<String>, here: bool) -> Result<()> {
+    let (mut as_json, mut no_wait, mut no_input, mut handle, mut group) = (false, false, false, None, None);
+    let mut rest = args.into_iter().peekable();
+    // Flags come before the text. All of that is the agent's to read, whatever it looks like.
+    while let Some(arg) = rest.next_if(|a| handle.is_none() || a.starts_with("--")) {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            "--no-wait" => no_wait = true,
+            "--no-input" => no_input = true,
+            "--in" => group = Some(rest.next().context(ASK)?),
+            "--" => break,
+            flag if flag.starts_with('-') => bail!("harbor ask has no {flag}. It is\n       {ASK}"),
+            _ => handle = Some(arg),
+        }
+    }
+    let handle = handle.context(ASK)?;
+    let words: Vec<String> = rest.collect();
+    let api = client(here)?;
+    let text = text_of(words, no_input)?.context(ASK)?;
+    let group = match group {
+        Some(title) => Some(crate::org::Org::read(here).await?.group(&title).await?),
+        None => None,
+    };
+    let said = Said { text: &text, group: group.as_ref() };
     let to = agent(&api, &handle).await?;
     if no_wait {
-        let task = send(&api, &to, &text).await?;
+        let task = send(&api, &to, &said).await?;
         println!("{}", task.id);
         return Ok(());
     }
     let terminal = std::io::stdout().is_terminal();
     let show = Show { typing: terminal && !as_json, doing: std::io::stderr().is_terminal() };
-    let reply = turn(&api, &to, &text, &show, &mut interrupts()?).await?;
+    let reply = turn(&api, &to, &said, &show, &mut interrupts()?).await?;
     let (body, failed) = (&reply["body"], reply["body"]["failed"] == true);
     let said = body["text"].as_str().unwrap_or_default();
     if as_json {
@@ -357,7 +379,7 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
         if text.trim().is_empty() {
             continue;
         }
-        match turn(&api, &to, &text, &show, &mut ctrl_c).await {
+        match turn(&api, &to, &Said { text: &text, group: None }, &show, &mut ctrl_c).await {
             Ok(reply) if reply["body"]["failed"] == true => {
                 eprintln!("It could not answer: {}", shown(reply["body"]["text"].as_str().unwrap_or_default()));
             }

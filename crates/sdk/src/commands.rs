@@ -17,14 +17,20 @@ pub enum Owner {
 }
 
 pub const COMMANDS: &[(&str, Owner)] = &[
+    ("account", Owner::Person),
     ("agent", Owner::Person),
     ("agents", Owner::Person),
     ("ask", Owner::Person),
     ("chat", Owner::Person),
+    ("computer", Owner::Person),
+    ("computers", Owner::Person),
     ("get", Owner::Person),
+    ("group", Owner::Person),
+    ("groups", Owner::Person),
     ("init", Owner::Person),
     ("invite", Owner::Person),
     ("invites", Owner::Person),
+    ("log", Owner::Person),
     ("login", Owner::Person),
     ("logout", Owner::Person),
     ("people", Owner::Person),
@@ -32,6 +38,7 @@ pub const COMMANDS: &[(&str, Owner)] = &[
     ("rename", Owner::Person),
     ("role", Owner::Person),
     ("rotate", Owner::Person),
+    ("say", Owner::Person),
     ("send", Owner::Person),
     ("set", Owner::Person),
     ("stop", Owner::Person),
@@ -45,6 +52,46 @@ pub const COMMANDS: &[(&str, Owner)] = &[
     ("member", Owner::Switchboard),
     ("org", Owner::Switchboard),
     ("telemetry", Owner::Switchboard),
+];
+
+/// What a person can do through the switchboard's API, by its route, and the command that does it. The Harbor app may
+/// do nothing for a person that is not here: a test of the app's holds each route it calls to this list, so whoever
+/// gives the app a new ability gives `harbor` one. `{}` stands for an id.
+pub const ABILITIES: &[(&str, &str)] = &[
+    ("GET /v1/version", "version"),
+    ("GET /v1/sign-in", "login"),
+    ("POST /v1/sign-in", "login"),
+    ("GET /v1/me", "whoami"),
+    ("POST /v1/me/delete", "account delete"),
+    ("GET /v1/directory", "agents"),
+    ("POST /v1/agents", "agent"),
+    ("POST /v1/agents/{}", "set"),
+    ("GET /v1/tasks", "agents"),
+    ("POST /v1/tasks/{}/stop", "stop"),
+    ("POST /v1/messages", "ask"),
+    ("GET /v1/events", "log"),
+    ("GET /v1/stream", "tail"),
+    ("GET /v1/conversations", "groups"),
+    ("POST /v1/conversations", "group new"),
+    ("POST /v1/conversations/{}/members", "group add"),
+    ("DELETE /v1/conversations/{}/members/{}", "group remove"),
+    ("PUT /v1/conversations/{}/read", "log"),
+    ("GET /v1/people", "people"),
+    ("POST /v1/people/{}/remove", "remove"),
+    ("PUT /v1/people/{}/role", "role"),
+    ("GET /v1/invites", "invites"),
+    ("POST /v1/invites", "invite"),
+    ("POST /v1/invites/{}/revoke", "invite revoke"),
+    ("GET /v1/tokens", "tokens"),
+    ("POST /v1/tokens", "token new"),
+    ("POST /v1/tokens/{}/revoke", "token revoke"),
+    ("GET /v1/runners", "computers"),
+    ("POST /v1/runners", "runner login"),
+    ("POST /v1/runners/{}/remove", "computer remove"),
+    ("GET /v1/enrolments", "computers"),
+    ("POST /v1/enrolments", "computer add"),
+    ("POST /v1/enrolments/{}/withdraw", "computer remove"),
+    ("POST /v1/enrol", "runner login"),
 ];
 
 /// Whose a word is, if it is anyone's.
@@ -68,6 +115,15 @@ mod tests {
         let all = words.len();
         words.dedup();
         assert_eq!(words.len(), all, "a word is in the list twice, so one of its two meanings is never reached");
+    }
+
+    #[test]
+    fn every_ability_has_a_command_a_person_can_run() {
+        for (route, command) in ABILITIES {
+            let word = command.split(' ').next().unwrap_or_default();
+            let theirs = matches!(owner(word), Some(Owner::Person | Owner::Runner)) || word == "version";
+            assert!(theirs, "{route}: there is no `harbor {command}`");
+        }
     }
 
     #[test]

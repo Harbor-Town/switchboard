@@ -1,5 +1,6 @@
 //! What a person does with `harbor` themself, through the switchboard's API, as whoever `harbor login` signed in or with
-//! the tokens in this folder's `.harbor.json` (`seat`). `ask`, `chat` and `agents` are in `talk`.
+//! the tokens in this folder's `.harbor.json` (`seat`). `ask`, `chat` and `agents` are in `talk`,
+//! and groups, computers and the account in `org`.
 //!
 //!   harbor init [--org demo] [--person me] [--email E] [--url http://127.0.0.1:4600] [--days N] [--shared]
 //!                                                                          make an org, a person and a runner; save .harbor.json.
@@ -78,6 +79,7 @@ async fn invite(
     email: &str,
     role: &str,
     days: Option<i64>,
+    site: Option<(&str, &str)>,
 ) -> Result<String> {
     let i = call(
         http.post(format!("{url}/v1/invites"))
@@ -85,6 +87,14 @@ async fn invite(
             .json(&json!({"email": email, "role": role, "days": days})),
     )
     .await?;
+    if let Some((site, org)) = site {
+        let mailed = crate::org::mailed(site, org, i["code"].as_str().unwrap_or_default()).await?;
+        return Ok(if mailed {
+            "they are mailed how to join".into()
+        } else {
+            "they were mailed how to join a moment ago, and are not mailed again".into()
+        });
+    }
     let accepts = call(http.get(format!("{url}/v1/sign-in"))).await?;
     let until = day(&i["expires_at"]).to_owned();
     Ok(match accepts["oidc"]["issuer"].as_str() {
@@ -113,7 +123,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     }
 
     // What these are followed by is for an agent to read, whatever it looks like.
-    if !matches!(cmd.as_str(), "ask" | "chat" | "send") && args.iter().any(|a| a == "--here") {
+    if !matches!(cmd.as_str(), "ask" | "chat" | "send" | "say") && args.iter().any(|a| a == "--here") {
         bail!("--here goes straight after the command: harbor {cmd} --here ...");
     }
 
@@ -157,7 +167,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
             // The person exists already, so this invite makes no one: it signs them in to the app.
             println!(
                 "@{person} is {email}: {}",
-                invite(&http, &url, p["token"].as_str().unwrap_or_default(), &email, "admin", None).await?
+                invite(&http, &url, p["token"].as_str().unwrap_or_default(), &email, "admin", None, None).await?
             );
         }
         return Ok(());
@@ -180,6 +190,31 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     }
     if cmd == "chat" {
         return crate::talk::chat(args, here).await;
+    }
+
+    if cmd == "say" {
+        return crate::org::say(args, here).await;
+    }
+    if cmd == "log" {
+        return crate::org::log(args, here).await;
+    }
+    if cmd == "groups" {
+        return crate::org::groups(here).await;
+    }
+    if cmd == "group" {
+        return crate::org::group(args, here).await;
+    }
+    if cmd == "stop" {
+        return crate::org::stop(args, here).await;
+    }
+    if cmd == "computers" {
+        return crate::org::computers(here).await;
+    }
+    if cmd == "computer" {
+        return crate::org::computer(args, here).await;
+    }
+    if cmd == "account" {
+        return crate::org::account(args).await;
     }
 
     let (saved, from_folder) = crate::seat::seat(here)?;
@@ -268,11 +303,6 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
             )
             .await?;
             println!("@{old} is now @{new}");
-        }
-        "stop" => {
-            let task = args.first().context("harbor stop <task id>")?;
-            let e = call(http.post(format!("{url}/v1/tasks/{task}/stop")).bearer_auth(token).json(&json!({}))).await?;
-            println!("asked as #{}; the task closes when its owner has stopped", e["seq"]);
         }
         "get" => println!(
             "{}",
@@ -474,11 +504,13 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
             let role = if take_flag(&mut args, "--admin") { "admin" } else { "member" };
             let days: Option<i64> =
                 take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
+            // Signed in through Harbor's site, which mails invites, as the app has it do.
+            let site = saved["site"].as_str().map(|site| (site, saved["org"].as_str().unwrap_or_default()));
             let email = args.first().context("harbor invite <email> [--admin] [--days N]")?;
             println!(
                 "invited {email} as {}: {}",
                 if role == "admin" { "an admin" } else { "a member" },
-                invite(&http, url, token, email, role, days).await?
+                invite(&http, url, token, email, role, days, site).await?
             );
         }
         "invites" => {
