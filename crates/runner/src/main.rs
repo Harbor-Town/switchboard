@@ -727,12 +727,11 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         if let Some(refused) = harbor_sdk::refused(&frame) {
             return Err(refused.into());
         }
-        if frame
-            .to_text()
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(t).ok())
-            .is_some_and(|e| e["kind"] == "hello")
-        {
+        let Some(e) = frame.to_text().ok().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
+        if e["kind"] == "hello" {
+            // Where to carry on from if this stream drops before it brings anything. One that is resuming keeps its
+            // own place: what it missed has yet to come.
+            *last = last.or(e["seq"].as_i64());
             break;
         }
     }
@@ -750,13 +749,15 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             if !t["stop_seq"].is_null() {
                 stops.send_modify(|s| _ = s.insert(task.clone()));
             }
-            if !seen.insert(task.clone()) {
+            if seen.contains(&task) {
                 continue;
             }
             let opened = t["opened_seq"].as_i64().unwrap_or(0);
             let events = api.get(&format!("/v1/events?after={}&limit=1", opened - 1)).await?;
             let e = &events["events"][0];
             let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
+            // Only now that it can be worked: one whose message could not be read is read again at the next connect.
+            seen.insert(task.clone());
             let _ = hosted.queues[id].send(Job {
                 task,
                 from,

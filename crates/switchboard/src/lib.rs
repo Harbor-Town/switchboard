@@ -494,7 +494,7 @@ impl App {
     }
 }
 
-/// How long `serve` waits to hear announcements before it gives up and serves nothing.
+/// How long `serve` waits to hear announcements before it gives up, having answered nobody. Only metrics are served meanwhile.
 const LISTEN_WITHIN: Duration = Duration::from_secs(30);
 
 pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Result<()> {
@@ -594,7 +594,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     match tokio::time::timeout(LISTEN_WITHIN, listening).await {
         Ok(heard) => heard.map_err(|_| anyhow::anyhow!("what listens for announcements stopped before it began"))?,
         Err(_) => anyhow::bail!(
-            "no connection to the database for hearing announcements within {} seconds (is it out of connections?); nothing was served",
+            "no connection to the database for hearing announcements within {} seconds (is it out of connections?); no request was answered",
             LISTEN_WITHIN.as_secs()
         ),
     }

@@ -273,8 +273,9 @@ async fn a_token_revoked_as_its_stream_opens_closes_it() {
     // As the revoke route does it, which would wait here for the org.
     let revoke = format!("UPDATE token SET revoked_at = now() WHERE id = '{id}'; SELECT pg_notify('sb_token', '{id}')");
     org.server.pool().get().await.unwrap().batch_execute(&revoke).await.unwrap();
+    // Asked of a route that does not read the org, which is still held.
     let heard = async {
-        while taken.get("/v1/me").await.status != 401 {
+        while taken.get("/v1/tokens").await.status != 401 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
