@@ -1,0 +1,432 @@
+//! Who `harbor` acts as. `harbor login` signs a person in and keeps it: the token in this machine's keychain, or a file
+//! only its owner can read, and who and where it is for in `person.json` beside the runner's settings, where an agent
+//! in the sandbox cannot look. `harbor init`'s `.harbor.json`, for a switchboard being developed on, is the other way.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use harbor_sdk::secret::{self, Kept};
+use harbor_sdk::signin::{Answer, For, answer, machine, sign_in, who};
+use harbor_sdk::{Client, Error, settings};
+use serde_json::{Value, json};
+
+use crate::person::{take, take_flag};
+
+/// The site hosted Harbor's sign-in and sign-up go through. A test names its own in `HARBOR_SITE`.
+const SITE: &str = "https://harbor.town";
+const LOCAL: &str = ".harbor.json";
+
+const FOR_PERSON: For = For { what: "To sign in", again: "harbor login", otherwise: "" };
+
+fn file() -> PathBuf {
+    settings::dir().join("person.json")
+}
+
+/// Where the token goes. The Harbor app keeps its own as `person`, and neither signs the other out.
+fn place() -> Kept {
+    secret::place("person-cli", &settings::dir())
+}
+
+/// What `harbor login` kept, if someone is signed in: `url`, `org`, `person`, `token_id`, and the token itself as
+/// `person_token`, as `.harbor.json` has it.
+fn signed_in() -> Result<Option<Value>> {
+    let mut saved = harbor_sdk::read_saved(&file());
+    let Some(url) = saved["url"].as_str() else { return Ok(None) };
+    let Some(token) = place().load_for(url).context("could not read who is signed in")? else { return Ok(None) };
+    saved["person_token"] = token.into();
+    Ok(Some(saved))
+}
+
+fn on_this_machine(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]")))
+        .unwrap_or(false)
+}
+
+/// Who to act as: this folder's `.harbor.json`, else whoever is signed in. True if it is the folder's.
+///
+/// A folder can come from anyone, and an agent can write in its own. So once someone is signed in, a `.harbor.json`
+/// that would send what they type to some other server is refused, not followed.
+pub fn seat() -> Result<(Value, bool)> {
+    let person = signed_in()?;
+    let text = match std::fs::read_to_string(LOCAL) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return person.map(|p| (p, false)).context("you are not signed in. Run `harbor login`");
+        }
+        Err(e) => return Err(e).context(LOCAL),
+    };
+    let here: Value = serde_json::from_str(&text).context(LOCAL)?;
+    if let Some(person) = person {
+        let (url, mine) = (here["url"].as_str().unwrap_or_default(), person["url"].as_str().unwrap_or_default());
+        if url != mine && !on_this_machine(url) {
+            bail!(
+                "this folder's {LOCAL} is for {url}, and you are signed in to {mine}. Run this in another folder, or `harbor logout` first to use the folder's"
+            );
+        }
+        eprintln!("(as this folder's {LOCAL} says, at {url})");
+    }
+    Ok((here, true))
+}
+
+/// A client for whoever `seat` says.
+pub fn client() -> Result<Client> {
+    let (saved, here) = seat()?;
+    let text = |key: &str| saved[key].as_str().unwrap_or_default();
+    let from = here.then(|| (PathBuf::from(LOCAL), "person_token"));
+    Ok(Client::new(text("url"), text("person_token"), from))
+}
+
+/// A question at the terminal, or in a script a line of standard input. Enter alone takes `default`.
+fn ask(question: &str, default: &str) -> Result<String> {
+    let hint = if default.is_empty() { String::new() } else { format!(" [{default}]") };
+    loop {
+        print!("{question}{hint}: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            println!();
+            bail!("nothing was typed for \"{question}\"");
+        }
+        match line.trim() {
+            "" if default.is_empty() => {}
+            "" => return Ok(default.to_owned()),
+            said => return Ok(said.to_owned()),
+        }
+    }
+}
+
+/// One of these, by its number or its name.
+fn choose(slugs: &[String]) -> Result<String> {
+    println!("You are in more than one organization:");
+    for (n, slug) in slugs.iter().enumerate() {
+        println!("  {}  {slug}", n + 1);
+    }
+    loop {
+        let said = ask("Which one", "")?;
+        let by_number = said.parse::<usize>().ok().and_then(|n| slugs.get(n.checked_sub(1)?));
+        if let Some(slug) = slugs.iter().find(|s| **s == said).or(by_number) {
+            return Ok(slug.clone());
+        }
+        println!("Type its number, 1 to {}.", slugs.len());
+    }
+}
+
+/// What is typed, made into what a handle or an organization's address can be.
+fn plain(text: &str, most: usize) -> String {
+    let mut out = String::new();
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').chars().take(most).collect::<String>().trim_matches('-').to_owned()
+}
+
+fn mailbox_handle(email: &str) -> String {
+    plain(email.split(['@', '+']).next().unwrap_or_default(), 32)
+}
+
+/// What a new person can say in the command, to be asked nothing.
+struct New {
+    organization: Option<String>,
+    name: Option<String>,
+    handle: Option<String>,
+}
+
+/// Make an organization at Harbor's site for someone in none. Gives its slug and where its switchboard is.
+async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, new: &New) -> Result<(String, String)> {
+    println!("\n{email} is new to Harbor. Your organization is where you, your agents and anyone you invite talk.");
+    let given = |said: &Option<String>, question: &str, default: &str| match said {
+        Some(said) => Ok(said.clone()),
+        None => ask(question, default),
+    };
+    let organization = given(&new.organization, "Name your organization", "")?;
+    let name = given(&new.name, "Your name", "")?;
+    let mut handle = given(&new.handle, "Your handle, which others mention you by", &mailbox_handle(email))?;
+    let mut slug = plain(&organization, 63);
+    loop {
+        if slug.is_empty() {
+            slug = ask("Its short name, in a-z, 0-9 and dashes", "")?;
+        }
+        let body = json!({"name": organization, "slug": slug, "person": {"name": name, "handle": handle.trim_start_matches('@')}});
+        let (status, said) =
+            answer(http.post(format!("{site}/api/organizations")).bearer_auth(id_token).json(&body), "Harbor")
+                .await
+                .context("if it was made all the same, `harbor login` will find it")?;
+        let why = said["message"].as_str().or(said["statusMessage"].as_str()).unwrap_or_default();
+        match status {
+            200..=299 => {
+                let (Some(slug), Some(url)) = (said["slug"].as_str(), said["url"].as_str()) else {
+                    bail!("Harbor made it but did not say where it is. Run `harbor login` again to find it");
+                };
+                return Ok((slug.to_owned(), url.to_owned()));
+            }
+            409 => {
+                println!("There is an organization called {slug} already.");
+                slug = ask("Another short name, in a-z, 0-9 and dashes", "")?;
+            }
+            400 | 422 if new.handle.is_none() && why.to_lowercase().contains("handle") => {
+                println!("{why}");
+                handle = ask("Your handle", "")?;
+            }
+            _ => bail!("Harbor did not make the organization: {status} {why}"),
+        }
+    }
+}
+
+/// `harbor login`: sign in, joining an organization or making one on the way if there is none, and keep it.
+pub async fn login(mut args: Vec<String>) -> Result<()> {
+    let url = take(&mut args, "--url").map(|u| address(&u));
+    let mut org = take(&mut args, "--org");
+    let new = New {
+        organization: take(&mut args, "--organization"),
+        name: take(&mut args, "--name"),
+        handle: take(&mut args, "--handle").map(|h| h.trim_start_matches('@').to_owned()),
+    };
+    let no_browser = take_flag(&mut args, "--no-browser");
+    if !args.is_empty() {
+        bail!(
+            "harbor login [--url <your switchboard>] [--org <short name>] [--no-browser]\n       for someone new: [--organization <name>] [--name <yours>] [--handle <yours>]"
+        );
+    }
+
+    // Someone signed in already is told so. A token that no longer works is signed in over.
+    let before = signed_in()?;
+    if let Some(p) = &before {
+        let text = |key: &str| p[key].as_str().unwrap_or_default();
+        let api = Client::new(text("url"), text("person_token"), None);
+        if api.get("/v1/me").await.is_ok() {
+            let who = format!("signed in as @{} in {}, at {}", text("person"), text("org"), text("url"));
+            if url.as_deref().is_some_and(|u| u != text("url")) || org.as_deref().is_some_and(|o| o != text("org")) {
+                bail!("you are already {who}. `harbor logout` first, to sign in somewhere else");
+            }
+            println!("You are already {who}.");
+            return Ok(());
+        }
+    }
+
+    let http = harbor_sdk::tls::client();
+    let mut asked = json!({"label": format!("harbor on {}", machine())});
+    let mut at;
+    let proof;
+    if let Some(url) = url {
+        at = url;
+        let (status, how) = answer(http.get(format!("{at}/v1/sign-in")), "the switchboard").await?;
+        if status == 200 && how["invite"] == true {
+            // No sign-in service: the way in is the link an admin made. It is typed and never an argument, where
+            // the shell's history and anyone listing what runs would have it.
+            let link = ask("Paste the invite link you were sent", "")?;
+            let code = link.rsplit_once("#invite=").map_or(link.as_str(), |(_, code)| code).trim();
+            asked["invite"] = code.into();
+            proof = None;
+        } else {
+            proof = Some(who(&http, &at, no_browser, &FOR_PERSON).await?);
+        }
+    } else {
+        let site = std::env::var("HARBOR_SITE").unwrap_or_else(|_| SITE.into());
+        let site = site.trim_end_matches('/').to_owned();
+        let (status, config) = answer(http.get(format!("{site}/api/config")), "Harbor").await?;
+        at = config["switchboard_url"]
+            .as_str()
+            .with_context(|| format!("{site} did not say where its switchboard is ({status})"))?
+            .trim_end_matches('/')
+            .to_owned();
+        let open = config["sign_up"] == true;
+        if open {
+            println!("New to Harbor? Sign in with your email all the same, and you are signed up.\n");
+        } else {
+            println!("Harbor is by invitation for now: use the email you were invited with.\n");
+        }
+        let id_token = who(&http, &at, no_browser, &FOR_PERSON).await?;
+        let (status, found) = answer(http.get(format!("{site}/api/orgs")).bearer_auth(&id_token), "Harbor").await?;
+        let orgs = found["orgs"]
+            .as_array()
+            .with_context(|| format!("Harbor would not say which organizations you are in ({status})"))?;
+        let email = found["email"].as_str().unwrap_or("your email");
+        if orgs.is_empty() {
+            if !open {
+                bail!("{email} is not in an organization. Ask someone in yours to invite that email");
+            }
+            let (slug, url) = make(&http, &site, &id_token, email, &new).await?;
+            (org, at) = (Some(slug), url);
+        } else {
+            let slugs: Vec<String> = orgs.iter().filter_map(|o| o["slug"].as_str()).map(str::to_owned).collect();
+            let slug = match org.take() {
+                Some(meant) => meant,
+                None if slugs.len() == 1 => slugs[0].clone(),
+                None => choose(&slugs)?,
+            };
+            let its = orgs.iter().find(|o| o["slug"] == slug.as_str()).with_context(|| {
+                format!("you are not in an organization called {slug}; you are in: {}", slugs.join(", "))
+            })?;
+            if let Some(url) = its["url"].as_str() {
+                at = url.to_owned();
+            }
+            org = Some(slug);
+        }
+        at = at.trim_end_matches('/').to_owned();
+        proof = Some(id_token);
+    }
+
+    let mut handle = new.handle.clone();
+    let got = loop {
+        if let Some(handle) = &handle {
+            asked["handle"] = handle.trim_start_matches('@').into();
+            asked["name"] = new.name.clone().map_or(Value::Null, Value::from);
+        }
+        match sign_in(&http, &at, proof.as_deref(), org.as_deref(), asked.clone()).await? {
+            Answer::In(a) => break a,
+            Answer::WhichOrg(slugs) => org = Some(choose(&slugs)?),
+            Answer::Handle { org, taken } => {
+                match (&handle, taken) {
+                    (Some(h), true) => println!("Someone in {org} is @{h} already."),
+                    _ => println!("You are new in {org}."),
+                }
+                handle = Some(ask("Your handle, which others mention you by", "")?.trim_start_matches('@').to_owned());
+            }
+            // Its reason names a handle only when it is the handle that cannot be one.
+            Answer::Refused(422, why) if handle.is_some() && new.handle.is_none() && why.contains("handle") => {
+                println!("{why}");
+                handle = Some(ask("Your handle", "")?);
+            }
+            Answer::Refused(status, why) => bail!("the switchboard would not sign you in: {status} {why}"),
+        }
+    };
+
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let (token, id) = (text(&got["token"]), text(&got["id"]));
+    if token.is_empty() {
+        bail!("the switchboard's answer had no token in it");
+    }
+    let (slug, person) = (text(&got["org_slug"]), text(&got["person"]["handle"]));
+    let kept = json!({"url": at, "org": slug, "person": person, "token_id": id});
+    let api = Client::new(&at, &token, None);
+    let saved = place()
+        .save_for(&token, &at)
+        .and_then(|()| secret::write_private(&file(), &serde_json::to_string_pretty(&kept)?));
+    if let Err(e) = saved {
+        let _ = place().forget();
+        let _ = api.post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
+        return Err(e).context("signed in, but this machine could not keep it, so it was undone");
+    }
+    // The one signed in over may only have been waiting for a sign-in, and would work again now.
+    if let Some(p) = before
+        && let Some(old) = p["token_id"].as_str()
+        && p["url"] == at.as_str()
+    {
+        let old_api = Client::new(&at, p["person_token"].as_str().unwrap_or_default(), None);
+        let _ = old_api.post(&format!("/v1/tokens/{old}/revoke"), &json!({})).await;
+    }
+    println!("\nSigned in as @{person} in {}.", got["org_name"].as_str().unwrap_or(&slug));
+    println!("`harbor agents` lists the agents here, and `harbor ask <agent> <text>` asks one.");
+    Ok(())
+}
+
+/// A switchboard's address as it is called: what was typed, with a scheme when none was.
+fn address(typed: &str) -> String {
+    let typed = typed.trim().trim_end_matches('/');
+    match typed {
+        t if t.contains("://") => t.to_owned(),
+        t if t.starts_with("localhost") || t.starts_with("127.") => format!("http://{t}"),
+        t => format!("https://{t}"),
+    }
+}
+
+/// `harbor logout`: revoke the token and forget it. It is forgotten even where the switchboard cannot be told.
+pub async fn logout() -> Result<()> {
+    let saved = harbor_sdk::read_saved(&file());
+    let Some(url) = saved["url"].as_str() else { bail!("you are not signed in") };
+    let revoked = match place().load_for(url) {
+        Ok(Some(token)) => {
+            let path = format!("/v1/tokens/{}/revoke", saved["token_id"].as_str().unwrap_or_default());
+            match Client::new(url, &token, None).post(&path, &json!({})).await {
+                // One it no longer takes is as good as revoked.
+                Ok(_) | Err(Error::Refused(_)) => true,
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    };
+    place().forget().context("could not remove the token")?;
+    std::fs::remove_file(file()).with_context(|| format!("could not remove {}", file().display()))?;
+    if revoked {
+        println!("Signed out.");
+    } else {
+        println!(
+            "Signed out here, but the switchboard at {url} could not be told, so the token works until it expires. You can revoke it in the Harbor app."
+        );
+    }
+    Ok(())
+}
+
+pub async fn whoami() -> Result<()> {
+    let api = client()?;
+    let me = api.get("/v1/me").await.map_err(explained)?;
+    println!(
+        "@{} in {}, at {}",
+        me["person"]["handle"].as_str().context("this is not a person's token")?,
+        me["org_name"].as_str().or(me["org_slug"].as_str()).unwrap_or("?"),
+        api.url()
+    );
+    Ok(())
+}
+
+/// An error, with what to do about it where that is to sign in again.
+pub fn explained(e: Error) -> anyhow::Error {
+    match e {
+        Error::Refused(_) | Error::Waiting(_) => {
+            anyhow::Error::from(e).context("your sign-in has ended. Run `harbor login` again")
+        }
+        e => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case("Acme", "acme")]
+    #[case("  Ann & Bob's  Shop! ", "ann-bob-s-shop")]
+    #[case("日本", "")]
+    fn a_name_as_an_address(#[case] name: &str, #[case] want: &str) {
+        assert_eq!(plain(name, 63), want);
+    }
+
+    #[test]
+    fn an_address_never_ends_in_a_dash_where_it_is_cut() {
+        assert_eq!(plain("abc def", 4), "abc");
+    }
+
+    #[rstest]
+    #[case("ann.lee+work@acme.test", "ann-lee")]
+    #[case("your email", "your-email")]
+    fn a_handle_from_an_email(#[case] email: &str, #[case] want: &str) {
+        assert_eq!(mailbox_handle(email), want);
+    }
+
+    #[rstest]
+    #[case("sb.example/", "https://sb.example")]
+    #[case("localhost:4600", "http://localhost:4600")]
+    #[case("http://10.0.0.1:4600", "http://10.0.0.1:4600")]
+    fn an_address_as_typed(#[case] typed: &str, #[case] want: &str) {
+        assert_eq!(address(typed), want);
+    }
+
+    #[rstest]
+    #[case("http://localhost:4600", true)]
+    #[case("http://127.0.0.1:4600", true)]
+    #[case("https://localhost.evil.test", false)]
+    #[case("http://127.0.0.1@evil.test", false)]
+    fn what_is_on_this_machine(#[case] url: &str, #[case] want: bool) {
+        assert_eq!(on_this_machine(url), want);
+    }
+}

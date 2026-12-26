@@ -16,8 +16,12 @@ reqwest.workspace = true
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+# A real switchboard as a program, with an issuer to sign in through.
+harbor-sdk = { path = "../sdk", features = ["testing"] }
 # A real switchboard, for the commands a person runs against one.
 switchboard = { path = "../switchboard", features = ["testing"] }
 pretty_assertions.workspace = true
 rstest.workspace = true
 tempfile = "3"
+# Stands in for Harbor's site, where someone new makes an organization.
+axum.workspace = true

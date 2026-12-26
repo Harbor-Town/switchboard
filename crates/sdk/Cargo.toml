@@ -7,6 +7,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +33,10 @@ keyring = "4"
 # The app's own keychain on an iPhone or iPad, which `keyring` does not reach.
 [target.'cfg(target_os = "ios")'.dependencies]
 security-framework = "3"
+
+# What a machine calls itself.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rstest.workspace = true

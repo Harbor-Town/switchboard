@@ -1,0 +1,392 @@
+//! Talking to agents from a terminal or a script: `harbor ask`, `harbor chat` and `harbor agents`.
+//!
+//! What an agent answers goes to standard output and everything about it to standard error, so that `harbor ask` can
+//! stand in a pipe: it prints the answer and nothing else, and ends with 0 only when there was one.
+
+use std::io::{IsTerminal, Read, Write};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use harbor_sdk::{Client, Error, Stream};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::seat::{client, explained};
+
+/// A stream says something at least this often, so one silent for longer is gone without having said so.
+const SILENCE: Duration = Duration::from_secs(75);
+
+const ASK: &str = "harbor ask [--json] [--no-wait] <agent> <text...>\n       what is piped in is the text when there is none, and stands where the text says -";
+
+/// What an agent wrote, for a terminal: without the characters that would do something to it. An agent repeats what it
+/// read, and what it read can be anyone's.
+fn shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
+struct Agent {
+    id: String,
+    handle: String,
+    runner: String,
+}
+
+async fn agent(api: &Client, handle: &str) -> Result<Agent> {
+    let handle = handle.trim_start_matches('@');
+    let dir = api.get("/v1/directory").await.map_err(explained)?;
+    let agents = || dir["actors"].as_array().into_iter().flatten().filter(|a| a["kind"] == "agent");
+    let Some(found) = agents().find(|a| a["handle"] == handle) else {
+        let all: Vec<_> = agents().filter_map(|a| a["handle"].as_str()).map(|h| format!("@{h}")).collect();
+        if all.is_empty() {
+            bail!("there is no agent @{handle}: your organization has no agents yet");
+        }
+        bail!("there is no agent @{handle}. There is {}", all.join(", "));
+    };
+    let text = |key: &str| found[key].as_str().unwrap_or_default().to_owned();
+    Ok(Agent { id: text("id"), handle: text("handle"), runner: text("runner") })
+}
+
+/// The runner an agent is on, as the listing has it.
+async fn runner(api: &Client, id: &str) -> Option<Value> {
+    let list = api.get("/v1/runners").await.ok()?;
+    list["runners"].as_array()?.iter().find(|r| r["id"] == id).cloned()
+}
+
+enum Next {
+    Event(Value),
+    Lost,
+}
+
+/// The next event on a stream, or that it is gone. A stream closed over the token is an error.
+async fn next(ws: &mut Stream) -> Result<Next> {
+    loop {
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(SILENCE, ws.next()).await else { return Ok(Next::Lost) };
+        if let Some(e) = harbor_sdk::refused(&frame) {
+            return Err(explained(e));
+        }
+        if frame.is_close() {
+            return Ok(Next::Lost);
+        }
+        if let Some(e) = frame.to_text().ok().and_then(|t| serde_json::from_str(t).ok()) {
+            return Ok(Next::Event(e));
+        }
+    }
+}
+
+/// Open the stream again after losing it, for as long as it takes.
+async fn reopen(api: &Client, after: i64) -> Result<Stream> {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        match api.stream(Some(after)).await {
+            Ok(ws) => return Ok(ws),
+            Err(e @ (Error::Refused(_) | Error::Waiting(_))) => return Err(explained(e)),
+            Err(_) => tokio::time::sleep(wait).await,
+        }
+        wait = (wait * 2).min(Duration::from_secs(15));
+    }
+}
+
+/// What of a turn is shown as it goes.
+struct Show {
+    /// The answer as it is typed, on standard output.
+    typing: bool,
+    /// What the agent is doing, on standard error.
+    doing: bool,
+}
+
+/// Ctrl-C, listened for from when this is called and not only from when it is waited on.
+#[cfg(unix)]
+type Interrupts = tokio::signal::unix::Signal;
+#[cfg(windows)]
+type Interrupts = tokio::signal::windows::CtrlC;
+
+fn interrupts() -> Result<Interrupts> {
+    #[cfg(unix)]
+    let it = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt());
+    #[cfg(windows)]
+    let it = tokio::signal::windows::ctrl_c();
+    it.context("could not listen for Ctrl-C")
+}
+
+/// Ask an agent, and wait for its reply: the message event that closes the task. Ctrl-C asks the agent to stop, and a
+/// second one leaves it to its work.
+async fn turn(api: &Client, to: &Agent, text: &str, show: &Show, ctrl_c: &mut Interrupts) -> Result<Value> {
+    // Open before the message is sent, so nothing about the turn can be missed.
+    let mut ws = api.stream(None).await.map_err(explained)?;
+    let task = send(api, to, text).await?;
+    let mut last = task.seq;
+    if show.doing
+        && let Some(r) = runner(api, &to.runner).await
+        && r["here"] == false
+    {
+        eprintln!(
+            "@{}'s computer, {}, is not connected. It answers when that is back; Ctrl-C twice leaves without waiting.",
+            to.handle,
+            shown(r["name"].as_str().unwrap_or("?"))
+        );
+    }
+    let mut typed = String::new();
+    let mut stopping = false;
+    let mut mid_line = false;
+    loop {
+        let got = tokio::select! {
+            got = next(&mut ws) => got?,
+            _ = ctrl_c.recv() => {
+                if stopping {
+                    std::process::exit(130);
+                }
+                stopping = true;
+                eprintln!("\nAsking @{} to stop. Ctrl-C again leaves without waiting.", to.handle);
+                if let Err(e) = api.post(&format!("/v1/tasks/{}/stop", task.id), &json!({})).await {
+                    eprintln!("could not ask: {e}");
+                }
+                continue;
+            }
+        };
+        let e = match got {
+            Next::Event(e) => e,
+            Next::Lost => {
+                tokio::select! {
+                    again = reopen(api, last) => ws = again?,
+                    _ = ctrl_c.recv() => std::process::exit(130),
+                }
+                continue;
+            }
+        };
+        if e["kind"] == "hello" {
+            continue;
+        }
+        if let Some(seq) = e["seq"].as_i64() {
+            last = last.max(seq);
+        }
+        if e["task"] != task.id.as_str() {
+            continue;
+        }
+        match e["kind"].as_str() {
+            Some("step") if show.doing && e["body"]["type"] == "tool_call" => {
+                if std::mem::take(&mut mid_line) {
+                    println!();
+                }
+                let title = shown(e["body"]["title"].as_str().unwrap_or("working"));
+                eprintln!("  · {}", title.lines().next().unwrap_or_default());
+            }
+            Some("delta") if show.typing => {
+                let piece = shown(e["body"]["text"].as_str().unwrap_or_default());
+                print!("{piece}");
+                std::io::stdout().flush()?;
+                mid_line = !piece.ends_with('\n') && (mid_line || !piece.is_empty());
+                typed.push_str(&piece);
+            }
+            // A message the turn sends on its way to someone else is on the same task, and closes nothing.
+            Some("message") if e["body"]["closes"] == task.id.as_str() => {
+                if show.typing {
+                    finish(&e, &typed, mid_line);
+                }
+                return Ok(e);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What of a reply was not already shown as it was typed.
+fn finish(e: &Value, typed: &str, mid_line: bool) {
+    let whole = shown(e["body"]["text"].as_str().unwrap_or_default());
+    if e["body"]["failed"] == true {
+        // What happened, which is not an answer: whoever asked says it as an error.
+        if mid_line {
+            println!();
+        }
+    } else if let Some(rest) = whole.trim_end().strip_prefix(typed.trim_end()) {
+        // A piece can have ended a line that the whole does not go on after.
+        if !rest.is_empty() || mid_line {
+            println!("{rest}");
+        }
+    } else {
+        // Pieces were missed, so it is shown whole.
+        println!("{}{}", if mid_line { "\n" } else { "" }, whole.trim_end());
+    }
+}
+
+struct Task {
+    id: String,
+    seq: i64,
+}
+
+async fn send(api: &Client, to: &Agent, text: &str) -> Result<Task> {
+    let sent = api.post("/v1/messages", &json!({"to": [to.id], "text": text})).await.map_err(explained)?;
+    let id = sent["body"]["opens"][0]["task"].as_str().context("the switchboard opened no task for that")?;
+    Ok(Task { id: id.to_owned(), seq: sent["seq"].as_i64().unwrap_or_default() })
+}
+
+/// `harbor ask`: ask an agent, wait, and print its answer.
+pub async fn ask(args: Vec<String>) -> Result<()> {
+    let (mut as_json, mut no_wait, mut handle) = (false, false, None);
+    let mut rest = args.into_iter().peekable();
+    // Flags come before the text. All of that is the agent's to read, whatever it looks like.
+    while let Some(arg) = rest.next_if(|a| handle.is_none() || a.starts_with("--")) {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            "--no-wait" => no_wait = true,
+            "--" => break,
+            flag if flag.starts_with('-') => bail!("harbor ask has no {flag}. It is\n       {ASK}"),
+            _ => handle = Some(arg),
+        }
+    }
+    let handle = handle.context(ASK)?;
+    let words: Vec<String> = rest.collect();
+    let piped = || {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text).context("could not read what was piped in")?;
+        Ok::<_, anyhow::Error>(text)
+    };
+    let api = client()?;
+    let text = if words.is_empty() {
+        if std::io::stdin().is_terminal() {
+            bail!("{ASK}");
+        }
+        piped()?
+    } else if words.iter().any(|w| w == "-") {
+        let input = piped()?;
+        let around = |w: &[String]| w.join(" ");
+        let at = words.iter().position(|w| w == "-").unwrap_or_default();
+        let parts = [around(&words[..at]), input, around(&words[at + 1..])];
+        parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n")
+    } else {
+        words.join(" ")
+    };
+    if text.trim().is_empty() {
+        bail!("there is nothing to ask: the text is empty");
+    }
+    let to = agent(&api, &handle).await?;
+    if no_wait {
+        let task = send(&api, &to, &text).await?;
+        println!("{}", task.id);
+        return Ok(());
+    }
+    let terminal = std::io::stdout().is_terminal();
+    let show = Show { typing: terminal && !as_json, doing: std::io::stderr().is_terminal() };
+    let reply = turn(&api, &to, &text, &show, &mut interrupts()?).await?;
+    let (body, failed) = (&reply["body"], reply["body"]["failed"] == true);
+    let said = body["text"].as_str().unwrap_or_default();
+    if as_json {
+        println!("{reply}");
+    } else if !terminal && !failed {
+        println!("{}", said.trim_end());
+    }
+    std::io::stdout().flush()?;
+    if failed {
+        bail!("@{} could not answer: {}", to.handle, shown(said));
+    }
+    if body["stopped"] == true {
+        bail!("@{} was stopped before it finished", to.handle);
+    }
+    Ok(())
+}
+
+/// `harbor chat`: ask an agent one thing after another. The agent has what was said before, here or in the app.
+pub async fn chat(args: Vec<String>) -> Result<()> {
+    let [handle] = args.as_slice() else { bail!("harbor chat <agent>") };
+    let api = client()?;
+    let to = agent(&api, handle).await?;
+    let terminal = std::io::stdin().is_terminal();
+    if terminal {
+        println!("Talking to @{}. Ctrl-C stops it while it works; Ctrl-D leaves.", to.handle);
+    }
+    // Read on a thread of its own: a read of the keyboard cannot be given up.
+    let (tell, mut lines) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if tell.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut ctrl_c = interrupts()?;
+    let show = Show { typing: true, doing: std::io::stderr().is_terminal() };
+    loop {
+        if terminal {
+            print!("\n> ");
+            std::io::stdout().flush()?;
+        }
+        let first = tokio::select! {
+            line = lines.recv() => line,
+            _ = ctrl_c.recv() => None,
+        };
+        let Some(mut text) = first else {
+            if terminal {
+                println!();
+            }
+            // Not a return: the thread may be in the middle of a read, and is left there.
+            std::process::exit(0);
+        };
+        // Lines that come together were pasted together, and are one message.
+        while terminal && let Ok(Some(more)) = tokio::time::timeout(Duration::from_millis(40), lines.recv()).await {
+            text.push('\n');
+            text.push_str(&more);
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        match turn(&api, &to, &text, &show, &mut ctrl_c).await {
+            Ok(reply) if reply["body"]["failed"] == true => {
+                eprintln!("It could not answer: {}", shown(reply["body"]["text"].as_str().unwrap_or_default()));
+            }
+            Ok(reply) if reply["body"]["stopped"] == true => eprintln!("(stopped)"),
+            Ok(_) => {}
+            // What was typed was not taken; the next thing may be.
+            Err(e) if terminal => eprintln!("harbor: {e:#}"),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `harbor agents`: who can be asked, and what each is doing.
+pub async fn agents(args: Vec<String>) -> Result<()> {
+    if !args.is_empty() {
+        bail!("harbor agents takes nothing after it");
+    }
+    let api = client()?;
+    let dir = api.get("/v1/directory").await.map_err(explained)?;
+    let runners = api.get("/v1/runners").await.map_err(explained)?;
+    let tasks = api.get("/v1/tasks").await.map_err(explained)?;
+    let all = |v: &Value, key: &str| v[key].as_array().cloned().unwrap_or_default();
+    let (runners, tasks) = (all(&runners, "runners"), all(&tasks, "tasks"));
+    let mut rows = Vec::new();
+    for a in all(&dir, "actors").iter().filter(|a| a["kind"] == "agent") {
+        let runner = runners.iter().find(|r| r["id"] == a["runner"]);
+        let its: Vec<_> = tasks.iter().filter(|t| t["assignee"] == a["id"]).collect();
+        let doing = match runner {
+            None => "no computer",
+            Some(r) if r["here"] != true => "away",
+            _ if its.iter().any(|t| t["state"] == "running") => "working",
+            _ if !its.is_empty() => "asked",
+            _ => "ready",
+        };
+        rows.push([
+            format!("@{}", a["handle"].as_str().unwrap_or_default()),
+            doing.to_owned(),
+            shown(runner.and_then(|r| r["name"].as_str()).unwrap_or("-")),
+            a["harness"].as_str().unwrap_or_default().to_owned(),
+        ]);
+    }
+    if rows.is_empty() {
+        eprintln!("Your organization has no agents yet.");
+    }
+    let wide = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let (a, b, c) = (wide(0), wide(1), wide(2));
+    for [handle, doing, on, harness] in &rows {
+        println!("{}", format!("{handle:<a$}  {doing:<b$}  {on:<c$}  {harness}").trim_end());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown;
+
+    #[test]
+    fn what_an_agent_writes_does_nothing_to_the_terminal() {
+        assert_eq!(shown("a\u{1b}]0;title\u{7}b\r\n\tc\u{9b}31m"), "a]0;titleb\n\tc31m");
+    }
+}

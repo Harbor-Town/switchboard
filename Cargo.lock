@@ -1097,6 +1097,7 @@ name = "harbor"
 version = "0.4.2"
 dependencies = [
  "anyhow",
+ "axum",
  "futures-util",
  "harbor-sdk",
  "pretty_assertions",
@@ -1126,9 +1127,11 @@ dependencies = [
 name = "harbor-sdk"
 version = "0.4.2"
 dependencies = [
+ "anyhow",
  "directories",
  "futures-util",
  "keyring",
+ "libc",
  "pretty_assertions",
  "reqwest",
  "rstest",

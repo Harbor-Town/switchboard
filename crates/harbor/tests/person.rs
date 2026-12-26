@@ -29,6 +29,8 @@ async fn harbor(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_harbor"))
         .args(args)
         .env("SB_ADMIN_TOKEN", "test-admin")
+        .env("HARBOR_HOME", dir.join("home"))
+        .env("HARBOR_TOKEN_STORE", "file")
         .current_dir(dir)
         .output()
         .await

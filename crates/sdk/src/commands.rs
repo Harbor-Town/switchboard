@@ -18,10 +18,15 @@ pub enum Owner {
 
 pub const COMMANDS: &[(&str, Owner)] = &[
     ("agent", Owner::Person),
+    ("agents", Owner::Person),
+    ("ask", Owner::Person),
+    ("chat", Owner::Person),
     ("get", Owner::Person),
     ("init", Owner::Person),
     ("invite", Owner::Person),
     ("invites", Owner::Person),
+    ("login", Owner::Person),
+    ("logout", Owner::Person),
     ("people", Owner::Person),
     ("remove", Owner::Person),
     ("rename", Owner::Person),
@@ -33,6 +38,7 @@ pub const COMMANDS: &[(&str, Owner)] = &[
     ("tail", Owner::Person),
     ("token", Owner::Person),
     ("tokens", Owner::Person),
+    ("whoami", Owner::Person),
     ("runner", Owner::Runner),
     ("admin", Owner::Switchboard),
     ("audit", Owner::Switchboard),

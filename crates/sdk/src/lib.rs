@@ -10,6 +10,7 @@
 pub mod commands;
 pub mod secret;
 pub mod settings;
+pub mod signin;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod tls;

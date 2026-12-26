@@ -1,4 +1,5 @@
-//! What a person does with `harbor` themself, through the switchboard's API, with the tokens in `.harbor.json`.
+//! What a person does with `harbor` themself, through the switchboard's API, as whoever `harbor login` signed in or with
+//! the tokens in this folder's `.harbor.json` (`seat`). `ask`, `chat` and `agents` are in `talk`.
 //!
 //!   harbor init [--org demo] [--person me] [--email E] [--url http://127.0.0.1:4600] [--days N] [--shared]
 //!                                                                          make an org, a person and a runner; save .harbor.json.
@@ -32,13 +33,13 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-fn take(args: &mut Vec<String>, name: &str) -> Option<String> {
+pub fn take(args: &mut Vec<String>, name: &str) -> Option<String> {
     let i = args.iter().position(|a| a == name)?;
     args.remove(i);
     (i < args.len()).then(|| args.remove(i))
 }
 
-fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+pub fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
     let had = args.iter().any(|a| a == name);
     args.retain(|a| a != name);
     had
@@ -150,9 +151,31 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
         return Ok(());
     }
 
-    let saved: Value = serde_json::from_str(
-        &std::fs::read_to_string(".harbor.json").context("no .harbor.json here; run `harbor init` first")?,
-    )?;
+    if cmd == "login" {
+        return crate::seat::login(args).await;
+    }
+    if cmd == "logout" {
+        return crate::seat::logout().await;
+    }
+    if cmd == "whoami" {
+        return crate::seat::whoami().await;
+    }
+    if cmd == "agents" {
+        return crate::talk::agents(args).await;
+    }
+    if cmd == "ask" {
+        return crate::talk::ask(args).await;
+    }
+    if cmd == "chat" {
+        return crate::talk::chat(args).await;
+    }
+
+    let (saved, from_folder) = crate::seat::seat()?;
+    if !from_folder && args.iter().any(|a| a == "--runner") && (cmd == "tokens" || cmd == "token") {
+        bail!(
+            "--runner is for the runner in a folder's .harbor.json. `harbor runner` looks after the one on this machine"
+        );
+    }
     let (url, token) = (saved["url"].as_str().unwrap_or_default(), saved["person_token"].as_str().unwrap_or_default());
     let runner_token = saved["runner_token"].as_str().unwrap_or_default();
     // The token goes in a header. In the address it would be written to the access logs on the way.
@@ -179,11 +202,34 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
         "agent" => {
             let instructions = take(&mut args, "--instructions").unwrap_or_default();
             let (harness, model) = (take(&mut args, "--harness"), take(&mut args, "--model"));
-            let handle = args.first().context("harbor agent <handle>")?;
+            let named = take(&mut args, "--runner");
+            let handle = args.first().context("harbor agent <handle> [--runner <name>]")?;
             // The switchboard takes the runner's id, which the runner's own token can ask for.
-            let runner = call(http.get(format!("{url}/v1/me")).bearer_auth(runner_token)).await?["runner"].clone();
+            let (runner, its_name) = if from_folder && named.is_none() {
+                let id = call(http.get(format!("{url}/v1/me")).bearer_auth(runner_token)).await?["runner"].clone();
+                (id, saved["runner"].as_str().unwrap_or_default().to_owned())
+            } else {
+                let me = call(http.get(format!("{url}/v1/me")).bearer_auth(token)).await?["person"]["id"].clone();
+                let list = call(http.get(format!("{url}/v1/runners")).bearer_auth(token)).await?;
+                let name = |r: &Value| r["name"].as_str().unwrap_or_default().to_owned();
+                let mine: Vec<&Value> =
+                    list["runners"].as_array().into_iter().flatten().filter(|r| r["owner"] == me).collect();
+                let all = || mine.iter().map(|r| name(r)).collect::<Vec<_>>().join(", ");
+                let it = match (&named, mine.as_slice()) {
+                    (_, []) => {
+                        bail!("you have no runner to put an agent on. `harbor runner login` makes this machine one")
+                    }
+                    (Some(n), _) => *mine
+                        .iter()
+                        .find(|r| name(r) == *n)
+                        .with_context(|| format!("you have no runner called {n}. Yours: {}", all()))?,
+                    (None, [one]) => one,
+                    (None, _) => bail!("say which runner of yours with --runner: {}", all()),
+                };
+                (it["id"].clone(), name(it))
+            };
             call(http.post(format!("{url}/v1/agents")).bearer_auth(token).json(&json!({"handle": handle, "name": handle, "runner": runner, "instructions": instructions, "harness": harness, "model": model}))).await?;
-            println!("made agent @{handle} on runner `{}`", saved["runner"].as_str().unwrap_or_default());
+            println!("made agent @{handle} on runner `{its_name}`");
         }
         "set" => {
             let change = json!({"instructions": take(&mut args, "--instructions"), "harness": take(&mut args, "--harness"), "model": take(&mut args, "--model")});
@@ -301,7 +347,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
                 println!(
                     "{}  {state:<7}  {when}{ends}{label}{}",
                     t["id"].as_str().unwrap_or_default(),
-                    if t["current"] == true { "  (in .harbor.json)" } else { "" }
+                    if t["current"] == true { "  (this one)" } else { "" }
                 );
             }
         }
@@ -335,6 +381,11 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
             _ => bail!("harbor token new [--label L] [--days N] | harbor token revoke <id> [--runner]"),
         },
         "rotate" => {
+            if !from_folder {
+                bail!(
+                    "`harbor rotate` is for the tokens in a folder's .harbor.json. For a new one of your own, `harbor logout` and `harbor login`"
+                );
+            }
             let days: Option<i64> =
                 take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
             let revoke = async |with: &str, id: &str| {
