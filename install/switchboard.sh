@@ -126,9 +126,12 @@ die() {
 # own, so that taking one of the two off the machine leaves the other its command.
 HARBOR=/opt/harbor-command/harbor
 COMMAND=/usr/local/bin/harbor
-# harbors_own <path>: whether it is Harbor's: the link this makes, or the short script 0.4.1 put there.
+# harbors_own <path>: whether it is Harbor's: the program, a link to it or to its link, even one that leads nowhere
+# now, or the short script switchboard.sh writes where the program does not run.
 harbors_own() {
-  [ "$(readlink "$1" 2>/dev/null)" = "$HARBOR" ] || grep -q "^# Written by Harbor's installer (switchboard.sh)" "$1" 2>/dev/null
+  [ "$1" = "$HARBOR" ] || [ "$(readlink -f "$1" 2>/dev/null)" = "$HARBOR" ] && return
+  case $(readlink "$1" 2>/dev/null) in "$HARBOR" | "$COMMAND") return ;; esac
+  grep -q "^# Written by Harbor's installer (switchboard.sh)" "$1" 2>/dev/null
 }
 # another_harbor: another program by that name, where the command goes or where this shell finds it, which the command
 # could come before. One only on somebody else's PATH is not seen from here.
@@ -904,15 +907,31 @@ until curl -fsS -m 5 "http://$local_address/healthz" >/dev/null 2>&1; do
   sleep 2
 done
 say "answering    http://$local_address/healthz"
-# The command harbor is in the switchboard's image from 0.4.2 on. With an older image, one that is here already (the
-# runner's installer puts the same one) still reaches this switchboard.
+# The command harbor is in the switchboard's image from 0.4.2 on. Where there is none that starts on this machine (an
+# older image, or a C library older than it needs), a short script by that name does for the switchboard's own.
 if docker cp "$PROJECT-switchboard-1:/usr/local/bin/harbor" harbor.new >/dev/null 2>&1 && put_harbor harbor.new; then
   link_harbor
-elif [ -x "$HARBOR" ]; then
+elif [ -n "$(version_of "$HARBOR")" ]; then
   link_harbor
 else
   command="docker exec $PROJECT-switchboard-1 switchboard"
-  say "went without the command harbor, which this image has not, or cannot be kept here: use $command"
+  # With no words of its own the program is the server, and one runs in there already.
+  cat >harbor.new <<SHORT
+#!/bin/sh
+# Written by Harbor's installer (switchboard.sh), which writes it anew each run. It runs one of the switchboard's
+# own commands in its container: harbor --help lists them.
+[ \$# -gt 0 ] || set -- --help
+exec docker exec $PROJECT-switchboard-1 switchboard "\$@"
+SHORT
+  chmod 755 harbor.new
+  if [ -n "$theirs" ]; then
+    say "left alone   $theirs, which is another program: use $command"
+  elif cmp -s harbor.new "$COMMAND" ||
+    { { [ -d "${COMMAND%/*}" ] || (umask 022 && mkdir -p "${COMMAND%/*}"); } && mv -f harbor.new "$COMMAND"; } 2>/dev/null; then
+    case ":$PATH:" in *":${COMMAND%/*}:"*) command=harbor ;; *) command=$COMMAND ;; esac
+  else
+    say "went without $COMMAND, which cannot be written here: use $command"
+  fi
 fi
 rm -f harbor.new
 if [ -n "$metrics" ]; then

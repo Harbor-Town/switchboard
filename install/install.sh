@@ -7,7 +7,8 @@
 #
 #   1. checks the machine, and installs the few system commands that are missing (the sandbox is bubblewrap);
 #   2. downloads Node, which the harnesses run on, and keeps it only if it is the file pinned below;
-#   3. downloads the runner, and keeps it only if it is the file pinned below;
+#   3. downloads the runner, and keeps it only if it is the file pinned below. The command harbor comes with it from
+#      0.4.2 on, and goes in /usr/local/bin;
 #   4. lets bubblewrap make its sandbox where AppArmor would stop it (Ubuntu 24.04 and later);
 #   5. makes the user `harbor`, which the runner and its agents run as, and checks that the sandbox works for it;
 #   6. signs the runner in to the switchboard, when --url is given;
@@ -65,9 +66,12 @@ die() {
 # own, so that taking one of the two off the machine leaves the other its command.
 HARBOR=/opt/harbor-command/harbor
 COMMAND=/usr/local/bin/harbor
-# harbors_own <path>: whether it is Harbor's: the link this makes, or the short script 0.4.1 put there.
+# harbors_own <path>: whether it is Harbor's: the program, a link to it or to its link, even one that leads nowhere
+# now, or the short script switchboard.sh writes where the program does not run.
 harbors_own() {
-  [ "$(readlink "$1" 2>/dev/null)" = "$HARBOR" ] || grep -q "^# Written by Harbor's installer (switchboard.sh)" "$1" 2>/dev/null
+  [ "$1" = "$HARBOR" ] || [ "$(readlink -f "$1" 2>/dev/null)" = "$HARBOR" ] && return
+  case $(readlink "$1" 2>/dev/null) in "$HARBOR" | "$COMMAND") return ;; esac
+  grep -q "^# Written by Harbor's installer (switchboard.sh)" "$1" 2>/dev/null
 }
 # another_harbor: another program by that name, where the command goes or where this shell finds it, which the command
 # could come before. One only on somebody else's PATH is not seen from here.
@@ -188,6 +192,7 @@ say "  into       $PREFIX/node"
 say "runner       $runner_url"
 say "  sha256     $runner_sha"
 say "  into       $PREFIX/bin/runner"
+say "command      harbor, from 0.4.2 on: $HARBOR, with a link to it at $COMMAND"
 say "runs as      the user $RUN_AS"
 case $given in
   token-stdin) how=', with the token on standard input' ;;
@@ -254,7 +259,9 @@ fi
 "$PREFIX/node/bin/node" --version >/dev/null || die "this Node does not start on this machine"
 
 step "3. The runner $RUNNER_VERSION"
-if installed "$PREFIX/runner.sha256" "$runner_sha" && [ -x "$PREFIX/bin/runner" ]; then
+# with-harbor: this release came with the command harbor, so one that is gone or broken is fetched again.
+if installed "$PREFIX/runner.sha256" "$runner_sha" && [ -x "$PREFIX/bin/runner" ] &&
+  { [ ! -e "$PREFIX/with-harbor" ] || [ -n "$(version_of "$HARBOR")" ]; }; then
   say "already installed"
 else
   fetch "$runner_url" "$runner_sha" "$work/runner.tar.gz"
@@ -264,8 +271,10 @@ else
   install -m 755 "$work/$runner_file/runner" "$PREFIX/bin/runner.new"
   mv -f "$PREFIX/bin/runner.new" "$PREFIX/bin/runner"
   # The command harbor comes with the runner from 0.4.2 on.
+  rm -f "$PREFIX/with-harbor"
   if [ -f "$work/$runner_file/harbor" ]; then
     put_harbor "$work/$runner_file/harbor" || die "the command harbor does not start on this machine, or $HARBOR cannot be written"
+    : >"$PREFIX/with-harbor"
   fi
   say "$runner_sha" >"$PREFIX/runner.sha256"
   say "installed in $PREFIX/bin"

@@ -120,14 +120,15 @@ jobs:
         run: |
           mkdir out
           # Each file, and the folder in it, is named harbor-<program>-<version>-<os>-<arch>, like every file of a release.
+          # The arm build is run under emulation, once, to see that it starts.
+          starts() { if [ "$ARCH" = x86_64 ]; then "$1" --version; else qemu-aarch64 -L /usr/aarch64-linux-gnu "$1" --version; fi; }
           for program in runner harbor-acp; do
             name="harbor-${program#harbor-}-$VERSION-linux-$ARCH"
             mkdir "$name"
             cp "target/$TRIPLE/release/$program" LICENSE "$name/"
-            # The arm build is run under emulation, once, to see that it starts.
-            if [ "$ARCH" = x86_64 ]; then "$name/$program" --version; else qemu-aarch64 -L /usr/aarch64-linux-gnu "$name/$program" --version; fi
+            starts "$name/$program"
             # The command harbor comes with the runner: install.sh puts it on the machine.
-            [ "$program" != runner ] || cp "target/$TRIPLE/release/harbor" "$name/"
+            [ "$program" != runner ] || { cp "target/$TRIPLE/release/harbor" "$name/" && starts "$name/harbor"; }
             tar -czf "out/$name.tar.gz" "$name"
             (cd out && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256" && cat "$name.tar.gz.sha256")
           done
@@ -286,7 +287,7 @@ jobs:
             mkdir "$name"
             cp "target/release/$program.exe" LICENSE "$name/"
             "$name/$program.exe" --version
-            [ "$program" != runner ] || cp target/release/harbor.exe "$name/"
+            [ "$program" != runner ] || { cp target/release/harbor.exe "$name/" && "$name/harbor.exe" --version; }
             7z a -tzip -bso0 "out/$name.zip" "$name"
             # sha256sum here marks files as binary with a *, which the other platforms' lines have not.
             (cd out && sha256sum "$name.zip" | sed 's/ \*/  /' > "$name.zip.sha256" && cat "$name.zip.sha256")

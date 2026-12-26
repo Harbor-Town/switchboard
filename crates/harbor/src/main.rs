@@ -7,7 +7,7 @@
 
 mod person;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Result, bail};
@@ -15,6 +15,8 @@ use harbor_sdk::commands::{Owner, owner};
 
 /// Where the switchboard's installer keeps what it made. Only root can look inside, but anyone can see it is there.
 const SWITCHBOARD: &str = "/opt/harbor-switchboard";
+/// Where the runner's installer puts the runner.
+const RUNNER: &str = "/opt/harbor/bin";
 /// The switchboard's container, as its installer names it.
 const CONTAINER: &str = "harbor-switchboard-switchboard-1";
 
@@ -35,8 +37,9 @@ The runner on this machine, which hosts agents:
   harbor runner login|logout|run|config|key|sign-in|probe
 
 The switchboard on this machine, for whoever runs the server (with sudo):
-  harbor org add <slug>                      make an organization
-  harbor admin|member add <email>... --org <slug>
+  harbor org add <slug> [--name <name>]      make an organization
+  harbor admin|member add <email>... --org <slug> [--bring-back]
+                                             let them in; --bring-back, those who were removed too
   harbor audit export [--day <yyyy-mm-dd>]   print the audit log
   harbor telemetry show|forget               the usage report
 
@@ -69,12 +72,15 @@ fn run(args: Vec<String>) -> Result<()> {
                 return become_(Command::new(program).args(&args[1..]));
             }
             Some(Owner::Switchboard) => {
-                if !switchboard_here(Path::new(SWITCHBOARD)) {
+                if !folder("HARBOR_SWITCHBOARD_DIR", SWITCHBOARD).is_dir() {
                     bail!(
                         "`harbor {word}` is for the server a switchboard runs on, and there is none on this machine. To run one: https://harbor.town/docs/switchboard"
                     );
                 }
-                return become_(Command::new("docker").args(["exec", CONTAINER, "switchboard"]).args(&args));
+                // It has one help for all its commands.
+                let help = args.iter().any(|a| a == "--help" || a == "-h");
+                let args = if help { vec!["--help".into()] } else { args };
+                return become_(Command::new("docker").args(["exec", CONTAINER, "switchboard"]).args(args));
             }
             None => bail!("there is no command `{word}`. `harbor help` lists them"),
         },
@@ -82,20 +88,17 @@ fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn switchboard_here(at: &Path) -> bool {
-    // A test names a folder of its own.
-    std::env::var_os("HARBOR_SWITCHBOARD_DIR").map_or_else(|| at.to_owned(), PathBuf::from).is_dir()
+/// One of the folders below, or the one a test names in its place.
+fn folder(variable: &str, installed: &str) -> PathBuf {
+    std::env::var_os(variable).map_or_else(|| installed.into(), PathBuf::from)
 }
 
-/// The runner on this machine: the one beside this program, once the links to it are followed, else the one the
-/// shell would find.
+/// The runner on this machine: the one beside this program, as in its download, else where its installer puts it.
+/// Never one only found on the path: another program may be called `runner`, and this may be root's.
 fn runner() -> Option<PathBuf> {
     let name = format!("runner{}", std::env::consts::EXE_SUFFIX);
     let beside = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).map(|e| e.with_file_name(&name));
-    let on_path = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).map(|dir| dir.join(&name)).collect::<Vec<_>>())
-        .unwrap_or_default();
-    beside.into_iter().chain(on_path).find(|p| p.is_file())
+    beside.into_iter().chain([folder("HARBOR_RUNNER_DIR", RUNNER).join(&name)]).find(|p| p.is_file())
 }
 
 /// Run a program in this one's place.

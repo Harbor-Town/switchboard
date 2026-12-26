@@ -169,7 +169,6 @@ fi
 # name and other versions; this is that it reaches this switchboard.
 short=/usr/local/bin/harbor
 if docker cp harbor-switchboard-switchboard-1:/usr/local/bin/harbor "$out/harbor" >/dev/null 2>&1; then
-  has_command=1
   [ "$(readlink $short)" = /opt/harbor-command/harbor ] || fail "the command harbor is not there"
   [ "$(stat -Lc %a $short)" = 755 ] || fail "the command harbor is not there for everyone to run"
   $short >"$out/short" 2>&1 || fail "the command with no words failed" "$out/short"
@@ -193,9 +192,9 @@ if docker cp harbor-switchboard-switchboard-1:/usr/local/bin/harbor "$out/harbor
   [ -x $short ] || fail "the command was not put back"
   ok "harbor reaches the switchboard, and one that is not Harbor's is left alone"
 else
-  has_command=0
-  [ ! -e $short ] || fail "there is a command harbor, and this image has none"
-  ok "an older image, with no command harbor in it, is run all the same"
+  $short org add acme >"$out/short" 2>&1 || fail "the short script failed" "$out/short"
+  grep -q '^acme is there already$' "$out/short" || fail "the short script did not reach the switchboard" "$out/short"
+  ok "with an older image, which has no program harbor, a short script does for it"
 fi
 
 sh "$installer" "$@" >"$out/second" 2>&1 || fail "a second run failed" "$out/second"
@@ -251,8 +250,7 @@ if [ "$(cat "$out/status")" = 200 ]; then
   sh "$installer" "$@" --org later --admin ann@example.com >"$out/admin1" 2>&1 || fail "an admin could not be added later" "$out/admin1"
   grep -q '^admin        ann@example.com can sign in, as an admin of later$' "$out/admin1" || fail "the admin was not let in" "$out/admin1"
   sh "$installer" "$@" --org later --admin ann@example.com >/dev/null 2>&1 || fail "the same admin could not be named again"
-  if [ $has_command = 1 ]; then command=harbor; else command="docker exec harbor-switchboard-switchboard-1 switchboard"; fi
-  $command admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
+  harbor admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
   later=$(cat $dir/org.later.id)
   if sh "$installer" "$@" --admin cy@example.com >"$out/which" 2>&1; then fail "an admin was added with two organizations to choose from" "$out/which"; fi
   grep -q 'has made acme, later, so say which' "$out/which" || fail "it does not name the organizations to choose from" "$out/which"

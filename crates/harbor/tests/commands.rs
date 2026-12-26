@@ -17,13 +17,16 @@ impl Machine {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path();
         std::fs::create_dir(at.join("bin")).unwrap();
-        // As the installers leave it: a link on the path to the program, which is beside the runner.
+        // As the installers leave it: a link on the path to the program, in a folder of its own.
         std::fs::create_dir(at.join("opt")).unwrap();
         std::fs::copy(env!("CARGO_BIN_EXE_harbor"), at.join("opt/harbor")).unwrap();
         std::os::unix::fs::symlink(at.join("opt/harbor"), at.join("bin/harbor")).unwrap();
         if runner {
-            stand_in(&at.join("opt/runner"), "runner");
+            std::fs::create_dir(at.join("runner")).unwrap();
+            stand_in(&at.join("runner/runner"), "runner");
         }
+        // Somebody else's program of that name, which is never the one meant.
+        stand_in(&at.join("bin/runner"), "somebody else's");
         if switchboard {
             stand_in(&at.join("bin/docker"), "docker");
             std::fs::create_dir(at.join("switchboard")).unwrap();
@@ -38,6 +41,7 @@ impl Machine {
             .current_dir(at)
             .env("PATH", at.join("bin"))
             .env("HARBOR_SWITCHBOARD_DIR", at.join("switchboard"))
+            .env("HARBOR_RUNNER_DIR", at.join("runner"))
             .output()
             .unwrap()
     }
@@ -45,7 +49,7 @@ impl Machine {
 
 /// A program that prints its name and what it was given, one a line, and ends as no other would.
 fn stand_in(at: &Path, name: &str) {
-    std::fs::write(at, format!("#!/bin/sh\necho {name}\nfor a in \"$@\"; do echo \"$a\"; done\nexit 7\n")).unwrap();
+    std::fs::write(at, format!("#!/bin/sh\necho \"{name}\"\nfor a in \"$@\"; do echo \"$a\"; done\nexit 7\n")).unwrap();
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -82,7 +86,10 @@ fn each_word_reaches_its_owner_whatever_else_is_installed(
             // `init` alone needs no sign-in, and is asked of an address where nothing listens.
             _ => {
                 assert_eq!(got.status.code(), Some(1), "{whole}");
-                assert!(!said(&got).iter().any(|l| l == "runner" || l == "docker"), "{whole}");
+                assert!(
+                    !said(&got).iter().any(|l| ["runner", "docker", "somebody else's"].contains(&l.as_str())),
+                    "{whole}"
+                );
             }
         }
     }
@@ -104,4 +111,11 @@ fn help_names_every_command() {
     for (word, _) in COMMANDS {
         assert!(words.contains(word), "`harbor help` does not name {word}");
     }
+}
+
+#[test]
+fn asking_a_switchboards_command_for_help_gives_the_switchboards_help() {
+    let got = said(&Machine::with(false, true).harbor(&["admin", "add", "--help"]));
+    assert_eq!(got.last().map(String::as_str), Some("--help"));
+    assert!(!got.contains(&"admin".to_owned()), "{got:?}");
 }

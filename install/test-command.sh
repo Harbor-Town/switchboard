@@ -81,6 +81,13 @@ mv $link /usr/bin/harbor
 install runner 0.5.0
 { [ ! -e $link ] && [ ! -L $link ]; } || fail "it put its command before another of that name elsewhere"
 rm /usr/bin/harbor
+# A link of the machine's own to Harbor's is Harbor's.
+ln -s $link /usr/bin/harbor
+install runner 0.5.0
+is 0.5.0
+if grep -q 'left alone' "$out/said"; then fail "it took Harbor's own command for another program" "$out/said"; fi
+gone
+rm /usr/bin/harbor
 # One of theirs that is a link to nothing now is still theirs.
 ln -s /opt/theirs/harbor $link
 install runner 0.5.0

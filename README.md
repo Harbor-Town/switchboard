@@ -108,7 +108,8 @@ with a reply that says it was cut short.
 
 ## The command harbor
 
-`harbor` is one program, whichever installer put it on a machine: the runner's or the switchboard's. A word after it has
+`harbor` is one program, whichever installer put it on a Linux machine: the runner's or the switchboard's. (On Windows it
+is in the runner's download, and the installer does not put it on the machine yet.) A word after it has
 one owner, in one list (`crates/sdk/src/commands.rs`):
 
 - `harbor runner ...` is handed to the runner on the machine, as in `harbor runner config`. `runner` works as before.
