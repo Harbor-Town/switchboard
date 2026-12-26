@@ -1,0 +1,262 @@
+//! Signing a person in from a terminal, for every program that does: `runner login`, which makes a runner of theirs with
+//! it, and `harbor login`, which keeps it.
+//!
+//! It shows a short code and a page of the switchboard's sign-in service to type it into, in any browser on any machine,
+//! and waits (OAuth's device grant). The ID token that comes back is shown to the switchboard for a token of its own.
+
+use std::io::IsTerminal;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::Client;
+
+/// What a sign-in is for, in the words shown to whoever is signing in.
+pub struct For {
+    /// How the line that shows the page begins: "To sign this runner in".
+    pub what: &'static str,
+    /// The command to run again if the code runs out.
+    pub again: &'static str,
+    /// What to do where the switchboard has no sign-in service.
+    pub otherwise: &'static str,
+}
+
+/// Send a request, and give the status and the JSON that came back whatever the status was.
+pub async fn answer(r: reqwest::RequestBuilder, whom: &str) -> Result<(u16, Value)> {
+    let a = r.send().await.with_context(|| format!("could not reach {whom}"))?;
+    let status = a.status().as_u16();
+    Ok((status, plain(a.json().await.unwrap_or(Value::Null))))
+}
+
+/// An answer whose words can be shown in a terminal.
+fn plain(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(crate::shown(&s)),
+        Value::Array(all) => Value::Array(all.into_iter().map(plain).collect()),
+        Value::Object(all) => Value::Object(all.into_iter().map(|(k, v)| (k, plain(v))).collect()),
+        v => v,
+    }
+}
+
+/// Whether this address is hosted Harbor's own.
+fn is_harbors(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_owned()))
+        .is_some_and(|h| h == "harbor.town" || h.ends_with(".harbor.town"))
+}
+
+/// Refuse a switchboard that is not hosted Harbor's and sends people to sign in at hosted Harbor. The ID token that
+/// comes back goes to the switchboard that asked, and hosted Harbor's would let it in there as whoever signed in.
+fn meant_for(switchboard: &str, places: &[&str]) -> Result<()> {
+    if places.iter().any(|p| is_harbors(p)) && !(is_harbors(switchboard) && switchboard.starts_with("https://")) {
+        bail!(
+            "{switchboard} asked you to sign in with your account on harbor.town, which is not its to ask for: it could then sign in there as you. Nothing was sent. Leave out --url to sign in to Harbor itself"
+        );
+    }
+    Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    // The address comes from the sign-in service. Only a web page is opened, and nothing a shell would read as more.
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || (cfg!(target_os = "windows") && "\"&|<>^%".contains(c)))
+    {
+        return;
+    }
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(target_os = "windows") {
+        ("cmd", &["/c", "start", ""])
+    } else {
+        ("xdg-open", &[])
+    };
+    let _ = std::process::Command::new(program)
+        .args(args)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Sign a person in through the switchboard's sign-in service, from a terminal. Gives the ID token that says who
+/// they are.
+pub async fn who(http: &reqwest::Client, url: &str, no_browser: bool, purpose: &For) -> Result<String> {
+    let (status, how) = answer(http.get(format!("{url}/v1/sign-in")), "the switchboard").await?;
+    if status != 200 {
+        bail!("{url} did not say how it signs people in ({status}); is that a switchboard's address?");
+    }
+    let (Some(issuer), Some(client_id)) = (how["oidc"]["issuer"].as_str(), how["oidc"]["client_id"].as_str()) else {
+        bail!(
+            "this switchboard has no sign-in service, so there is nothing to sign in to from here. {}",
+            purpose.otherwise
+        );
+    };
+    let (status, found) = answer(
+        http.get(format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'))),
+        "the sign-in service",
+    )
+    .await?;
+    let (Some(device), Some(token)) =
+        (found["device_authorization_endpoint"].as_str(), found["token_endpoint"].as_str())
+    else {
+        bail!(
+            "the sign-in service at {issuer} does not sign people in from a terminal ({status}, and no device authorization endpoint)"
+        );
+    };
+    meant_for(url, &[issuer, device, token])?;
+    let (status, asked) = answer(
+        http.post(device).form(&[("client_id", client_id), ("scope", "openid email profile")]),
+        "the sign-in service",
+    )
+    .await?;
+    let (Some(device_code), Some(user_code), Some(page)) =
+        (asked["device_code"].as_str(), asked["user_code"].as_str(), asked["verification_uri"].as_str())
+    else {
+        bail!(
+            "the sign-in service would not start a sign-in from a terminal ({status} {}). Its app for Harbor must allow the device code grant",
+            asked["error_description"].as_str().or(asked["error"].as_str()).unwrap_or_default()
+        );
+    };
+    let whole = asked["verification_uri_complete"].as_str().unwrap_or(page);
+    meant_for(url, &[page, whole])?;
+    println!(
+        "{}, open\n\n  {whole}\n\nin a browser, on this machine or any other, and check that it shows the code\n\n  {user_code}\n",
+        purpose.what
+    );
+    if !no_browser && std::io::stdout().is_terminal() {
+        open_in_browser(whole);
+    }
+    println!("Waiting for you to sign in there...");
+    let mut pause = Duration::from_secs(asked["interval"].as_u64().unwrap_or(5).max(1));
+    let until = Instant::now() + Duration::from_secs(asked["expires_in"].as_u64().unwrap_or(600));
+    loop {
+        tokio::time::sleep(pause).await;
+        let form = [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", device_code),
+            ("client_id", client_id),
+        ];
+        let (status, got) = answer(http.post(token).form(&form), "the sign-in service").await?;
+        if let Some(id_token) = got["id_token"].as_str() {
+            return Ok(id_token.to_owned());
+        }
+        match got["error"].as_str().unwrap_or_default() {
+            "authorization_pending" if Instant::now() < until => {}
+            "slow_down" if Instant::now() < until => pause += Duration::from_secs(5),
+            "access_denied" => bail!("the sign-in was refused in the browser"),
+            "authorization_pending" | "slow_down" | "expired_token" => {
+                bail!("nobody signed in before the code ran out; run `{}` again", purpose.again)
+            }
+            other => bail!(
+                "the sign-in service refused: {status} {other} {}",
+                got["error_description"].as_str().unwrap_or_default()
+            ),
+        }
+    }
+}
+
+/// What this machine calls itself.
+pub fn machine() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            let name = String::from_utf8_lossy(&buf[..end]);
+            let name = name.trim_end_matches(".local").trim_end_matches(".lan");
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+    }
+    std::env::var("COMPUTERNAME").ok().filter(|n| !n.is_empty()).unwrap_or("runner".into())
+}
+
+/// What a switchboard said to an ID token.
+pub enum Answer {
+    /// Signed in: the whole answer, with the `token`.
+    In(Value),
+    /// The email is known to several orgs, by these slugs, and none was named.
+    WhichOrg(Vec<String>),
+    /// Someone new, who must say what to be known by in this org. `taken`: the handle they gave is someone else's.
+    Handle { org: String, taken: bool },
+    /// Anything else: the status, and why.
+    Refused(u16, String),
+}
+
+/// Show the switchboard an ID token, or an invite's code in `asked`, for a token of its own. `org` is the slug of the org meant, if one is; `asked` is
+/// whatever else to say (`label`, `days`, `handle`, `invite`). An ID token is not spent by an answer that asks for more.
+pub async fn sign_in(
+    http: &reqwest::Client,
+    url: &str,
+    id_token: Option<&str>,
+    org: Option<&str>,
+    mut asked: Value,
+) -> Result<Answer> {
+    if let Some(id_token) = id_token {
+        asked["id_token"] = json!(id_token);
+    }
+    let mut chosen = false;
+    loop {
+        let (status, a) = answer(http.post(format!("{url}/v1/sign-in")).json(&asked), "the switchboard").await?;
+        let orgs = || a["orgs"].as_array().into_iter().flatten();
+        let slugs = || orgs().filter_map(|o| o["slug"].as_str()).map(str::to_owned).collect::<Vec<_>>();
+        match (status, a["needs"].as_str()) {
+            (200..=299, _) => {
+                let slug = a["org_slug"].as_str().unwrap_or_default();
+                if let Some(meant) = org.filter(|meant| *meant != slug) {
+                    let (token, id) = (a["token"].as_str().unwrap_or_default(), a["id"].as_str().unwrap_or_default());
+                    let _ = Client::new(url, token, None).post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
+                    bail!("you are in {slug}, not {meant}");
+                }
+                return Ok(Answer::In(a));
+            }
+            (409, Some("org")) if !chosen => {
+                let Some(meant) = org else { return Ok(Answer::WhichOrg(slugs())) };
+                let found = orgs().find(|o| o["slug"] == meant).and_then(|o| o["id"].as_str());
+                asked["org"] = json!(found.with_context(|| {
+                    format!("you are not in an org called {meant}; you are in: {}", slugs().join(", "))
+                })?);
+                chosen = true;
+            }
+            (_, Some("handle")) => {
+                let name = a["org_name"].as_str().or(a["org_slug"].as_str()).unwrap_or("this org");
+                return Ok(Answer::Handle { org: name.to_owned(), taken: status == 409 });
+            }
+            _ => return Ok(Answer::Refused(status, a["error"].as_str().unwrap_or_default().to_owned())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::hosted("https://switchboard.harbor.town", "https://id.harbor.town", true)]
+    #[case::ones_own("https://sb.example", "https://id.example", true)]
+    #[case::someone_elses_asking_for_harbors("https://sb.example", "https://id.harbor.town", false)]
+    #[case::however_it_is_written("https://sb.example", "https://ID.Harbor.Town./device", false)]
+    #[case::one_that_only_looks_it("https://harbor.town.evil.test", "https://id.harbor.town", false)]
+    #[case::one_anyone_on_the_way_can_be("http://switchboard.harbor.town", "https://id.harbor.town", false)]
+    fn a_switchboard_asks_for_a_sign_in_that_is_its_to_ask_for(
+        #[case] switchboard: &str,
+        #[case] place: &str,
+        #[case] good: bool,
+    ) {
+        assert_eq!(meant_for(switchboard, &["https://other.example", place]).is_ok(), good);
+    }
+
+    #[test]
+    fn what_a_server_says_does_nothing_to_the_terminal() {
+        let said = plain(json!({"orgs": [{"name": "a\u{1b}]0;t\u{7}b\r\n\tc\u{9b}31m", "n": 1}]}));
+        assert_eq!(said, json!({"orgs": [{"name": "a]0;tb\n\tc31m", "n": 1}]}));
+    }
+}

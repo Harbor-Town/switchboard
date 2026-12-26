@@ -1,0 +1,511 @@
+//! `harbor` for someone at a terminal: signing in and up, and asking agents. The built command against a test
+//! switchboard and its issuer, with a stand-in for Harbor's site and one for an agent's runner.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use harbor_sdk::testing::{Caller, Org, TestServer};
+use pretty_assertions::assert_eq;
+use serde_json::{Value, json};
+
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+fn harbor(dir: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_harbor"));
+    c.args(args)
+        .env("HARBOR_HOME", dir.join("home"))
+        .env("HARBOR_TOKEN_STORE", "file")
+        // Nothing here may reach the real one.
+        .env("HARBOR_SITE", "http://127.0.0.1:1")
+        .env_remove("HARBOR_URL")
+        .env_remove("HARBOR_TOKEN")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    c
+}
+
+/// Run it with this typed or piped in. Gives its exit code, what it printed, and what it said on standard error.
+async fn run(mut c: Command, input: &str) -> (Option<i32>, String, String) {
+    let mut child = c.stdin(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    // One that reads nothing may have ended already.
+    let _ = stdin.write_all(input.as_bytes()).await;
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
+/// Run a sign-in, with `email` signing in at the page it shows and `typed` at its questions.
+async fn login(server: &TestServer, mut c: Command, email: &str, typed: &str) -> (Option<i32>, String, String) {
+    let mut child = c.stdin(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(typed.as_bytes()).await.unwrap();
+    drop(stdin);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut said = String::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        if line.trim().starts_with("TEST-") {
+            server.issuer().approve(line.trim(), email).await;
+        }
+        said.push_str(&line);
+        said.push('\n');
+    }
+    let out = child.wait_with_output().await.unwrap();
+    (out.status.code(), said, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+fn kept(dir: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(dir.join("home/person.json")).unwrap()).unwrap()
+}
+
+/// The token kept, for the switchboard it is kept for.
+fn token(dir: &Path) -> String {
+    let text = std::fs::read_to_string(dir.join("home/person-cli.token")).unwrap();
+    text.split_once(' ').unwrap().0.to_owned()
+}
+
+/// Sign `org.me` in without the page: the token as `harbor login` keeps it.
+fn signed_in(org: &Org) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("person.json"), json!({"url": org.url(), "org": "acme", "person": "me"}).to_string())
+        .unwrap();
+    std::fs::write(home.join("person-cli.token"), format!("{} {}", org.me.token, org.url())).unwrap();
+    dir
+}
+
+/// A runner that answers the next ask of its agent: with a step, then `pieces` as they are typed, then `reply`.
+async fn answering(org: &Org, agent: &str, pieces: &[&str], reply: Value) -> tokio::task::JoinHandle<String> {
+    let mut stream = org.runner.stream(None).await;
+    let (runner, agent) = (org.runner.clone(), agent.to_owned());
+    let pieces: Vec<String> = pieces.iter().map(|p| (*p).to_owned()).collect();
+    tokio::spawn(async move {
+        let asked = stream.until(|e| e["body"]["opens"][0]["assignee"] == agent.as_str()).await;
+        let task = asked["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
+        let at = |what: &str| format!("/v1/tasks/{task}/{what}");
+        runner.post(&at("start"), json!({"as": agent})).await.ok();
+        let step = json!({"type": "tool_call", "id": "1", "title": "Read main.rs", "status": "pending"});
+        runner.post(&at("steps"), json!({"as": agent, "step": step})).await.ok();
+        for piece in pieces {
+            runner.post(&at("deltas"), json!({"as": agent, "text": piece})).await.ok();
+        }
+        let mut body = json!({"as": agent, "closes": task});
+        body.as_object_mut().unwrap().extend(reply.as_object().unwrap().clone());
+        runner.post("/v1/messages", body).await.ok();
+        asked["body"]["text"].as_str().unwrap().to_owned()
+    })
+}
+
+#[tokio::test]
+async fn someone_signs_in_and_out() {
+    let server = TestServer::with_oidc().await;
+    let org = server.org("acme").await;
+    org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let line = ["login", "--url", org.url(), "--no-browser"];
+
+    // Bob is new here, so he is asked what to be known by, and again when it is someone's already.
+    let (code, said, err) = login(&server, harbor(dir, &line), "bob@example.test", "me\nbob\n").await;
+    assert_eq!(code, Some(0), "{said}{err}");
+    assert!(said.contains("is @me already") && said.contains("Signed in as @bob in acme"), "{said}");
+    let secret = token(dir);
+    assert!(!said.contains(&secret) && !kept(dir).to_string().contains(&secret), "the token is shown nowhere");
+    let bob = Caller::new(org.url(), &secret);
+    assert_eq!(bob.get("/v1/me").await.ok()["person"]["handle"], "bob");
+    let (_, who, _) = run(harbor(dir, &["whoami"]), "").await;
+    assert_eq!(who, format!("@bob in acme, at {}\n", org.url()));
+
+    // Again is no second sign-in, and elsewhere is not a silent change of place.
+    let (code, said, _) = run(harbor(dir, &line), "").await;
+    assert!(code == Some(0) && said.contains("already signed in as @bob"), "{said}");
+    let (code, _, err) = run(harbor(dir, &["login", "--url", "http://127.0.0.1:1"]), "").await;
+    assert!(code == Some(1) && err.contains("harbor logout"), "{err}");
+
+    let (code, said, err) = run(harbor(dir, &["logout"]), "").await;
+    assert_eq!((code, said.as_str()), (Some(0), "Signed out.\n"), "{err}");
+    assert_eq!(bob.get("/v1/me").await.status, 401);
+    assert_eq!(std::fs::read_dir(dir.join("home")).unwrap().count(), 0, "nothing is left");
+    let (code, _, err) = run(harbor(dir, &["whoami"]), "").await;
+    assert!(code == Some(1) && err.contains("Run `harbor login`"), "{err}");
+}
+
+#[tokio::test]
+async fn a_sign_in_that_no_longer_works_is_signed_in_over() {
+    let server = TestServer::with_oidc().await;
+    let org = server.org_signed_in("acme", "me@example.test").await;
+    let dir = signed_in(&org);
+    let dir = dir.path();
+    let me = org.me.get("/v1/me").await.ok();
+    org.me.post(&format!("/v1/tokens/{}/revoke", me["token"]["id"].as_str().unwrap()), json!({})).await.ok();
+    let (code, _, err) = run(harbor(dir, &["agents"]), "").await;
+    assert!(code == Some(1) && err.contains("Run `harbor login` again"), "{err}");
+
+    let (code, said, err) =
+        login(&server, harbor(dir, &["login", "--url", org.url(), "--no-browser"]), "me@example.test", "").await;
+    assert_eq!(code, Some(0), "{said}{err}");
+    Caller::new(org.url(), &token(dir)).get("/v1/me").await.ok();
+}
+
+/// Where no sign-in service is trusted, the invite link an admin made is the way in. It is typed.
+#[tokio::test]
+async fn an_invite_link_signs_someone_in_where_there_is_no_issuer() {
+    let org = Org::new().await;
+    let made = org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = format!("https://elsewhere.example/v1/sign-in#invite={}\n", made["code"].as_str().unwrap());
+    let (code, _, err) = run(harbor(dir.path(), &["login", "--url", org.url()]), &elsewhere).await;
+    assert!(code == Some(1) && err.contains("that invite is for https://elsewhere.example"), "{err}");
+    let typed = format!("{}/v1/sign-in#invite={}\nbob\n", org.url(), made["code"].as_str().unwrap());
+    let (code, said, err) = run(harbor(dir.path(), &["login", "--url", org.url()]), &typed).await;
+    assert!(code == Some(0) && said.contains("Signed in as @bob"), "{said}{err}");
+}
+
+/// Harbor's site, as far as signing up goes. Anyone who shows it an ID token is `new@example.test`.
+struct Site {
+    server: TestServer,
+    open: bool,
+    made: Mutex<Vec<Value>>,
+}
+
+async fn site(server: &TestServer, open: bool) -> (String, Arc<Site>) {
+    let it = Arc::new(Site { server: server.clone(), open, made: Mutex::default() });
+    let app = Router::new()
+        .route(
+            "/api/config",
+            get(|State(s): State<Arc<Site>>| async move {
+                Json(json!({"switchboard_url": s.server.url(), "sign_up": s.open}))
+            }),
+        )
+        .route(
+            "/api/orgs",
+            get(|State(s): State<Arc<Site>>| async move {
+                Json(json!({"email": "new@example.test", "orgs": *s.made.lock().unwrap()}))
+            }),
+        )
+        .route(
+            "/api/organizations",
+            post(|State(s): State<Arc<Site>>, Json(asked): Json<Value>| async move {
+                let admin = s.server.admin();
+                let made = admin.post("/v1/admin/orgs", json!({"slug": asked["slug"], "name": asked["name"]})).await;
+                if made.status == 409 {
+                    return (axum::http::StatusCode::CONFLICT, Json(json!({"message": "That address is taken."})));
+                }
+                let id = made.ok()["id"].as_str().unwrap().to_owned();
+                let mut person = asked["person"].clone();
+                person["email"] = "new@example.test".into();
+                admin.post(&format!("/v1/admin/orgs/{id}/people"), person).await.ok();
+                let org = json!({"id": id, "slug": asked["slug"], "name": asked["name"], "url": s.server.url()});
+                s.made.lock().unwrap().push(org.clone());
+                (axum::http::StatusCode::OK, Json(org))
+            }),
+        )
+        .with_state(it.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, it)
+}
+
+#[tokio::test]
+async fn someone_new_to_harbor_makes_their_organization() {
+    let server = TestServer::with_oidc().await;
+    server.org("acme").await;
+    let (url, _site) = site(&server, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let to_site = |args: &[&str]| {
+        let mut c = harbor(dir, args);
+        c.env("HARBOR_SITE", &url);
+        c
+    };
+    // Its short name is taken, so another is asked for. Enter alone takes the handle from the email.
+    let (code, said, err) =
+        login(&server, to_site(&["login", "--no-browser"]), "new@example.test", "Acme\nNew Person\n\nacme-2\n").await;
+    assert_eq!(code, Some(0), "{said}{err}");
+    assert!(said.contains("you are signed up") && said.contains("Signed in as @new in Acme"), "{said}");
+    assert_eq!((&kept(dir)["org"], &kept(dir)["url"]), (&json!("acme-2"), &json!(server.url())));
+
+    // Next time there is one, and nothing is asked.
+    run(to_site(&["logout"]), "").await;
+    let (code, said, err) = login(&server, to_site(&["login", "--no-browser"]), "new@example.test", "").await;
+    assert!(code == Some(0) && said.contains("Signed in as @new"), "{said}{err}");
+}
+
+#[tokio::test]
+async fn nobody_signs_up_where_that_is_not_open() {
+    let server = TestServer::with_oidc().await;
+    let (url, site) = site(&server, false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = harbor(dir.path(), &["login", "--no-browser"]);
+    c.env("HARBOR_SITE", &url);
+    let (code, said, err) = login(&server, c, "new@example.test", "").await;
+    assert!(code == Some(1) && said.contains("by invitation"), "{said}");
+    assert!(err.contains("new@example.test is not in an organization"), "{err}");
+    assert!(site.made.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ask_prints_the_answer_and_nothing_else() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let dir = dir.path();
+    let answer = json!({"text": "It looks fine.\n"});
+
+    let asked = answering(&org, &fox, &["It looks", " fine.\n"], answer.clone()).await;
+    let (code, out, err) = run(harbor(dir, &["ask", "@fox", "is", "this", "--json", "ok?"]), "").await;
+    assert_eq!((code, out.as_str(), err.as_str()), (Some(0), "It looks fine.\n", ""));
+    assert_eq!(asked.await.unwrap(), "is this --json ok?", "what follows the agent's words is theirs");
+
+    // What is piped in is the text, or goes with it.
+    let asked = answering(&org, &fox, &[], answer.clone()).await;
+    assert_eq!(run(harbor(dir, &["ask", "fox"]), "a diff\n").await.0, Some(0));
+    assert_eq!(asked.await.unwrap(), "a diff\n");
+    let asked = answering(&org, &fox, &[], answer.clone()).await;
+    assert_eq!(run(harbor(dir, &["ask", "fox", "review", "this"]), "a diff\n").await.0, Some(0));
+    assert_eq!(asked.await.unwrap(), "review this\n\na diff\n");
+
+    // Something slow is waited for, and that is said: without it the question would be another one.
+    let asked = answering(&org, &fox, &[], answer.clone()).await;
+    let mut child = harbor(dir, &["ask", "fox", "why?"]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut said = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = said.next_line().await.unwrap().unwrap();
+    assert!(line.contains("waiting for the end of what is piped in"), "{line}");
+    input.write_all(b"it broke").await.unwrap();
+    drop(input);
+    assert_eq!(asked.await.unwrap(), "why?\n\nit broke");
+    assert!(child.wait().await.unwrap().success());
+    // And not waited for where that is asked, though the pipe stays open.
+    let asked = answering(&org, &fox, &[], answer.clone()).await;
+    let mut child = harbor(dir, &["ask", "--no-input", "fox", "why?"]).stdin(Stdio::piped()).spawn().unwrap();
+    let held = child.stdin.take();
+    assert_eq!(asked.await.unwrap(), "why?");
+    assert!(child.wait().await.unwrap().success());
+    drop(held);
+
+    let _asked = answering(&org, &fox, &[], answer).await;
+    let (_, out, _) = run(harbor(dir, &["ask", "--json", "fox", "again"]), "").await;
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["body"]["text"], "It looks fine.\n");
+}
+
+#[tokio::test]
+async fn an_ask_with_no_answer_fails_and_prints_none() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let dir = dir.path();
+    let _turn = answering(&org, &fox, &[], json!({"text": "no key for claude", "failed": true})).await;
+    let (code, out, err) = run(harbor(dir, &["ask", "fox", "hi"]), "").await;
+    assert_eq!((code, out.as_str(), err.as_str()), (Some(1), "", "harbor: @fox could not answer: no key for claude\n"));
+    let _turn = answering(&org, &fox, &[], json!({"text": "as far as", "stopped": true})).await;
+    let (code, out, err) = run(harbor(dir, &["ask", "fox", "hi"]), "").await;
+    assert_eq!((code, out.as_str()), (Some(1), "as far as\n"), "{err}");
+
+    let (code, _, err) = run(harbor(dir, &["ask", "wolf", "hi"]), "").await;
+    assert!(code == Some(1) && err.contains("There is @fox"), "{err}");
+    assert!(run(harbor(dir, &["ask", "--loud", "fox", "hi"]), "").await.2.contains("has no --loud"));
+    assert!(run(harbor(dir, &["ask", "fox"]), " \n").await.2.contains("the text is empty"));
+}
+
+#[tokio::test]
+async fn an_ask_can_be_left_to_the_agent() {
+    let org = Org::new().await;
+    org.agent("fox").await;
+    let dir = signed_in(&org);
+    let (code, out, err) = run(harbor(dir.path(), &["ask", "--no-wait", "fox", "later"]), "").await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(org.task(out.trim()).await["state"], "open");
+    let (_, out, _) = run(harbor(dir.path(), &["agents"]), "").await;
+    assert_eq!(out, "@fox  away  local\n");
+    let _here = org.runner.stream(None).await;
+    let (_, out, _) = run(harbor(dir.path(), &["agents"]), "").await;
+    assert_eq!(out, "@fox  asked  local\n");
+}
+
+/// Ctrl-C asks the agent to stop and waits for how far it got.
+#[cfg(unix)]
+#[tokio::test]
+async fn ctrl_c_asks_the_agent_to_stop() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let mut stream = org.runner.stream(None).await;
+    let child = harbor(dir.path(), &["ask", "fox", "hi"]).spawn().unwrap();
+    let asked = stream.until(|e| e["body"]["opens"][0]["assignee"] == fox.as_str()).await;
+    let task = asked["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
+    // The task is there, so its message was sent, and Ctrl-C has been listened for since before that.
+    Command::new("kill").args(["-INT", &child.id().unwrap().to_string()]).status().await.unwrap();
+    stream.until(|e| e["kind"] == "task.stop" && e["task"] == task.as_str()).await;
+    org.runner.post("/v1/messages", json!({"as": fox, "closes": task, "text": "so far", "stopped": true})).await.ok();
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).as_ref()), (Some(1), "so far\n"));
+}
+
+#[tokio::test]
+async fn a_chat_asks_line_after_line() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let mut child = harbor(dir.path(), &["chat", "fox"]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for (said, pieces, reply) in [
+        ("hello", vec!["Hi ", "there"], "Hi there"),
+        // Its pieces were not all the answer, which is shown whole all the same.
+        ("and again", vec!["Sti"], "Still here"),
+    ] {
+        let asked = answering(&org, &fox, &pieces, json!({"text": reply})).await;
+        stdin.write_all(format!("{said}\n").as_bytes()).await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(reply));
+        assert_eq!(asked.await.unwrap(), said);
+    }
+    drop(stdin);
+    assert!(child.wait().await.unwrap().success());
+}
+
+/// A folder is anyone's, so what is typed in it goes where the person signed in, whatever a file there says. Not even
+/// to another organization at the same address, whose token anyone can put in a file.
+#[tokio::test]
+async fn a_folder_does_not_say_where_what_is_typed_goes() {
+    let server = TestServer::start().await;
+    let (mine, theirs) = (server.org("mine").await, server.org("theirs").await);
+    mine.agent("fox").await;
+    theirs.agent("fox").await;
+    let dir = signed_in(&mine);
+    let dir = dir.path();
+    std::fs::write(dir.join(".harbor.json"), json!({"url": theirs.url(), "person_token": theirs.me.token}).to_string())
+        .unwrap();
+    let ask = ["ask", "--no-wait", "fox", "secret"];
+    let (code, task, err) = run(harbor(dir, &ask), "").await;
+    assert!(code == Some(0) && err.contains("is not used"), "{err}");
+    assert_eq!(mine.task(task.trim()).await["state"], "open");
+    let (code, who, _) = run(harbor(dir, &["whoami", "--here"]), "").await;
+    assert_eq!((code, who), (Some(0), format!("@me in theirs, at {}\n", theirs.url())), "asked for, it is used");
+    let (code, _, err) = run(harbor(dir, &["agent", "owl", "--here"]), "").await;
+    assert!(code == Some(1) && err.contains("straight after the command"), "never passed over: {err}");
+
+    // Signed in nowhere, it is used, and that is said.
+    run(harbor(dir, &["logout"]), "").await;
+    let (_, who, err) = run(harbor(dir, &["whoami"]), "").await;
+    assert!(who.contains("in theirs") && err.contains("as this folder's .harbor.json says"), "{who}{err}");
+}
+
+/// A script or a build server signs in to nothing: it is handed a token.
+#[tokio::test]
+async fn a_token_in_a_variable_is_enough() {
+    let org = Org::new().await;
+    org.agent("fox").await;
+    let dir = tempfile::tempdir().unwrap();
+    let with = |url: Option<&str>| {
+        let mut c = harbor(dir.path(), &["whoami"]);
+        c.env("HARBOR_TOKEN", &org.me.token);
+        if let Some(url) = url {
+            c.env("HARBOR_URL", url);
+        }
+        c
+    };
+    let (_, who, err) = run(with(Some(org.url())), "").await;
+    assert_eq!(
+        who,
+        format!("@me in {}, at {}\n", org.me.get("/v1/me").await.ok()["org_name"].as_str().unwrap(), org.url()),
+        "{err}"
+    );
+    assert!(run(with(None), "").await.2.contains("set HARBOR_URL too"));
+    assert!(!dir.path().join("home").exists(), "nothing is kept");
+}
+
+/// The Mac's keychain gives a program what that program kept, wherever it runs. So an agent that runs `harbor` in its
+/// sandbox, with a folder of settings it made itself, is refused before the keychain is asked.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_agent_is_not_given_its_persons_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("person.json"), json!({"url": "http://127.0.0.1:1"}).to_string()).unwrap();
+    // What tells a program it is in the sandbox, which the runner's own tests hold the whole profile to.
+    let profile = format!("(version 1)(allow default)(deny file-read* (subpath \"{}\"))", harbor_sdk::secret::INSIDE);
+    let empty = dir.path().join("empty");
+    for (args, home) in [
+        (&["whoami"][..], &home),
+        (&["token", "new"], &home),
+        (&["logout"], &home),
+        // With nobody signed in there, it could otherwise put a sign-in of its own in the person's place.
+        (&["login"], &empty),
+        (&["logout"], &empty),
+    ] {
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.args(["-p", &profile, env!("CARGO_BIN_EXE_harbor")])
+            .args(args)
+            .env("HARBOR_HOME", home)
+            .env("HARBOR_SITE", "http://127.0.0.1:1")
+            .env_remove("HARBOR_TOKEN_STORE")
+            .env_remove("HARBOR_TOKEN")
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (code, said, err) = run(c, "").await;
+        assert!(code == Some(1) && err.contains("inside the agents' sandbox"), "{args:?}: {said}{err}");
+    }
+}
+
+/// Where a token went is written down with the sign-in, for a shell where `HARBOR_TOKEN_STORE` is not set. Set here to
+/// a file, and then to nothing, which on a Mac would be the keychain.
+#[tokio::test]
+async fn a_token_is_looked_for_where_it_was_put() {
+    let org = Org::new().await;
+    let made = org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
+    let dir = tempfile::tempdir().unwrap();
+    let typed = format!("{}/v1/sign-in#invite={}\nbob\n", org.url(), made["code"].as_str().unwrap());
+    run(harbor(dir.path(), &["login", "--url", org.url()]), &typed).await;
+    let bob = Caller::new(org.url(), &token(dir.path()));
+    for word in ["whoami", "logout"] {
+        let mut c = harbor(dir.path(), &[word]);
+        c.env_remove("HARBOR_TOKEN_STORE");
+        let (code, said, err) = run(c, "").await;
+        assert_eq!(code, Some(0), "{said}{err}");
+    }
+    assert_eq!(bob.get("/v1/me").await.status, 401);
+    assert_eq!(std::fs::read_dir(dir.path().join("home")).unwrap().count(), 0);
+}
+
+/// `person.json` lost, there is still a token to revoke and forget.
+#[tokio::test]
+async fn signing_out_forgets_the_token_whatever_else_is_gone() {
+    let org = Org::new().await;
+    let dir = signed_in(&org);
+    std::fs::remove_file(dir.path().join("home/person.json")).unwrap();
+    let (code, said, err) = run(harbor(dir.path(), &["logout"]), "").await;
+    assert_eq!((code, said.as_str()), (Some(0), "Signed out.\n"), "{err}");
+    assert_eq!(org.me.get("/v1/me").await.status, 401);
+    assert_eq!(run(harbor(dir.path(), &["logout"]), "").await.0, Some(1));
+}
+
+/// The words that came before `harbor login` work with it, in any folder.
+#[tokio::test]
+async fn an_agent_is_made_on_a_runner_of_ones_own() {
+    let org = Org::new().await;
+    let dir = signed_in(&org);
+    let dir = dir.path();
+    let make = |args: &'static [&'static str]| run(harbor(dir, args), "");
+    let (code, said, err) = make(&["agent", "fox"]).await;
+    assert_eq!((code, said.as_str()), (Some(0), "made agent @fox on runner `local`\n"), "{err}");
+    org.me.post("/v1/runners", json!({"name": "desk"})).await.ok();
+    let err = make(&["agent", "owl"]).await.2;
+    assert!(err.contains("--runner") && err.contains("local") && err.contains("desk"), "{err}");
+    assert!(make(&["agent", "owl", "--runner", "desk"]).await.1.contains("on runner `desk`"));
+    assert!(make(&["rotate"]).await.2.contains("harbor logout"));
+}

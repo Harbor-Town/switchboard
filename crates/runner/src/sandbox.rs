@@ -20,6 +20,7 @@
 // Off Unix there are no other users to run a harness as, and no sandbox: what is about them goes unused there.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
+use harbor_sdk::secret::INSIDE;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -246,18 +247,6 @@ const STATE: &[&str] = &[
 /// harness started that way may (`wrap`).
 const PLAN_STATE: &str = "Library/Keychains";
 
-/// An empty folder every Mac has and no harness needs, which the Seatbelt profile refuses to read: how the runner
-/// tells that it was itself started inside the sandbox, by an agent (`inside`). Not from the environment, which an
-/// agent sets as it likes, and not a path where nothing is, which is answered "not found" before the sandbox is asked.
-const INSIDE: &str = "/private/var/empty";
-
-/// Whether this program runs inside the sandbox agents are kept in. On a Mac the keychain answers a `runner`
-/// wherever it runs, so one started by an agent must not read the kept keys for it. Elsewhere the keys are files,
-/// which the sandbox hides.
-pub fn inside() -> bool {
-    std::fs::metadata(INSIDE).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-}
-
 /// Under the home folder: where keys are kept. An agent can neither read nor write these.
 const SECRETS: &[&str] = &[
     ".aws",
@@ -468,7 +457,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_program_in_the_seatbelt_sandbox_is_refused_the_path_that_says_so() {
-        assert!(!inside());
+        assert!(!harbor_sdk::secret::inside());
         let profile = seatbelt(Path::new("/work"), &[], false);
         let out = std::process::Command::new("/usr/bin/sandbox-exec")
             .args(["-p", &profile, "/bin/ls", INSIDE])

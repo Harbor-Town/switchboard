@@ -10,6 +10,7 @@
 pub mod commands;
 pub mod secret;
 pub mod settings;
+pub mod signin;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod tls;
@@ -121,6 +122,12 @@ async fn send_up_to(r: reqwest::RequestBuilder, tries: u32) -> Result<Value, Err
             _ => return Err(Error::Status(status, why)),
         }
     }
+}
+
+/// Text from a server or an agent, for a terminal: without the characters that would do something to it. An agent
+/// repeats what it read, and what it read can be anyone's; an organization is called what its admin likes.
+pub fn shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
 /// The saved file, or nothing if it is missing or not JSON.

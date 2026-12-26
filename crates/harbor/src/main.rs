@@ -6,6 +6,8 @@
 //! Where the one a word is for is not installed, it says so and how to have it.
 
 mod person;
+mod seat;
+mod talk;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -23,15 +25,24 @@ const CONTAINER: &str = "harbor-switchboard-switchboard-1";
 const USAGE: &str = "\
 harbor <command>
 
-You and your organization, from a folder with a .harbor.json (`harbor init` makes one):
-  harbor send <agent> <text...>              ask an agent, and watch it work until it replies
+You:
+  harbor login [--url <your switchboard>]    sign in, or sign up; logout, whoami
+  harbor agents                              the agents you can talk to, and what each is doing
+  harbor ask <agent> <text...>               ask an agent and print its answer: `git diff | harbor ask fox review this`
+  harbor chat <agent>                        talk with an agent
   harbor stop <task>                         ask an agent to stop
-  harbor agent <handle>                      make an agent on this folder's runner
+  A script or a build server sets HARBOR_URL and HARBOR_TOKEN instead of signing in (`harbor token new`).
+
+Your organization:
+  harbor agent <handle> [--runner <name>]    make an agent on a runner of yours
   harbor set <handle>, rename <old> <new>    change an agent
   harbor people, role, remove                the people in your organization
   harbor invite <email>, invites             let someone in, and who was
   harbor tokens, token new|revoke, rotate    the tokens you are signed in with
   harbor tail, get <path>                    the organization's events as they happen, and any API path
+  harbor init, send <agent> <text...>        for a switchboard being developed on: sign in through a .harbor.json in
+                                             this folder, and watch every event of a turn. Where you are signed in
+                                             too, `harbor <command> --here` uses the folder's
 
 The runner on this machine, which hosts agents:
   harbor runner login|logout|run|config|key|sign-in|probe
@@ -48,7 +59,7 @@ The switchboard on this machine, for whoever runs the server (with sudo):
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(e) = run(args) {
-        eprintln!("harbor: {e:#}");
+        eprintln!("harbor: {}", harbor_sdk::shown(&format!("{e:#}")));
         std::process::exit(1);
     }
 }
