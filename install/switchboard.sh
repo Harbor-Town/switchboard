@@ -275,7 +275,10 @@ slug() { # slug <option> <value>
   { [ ${#2} -ge 2 ] && [ ${#2} -le 40 ]; } || die "$1 is 2 to 40 characters"
 }
 # An admin with no organization named is one of the organization made here before, when there is only one.
+org_guessed=''
 if [ -n "$admin" ] && [ -z "$org" ]; then
+  [ ! -d "$DIR" ] || [ -r "$DIR" ] ||
+    die "--admin with no --org is an admin of the organization made here, and what was made is in $DIR, which only root can read: run this as root, or give --org"
   made='' count=0
   for f in "$DIR"/org.*.id; do
     [ -e "$f" ] || continue
@@ -284,7 +287,7 @@ if [ -n "$admin" ] && [ -z "$org" ]; then
   done
   case $count in
     0) die "--admin needs --org: the organization they are an admin of" ;;
-    1) org=$made ;;
+    1) org=$made org_guessed=1 ;;
     *) die "--admin needs --org: this machine has made $made, so say which they are an admin of" ;;
   esac
 fi
@@ -682,6 +685,9 @@ if [ -n "$org" ]; then
     id=$(cat "org.$org.id" 2>/dev/null || :)
   fi
   if [ -z "$id" ]; then
+    # Only an organization that was named is made: one taken from what an earlier run kept must be there still.
+    [ -z "$org_guessed" ] ||
+      die "this machine once made the organization $org, and this switchboard's database has none of that name: give --org $org to make it here, or --org with the one meant"
     call admin.header /v1/admin/orgs "{\"slug\":\"$org\",\"name\":\"$org\"}"
     id=$(field id answer)
     [ -n "$id" ] || die "the switchboard made the organization but did not say its id"

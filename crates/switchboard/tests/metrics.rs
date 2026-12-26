@@ -62,6 +62,9 @@ async fn a_server_whose_database_is_away_is_alive_and_not_ready() {
     let server = TestServer::start().await;
     let status = async |path: &str| reqwest::get(format!("{}{path}", server.url())).await.unwrap().status().as_u16();
     assert_eq!(status("/readyz").await, 200);
+    // Many at once are answered alike: they do not wait out each other's question to the database.
+    let many = futures_util::future::join_all((0..200).map(|_| status("/readyz"))).await;
+    assert!(many.iter().all(|&s| s == 200), "{many:?}");
 
     server.database_away().await;
     assert_eq!(status("/readyz").await, 503);

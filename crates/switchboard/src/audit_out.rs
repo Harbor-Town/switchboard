@@ -377,7 +377,7 @@ pub fn start(app: &Arc<App>, out: Out) {
                         pause = wait;
                     }
                     // It is said each time, and less often the longer it lasts.
-                    (Some(e), _) => {
+                    (Some(e), database) => {
                         counted.failed.fetch_add(1, Ordering::Relaxed);
                         wait = (wait * 2).min(TRY_AGAIN_WITHIN);
                         tracing::warn!(
@@ -385,6 +385,9 @@ pub fn start(app: &Arc<App>, out: Out) {
                             sink.name(),
                             pause.as_secs()
                         );
+                        if let Some(e) = database {
+                            tracing::warn!("the audit log could not be read for {}: {e:#}", sink.name());
+                        }
                     }
                     // The database, not the place: waited out the same way, and not counted against the place.
                     (None, Some(e)) => {

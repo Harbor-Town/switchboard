@@ -129,6 +129,9 @@ pub struct Metrics {
     /// those busy the database is slow to reach, not gone, and `sb_db_waiting` is what says so.
     pub database: Option<(String, Tls)>,
     ping: tokio::sync::Mutex<Option<AsyncPgConnection>>,
+    /// What `/readyz` last found, and how many times it has asked.
+    ready: tokio::sync::Mutex<bool>,
+    ready_asked: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -145,6 +148,8 @@ impl Default for Metrics {
             listens: AtomicU64::new(0),
             database: None,
             ping: tokio::sync::Mutex::default(),
+            ready: tokio::sync::Mutex::default(),
+            ready_asked: AtomicU64::new(0),
         }
     }
 }
@@ -163,6 +168,19 @@ fn method(m: &axum::http::Method) -> &'static str {
 }
 
 impl Metrics {
+    /// Whether Postgres answers, for `/readyz`. One caller asks at a time, and those that waited for it take what
+    /// it found, so that many asking at once are one question to the database and none of them waits out its two
+    /// seconds behind the others. A caller that waited for nobody always asks.
+    pub async fn ready(&self) -> bool {
+        let asked = self.ready_asked.load(Ordering::Acquire);
+        let mut found = self.ready.lock().await;
+        if self.ready_asked.load(Ordering::Acquire) == asked {
+            *found = self.database_answers().await;
+            self.ready_asked.fetch_add(1, Ordering::Release);
+        }
+        *found
+    }
+
     /// Whether Postgres answers within two seconds, for a scrape and for `/readyz`.
     pub async fn database_answers(&self) -> bool {
         tokio::time::timeout(DATABASE_WAIT, self.ping()).await.unwrap_or(false)
