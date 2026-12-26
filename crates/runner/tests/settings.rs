@@ -99,7 +99,9 @@ fn key(dir: &Path, words: &[&str], key: &str) -> std::process::Output {
         cmd.env_remove(format!("{opencodes}_API_KEY"));
     }
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(key.as_bytes()).unwrap();
+    // One that turns its words down may have ended by now, without reading: what it said is what the tests look at.
+    let wrote = child.stdin.take().unwrap().write_all(key.as_bytes());
+    assert!(wrote.as_ref().err().is_none_or(|e| e.kind() == std::io::ErrorKind::BrokenPipe), "{wrote:?}");
     child.wait_with_output().unwrap()
 }
 

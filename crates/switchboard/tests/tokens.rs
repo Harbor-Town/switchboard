@@ -1,10 +1,13 @@
 //! Tokens on this server: expiry, set straight in the database, and what a refusal says. And an org admin revoking
 //! others' tokens, from Accounts. The rest of the token routes are checked by the conformance suite.
 
-use diesel_async::RunQueryDsl;
+use std::time::Duration;
+
+use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
+use futures_util::StreamExt;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
-use switchboard::testing::{Client, Org};
+use switchboard::testing::{Client, Org, PATIENCE};
 
 fn token_id(me: &Value) -> String {
     me["token"]["id"].as_str().unwrap().to_owned()
@@ -227,4 +230,72 @@ async fn only_the_stream_takes_a_token_in_its_address() {
     // Not a WebSocket, so it is refused as one; it got past the token.
     assert_eq!(status(format!("/v1/stream?token={token}")).await, 400);
     assert_eq!(status("/v1/stream?token=harbor_p_wrong".into()).await, 401);
+}
+
+/// While this is held, no server on the database can read how far an org's log has come, so none can know where a
+/// stream that starts from now starts. Dropped or rolled back, it lets go.
+async fn nowhere_to_start(org: &Org) -> impl SimpleAsyncConnection {
+    let mut c = org.server.pool().get().await.unwrap();
+    c.batch_execute("BEGIN; LOCK TABLE organization IN ACCESS EXCLUSIVE MODE").await.unwrap();
+    c
+}
+
+/// Long enough for a stream to open where nothing holds it up. A slower machine makes the tests below miss what they
+/// look for, and never fail for it.
+const A_MOMENT: Duration = Duration::from_millis(300);
+
+/// A client is told its stream is open once the server knows where it starts, and not before: what is posted from
+/// then on comes down it. Told sooner, a client that reads what it missed meanwhile and then waits on the stream, as
+/// a runner reads its open tasks, is never told of a post in between.
+#[tokio::test]
+async fn a_stream_is_open_only_once_it_is_known_where_it_starts() {
+    let org = Org::new().await;
+    // The server knows the token, so checking it is not what a stream waits for.
+    org.me.get("/v1/me").await.ok();
+    let mut held = nowhere_to_start(&org).await;
+    let one = harbor_sdk::Client::new(org.url(), &org.me.token, None);
+    let mut opening = std::pin::pin!(one.stream(None));
+    assert!(tokio::time::timeout(A_MOMENT, &mut opening).await.is_err(), "it opened, and starts nobody knows where");
+    held.batch_execute("ROLLBACK").await.unwrap();
+    opening.await.expect("it opens once that is known");
+}
+
+/// A token revoked while a stream is being opened with it does not leave the stream open.
+#[tokio::test]
+async fn a_token_revoked_as_its_stream_opens_closes_it() {
+    let org = Org::new().await;
+    let taken = another(&org, &org.me).await;
+    let id = token_id(&taken.get("/v1/me").await.ok());
+    let mut held = nowhere_to_start(&org).await;
+    let one = harbor_sdk::Client::new(org.url(), &taken.token, None);
+    let mut opening = std::pin::pin!(one.stream(None));
+    let opened = tokio::time::timeout(A_MOMENT, &mut opening).await;
+    // As the revoke route does it, which would wait here for the org.
+    let revoke = format!("UPDATE token SET revoked_at = now() WHERE id = '{id}'; SELECT pg_notify('sb_token', '{id}')");
+    org.server.pool().get().await.unwrap().batch_execute(&revoke).await.unwrap();
+    let heard = async {
+        while taken.get("/v1/me").await.status != 401 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, heard).await.expect("the server heard of the revoke");
+    held.batch_execute("ROLLBACK").await.unwrap();
+
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(_) => opening.await,
+    };
+    let mut stream = match opened {
+        Err(harbor_sdk::Error::Refused(_)) => return,
+        opened => opened.expect("it is refused or it opens"),
+    };
+    let closed = async {
+        while let Some(Ok(frame)) = stream.next().await {
+            if harbor_sdk::refused(&frame).is_some() {
+                return true;
+            }
+        }
+        false
+    };
+    assert_eq!(tokio::time::timeout(PATIENCE, closed).await, Ok(true), "the stream is still open on a revoked token");
 }

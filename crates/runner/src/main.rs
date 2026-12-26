@@ -720,7 +720,22 @@ impl Hosted {
 async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, last: &mut Option<i64>) -> Result<()> {
     // Said with the stream: the switchboard lets others ask a shared runner's agents only while it has said this.
     let mut ws = api.stream_keys_only(*last).await?;
-    // The stream is open, so nothing from here on is missed. Now read what changed while this runner was away.
+    // `hello` says where the stream starts, and nothing after it is missed. A switchboard before 0.3.1 may start it a
+    // moment after it opens, so what is read below, for what came while this runner was away, waits for `hello`.
+    loop {
+        let frame = ws.next().await.context("the switchboard closed the stream")??;
+        if let Some(refused) = harbor_sdk::refused(&frame) {
+            return Err(refused.into());
+        }
+        if frame
+            .to_text()
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .is_some_and(|e| e["kind"] == "hello")
+        {
+            break;
+        }
+    }
     hosted.learn().await?;
     if std::mem::take(&mut hosted.waiting) {
         say!("runner: signed in again");
