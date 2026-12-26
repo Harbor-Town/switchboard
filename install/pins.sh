@@ -5,6 +5,8 @@
 #
 #   sh install/pins.sh --check                      compare them with the lists the publishers serve; changes nothing
 #   sh install/pins.sh <runner version> [<node version>]   pin another release, in install.sh and install.ps1 alike
+#   sh install/pins.sh --mac <SHA256SUMS> <app version>   pin the Mac's files, in computer.sh: the Harbor app's release
+#                                                         does it for its own, from its own list
 #   sh install/pins.sh --from <SHA256SUMS> <runner version>   the same, with the runner's list read from a file: a
 #                                                             release pins its own installers before it is published
 #
@@ -21,6 +23,13 @@ die() {
 now() { sed -n "s/^$1=//p" "${2:-install.sh}"; }
 now_ps1() { sed -n "s/^\\\$$1 = '\\(.*\\)'\$/\\1/p" install.ps1; }
 
+# pin <file> <name> <value>: write one pin of a shell script.
+pin() {
+  [ -n "$(sed -n "/^$2=/p" "$1")" ] || die "$1 has no pin called $2"
+  sed "s|^$2=.*|$2=$3|" "$1" >"$1.new" && cat "$1.new" >"$1" && rm "$1.new"
+  printf '%s: %s=%s\n' "$1" "$2" "$3"
+}
+
 from=''
 case ${1:-} in
   --check) runner=$(now RUNNER_VERSION) node=$(now NODE_VERSION) check=1 ;;
@@ -29,6 +38,10 @@ case ${1:-} in
     # The file is named from where this was started, not from this folder.
     case $2 in /*) from=$2 ;; *) from=$start/$2 ;; esac
     runner=$3 node=$(now NODE_VERSION) check=0
+    ;;
+  --mac)
+    [ $# = 3 ] || die "--mac needs the file and the app's version"
+    case $2 in /*) from=$2 ;; *) from=$start/$2 ;; esac
     ;;
   '' | -*) die "say --check, or the runner's version to pin" ;;
   *) runner=$1 node=${2:-$(now NODE_VERSION)} check=0 ;;
@@ -48,6 +61,15 @@ sum() {
   printf '%s' "$found"
 }
 
+if [ "$1" = --mac ]; then
+  m_x86=$(sum "$runners" "harbor-runner-$3-macos-x86_64.tar.gz") || exit 1
+  m_arm=$(sum "$runners" "harbor-runner-$3-macos-aarch64.tar.gz") || exit 1
+  pin computer.sh MAC_VERSION "$3"
+  pin computer.sh MAC_SHA256_x86_64 "$m_x86"
+  pin computer.sh MAC_SHA256_aarch64 "$m_arm"
+  exit 0
+fi
+
 # Each pin: the file it is in, its name there, and what it should be. A sum is looked up on a line of its own: a
 # failure inside a longer assignment would be lost.
 r_x86=$(sum "$runners" "harbor-runner-$runner-linux-x86_64.tar.gz") || exit 1
@@ -60,6 +82,17 @@ else
   n_arm=$(sum "$nodes" "node-v$node-linux-arm64.tar.xz") || exit 1
   n_win=$(sum "$nodes" "node-v$node-win-x64.zip") || exit 1
 fi
+# computer.sh takes Node as .tar.gz, since a Mac or a person's Linux may be without xz.
+computers=''
+for kind in linux_x64 linux_arm64 darwin_x64 darwin_arm64; do
+  if [ -n "$from" ]; then
+    n=$(now "NODE_SHA256_$kind" computer.sh)
+  else
+    n=$(sum "$nodes" "node-v$node-$(printf %s "$kind" | tr _ -).tar.gz") || exit 1
+  fi
+  computers="$computers
+computer.sh NODE_SHA256_$kind $n"
+done
 pins="install.sh RUNNER_VERSION $runner
 install.sh RUNNER_SHA256_x86_64 $r_x86
 install.sh RUNNER_SHA256_aarch64 $r_arm
@@ -70,7 +103,11 @@ install.ps1 RunnerVersion $runner
 install.ps1 RunnerSha256 $r_win
 install.ps1 NodeVersion $node
 install.ps1 NodeSha256 $n_win
-switchboard.sh SWITCHBOARD_VERSION $runner"
+switchboard.sh SWITCHBOARD_VERSION $runner
+computer.sh RUNNER_VERSION $runner
+computer.sh RUNNER_SHA256_x86_64 $r_x86
+computer.sh RUNNER_SHA256_aarch64 $r_arm
+computer.sh NODE_VERSION $node$computers"
 
 wrong=0
 while read -r file name want; do
@@ -82,8 +119,7 @@ while read -r file name want; do
     printf '%s: %s is %s, and its publisher says %s\n' "$file" "$name" "$has" "$want" >&2
     wrong=1
   elif [ "$file" != install.ps1 ]; then
-    sed "s|^$name=.*|$name=$want|" "$file" >"$file.new" && cat "$file.new" >"$file" && rm "$file.new"
-    printf '%s: %s=%s\n' "$file" "$name" "$want"
+    pin "$file" "$name" "$want"
   else
     sed "s|^\\\$$name = .*|\$$name = '$want'|" "$file" >"$file.new" && cat "$file.new" >"$file" && rm "$file.new"
     printf '%s: %s=%s\n' "$file" "$name" "$want"

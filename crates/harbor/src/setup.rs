@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::person::{take, take_flag};
 use crate::seat::{self, explained};
 
-const USAGE: &str = "harbor setup [--harness claude|codex|gemini|opencode] [--agent <handle>] [--computer <name>] [--no-service]\n       and what `harbor login` takes, for someone not signed in\n       harbor setup --remove stops the runner here and keeps it from starting again";
+const USAGE: &str = "harbor setup [--harness claude|codex|gemini|opencode] [--agent <handle>] [--computer <name>] [--no-service] [--restart]\n       and what `harbor login` takes, for someone not signed in\n       harbor setup --remove stops the runner here and keeps it from starting again";
 
 /// What the runner is given of the environment, here and in the service: what says where things are, and nothing
 /// secret. A key only this shell has would make a harness answer now and not once the service runs it.
@@ -63,11 +63,19 @@ fn step(what: &str) {
     println!("\n== {what}");
 }
 
-/// The path a service is given: this shell's, and the folder `npx` is really in. A manager of Node versions may have put
-/// it in one that lasts as long as this shell.
-fn path() -> String {
+/// The path the runner is given: this shell's, with the Node that Harbor's installer put beside it first, where there
+/// was none to use. And the folder `npx` is really in: a manager of Node versions may have put it in one that lasts as
+/// long as this shell.
+pub fn path() -> String {
     let path = std::env::var("PATH").unwrap_or_default();
-    let npx = std::env::split_paths(&path).find(|dir| dir.join("npx").is_file()).and_then(|d| d.canonicalize().ok());
+    let has_npx = |dir: &PathBuf| dir.join("npx").is_file();
+    // .../bin/harbor, with links followed, and .../node/bin.
+    let own = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
+    let own = own.and_then(|e| Some(e.parent()?.parent()?.join("node/bin"))).filter(has_npx);
+    if let Some(own) = own {
+        return format!("{}:{path}", own.display());
+    }
+    let npx = std::env::split_paths(&path).find(has_npx).and_then(|d| d.canonicalize().ok());
     match npx {
         Some(real) if !std::env::split_paths(&path).any(|dir| dir == real) => format!("{path}:{}", real.display()),
         _ => path,
@@ -88,7 +96,7 @@ fn as_service(program: &Path) -> Command {
 }
 
 fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|dir| dir.join(program).is_file()))
+    std::env::split_paths(&path()).any(|dir| dir.join(program).is_file())
 }
 
 pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()> {
@@ -118,6 +126,8 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
     }
     let [harness, agent, computer] = ["--harness", "--agent", "--computer"].map(|flag| take(&mut args, flag));
     let no_service = take_flag(&mut args, "--no-service");
+    // For the installer, which has just put another version in the place of the one that is running.
+    let restart = take_flag(&mut args, "--restart");
     let runner = runner.context("there is no runner beside this command. To install it: https://harbor.town/docs")?;
     if run(Command::new("id").arg("-u"))?.trim() == "0" {
         bail!(
@@ -159,7 +169,7 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
         println!("Not asked to. Start it with: harbor runner run");
     } else if connected && !ours() {
         println!("Something runs it here already, such as the Harbor app, so nothing was added");
-    } else if connected && keeps_on(&runner) {
+    } else if connected && !restart && keeps_on(&runner) {
         // Starting it again would end the turns it is in the middle of.
         println!("It is connected, and starts when you sign in to this computer");
     } else {

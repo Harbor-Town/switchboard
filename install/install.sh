@@ -153,7 +153,7 @@ esac
 # Standard input is kept aside for the sign-in alone, so that no other command here can read a token from it.
 exec 3<&0 </dev/null
 
-[ "$(uname -s)" = Linux ] || die "this is the installer for Linux. On Windows use install.ps1; on a Mac the runner comes with the Harbor app"
+[ "$(uname -s)" = Linux ] || die "this is the installer for Linux. On Windows use install.ps1; for a Mac, computer.sh"
 case $(uname -m) in
   x86_64) arch=x86_64 node_arch=x64 runner_sha=$RUNNER_SHA256_x86_64 node_sha=$NODE_SHA256_x64 ;;
   aarch64 | arm64) arch=aarch64 node_arch=arm64 runner_sha=$RUNNER_SHA256_aarch64 node_sha=$NODE_SHA256_arm64 ;;

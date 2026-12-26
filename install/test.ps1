@@ -72,6 +72,17 @@ if (-not (Get-ScheduledTask -TaskName HarborRunner -ErrorAction SilentlyContinue
 if (-not (Select-String -Quiet -SimpleMatch 'not signed in' "$out\first")) { Fail 'it did not say that nothing is signed in' "$out\first" }
 Ok "it installs the runner $runnerVersion and Node $nodeVersion, and makes the task"
 
+# The command harbor comes with the runner from 0.4.2 on.
+if ([version]$runnerVersion -ge [version]'0.4.2') {
+    if (-not ((& "$prefix\bin\harbor.exe" --version) -like "harbor $runnerVersion*")) { Fail "harbor is not $runnerVersion" "$out\first" }
+    if (-not ((& "$prefix\bin\harbor.exe" runner --version) -like "runner $runnerVersion*")) { Fail 'harbor does not reach the runner' "$out\first" }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+    $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    if (@($path -split ';' | Where-Object { $_ -eq "$prefix\bin" }).Count -ne 1) { Fail "the machine's Path has not harbor's folder once: $path" }
+    if ($path -notmatch '%SystemRoot%' -or $key.GetValueKind('Path') -ne 'ExpandString') { Fail "the machine's Path lost its variables: $path" }
+    Ok 'it puts the command harbor on the machine, and leaves the rest of its Path as it was'
+}
+
 if (-not (Install $installer "$out\second")) { Fail 'a second run failed' "$out\second" }
 if (-not (Select-String -Quiet -Pattern '^changed      nothing' "$out\second")) { Fail 'a second run changed something' "$out\second" }
 Ok 'a second run changes nothing'

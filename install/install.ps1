@@ -9,7 +9,8 @@ It does the same things in the same order every time, and a second run changes o
 
   1. checks the machine;
   2. downloads Node, which the harnesses run on, and keeps it only if it is the file pinned below;
-  3. downloads the runner, and keeps it only if it is the file pinned below;
+  3. downloads the runner, and keeps it only if it is the file pinned below. The command harbor comes with it from
+     0.4.2 on, and a new terminal finds both by their names;
   4. makes the folder the runner keeps its settings and its token in, which only administrators and the system read;
   5. signs the runner in to the switchboard, when -Url is given;
   6. runs it as a task that starts with the machine, once it is signed in.
@@ -75,6 +76,7 @@ $Prefix = Join-Path $env:ProgramFiles 'Harbor'
 $Home_ = Join-Path $env:ProgramData 'Harbor'
 $Task = 'HarborRunner'
 $RunnerExe = Join-Path $Prefix 'bin\runner.exe'
+$HarborExe = Join-Path $Prefix 'bin\harbor.exe'
 $NodeDir = Join-Path $Prefix 'node'
 
 function Step($text) { Write-Output ''; Write-Output "== $text" }
@@ -91,7 +93,7 @@ if ($Given -like 'Code*' -and $Name) { Die '-Name is not for a machine added wit
 # A runner from before 0.2.4 knows no codes, and would sign in by the browser instead. Until this file pins a later
 # one, it refuses a code; pins.sh then leaves this check with nothing to refuse, and it goes.
 if ($Given -like 'Code*' -and [version]$RunnerVersion -lt [version]'0.2.4') { Die "this installer pins the runner $RunnerVersion, which is from before codes. Use the installer of a release from 0.2.4 on: harbor-install-<version>-windows.ps1 among its files" }
-if ($env:OS -ne 'Windows_NT') { Die 'this is the installer for Windows. On Linux use install.sh; on a Mac the runner comes with the Harbor app' }
+if ($env:OS -ne 'Windows_NT') { Die 'this is the installer for Windows. On Linux use install.sh; on a Mac, computer.sh' }
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { Die 'this is a 32-bit PowerShell on a 64-bit Windows: run the installer from the 64-bit one' }
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { Die "there is no runner for a $($env:PROCESSOR_ARCHITECTURE) Windows machine: only x86_64" }
 # The runner is downloaded over TLS 1.3 and nothing older, which Windows has from Windows 11 and Server 2022 on.
@@ -110,6 +112,7 @@ Write-Output "  into       $NodeDir"
 Write-Output "runner       $RunnerUrl"
 Write-Output "  sha256     $RunnerSha256"
 Write-Output "  into       $RunnerExe"
+Write-Output "command      harbor, from 0.4.2 on: $HarborExe, and its folder at the end of the machine's Path"
 Write-Output "settings     $Home_"
 Write-Output "runs as      the system account"
 Write-Output "agents       $(if ($Unrestricted) { 'run with no sandbox' } else { 'none until -Unrestricted is chosen: Windows has no sandbox' })"
@@ -187,7 +190,9 @@ try {
 
     Step "3. The runner $RunnerVersion"
     $stamp = Join-Path $Prefix 'runner.sha256'
-    if ((Installed $stamp $RunnerSha256) -and (Test-Path $RunnerExe)) {
+    # with-harbor: this release came with the command harbor, so one that is gone is fetched again.
+    $with = Join-Path $Prefix 'with-harbor'
+    if ((Installed $stamp $RunnerSha256) -and (Test-Path $RunnerExe) -and (-not (Test-Path $with) -or (Test-Path $HarborExe))) {
         Write-Output 'already installed'
     }
     else {
@@ -196,12 +201,40 @@ try {
         if (Test-Path $stamp) { Remove-Item -Force $stamp }
         Expand-Archive -Path (Join-Path $work 'runner.zip') -DestinationPath $work
         Copy-Item -Force -Path (Join-Path $work "$RunnerFile\runner.exe") -Destination $RunnerExe
+        if (Test-Path $with) { Remove-Item -Force $with }
+        $harbor = Join-Path $work "$RunnerFile\harbor.exe"
+        if (Test-Path $harbor) {
+            Copy-Item -Force -Path $harbor -Destination $HarborExe
+            Set-Content -Encoding ASCII -Path $with -Value $RunnerVersion
+        }
         Set-Content -Encoding ASCII -Path $stamp -Value $RunnerSha256
         Write-Output "installed in $(Join-Path $Prefix 'bin')"
         $script:Changed = $true
     }
     & $RunnerExe --version | Out-Null
     if ($LASTEXITCODE -ne 0) { Die 'this runner does not start on this machine' }
+    if (Test-Path $HarborExe) {
+        & $HarborExe --version | Out-Null
+        if ($LASTEXITCODE -ne 0) { Die 'the command harbor does not start on this machine' }
+        # At the end, so that no program people had by one of these names is replaced. Read and written as it is kept,
+        # with the variables in it: what .NET's own call gives has them filled in, and written back they would stay so.
+        $bin = Split-Path $HarborExe
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+        try {
+            $path = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if (@($path -split ';' | ForEach-Object { $_.TrimEnd('\') }) -notcontains $bin) {
+                $key.SetValue('Path', "$($path.TrimEnd(';'));$bin", [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                # Windows tells the programs that are open of a change made by this call, and of none made above.
+                [Environment]::SetEnvironmentVariable('HarborInstalled', '1', 'Machine')
+                [Environment]::SetEnvironmentVariable('HarborInstalled', $null, 'Machine')
+                Write-Output 'a new terminal finds the command harbor'
+                $script:Changed = $true
+            }
+        }
+        finally { $key.Close() }
+        $other = Get-Command harbor -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($other -and $other.Source -ne $HarborExe) { Write-Output "$($other.Source) is another program called harbor, and is found first: Harbor's is $HarborExe" }
+    }
 
     Step '4. The settings folder'
     # Open to the system account (S-1-5-18) and administrators (S-1-5-32-544) alone, by their ids, which are the same

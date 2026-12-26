@@ -1,7 +1,29 @@
+# Your own computer
+
+`computer.sh` makes your own Mac or Linux computer a home for an agent, and ends with one you can talk to:
+
+```sh
+sh computer.sh
+```
+
+It is run as you, not as root. It puts Node (unless you have 20 or later), the runner and the command `harbor` in
+`~/.local/share/harbor`, links `~/.local/bin/harbor` to it, and runs `harbor setup`: you sign in or sign up, it finds a
+Claude Code, Codex or other harness that answers, has your computer start the runner when you log in, and makes the
+agent. The runner and its agents run as you, in the sandbox, so an agent can use the plan you are signed in to. On
+Linux it asks for sudo only if the sandbox, bubblewrap, is not there or not allowed to start.
+
+Run again it leaves alone what is well; a later release's puts its own version in place and starts the runner anew.
+To take it off: `harbor setup --remove`, `harbor runner logout`, then delete those two.
+
+Windows has no sandbox, so there is none of this for it yet: its Linux (WSL) can be used, or the next part.
+
+A release has it as `harbor-install-computer-<version>-linux.sh`. The Mac's programs are signed with the Harbor app's
+release, so the Mac's is among that release's files, pinned with `pins.sh --mac`. `sh install/test-computer.sh` tests it.
+
 # Adding a machine
 
-One file makes a machine a Harbor runner: `install.sh` on Linux, `install.ps1` on Windows. (On a Mac the runner
-comes with the Harbor app.) Download it, read it, and run it:
+For a server, or any machine whose agents are to have a user of their own. One file makes it a Harbor runner:
+`install.sh` on Linux, `install.ps1` on Windows. Download it, read it, and run it:
 
 ```sh
 sudo sh install.sh --url https://switchboard.example
@@ -57,7 +79,7 @@ Each file begins by saying what it does, step by step, and is short enough to re
 
 | | Linux | Windows |
 | --- | --- | --- |
-| Programs | `/opt/harbor` | `C:\Program Files\Harbor` |
+| Programs | `/opt/harbor`, with `runner` and `harbor` in `/usr/local/bin` | `C:\Program Files\Harbor`, its `bin` on the Path |
 | Settings and token | the home of the user `harbor` | `C:\ProgramData\Harbor`, closed to all but administrators |
 | Runs as | the user `harbor`, agents in a sandbox | the system account; agents only with `-Unrestricted`, unsandboxed |
 | Starts with the machine | the systemd service `harbor-runner` | the scheduled task `HarborRunner` |

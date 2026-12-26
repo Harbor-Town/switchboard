@@ -28,7 +28,7 @@ mkdir "$out/bin"
 printf '#!/bin/sh\nfor a in "$@"; do case $a in https://release.test/*) want=${a##*/} ;; esac; done\n[ -n "${want:-}" ] || exec %s "$@"\nwhile [ "$1" != -o ]; do shift; done\nexec cp "%s/$want" "$2"\n' \
   "$(command -v curl)" "$files" >"$out/bin/curl"
 chmod 755 "$out/bin/curl"
-cp "$here/install.sh" "$here/pins.sh" "$here/switchboard.sh" "$here/install.ps1" "$out/"
+cp "$here/install.sh" "$here/pins.sh" "$here/switchboard.sh" "$here/computer.sh" "$here/install.ps1" "$out/"
 version=$(sed -n 's/.*harbor-runner-\(.*\)-linux-x86_64\.tar\.gz$/\1/p' "$files/SHA256SUMS")
 sh "$out/pins.sh" --from "$files/SHA256SUMS" "$version" >/dev/null || fail "the runner's installer could not be pinned to $version"
 

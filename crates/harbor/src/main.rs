@@ -92,7 +92,12 @@ fn run(args: Vec<String>) -> Result<()> {
                         "there is no runner on this machine. To host agents here: https://harbor.town/docs. On a Mac it comes with the Harbor app"
                     );
                 };
-                return become_(Command::new(program).args(&args[1..]));
+                let mut command = Command::new(program);
+                // What it starts needs Node, which may be one that only Harbor's installer knows of.
+                if cfg!(unix) {
+                    command.env("PATH", setup::path());
+                }
+                return become_(command.args(&args[1..]));
             }
             Some(Owner::Switchboard) => {
                 if !folder("HARBOR_SWITCHBOARD_DIR", SWITCHBOARD).is_dir() {
