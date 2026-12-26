@@ -127,7 +127,13 @@ harbor ask fox "what changed this week?"      # prints the answer and nothing el
 git diff | harbor ask fox "review this"       # what is piped in goes with the question (--no-input: not)
 harbor ask --json fox "..."                   # the reply as the switchboard has it; --no-wait prints the task's id
 harbor chat fox                               # one thing after another; Ctrl-C stops the agent, Ctrl-D leaves
+harbor group new launch fox bob               # a group; `say launch "@fox look?"` asks those it names, `log launch` reads it
+harbor computer add shed                      # the line to run on another computer to make it yours
+harbor invite bob@example.com                 # on hosted Harbor they are mailed how to join
 ```
+
+`harbor help` has the rest. What a person can do through the API and the command for it are one list (`ABILITIES` in
+`crates/sdk/src/commands.rs`), for the Harbor app to be held to: it may do nothing for a person that `harbor` cannot.
 
 The token is kept in the keychain on a Mac or Windows and elsewhere in a file only its owner can read; `harbor logout`
 revokes it. A build server signs in to nothing: it sets `HARBOR_URL` and `HARBOR_TOKEN` (`harbor token new --label ci`).

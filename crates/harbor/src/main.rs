@@ -5,6 +5,7 @@
 //! container; each is run in this program's place, so its output, its questions and its exit code are its own.
 //! Where the one a word is for is not installed, it says so and how to have it.
 
+mod org;
 mod person;
 mod seat;
 mod talk;
@@ -30,15 +31,22 @@ You:
   harbor agents                              the agents you can talk to, and what each is doing
   harbor ask <agent> <text...>               ask an agent and print its answer: `git diff | harbor ask fox review this`
   harbor chat <agent>                        talk with an agent
-  harbor stop <task>                         ask an agent to stop
+  harbor say <person or group> <text...>     send a message; in a group, those named with an @ are asked
+  harbor log <agent, person or group>        what was said
+  harbor stop <agent or task>                stop what you asked an agent for; --all, others' too
   A script or a build server sets HARBOR_URL and HARBOR_TOKEN instead of signing in (`harbor token new`).
 
 Your organization:
   harbor agent <handle> [--runner <name>]    make an agent on a runner of yours
   harbor set <handle>, rename <old> <new>    change an agent
+  harbor groups                              the groups you are in
+  harbor group new|add|remove|leave <group>  make one, and change who is in it
+  harbor computers                           the computers agents run on
+  harbor computer add|remove <name>          the line that makes another computer yours, or take one away
   harbor people, role, remove                the people in your organization
   harbor invite <email>, invites             let someone in, and who was
   harbor tokens, token new|revoke, rotate    the tokens you are signed in with
+  harbor account delete                      delete your own account here
   harbor tail, get <path>                    the organization's events as they happen, and any API path
   harbor init, send <agent> <text...>        for a switchboard being developed on: sign in through a .harbor.json in
                                              this folder, and watch every event of a turn. Where you are signed in

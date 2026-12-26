@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::person::{take, take_flag};
 
 /// The site hosted Harbor's sign-in and sign-up go through. A test names its own in `HARBOR_SITE`.
-const SITE: &str = "https://harbor.town";
+pub const SITE: &str = "https://harbor.town";
 const LOCAL: &str = ".harbor.json";
 
 const FOR_PERSON: For = For { what: "To sign in", again: "harbor login", otherwise: "" };
@@ -28,6 +28,12 @@ fn place() -> Kept {
     secret::place("person-cli", &settings::dir())
 }
 
+/// Harbor's site, for a switchboard that is hosted Harbor's however someone signed in to it: it mails invites, and
+/// forgets the sign-in of an account that is deleted.
+fn site_of(url: &str) -> Value {
+    if harbor_sdk::signin::is_harbors(url) && url.starts_with("https://") { SITE.into() } else { Value::Null }
+}
+
 /// Where the token of this sign-in is: the place written down with it, since `HARBOR_TOKEN_STORE` may have been set for
 /// the sign-in and not be now.
 fn kept(saved: &Value) -> Kept {
@@ -36,10 +42,13 @@ fn kept(saved: &Value) -> Kept {
 
 /// What `harbor login` kept, if someone is signed in: `url`, `org`, `person`, `token_id`, and the token itself as
 /// `person_token`, as `.harbor.json` has it.
-fn signed_in() -> Result<Option<Value>> {
+pub fn signed_in() -> Result<Option<Value>> {
     let mut saved = harbor_sdk::read_saved(&file());
     let Some(url) = saved["url"].as_str() else { return Ok(None) };
     let Some(token) = kept(&saved).load_for(url).context("could not read who is signed in")? else { return Ok(None) };
+    if saved["site"].is_null() {
+        saved["site"] = site_of(url);
+    }
     saved["person_token"] = token.into();
     Ok(Some(saved))
 }
@@ -49,7 +58,8 @@ fn handed() -> Result<Option<Value>> {
     let given = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let Some(token) = given("HARBOR_TOKEN") else { return Ok(None) };
     let url = given("HARBOR_URL").context("HARBOR_TOKEN is set, so set HARBOR_URL too: the switchboard it is for")?;
-    Ok(Some(json!({"url": address(&url), "person_token": token})))
+    let url = address(&url);
+    Ok(Some(json!({"url": url, "person_token": token, "site": site_of(&url)})))
 }
 
 /// Who to act as: `HARBOR_TOKEN`, else whoever is signed in, else this folder's `.harbor.json`. With `here`, the
@@ -85,7 +95,7 @@ pub fn client(here: bool) -> Result<Client> {
 }
 
 /// A question at the terminal, or in a script a line of standard input. Enter alone takes `default`.
-fn ask(question: &str, default: &str) -> Result<String> {
+pub fn ask(question: &str, default: &str) -> Result<String> {
     let hint = if default.is_empty() { String::new() } else { format!(" [{default}]") };
     loop {
         print!("{question}{hint}: ");
@@ -233,6 +243,7 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     let http = harbor_sdk::tls::client();
     let mut asked = json!({"label": format!("harbor on {}", machine())});
     let mut at;
+    let mut through = None;
     let proof;
     if let Some(url) = url {
         at = url;
@@ -295,6 +306,7 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             org = Some(slug);
         }
         at = at.trim_end_matches('/').to_owned();
+        through = Some(site);
         proof = Some(id_token);
     }
 
@@ -330,7 +342,8 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     }
     let (slug, person) = (text(&got["org_slug"]), text(&got["person"]["handle"]));
     let at_rest = place();
-    let person_file = json!({"url": at, "org": slug, "person": person, "token_id": id, "token": at_rest});
+    let person_file =
+        json!({"url": at, "org": slug, "person": person, "token_id": id, "token": at_rest, "site": through});
     let api = Client::new(&at, &token, None);
     let saved = at_rest
         .save_for(&token, &at)
@@ -369,6 +382,12 @@ fn address(typed: &str) -> String {
         t if t.starts_with("localhost") || t.starts_with("127.") => format!("http://{t}"),
         t => format!("https://{t}"),
     }
+}
+
+/// Forget who is signed in here, whose token is no good any more.
+pub fn forget() -> Result<()> {
+    kept(&harbor_sdk::read_saved(&file())).forget().context("could not remove the token")?;
+    std::fs::remove_file(file()).with_context(|| format!("could not remove {}", file().display()))
 }
 
 /// `harbor logout`: revoke the token and forget it. It is forgotten even where the switchboard cannot be told, and where
