@@ -96,10 +96,11 @@ case $os-$arch in
   *) die "this is for a Mac or Linux. For Windows: https://harbor.town/docs" ;;
 esac
 [ -n "$sha" ] || die "this installer names no files for this computer"
-case $version in
-  0.[0-3].* | 0.4.[01]) die "this installer pins $version, which is from before the command harbor. Use a release's own: harbor-install-computer-<version>-linux.sh among its files" ;;
+# The first with the command harbor are the switchboard's 0.4.2 and the app's 0.4.1.
+case $os-$version in
+  *-0.[0-3].* | *-0.4.0 | Linux-0.4.1) die "this installer pins $version, which is from before the command harbor. Use a release's own: harbor-install-computer-<version>-$file.sh among its files" ;;
 esac
-[ ! -e /etc/systemd/system/harbor-runner.service ] ||
+{ [ ! -e /etc/systemd/system/harbor-runner.service ] && [ ! -e /opt/harbor/bin/runner ]; } ||
   die "this machine hosts agents already, as a server: \`harbor runner\` is that one's. The two are not kept side by side"
 
 file=harbor-runner-$version-$file-$arch
