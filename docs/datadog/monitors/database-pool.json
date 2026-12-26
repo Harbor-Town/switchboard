@@ -1,0 +1,17 @@
+{
+  "name": "Harbor switchboard: requests wait for the database on {{host.name}}",
+  "type": "query alert",
+  "query": "min(last_10m):max:harbor.sb_db_waiting{*} by {host} > 0",
+  "message": "Requests have been waiting for a database connection on {{host.name}} for ten minutes. Raise SB_POOL, or find what makes the database slow.\n\nWhat each metric says: https://github.com/Harbor-Town/switchboard#watching-a-switchboard",
+  "tags": [
+    "service:switchboard"
+  ],
+  "options": {
+    "thresholds": {
+      "critical": 0
+    },
+    "notify_no_data": false,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

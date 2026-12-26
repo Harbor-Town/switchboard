@@ -1,0 +1,17 @@
+{
+  "name": "Harbor switchboard: it fails requests",
+  "type": "query alert",
+  "query": "sum(last_5m):sum:harbor.sb_http_requests.count{status:5*}.as_count() > 10",
+  "message": "The switchboard answered more than ten requests with a 5xx in five minutes. Its log has each as `a request failed`, with its request_id.\n\nWhat each metric says: https://github.com/Harbor-Town/switchboard#watching-a-switchboard",
+  "tags": [
+    "service:switchboard"
+  ],
+  "options": {
+    "thresholds": {
+      "critical": 10
+    },
+    "notify_no_data": false,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

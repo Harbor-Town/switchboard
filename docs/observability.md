@@ -59,6 +59,26 @@ and the rest of the line is under `@`, as in `@target:audit` or `@audit.action:p
 On Kubernetes the same two go on the pod as annotations (`ad.datadoghq.com/switchboard.checks` and
 `ad.datadoghq.com/switchboard.logs`).
 
+### A dashboard and monitors to start from
+
+[docs/datadog](datadog) has both, for metrics that arrive under the names above (`namespace: harbor`):
+
+- `dashboard.json`: whether it is well, requests, agents' tasks, streams, the database and the audit log, for one
+  host or all. In Datadog make a new dashboard, open its settings menu, choose "Import dashboard JSON" and paste it.
+- `monitors/`: one file for each thing worth waking someone for: the database away, instances that do not hear each
+  other, requests waiting for the database, failures, an audit log that is not arriving, and tasks that no runner
+  starts. In Monitors, New Monitor, choose "Import" and paste one. They notify nobody until you add a name such as
+  `@slack-ops` to the message, and the thresholds are a start: set yours.
+
+Or with an API key and an application key, from this folder:
+
+```sh
+site=api.datadoghq.com # yours: api.datadoghq.eu, api.us5.datadoghq.com
+post() { curl -fsS "https://$site/api/v1/$1" -H "DD-API-KEY: $DD_API_KEY" -H "DD-APPLICATION-KEY: $DD_APP_KEY" -H 'content-type: application/json' -d @"$2" >/dev/null; }
+post dashboard datadog/dashboard.json
+for monitor in datadog/monitors/*.json; do post monitor "$monitor"; done
+```
+
 ## Prometheus and Grafana
 
 ```yaml
@@ -165,3 +185,6 @@ the metrics.
 The Collector (contrib 0.141) was run against a switchboard with these settings: every metric arrived, and it read
 each log line's time, level and message. The `container` operator was not tried against Docker's own files, nor was
 Vector tried.
+
+The dashboard and the monitors were checked against Datadog's published API schema, and a test holds the metrics and
+labels they ask for to what the server serves. They have not been imported into a Datadog account yet.

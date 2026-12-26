@@ -1,0 +1,17 @@
+{
+  "name": "Harbor switchboard: agents are slow to start",
+  "type": "query alert",
+  "query": "sum(last_15m):sum:harbor.sb_task_wait_seconds.sum{*}.as_count() / sum:harbor.sb_task_wait_seconds.count{*}.as_count() > 120",
+  "message": "Over fifteen minutes, tasks waited more than two minutes on average before a runner started them. Runners are away, or have too much to do.\n\nWhat each metric says: https://github.com/Harbor-Town/switchboard#watching-a-switchboard",
+  "tags": [
+    "service:switchboard"
+  ],
+  "options": {
+    "thresholds": {
+      "critical": 120
+    },
+    "notify_no_data": false,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

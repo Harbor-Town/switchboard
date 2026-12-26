@@ -162,3 +162,41 @@ async fn when_the_listening_connection_last_heard_anything_is_reported() {
     let heard = value(&server.metrics().await, "sb_listen_heard_timestamp_seconds ");
     assert!((now - 60.0..=now + 60.0).contains(&heard), "heard at {heard}, and it is {now}");
 }
+
+/// What docs/datadog has for people to import asks for metrics this server serves, by the names and labels Datadog's
+/// Agent gives them: `sb_x_total` is `harbor.sb_x.count`, and a histogram has a `.count` and a `.sum`.
+#[tokio::test]
+async fn the_datadog_dashboard_and_monitors_ask_for_what_is_served() {
+    let out = switchboard::audit_out::Out { stdout: true, ..Default::default() };
+    let server = TestServer::sending_audit(out).await;
+    server.org("acme").await.person("ann").await;
+    let text = server.metrics().await;
+
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/datadog");
+    let mut files = vec![docs.join("dashboard.json")];
+    files.extend(std::fs::read_dir(docs.join("monitors")).unwrap().map(|f| f.unwrap().path()));
+    let mut asked = 0;
+    for file in files {
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for query in json.to_string().split("harbor.").skip(1) {
+            let (name, rest) = query.split_once('{').expect("a metric is followed by its scope");
+            let served = match name.rsplit_once('.') {
+                None => format!("# TYPE {name} gauge"),
+                Some((name, "count")) if text.contains(&format!("# TYPE {name}_total counter")) => {
+                    format!("# TYPE {name}_total counter")
+                }
+                Some((name, "count" | "sum")) => format!("# TYPE {name} histogram"),
+                Some(_) => panic!("{}: {name} is no name the Agent gives", file.display()),
+            };
+            assert!(text.contains(&served), "{}: {name} is asked for, and nothing says `{served}`", file.display());
+            let by = rest.split_once("} by {").filter(|(scope, _)| !scope.contains('}'));
+            if let Some(label) = by.map(|(_, by)| by.split('}').next().unwrap()).filter(|label| *label != "host") {
+                let metric = served.split(' ').nth(2).unwrap();
+                let labelled = |l: &str| l.starts_with(metric) && l.contains(&format!("{label}=\""));
+                assert!(text.lines().any(labelled), "{}: {name} has no label {label}", file.display());
+            }
+            asked += 1;
+        }
+    }
+    assert!(asked > 20, "the files ask for {asked} metrics");
+}
