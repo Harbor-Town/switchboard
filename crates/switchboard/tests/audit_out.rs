@@ -236,6 +236,22 @@ async fn entries_a_place_says_no_to_do_not_keep_another_orgs_back() {
 }
 
 #[tokio::test]
+async fn a_database_that_is_away_is_not_the_places_failure() {
+    let place = Place::open().await;
+    let org = Org::new().await;
+    let (pool, sink) = (org.server.pool(), place.sink());
+
+    org.server.database_away().await;
+    let passed = send(&pool, &sink).await;
+    assert!(passed.database.is_some(), "the log could not be read");
+    assert!(passed.failed.is_none(), "and the place was never asked: {:?}", passed.failed);
+    assert_eq!(passed.sent, 0);
+
+    org.server.database_back().await;
+    assert!(pass(&pool, &sink).await.unwrap() > 0);
+}
+
+#[tokio::test]
 async fn what_was_pruned_before_a_place_was_named_is_not_waited_for() {
     let mut place = Place::open().await;
     let org = Org::new().await;

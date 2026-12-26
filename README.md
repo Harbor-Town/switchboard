@@ -223,7 +223,7 @@ route it matched (`/v1/tasks/{id}`), never the path that was sent. Each instance
 | `sb_listening`, `sb_listens_total`, `sb_listen_heard_timestamp_seconds` | Whether the connection that hears the other instances is up, how often it was made, and when it last heard anything. It is asked every ten seconds, and one that does not hear is made again. |
 | `sb_tasks_opened_total`, `sb_tasks_started_total`, `sb_tasks_closed_total{outcome}` | Tasks: an agent was asked, a runner started the turn, and the reply came, as `answered`, `stopped` or `failed`. |
 | `sb_task_wait_seconds`, `sb_task_run_seconds` | How long a task waited for a runner to start it, and how long its turn took, as histograms. |
-| `sb_audit_out_sent_total{to}`, `sb_audit_out_failed_total{to}`, `sb_audit_out_waiting{to}` | The audit log as it is sent out, to `stdout` or `webhook`: entries sent, tries that failed, and entries not yet sent, as this instance last counted them. Only when it is sent somewhere. |
+| `sb_audit_out_sent_total{to}`, `sb_audit_out_failed_total{to}`, `sb_audit_out_waiting{to}` | The audit log as it is sent out, to `stdout` or `webhook`: entries sent, tries the place failed (not ones the database did), and entries not yet sent, as this instance last counted them. Only when it is sent somewhere. |
 | `sb_db_up`, `sb_db_ping_seconds` | Whether Postgres answered this scrape within two seconds, and how fast, on a connection kept for scrapes: one more than `SB_POOL`. A busy pool shows in `sb_db_waiting`, not here. |
 | `sb_db_connections{state}`, `sb_db_waiting` | The pool: `max`, `open` and `idle` connections, and requests waiting for one. |
 | `sb_build_info{version,protocol}`, `process_start_time_seconds` | What is running, and since when. |
@@ -233,7 +233,11 @@ one's streams); `sb_db_waiting > 0` for minutes (raise `SB_POOL`, or the databas
 the 99th percentile of `sb_http_request_seconds` for `POST /v1/messages` above a second; a rising share of
 `sb_tasks_closed_total{outcome="failed"}`; `sb_task_wait_seconds` growing, which is runners that are away or
 have too much to do; and `sb_audit_out_waiting` above zero for minutes, which is an audit log that is not
-arriving where you keep it. `GET /healthz` says only that the process answers, and is what a load balancer asks.
+arriving where you keep it.
+
+`GET /healthz` says only that the process answers: what restarts a switchboard asks it. `GET /readyz` answers 200
+while Postgres answers within two seconds and 503 while it does not, and is what a load balancer or a readiness
+probe asks, to send requests elsewhere meanwhile. Neither needs a token.
 
 `SB_LOG=json` (the installer's `--log json`) makes each line the server logs one JSON object, for a log collector:
 `timestamp`, `level`, `message` and `target`. A request the server failed is logged as `a request failed` with its

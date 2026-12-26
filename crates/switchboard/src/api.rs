@@ -69,9 +69,21 @@ pub(crate) use accounts::email;
 type Ctx = State<Arc<App>>;
 type Reply = Result<Json<Value>, ApiError>;
 
+/// Whether this instance can do its work, which `/healthz` does not say: 503 while Postgres does not answer, for a
+/// load balancer or a readiness probe to send requests elsewhere until it does. It asks on the connection the
+/// metrics keep, not one of the pool's, so a busy instance is not taken for a broken one.
+async fn ready(State(app): Ctx) -> (StatusCode, &'static str) {
+    if app.metrics.ready().await {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "the database does not answer")
+    }
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
         .route("/v1/version", get(version))
         .route("/v1/me", get(me))
         .route("/v1/me/delete", post(accounts::delete_me))
@@ -165,8 +177,9 @@ async fn caused(State(app): State<Arc<App>>, req: axum::extract::Request, next: 
     let start = std::time::Instant::now();
     let mut response = audit::scope(from, &client, request, next.run(req)).instrument(span).await;
     // A request the server failed is logged, so its id can be looked for. The rest are counted (src/metrics.rs).
-    // The id is a field of the line itself, where a search finds it.
-    if response.status().is_server_error() {
+    // The id is a field of the line itself, where a search finds it. `/readyz` saying no is an answer, not a
+    // failure, and is asked every few seconds for as long as the database is away.
+    if response.status().is_server_error() && route != "/readyz" {
         tracing::warn!(
             request_id = %request,
             %method,

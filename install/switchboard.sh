@@ -45,7 +45,8 @@
 #                    (--telemetry off: nothing is sent, which is the default)
 #   --audit-stdout on   every entry of the audit log (who was let in, invited, removed, given a role) is also
 #                    printed, one JSON object a line with "target":"audit", for a log collector that reads the
-#                    switchboard's output from Docker (--audit-stdout off: not printed, which is the default)
+#                    switchboard's output from Docker (--audit-stdout off: not printed, which is the default).
+#                    Printed and posted to the same place, every entry is there twice: choose one way
 #   --audit-webhook URL   every entry of the audit log is posted to URL, as a JSON array, in order and until it is
 #                    taken: for your SIEM or log service, such as Datadog's or Splunk's intake. Put no key in
 #                    URL, which is kept with the settings (--audit-webhook none: posted nowhere). The header
@@ -81,7 +82,8 @@
 #   --database-here  to try it out: run Postgres on this machine, in a container beside the switchboard, kept in a
 #                    Docker volume. Nothing backs it up, and it is lost with the machine
 #   --org SLUG       make an organization: lower-case letters, digits and hyphens, as in acme. It needs no admin yet
-#   --admin EMAIL    with --org: an admin of it, now or on a later run. With an issuer they sign in with that email,
+#   --admin EMAIL    with --org: an admin of it, now or on a later run. --org can be left out once this machine has
+#                    made one organization and no other. With an issuer they sign in with that email,
 #                    and are made an admin if they are in it already; without one this prints an invite link once,
 #                    which lets in whoever opens it first, so send it to them alone
 #   --image NAME     another image of the switchboard, such as a candidate's or a copy in your own registry. It is
@@ -272,10 +274,26 @@ slug() { # slug <option> <value>
   plain "$1" "$2" 'a-z0-9-'
   { [ ${#2} -ge 2 ] && [ ${#2} -le 40 ]; } || die "$1 is 2 to 40 characters"
 }
+# An admin with no organization named is one of the organization made here before, when there is only one.
+org_guessed=''
+if [ -n "$admin" ] && [ -z "$org" ]; then
+  [ ! -d "$DIR" ] || [ -r "$DIR" ] ||
+    die "--admin with no --org is an admin of the organization made here, and what was made is in $DIR, which only root can read: run this as root, or give --org"
+  made='' count=0
+  for f in "$DIR"/org.*.id; do
+    [ -e "$f" ] || continue
+    name=${f##*/org.} count=$((count + 1))
+    made="$made${made:+, }${name%.id}"
+  done
+  case $count in
+    0) die "--admin needs --org: the organization they are an admin of" ;;
+    1) org=$made org_guessed=1 ;;
+    *) die "--admin needs --org: this machine has made $made, so say which they are an admin of" ;;
+  esac
+fi
 [ -z "$org" ] || slug --org "$org"
 [ -z "$join" ] || slug --join "$join"
 if [ -n "$admin" ]; then
-  [ -n "$org" ] || die "--admin needs --org: the organization they are an admin of"
   plain --admin "$admin" 'A-Za-z0-9._%+@-'
   case $admin in ?*@?*.?*) ;; *) die "--admin is an email address" ;; esac
   case $admin in *@*@*) die "--admin is one email address" ;; esac
@@ -315,6 +333,9 @@ say "  listens    $listen, in plain HTTP"
 [ -z "$log" ] || say "  logs       one JSON object a line, for a log collector"
 [ -z "$audit_stdout" ] || say "  audit log  printed too, one JSON object a line, for a log collector"
 [ -z "$audit_webhook" ] || say "  audit log  posted to $audit_webhook${audit_header_file:+, with the header in $audit_header_file}"
+[ -z "$audit_stdout" ] || [ -z "$audit_webhook" ] ||
+  say "             both ways: where a collector sends the printed entries to the place they are posted to, that
+             place has each twice. One way to one place is enough"
 audit_sent=$audit_stdout$audit_webhook
 [ -z "$audit_keep" ] || say "  audit log  entries older than $audit_keep are deleted${audit_sent:+, once sent}"
 [ -z "$telemetry" ] || say "  usage      a report a day to its makers: version, system and rough counts, under a random id; no names"
@@ -664,6 +685,9 @@ if [ -n "$org" ]; then
     id=$(cat "org.$org.id" 2>/dev/null || :)
   fi
   if [ -z "$id" ]; then
+    # Only an organization that was named is made: one taken from what an earlier run kept must be there still.
+    [ -z "$org_guessed" ] ||
+      die "this machine once made the organization $org, and this switchboard's database has none of that name: give --org $org to make it here, or --org with the one meant"
     call admin.header /v1/admin/orgs "{\"slug\":\"$org\",\"name\":\"$org\"}"
     id=$(field id answer)
     [ -n "$id" ] || die "the switchboard made the organization but did not say its id"

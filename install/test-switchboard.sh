@@ -69,6 +69,7 @@ sh "$installer" --dry-run --database-here --audit-stdout on --audit-webhook 'htt
 grep -q 'audit log  printed too' "$out/audit" || fail "the plan does not say the audit log is printed" "$out/audit"
 grep -q 'audit log  posted to https://logs.example.com/in?ddsource=switchboard, with the header in /root/header' "$out/audit" || fail "the plan does not say where the audit log is posted" "$out/audit"
 grep -q 'audit log  entries older than 400d are deleted, once sent' "$out/audit" || fail "the plan does not say how long audit entries are kept" "$out/audit"
+grep -q 'both ways: .* that$' "$out/audit" || fail "the plan does not say that both ways can be each entry twice" "$out/audit"
 sh "$installer" --dry-run --database-here --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit" 2>&1 || fail "a dry run taking the audit options back failed" "$out/audit"
 if grep -q 'audit log' "$out/audit"; then fail "the audit options could not be taken back" "$out/audit"; fi
 refused "a word for --telemetry that it does not know" --telemetry yes
@@ -164,6 +165,11 @@ sh "$installer" "$@" --org acme --admin ann@example.com >"$out/third" 2>&1 || fa
 grep -q 'invited already' "$out/third" || fail "the same organization and admin were made again" "$out/third"
 ok "naming the same organization again makes nothing"
 
+sh "$installer" "$@" --admin ann@example.com >"$out/alone" 2>&1 || fail "an admin of the one organization made here needed it named" "$out/alone"
+grep -q '^organization acme, with ann@example.com as an admin$' "$out/alone" || fail "the admin was not taken as acme's" "$out/alone"
+grep -q 'invited already' "$out/alone" || fail "the admin named alone was invited again" "$out/alone"
+ok "an admin named alone is one of the only organization made here"
+
 # What follows needs a switchboard that can be asked what it has, and that reaches Postgres over TLS: 0.2.6 on.
 status=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:4600/v1/admin/organizations?slug=acme" -H @"$out/admin")
 if [ "$status" != 200 ]; then
@@ -195,6 +201,8 @@ if [ "$(cat "$out/status")" = 200 ]; then
   sh "$installer" "$@" --org later --admin ann@example.com >/dev/null 2>&1 || fail "the same admin could not be named again"
   docker exec harbor-switchboard-switchboard-1 switchboard admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
   later=$(cat $dir/org.later.id)
+  if sh "$installer" "$@" --admin cy@example.com >"$out/which" 2>&1; then fail "an admin was added with two organizations to choose from" "$out/which"; fi
+  grep -q 'has made acme, later, so say which' "$out/which" || fail "it does not name the organizations to choose from" "$out/which"
   curl -fsS "http://127.0.0.1:4600/v1/admin/orgs/$later/allowed" -H @"$out/admin" >"$out/listed"
   [ "$(tr '{' '\n' <"$out/listed" | grep -c '"role":"admin"')" = 2 ] || fail "the two admins are not on the list, once each" "$out/listed"
   [ ! -e $dir/setup.later.id ] || fail "it made a setup person where none was needed"
