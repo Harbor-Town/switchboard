@@ -82,6 +82,7 @@ pub const ABILITIES: &[(&str, &str)] = &[
     ("GET /v1/invites", "invites"),
     ("POST /v1/invites", "invite"),
     ("POST /v1/invites/{}/revoke", "invite revoke"),
+    ("POST /v1/invites/check", "login"),
     ("GET /v1/tokens", "tokens"),
     ("POST /v1/tokens", "token new"),
     ("POST /v1/tokens/{}/revoke", "token revoke"),
