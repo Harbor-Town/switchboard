@@ -519,7 +519,7 @@ fi
 # command could come before. One only on somebody else's PATH is not seen from here.
 theirs=''
 for found in "$COMMAND" "$(command -v "${COMMAND##*/}" 2>/dev/null || :)"; do
-  [ -n "$found" ] && [ -e "$found" ] || continue
+  [ -e "$found" ] || continue
   grep -q "^# Written by Harbor's installer (switchboard.sh)" "$found" 2>/dev/null || theirs=$found
 done
 
