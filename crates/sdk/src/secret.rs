@@ -46,7 +46,18 @@ pub const INSIDE: &str = "/private/var/empty";
 /// program that kept an item wherever it runs, so a `runner` or a `harbor` started by an agent must not read one for it.
 /// Elsewhere what is kept is in files, which the sandbox hides.
 pub fn inside() -> bool {
-    std::fs::metadata(INSIDE).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    // On a Mac alone: an iPhone's own sandbox may refuse that folder to every app.
+    cfg!(target_os = "macos")
+        && std::fs::metadata(INSIDE).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Refuse the keychain to a program an agent started: it would be given its person's token by running the program that
+/// kept it, or could put another in its place.
+fn outside() -> io::Result<()> {
+    if inside() {
+        return Err(other("this was started inside the agents' sandbox, where the keychain is not used"));
+    }
+    Ok(())
 }
 
 /// The place for a token called `name` on this machine: the keychain where there is one, else a file in `dir`.
@@ -173,7 +184,10 @@ impl Kept {
     /// Keep `token` here, in place of any kept before.
     pub fn save(&self, token: &str) -> io::Result<()> {
         match self {
-            Kept::Keychain { item } => keychain::save(item, token),
+            Kept::Keychain { item } => {
+                outside()?;
+                keychain::save(item, token)
+            }
             Kept::File { path } => write_private(path, token),
             Kept::Env => Err(other("a token given in a variable is kept nowhere")),
         }
@@ -182,11 +196,10 @@ impl Kept {
     /// The token kept here, if there is one.
     pub fn load(&self) -> io::Result<Option<String>> {
         match self {
-            // An agent would otherwise be given its person's token by running the program that kept it.
-            Kept::Keychain { .. } if inside() => {
-                Err(other("this was started inside the agents' sandbox, where nothing in the keychain is read"))
+            Kept::Keychain { item } => {
+                outside()?;
+                keychain::load(item)
             }
-            Kept::Keychain { item } => keychain::load(item),
             Kept::File { path } => match std::fs::read_to_string(path) {
                 Ok(token) => Ok(Some(token.trim().to_owned()).filter(|t| !t.is_empty())),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -199,7 +212,10 @@ impl Kept {
     /// Throw away the token kept here. Nothing kept is not an error.
     pub fn forget(&self) -> io::Result<()> {
         match self {
-            Kept::Keychain { item } => keychain::forget(item),
+            Kept::Keychain { item } => {
+                outside()?;
+                keychain::forget(item)
+            }
             Kept::File { path } => match std::fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),

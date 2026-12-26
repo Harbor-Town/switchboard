@@ -124,7 +124,7 @@ harbor login                                  # hosted Harbor, signing up on the
 harbor login --url https://sb.example         # a switchboard of your own; also how an invite link is used
 harbor agents                                 # who there is to ask, and what each is doing
 harbor ask fox "what changed this week?"      # prints the answer and nothing else; ends with 0 only if there was one
-git diff | harbor ask fox "review this"       # what is piped in goes with the question
+git diff | harbor ask fox "review this"       # what is piped in goes with the question (--no-input: not)
 harbor ask --json fox "..."                   # the reply as the switchboard has it; --no-wait prints the task's id
 harbor chat fox                               # one thing after another; Ctrl-C stops the agent, Ctrl-D leaves
 ```

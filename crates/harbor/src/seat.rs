@@ -23,9 +23,15 @@ fn file() -> PathBuf {
     settings::dir().join("person.json")
 }
 
-/// Where the token goes. The Harbor app keeps its own as `person`, and neither signs the other out.
+/// Where a new token goes. The Harbor app keeps its own as `person`, and neither signs the other out.
 fn place() -> Kept {
     secret::place("person-cli", &settings::dir())
+}
+
+/// Where the token of this sign-in is: the place written down with it, since `HARBOR_TOKEN_STORE` may have been set for
+/// the sign-in and not be now.
+fn kept(saved: &Value) -> Kept {
+    serde_json::from_value(saved["token"].clone()).unwrap_or_else(|_| place())
 }
 
 /// What `harbor login` kept, if someone is signed in: `url`, `org`, `person`, `token_id`, and the token itself as
@@ -33,7 +39,7 @@ fn place() -> Kept {
 fn signed_in() -> Result<Option<Value>> {
     let mut saved = harbor_sdk::read_saved(&file());
     let Some(url) = saved["url"].as_str() else { return Ok(None) };
-    let Some(token) = place().load_for(url).context("could not read who is signed in")? else { return Ok(None) };
+    let Some(token) = kept(&saved).load_for(url).context("could not read who is signed in")? else { return Ok(None) };
     saved["person_token"] = token.into();
     Ok(Some(saved))
 }
@@ -194,8 +200,12 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         );
     }
 
-    // Someone signed in already is told so. A token that no longer works is signed in over.
-    let before = signed_in()?;
+    if secret::inside() {
+        bail!("this was started inside the agents' sandbox, where nobody signs in");
+    }
+    // Someone signed in already is told so. A token that no longer works is signed in over, and so is what is kept
+    // there if it cannot be read or was left by a sign-in that was cut short.
+    let before = signed_in().unwrap_or_default();
     if let Some(p) = &before {
         let text = |key: &str| p[key].as_str().unwrap_or_default();
         let api = Client::new(text("url"), text("person_token"), None);
@@ -319,17 +329,24 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         bail!("the switchboard's answer had no token in it");
     }
     let (slug, person) = (text(&got["org_slug"]), text(&got["person"]["handle"]));
-    let kept = json!({"url": at, "org": slug, "person": person, "token_id": id});
+    let at_rest = place();
+    let person_file = json!({"url": at, "org": slug, "person": person, "token_id": id, "token": at_rest});
     let api = Client::new(&at, &token, None);
-    let saved = place()
+    let saved = at_rest
         .save_for(&token, &at)
-        .and_then(|()| secret::write_private(&file(), &serde_json::to_string_pretty(&kept)?));
+        .and_then(|()| secret::write_private(&file(), &serde_json::to_string_pretty(&person_file)?));
     if let Err(e) = saved {
-        let _ = place().forget();
+        let _ = at_rest.forget();
         let _ = api.post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
         return Err(e).context(
             "signed in, but this machine could not keep it, so it was undone. Where the keychain is locked, as over ssh, HARBOR_TOKEN_STORE=file keeps it in a file only you can read",
         );
+    }
+    // One kept in another place than this is not written over by it.
+    if let Some(p) = &before
+        && kept(p) != at_rest
+    {
+        let _ = kept(p).forget();
     }
     // The one signed in over may only have been waiting for a sign-in, and would work again now.
     if let Some(p) = before
@@ -357,7 +374,8 @@ fn address(typed: &str) -> String {
 /// `harbor logout`: revoke the token and forget it. It is forgotten even where the switchboard cannot be told, and where
 /// `person.json` is gone: the token is kept with the switchboard it is for.
 pub async fn logout() -> Result<()> {
-    let kept = place().load().context("could not read the token")?;
+    let place = kept(&harbor_sdk::read_saved(&file()));
+    let kept = place.load().context("could not read the token")?;
     let was = match std::fs::remove_file(file()) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -366,7 +384,7 @@ pub async fn logout() -> Result<()> {
     if !was && kept.is_none() {
         bail!("you are not signed in");
     }
-    place().forget().context("could not remove the token")?;
+    place.forget().context("could not remove the token")?;
     let Some((token, url)) = kept.as_deref().and_then(|k| k.split_once(' ')) else {
         println!("Signed out.");
         return Ok(());

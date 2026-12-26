@@ -112,6 +112,11 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
         args.remove(0);
     }
 
+    // What these are followed by is for an agent to read, whatever it looks like.
+    if !matches!(cmd.as_str(), "ask" | "chat" | "send") && args.iter().any(|a| a == "--here") {
+        bail!("--here goes straight after the command: harbor {cmd} --here ...");
+    }
+
     if cmd == "init" {
         let url = take(&mut args, "--url").unwrap_or("http://127.0.0.1:4600".into());
         let org = take(&mut args, "--org").unwrap_or("demo".into());
@@ -219,19 +224,23 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
                 let me = call(http.get(format!("{url}/v1/me")).bearer_auth(token)).await?["person"]["id"].clone();
                 let list = call(http.get(format!("{url}/v1/runners")).bearer_auth(token)).await?;
                 let name = |r: &Value| r["name"].as_str().unwrap_or_default().to_owned();
-                let mine: Vec<&Value> =
-                    list["runners"].as_array().into_iter().flatten().filter(|r| r["owner"] == me).collect();
+                // Those they may put an agent on: their own, and one nobody owns, as older versions made.
+                let mine: Vec<&Value> = list["runners"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["owner"] == me || r["owner"].is_null())
+                    .collect();
                 let all = || mine.iter().map(|r| name(r)).collect::<Vec<_>>().join(", ");
                 let it = match (&named, mine.as_slice()) {
                     (_, []) => {
                         bail!("you have no runner to put an agent on. `harbor runner login` makes this machine one")
                     }
-                    (Some(n), _) => *mine
-                        .iter()
-                        .find(|r| name(r) == *n)
-                        .with_context(|| format!("you have no runner called {n}. Yours: {}", all()))?,
+                    (Some(n), _) => *mine.iter().find(|r| name(r) == *n).with_context(|| {
+                        format!("there is no runner called {n} that you can put an agent on. There is {}", all())
+                    })?,
                     (None, [one]) => one,
-                    (None, _) => bail!("say which runner of yours with --runner: {}", all()),
+                    (None, _) => bail!("say which runner with --runner: {}", all()),
                 };
                 (it["id"].clone(), name(it))
             };

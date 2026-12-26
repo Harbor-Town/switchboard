@@ -277,13 +277,23 @@ async fn ask_prints_the_answer_and_nothing_else() {
     assert_eq!(run(harbor(dir, &["ask", "fox", "review", "this"]), "a diff\n").await.0, Some(0));
     assert_eq!(asked.await.unwrap(), "review this\n\na diff\n");
 
-    // A pipe left open with nothing in it, as some scripts have, does not hold the question up for ever.
+    // Something slow is waited for, and that is said: without it the question would be another one.
     let asked = answering(&org, &fox, &[], answer.clone()).await;
-    let mut child = harbor(dir, &["ask", "fox", "still there?"]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut child = harbor(dir, &["ask", "fox", "why?"]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut said = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = said.next_line().await.unwrap().unwrap();
+    assert!(line.contains("waiting for the end of what is piped in"), "{line}");
+    input.write_all(b"it broke").await.unwrap();
+    drop(input);
+    assert_eq!(asked.await.unwrap(), "why?\n\nit broke");
+    assert!(child.wait().await.unwrap().success());
+    // And not waited for where that is asked, though the pipe stays open.
+    let asked = answering(&org, &fox, &[], answer.clone()).await;
+    let mut child = harbor(dir, &["ask", "--no-input", "fox", "why?"]).stdin(Stdio::piped()).spawn().unwrap();
     let held = child.stdin.take();
-    assert_eq!(asked.await.unwrap(), "still there?");
-    let out = child.wait_with_output().await.unwrap();
-    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("nothing came from the pipe"));
+    assert_eq!(asked.await.unwrap(), "why?");
+    assert!(child.wait().await.unwrap().success());
     drop(held);
 
     let _asked = answering(&org, &fox, &[], answer).await;
@@ -384,6 +394,8 @@ async fn a_folder_does_not_say_where_what_is_typed_goes() {
     assert_eq!(mine.task(task.trim()).await["state"], "open");
     let (code, who, _) = run(harbor(dir, &["whoami", "--here"]), "").await;
     assert_eq!((code, who), (Some(0), format!("@me in theirs, at {}\n", theirs.url())), "asked for, it is used");
+    let (code, _, err) = run(harbor(dir, &["agent", "owl", "--here"]), "").await;
+    assert!(code == Some(1) && err.contains("straight after the command"), "never passed over: {err}");
 
     // Signed in nowhere, it is used, and that is said.
     run(harbor(dir, &["logout"]), "").await;
@@ -426,11 +438,19 @@ async fn an_agent_is_not_given_its_persons_sign_in() {
     std::fs::write(home.join("person.json"), json!({"url": "http://127.0.0.1:1"}).to_string()).unwrap();
     // What tells a program it is in the sandbox, which the runner's own tests hold the whole profile to.
     let profile = format!("(version 1)(allow default)(deny file-read* (subpath \"{}\"))", harbor_sdk::secret::INSIDE);
-    for args in [&["whoami"][..], &["token", "new"], &["login"], &["logout"]] {
+    let empty = dir.path().join("empty");
+    for (args, home) in [
+        (&["whoami"][..], &home),
+        (&["token", "new"], &home),
+        (&["logout"], &home),
+        // With nobody signed in there, it could otherwise put a sign-in of its own in the person's place.
+        (&["login"], &empty),
+        (&["logout"], &empty),
+    ] {
         let mut c = Command::new("/usr/bin/sandbox-exec");
         c.args(["-p", &profile, env!("CARGO_BIN_EXE_harbor")])
             .args(args)
-            .env("HARBOR_HOME", &home)
+            .env("HARBOR_HOME", home)
             .env("HARBOR_SITE", "http://127.0.0.1:1")
             .env_remove("HARBOR_TOKEN_STORE")
             .env_remove("HARBOR_TOKEN")
@@ -440,6 +460,26 @@ async fn an_agent_is_not_given_its_persons_sign_in() {
         let (code, said, err) = run(c, "").await;
         assert!(code == Some(1) && err.contains("inside the agents' sandbox"), "{args:?}: {said}{err}");
     }
+}
+
+/// Where a token went is written down with the sign-in, for a shell where `HARBOR_TOKEN_STORE` is not set. Set here to
+/// a file, and then to nothing, which on a Mac would be the keychain.
+#[tokio::test]
+async fn a_token_is_looked_for_where_it_was_put() {
+    let org = Org::new().await;
+    let made = org.me.post("/v1/invites", json!({"email": "bob@example.test", "role": "member"})).await.ok();
+    let dir = tempfile::tempdir().unwrap();
+    let typed = format!("{}/v1/sign-in#invite={}\nbob\n", org.url(), made["code"].as_str().unwrap());
+    run(harbor(dir.path(), &["login", "--url", org.url()]), &typed).await;
+    let bob = Caller::new(org.url(), &token(dir.path()));
+    for word in ["whoami", "logout"] {
+        let mut c = harbor(dir.path(), &[word]);
+        c.env_remove("HARBOR_TOKEN_STORE");
+        let (code, said, err) = run(c, "").await;
+        assert_eq!(code, Some(0), "{said}{err}");
+    }
+    assert_eq!(bob.get("/v1/me").await.status, 401);
+    assert_eq!(std::fs::read_dir(dir.path().join("home")).unwrap().count(), 0);
 }
 
 /// `person.json` lost, there is still a token to revoke and forget.

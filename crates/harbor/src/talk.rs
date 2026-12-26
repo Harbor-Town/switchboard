@@ -11,17 +11,20 @@ use futures_util::StreamExt;
 use harbor_sdk::{Client, Error, Stream, shown};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Error as WsError;
 
 use crate::seat::{client, explained};
 
 /// A stream says something at least this often, so one silent for longer is gone without having said so.
 const SILENCE: Duration = Duration::from_secs(75);
 
-const ASK: &str = "harbor ask [--json] [--no-wait] <agent> <text...>\n       what is piped in goes with the text, or is the text when there is none";
+const ASK: &str = "harbor ask [--json] [--no-wait] [--no-input] <agent> <text...>\n       what is piped in goes with the text, or is the text when there is none";
 
-/// How long what is piped in may keep a question waiting before it has said anything. A script can leave a pipe open
-/// that nothing will ever write to.
+/// How long what is piped in may keep a question waiting before that is said.
 const PIPE: Duration = Duration::from_secs(3);
+
+/// How long a lost stream is tried for before the wait for a reply is given up.
+const GONE: Duration = Duration::from_secs(300);
 
 struct Agent {
     id: String,
@@ -71,16 +74,40 @@ async fn next(ws: &mut Stream) -> Result<Next> {
     }
 }
 
-/// Open the stream again after losing it, for as long as it takes.
+/// Open the stream again after losing it. A switchboard that is away may be back in a moment, so it is tried for a
+/// while; one that answers no is not asked again.
 async fn reopen(api: &Client, after: i64) -> Result<Stream> {
+    let since = std::time::Instant::now();
     let mut wait = Duration::from_secs(1);
     loop {
-        match api.stream(Some(after)).await {
+        let e = match api.stream(Some(after)).await {
             Ok(ws) => return Ok(ws),
             Err(e @ (Error::Refused(_) | Error::Waiting(_))) => return Err(explained(e)),
-            Err(_) => tokio::time::sleep(wait).await,
+            Err(e) => e,
+        };
+        let answered = match &e {
+            Error::Stream(e) => matches!(&**e, WsError::Http(r) if r.status().is_client_error() && r.status() != 429),
+            _ => false,
+        };
+        if answered || since.elapsed() > GONE {
+            return Err(e).context("the connection was lost before the reply came. The agent may still be working");
         }
+        if wait == Duration::from_secs(1) {
+            eprintln!("(the connection was lost; trying again)");
+        }
+        tokio::time::sleep(wait).await;
         wait = (wait * 2).min(Duration::from_secs(15));
+    }
+}
+
+/// The first Ctrl-C of a turn asks the agent to stop. The next leaves.
+async fn interrupted(api: &Client, to: &Agent, task: &str, stopping: &mut bool) {
+    if std::mem::replace(stopping, true) {
+        std::process::exit(130);
+    }
+    eprintln!("\nAsking @{} to stop. Ctrl-C again leaves without waiting.", to.handle);
+    if let Err(e) = api.post(&format!("/v1/tasks/{task}/stop"), &json!({})).await {
+        eprintln!("could not ask, so it may go on working: {}", shown(&e.to_string()));
     }
 }
 
@@ -130,24 +157,20 @@ async fn turn(api: &Client, to: &Agent, text: &str, show: &Show, ctrl_c: &mut In
         let got = tokio::select! {
             got = next(&mut ws) => got?,
             _ = ctrl_c.recv() => {
-                if stopping {
-                    std::process::exit(130);
-                }
-                stopping = true;
-                eprintln!("\nAsking @{} to stop. Ctrl-C again leaves without waiting.", to.handle);
-                if let Err(e) = api.post(&format!("/v1/tasks/{}/stop", task.id), &json!({})).await {
-                    eprintln!("could not ask: {e}");
-                }
+                interrupted(api, to, &task.id, &mut stopping).await;
                 continue;
             }
         };
         let e = match got {
             Next::Event(e) => e,
             Next::Lost => {
-                tokio::select! {
-                    again = reopen(api, last) => ws = again?,
-                    _ = ctrl_c.recv() => std::process::exit(130),
-                }
+                let mut again = std::pin::pin!(reopen(api, last));
+                ws = loop {
+                    tokio::select! {
+                        got = &mut again => break got?,
+                        _ = ctrl_c.recv() => interrupted(api, to, &task.id, &mut stopping).await,
+                    }
+                };
                 continue;
             }
         };
@@ -217,48 +240,31 @@ async fn send(api: &Client, to: &Agent, text: &str) -> Result<Task> {
     Ok(Task { id: id.to_owned(), seq: sent["seq"].as_i64().unwrap_or_default() })
 }
 
-/// All that is piped in. With `asked`, there is a question without it: a pipe that says nothing at first, or that cannot
-/// be read, is then gone without, and that is said.
-fn piped(asked: bool) -> Result<String> {
+/// All that is piped in, however long it takes: a question sent without it would be answered as if it were whole. What
+/// keeps it waiting is said, since a script can leave a pipe open that nothing will ever close.
+fn piped() -> Result<String> {
     let (tell, heard) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut input = std::io::stdin().lock();
-        let mut first = [0u8; 1];
-        let begun = input.read(&mut first);
-        let more = matches!(begun, Ok(1));
-        let _ = tell.send(None);
-        let mut all = if more { first.to_vec() } else { Vec::new() };
-        let read = match begun {
-            Ok(1) => input.read_to_end(&mut all).map(|_| all),
-            Ok(_) => Ok(all),
-            Err(e) => Err(e),
-        };
-        let _ = tell.send(Some(read));
+        let mut all = Vec::new();
+        let _ = tell.send(std::io::stdin().read_to_end(&mut all).map(|_| all));
     });
-    if asked && heard.recv_timeout(PIPE).is_err() {
-        eprintln!("(nothing came from the pipe, so the question goes without it)");
-        return Ok(String::new());
-    }
-    let read = heard.iter().flatten().next().context("could not read what was piped in")?;
-    match read {
-        Ok(all) => String::from_utf8(all).context("what was piped in is not text"),
-        Err(e) if asked => {
-            eprintln!("(what was piped in could not be read, so the question goes without it: {e})");
-            Ok(String::new())
-        }
-        Err(e) => Err(e).context("could not read what was piped in"),
-    }
+    let read = heard.recv_timeout(PIPE).or_else(|_| {
+        eprintln!("(waiting for the end of what is piped in; --no-input asks without it)");
+        heard.recv()
+    })?;
+    String::from_utf8(read.context("could not read what was piped in")?).context("what was piped in is not text")
 }
 
 /// `harbor ask`: ask an agent, wait, and print its answer.
 pub async fn ask(args: Vec<String>, here: bool) -> Result<()> {
-    let (mut as_json, mut no_wait, mut handle) = (false, false, None);
+    let (mut as_json, mut no_wait, mut no_input, mut handle) = (false, false, false, None);
     let mut rest = args.into_iter().peekable();
     // Flags come before the text. All of that is the agent's to read, whatever it looks like.
     while let Some(arg) = rest.next_if(|a| handle.is_none() || a.starts_with("--")) {
         match arg.as_str() {
             "--json" => as_json = true,
             "--no-wait" => no_wait = true,
+            "--no-input" => no_input = true,
             "--" => break,
             flag if flag.starts_with('-') => bail!("harbor ask has no {flag}. It is\n       {ASK}"),
             _ => handle = Some(arg),
@@ -267,10 +273,11 @@ pub async fn ask(args: Vec<String>, here: bool) -> Result<()> {
     let handle = handle.context(ASK)?;
     let words: Vec<String> = rest.collect();
     let api = client(here)?;
-    let input = if std::io::stdin().is_terminal() { String::new() } else { piped(!words.is_empty())? };
-    if words.is_empty() && std::io::stdin().is_terminal() {
+    let no_input = no_input || std::io::stdin().is_terminal();
+    if words.is_empty() && no_input {
         bail!("{ASK}");
     }
+    let input = if no_input { String::new() } else { piped()? };
     let text = match (words.is_empty(), input.trim().is_empty()) {
         (true, _) => input,
         (false, true) => words.join(" "),
@@ -357,7 +364,7 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
             Ok(reply) if reply["body"]["stopped"] == true => eprintln!("(stopped)"),
             Ok(_) => {}
             // What was typed was not taken; the next thing may be.
-            Err(e) if terminal => eprintln!("harbor: {e:#}"),
+            Err(e) if terminal => eprintln!("harbor: {}", shown(&format!("{e:#}"))),
             Err(e) => return Err(e),
         }
     }
