@@ -31,7 +31,10 @@ instances:
 ```
 
 They arrive as `harbor.sb_db_up`, `harbor.sb_http_requests.count`, `harbor.sb_task_wait_seconds.bucket` and so on:
-Datadog drops `_total` from a counter and adds `.count`. Datadog bills them as custom metrics.
+Datadog drops `_total` from a counter and adds `.count`. Datadog bills them as custom metrics, and each bound of a
+histogram is one: `harbor.sb_http_request_seconds.bucket` alone is eleven for every route and method that was asked
+for. They carry the labels, the endpoint and the Agent's host, and no `service`, unless the instance is given one
+under `tags`.
 
 For the logs, turn on `logs_enabled: true` in `datadog.yaml` and tell the Agent which container to read. It finds
 one by its image's short name, so in `conf.d/harbor.d/conf.yaml`:
@@ -46,10 +49,12 @@ logs:
 
 The same can be a label on the container, `com.datadoghq.ad.logs: '[{"source": "harbor", "service": "switchboard"}]'`.
 A `type: docker` entry with only a `name` is not enough: the Agent takes it and reads nothing ("has no container
-identifier" in its own log). An Agent that runs in a container needs `/var/run/docker.sock` and
+identifier" in its own log). Either way the Agent reads every container of that image on the machine, so a second
+switchboard there is read too, and one without `SB_LOG=json` arrives as lines Datadog cannot open. An Agent that runs in a container needs `/var/run/docker.sock` and
 `/var/lib/docker/containers` given to it, read-only, as Datadog's own instructions for Docker say.
 
-Datadog reads `timestamp`, `level` and `message` from a JSON line by itself.
+Datadog reads `timestamp`, `level` and `message` from a JSON line by itself: a `WARN` line is `status:warn` there,
+and the rest of the line is under `@`, as in `@target:audit` or `@audit.action:person.added`.
 
 On Kubernetes the same two go on the pod as annotations (`ad.datadoghq.com/switchboard.checks` and
 `ad.datadoghq.com/switchboard.logs`).
@@ -141,15 +146,21 @@ and already sent. Watch `sb_audit_out_waiting`: above zero for minutes means the
 
 An entry can be sent twice, rarely. Each has `audit.id`, which a receiver that must have each once can tell by.
 
+Choose one way to one place. With `SB_AUDIT_STDOUT=on` and an Agent reading the logs, and `SB_AUDIT_WEBHOOK` at the
+same Datadog, every entry is there twice. The two copies differ: the Agent's has the machine as its host and the
+container's tags, and the one the switchboard posted has neither, only `source:harbor` and `service:switchboard`.
+
 ## What was tried
 
-The Datadog Agent (7.87) was run in a container beside a switchboard under Docker Compose, with the settings above
-and with a receiver of our own in the place of Datadog's intake: every metric arrived under the names above, and the
-Agent read the container's log and posted each line, audit entries among them, as `source: harbor` and
-`service: switchboard`. The switchboard's own posts of the audit log, to the same receiver at the path of Datadog's
-log intake and with a `DD-API-KEY` header, were taken too, and the ones made while the receiver was down arrived
-once it was up. None of it was tried against a real Datadog account: that an Agent's posts are taken there, and that
-Datadog opens the JSON of a line by itself, rest on Datadog's word. The label was not tried either.
+The Datadog Agent (7.87) was run in a container beside a switchboard under Docker Compose, with the settings above,
+first with a receiver of our own in the place of Datadog's intake and then against a Datadog account. The second
+time the switchboard was 0.4.0, put there by its installer with `--metrics`, `--log json`, `--audit-stdout on`,
+`--audit-webhook` and `--audit-webhook-header-file`. Every metric arrived under the names above. The Agent read the
+container's log and Datadog opened each line: a search for `@target:audit` found the audit entries, and one for
+`status:warn` the warning a stopped database caused. The switchboard's own posts of the audit log to Datadog's
+intake were taken too, and against our own receiver the ones made while it was down arrived once it was up. No line
+at `ERROR` was made, so that one is `status:error` there is not seen. The label was not tried, nor was `tags` on
+the metrics.
 
 The Collector (contrib 0.141) was run against a switchboard with these settings: every metric arrived, and it read
 each log line's time, level and message. The `container` operator was not tried against Docker's own files, nor was
