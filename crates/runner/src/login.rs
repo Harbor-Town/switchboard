@@ -54,6 +54,10 @@ async fn person(
         Answer::Handle { .. } => bail!(
             "you have not joined an org on this switchboard yet. Accept your invite in the Harbor app or with `harbor login` first, then run this again"
         ),
+        // Signed up at the sign-in service on the way, perhaps, and in no organization yet: only `harbor login` makes one.
+        Answer::Refused(403, why) => bail!(
+            "the switchboard would not sign you in: {why}. If you are new here, run `harbor login` first, then this again"
+        ),
         Answer::Refused(status, why) => bail!("the switchboard would not sign you in: {status} {why}"),
     }
 }
