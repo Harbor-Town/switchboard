@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use diesel_async::RunQueryDsl;
 use pretty_assertions::assert_eq;
-use serde_json::Value;
+use serde_json::{Value, json};
 use switchboard::telemetry::{About, FIELDS, Usage, client, forget, install, pass, report};
 use switchboard::testing::{Org, PATIENCE, TestServer};
 use tokio::sync::mpsc;
@@ -121,6 +121,35 @@ async fn a_report_counts_roughly_and_names_nobody() {
 }
 
 #[tokio::test]
+async fn a_removed_person_is_not_counted() {
+    let org = Org::new().await;
+    let (_, bob) = org.person("bob").await;
+    let pool = org.server.pool();
+    assert_eq!(report(&pool, About::default()).await.unwrap()["people"], "2-5");
+    org.me.post(&format!("/v1/people/{bob}/remove"), json!({})).await.ok();
+    assert_eq!(report(&pool, About::default()).await.unwrap()["people"], "1");
+}
+
+#[tokio::test]
+async fn forgetting_the_id_sends_no_second_report_that_day() {
+    let mut makers = Makers::open().await;
+    let server = TestServer::start().await;
+    let (pool, http) = (server.pool(), client());
+    assert!(pass(&pool, &makers.url, About::default(), &http).await.unwrap());
+    let (_, first) = makers.next().await;
+
+    // A second report the same day would say that the new id is the old one's.
+    assert!(forget(&pool).await.unwrap());
+    assert!(!pass(&pool, &makers.url, About::default(), &http).await.unwrap());
+    assert!(makers.reports.try_recv().is_err());
+
+    last_sent(&server, "24 hours").await;
+    assert!(pass(&pool, &makers.url, About::default(), &http).await.unwrap());
+    let (_, next) = makers.next().await;
+    assert_ne!(next["install"], first["install"]);
+}
+
+#[tokio::test]
 async fn instances_that_look_at_once_send_one_report() {
     let mut makers = Makers::open().await;
     let server = TestServer::start().await;
@@ -154,7 +183,9 @@ async fn forgetting_the_id_gives_the_next_report_another() {
     assert_eq!(install(&pool).await.unwrap(), first, "it stays the same from report to report");
     assert_eq!(first.get_version_num(), 4, "random: an id made from the time would say when");
     assert!(forget(&pool).await.unwrap());
-    assert_ne!(install(&pool).await.unwrap(), first);
+    let second = install(&pool).await.unwrap();
+    assert_ne!(second, first);
+    assert_eq!(second.get_version_num(), 4);
 }
 
 /// Run `switchboard` with these arguments and settings on this database. Gives whether it succeeded, and what it printed.
@@ -192,8 +223,6 @@ async fn whoever_runs_the_server_can_read_the_report_and_drop_its_id() {
 
     let (ok, said) = switchboard_command(database, &["telemetry", "forget"], &[]).await;
     assert!(ok && said.contains("the id is dropped"), "{said}");
-    let (ok, said) = switchboard_command(database, &["telemetry", "forget"], &[]).await;
-    assert!(ok && said.contains("there is no id"), "{said}");
 
     let (ok, refused) = switchboard_command(database, &["telemetry", "show"], &[("SB_TELEMETRY", "yes")]).await;
     assert!(!ok && refused.contains("SB_TELEMETRY: `yes` is neither `on` nor `off`"), "{refused}");

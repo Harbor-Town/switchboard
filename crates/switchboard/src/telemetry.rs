@@ -14,8 +14,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use diesel::QueryableByName;
 use diesel::sql_types as st;
+use diesel::{OptionalExtension, QueryableByName};
 use diesel_async::RunQueryDsl;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -120,25 +120,47 @@ struct Counts {
 /// This installation's id in its reports, made if there is none yet.
 pub async fn install(pool: &Pool) -> anyhow::Result<Uuid> {
     let mut c = pool.get().await?;
-    diesel::sql_query("INSERT INTO telemetry DEFAULT VALUES ON CONFLICT (single) DO NOTHING").execute(&mut c).await?;
-    let it: Id = diesel::sql_query("SELECT id FROM telemetry").get_result(&mut c).await?;
+    // One statement, so that there is always a row to read: the update changes nothing and gives the id back.
+    let it: Id = diesel::sql_query(
+        "INSERT INTO telemetry DEFAULT VALUES ON CONFLICT (single) DO UPDATE SET single = true RETURNING id",
+    )
+    .get_result(&mut c)
+    .await?;
     Ok(it.id)
 }
 
-/// Drop this installation's id, and with it when a report was last sent. Gives whether there was one.
+/// Drop this installation's id for a new one. Gives whether there was one.
+///
+/// When a report was last sent is kept: were it dropped too, the next would go the same day, from the same
+/// address and with the same counts, and whoever took both could tell that the new id is the old one's.
 pub async fn forget(pool: &Pool) -> anyhow::Result<bool> {
     let mut c = pool.get().await?;
-    Ok(diesel::sql_query("DELETE FROM telemetry").execute(&mut c).await? > 0)
+    Ok(diesel::sql_query("UPDATE telemetry SET id = gen_random_uuid()").execute(&mut c).await? > 0)
 }
 
 /// The report this server would send now.
 pub async fn report(pool: &Pool, about: About) -> anyhow::Result<Value> {
     let install = install(pool).await?;
+    report_under(pool, about, install).await
+}
+
+/// Where reports go, as it is shown to people: without a name, a password or a query, which may hold a key.
+pub fn place(url: &reqwest::Url) -> String {
+    let mut shown = url.clone();
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    shown.set_query(None);
+    shown.set_fragment(None);
+    shown.into()
+}
+
+/// The report under this id.
+async fn report_under(pool: &Pool, about: About, install: Uuid) -> anyhow::Result<Value> {
     let mut c = pool.get().await?;
     let n: Counts = diesel::sql_query(
         "SELECT (SELECT count(*) FROM organization) AS orgs, \
                 (SELECT count(*) FROM actor WHERE kind = 'person' AND removed_at IS NULL) AS people, \
-                (SELECT count(*) FROM actor WHERE kind = 'agent') AS agents, \
+                (SELECT count(*) FROM actor WHERE kind = 'agent' AND removed_at IS NULL) AS agents, \
                 (SELECT count(*) FROM runner WHERE deleted_at IS NULL) AS runners, \
                 (SELECT count(*) FROM task WHERE created_at > now() - interval '7 days') AS tasks_week",
     )
@@ -182,20 +204,23 @@ pub fn client() -> reqwest::Client {
 /// fails leaves the day claimed.
 pub async fn pass(pool: &Pool, url: &reqwest::Url, about: About, http: &reqwest::Client) -> anyhow::Result<bool> {
     install(pool).await?;
-    let claimed = {
+    // The id is read as the day is claimed, so the report goes under the id the claim was made for, whatever
+    // is forgotten in between.
+    let claimed: Option<Id> = {
         let mut c = pool.get().await?;
         diesel::sql_query(
             "UPDATE telemetry SET sent_at = now() \
-             WHERE sent_at IS NULL OR sent_at < now() - make_interval(hours => $1)",
+             WHERE sent_at IS NULL OR sent_at < now() - make_interval(hours => $1) RETURNING id",
         )
         .bind::<st::Integer, _>(DUE_AFTER_HOURS)
-        .execute(&mut c)
-        .await?
+        .get_result(&mut c)
+        .await
+        .optional()?
     };
-    if claimed == 0 {
+    let Some(claimed) = claimed else {
         return Ok(false);
-    }
-    let report = report(pool, about).await?;
+    };
+    let report = report_under(pool, about, claimed.id).await?;
     let answer = http.post(url.clone()).json(&report).send().await?;
     anyhow::ensure!(answer.status().is_success(), "it answered {}", answer.status().as_u16());
     Ok(true)
@@ -251,5 +276,12 @@ mod tests {
         assert!(address("ftp://example.com/in").is_err());
         assert!(address("not an address").is_err());
         assert_eq!(address(" https://example.com/in ").unwrap().as_str(), "https://example.com/in");
+    }
+
+    #[test]
+    fn the_address_is_shown_without_what_may_be_a_secret() {
+        let url = address("https://someone:secret@collector.example:8443/in?key=abc#x").unwrap();
+        assert_eq!(place(&url), "https://collector.example:8443/in");
+        assert_eq!(place(&address(ADDRESS).unwrap()), ADDRESS);
     }
 }

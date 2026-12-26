@@ -70,7 +70,7 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
         (["telemetry", "show"], None) if name.is_none() && !bring_back => {
             let report = crate::telemetry::report(&pool, crate::telemetry::About::of(cfg)).await?;
             let sent = if cfg.telemetry.on {
-                format!("Sent once a day to {}, and this is all of it:", cfg.telemetry.url)
+                format!("Sent once a day to {}, and this is all of it:", crate::telemetry::place(&cfg.telemetry.url))
             } else {
                 "Not sent: usage reports are off (SB_TELEMETRY). Were they on, this would be all of it:".into()
             };
@@ -78,7 +78,7 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
         }
         (["telemetry", "forget"], None) if name.is_none() && !bring_back => {
             Ok(if crate::telemetry::forget(&pool).await? {
-                "the id is dropped: the next report, if any is sent, is under a new one".into()
+                "the id is dropped: the next report, if any is sent, is a day after the last and under a new one".into()
             } else {
                 "there is no id: no report was ever shown or sent".into()
             })

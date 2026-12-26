@@ -14,8 +14,8 @@ pub mod metrics;
 pub mod oidc;
 pub mod postgres;
 pub mod schema;
-#[cfg(feature = "testing")]
 pub mod telemetry;
+#[cfg(feature = "testing")]
 pub mod testing;
 
 use std::collections::HashMap;

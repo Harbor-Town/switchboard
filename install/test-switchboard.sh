@@ -259,12 +259,16 @@ fi
 # Usage reports: off until asked for, kept from run to run once they are, and off again when taken back.
 if grep -q 'SB_TELEMETRY' $dir/compose.yaml $dir/.env; then fail "usage reports are set that nobody asked for" $dir/compose.yaml; fi
 if sh "$installer" "$@" --telemetry on >"$out/usage" 2>&1; then
-  grep -q 'SB_TELEMETRY: "on"' $dir/compose.yaml || fail "--telemetry on did not reach the switchboard" "$out/usage"
-  docker compose -f $dir/compose.yaml exec -T switchboard switchboard telemetry show >"$out/usage-shown" 2>&1 || fail "the usage report could not be shown" "$out/usage-shown"
-  grep -q '^Sent once a day to ' "$out/usage-shown" || fail "the switchboard does not say its usage report is sent" "$out/usage-shown"
-  sh "$installer" "$@" >"$out/usage-kept" 2>&1 || fail "a run after --telemetry on failed" "$out/usage-kept"
-  grep -q '^changed      nothing$' "$out/usage-kept" || fail "a second run forgot --telemetry on" "$out/usage-kept"
+  # The first report is ten minutes after a start and this takes seconds, so none is sent. Whatever is wrong
+  # is said only after reports are off again, so that a failure here never leaves a test server reporting.
+  wrong='' shows=''
+  grep -q 'SB_TELEMETRY: "on"' $dir/compose.yaml || wrong="--telemetry on did not reach the switchboard" shows="$out/usage"
+  docker compose -f $dir/compose.yaml exec -T switchboard switchboard telemetry show >"$out/usage-shown" 2>&1 || wrong="the usage report could not be shown" shows="$out/usage-shown"
+  grep -q '^Sent once a day to ' "$out/usage-shown" || wrong="the switchboard does not say its usage report is sent" shows="$out/usage-shown"
+  sh "$installer" "$@" >"$out/usage-kept" 2>&1 || wrong="a run after --telemetry on failed" shows="$out/usage-kept"
+  grep -q '^changed      nothing$' "$out/usage-kept" || wrong="a second run forgot --telemetry on" shows="$out/usage-kept"
   sh "$installer" "$@" --telemetry off >"$out/usage-none" 2>&1 || fail "--telemetry could not be taken back" "$out/usage-none"
+  [ -z "$wrong" ] || fail "$wrong" "$shows"
   if grep -q 'SB_TELEMETRY' $dir/compose.yaml; then fail "usage reports outlived being taken back" $dir/compose.yaml; fi
   ok "usage reports are sent only when asked for, kept through a second run, and taken back"
 elif grep -q 'from before them' "$out/usage"; then

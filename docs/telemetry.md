@@ -13,7 +13,6 @@ nothing to us on its own.
 | --- | --- |
 | The installer | `--telemetry on`, and `--telemetry off` to stop. It is kept through upgrades, as every setting is. |
 | The server's own setting | `SB_TELEMETRY=on`. Unset, or `off`, sends nothing. |
-| Helm | `telemetry: true` in the switchboard chart's values. |
 
 A server that sends reports says so to anyone who asks: `GET /v1/version` has `"telemetry": true`, and its log says
 so when it starts. One that does not makes no connection to us at all.
@@ -33,7 +32,7 @@ One JSON object, posted to `https://telemetry.harbor.town/v1/report`. These fiel
 | `sign_in` | `issuer` | `issuer` if people sign in through an identity provider, `invite` if by invite links alone. Not which provider. |
 | `audit_out` | `false` | Whether the audit log is sent anywhere. Not where. |
 | `orgs` | `1` | How many organizations, as a range. |
-| `people` | `6-20` | How many people, as a range. |
+| `people` | `6-20` | How many people, not counting removed ones, as a range. |
 | `agents` | `2-5` | How many agents, as a range. |
 | `runners` | `2-5` | How many runners, as a range. |
 | `tasks_week` | `101-1000` | How many tasks were opened in the last 7 days, as a range. |
@@ -62,7 +61,8 @@ the code is `FIELDS` in `crates/switchboard/src/telemetry.rs`, and a test fails 
 docker compose exec switchboard switchboard telemetry forget
 ```
 
-drops the random id. The next report, if one is sent, is under a new one that nothing ties to the old.
+drops the random id. The next report, if one is sent, is under a new one that nothing ties to the old. It is
+still a day after the last: a second report the same day, with the same counts, would give the new id away.
 
 ## How it is sent
 
