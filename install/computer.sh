@@ -65,6 +65,8 @@ while [ "$left" -gt 0 ]; do
     --from)
       [ "$left" -gt 0 ] || die "--from needs a folder or an address"
       from=${2%/} left=$((left - 1))
+      # A folder here, by its whole path: what is not one is an address.
+      [ ! -d "$from" ] || from=$(cd "$from" && pwd)
       shift
       ;;
     -h | --help)
@@ -94,6 +96,9 @@ case $os-$arch in
   *) die "this is for a Mac or Linux. For Windows: https://harbor.town/docs" ;;
 esac
 [ -n "$sha" ] || die "this installer names no files for this computer"
+case $version in
+  0.[0-3].* | 0.4.[01]) die "this installer pins $version, which is from before the command harbor. Use a release's own: harbor-install-computer-<version>-linux.sh among its files" ;;
+esac
 [ ! -e /etc/systemd/system/harbor-runner.service ] ||
   die "this machine hosts agents already, as a server: \`harbor runner\` is that one's. The two are not kept side by side"
 
@@ -188,6 +193,11 @@ mkdir -p "$place"
 step "2. Node"
 if [ "$need_node" = 0 ]; then
   say "yours does: $(node --version)"
+  # One put here when there was none would go on being used, and never be updated.
+  if [ -e "$place/node" ]; then
+    : >"$place/restart"
+    rm -rf "$place/node" "$place/node.sha256"
+  fi
 elif installed "$place/node.sha256" "$node_sha" && "$place/node/bin/node" --version >/dev/null 2>&1; then
   say "already installed"
 else
@@ -201,7 +211,6 @@ else
 fi
 
 step "3. harbor $version"
-renewed=0
 if installed "$place/harbor.sha256" "$sha" && "$place/bin/harbor" --version >/dev/null 2>&1 && "$place/bin/runner" --version >/dev/null 2>&1; then
   say "already installed"
 else
@@ -211,7 +220,8 @@ else
   for program in runner harbor; do
     "$work/$file/$program" --version >/dev/null || die "$program does not start on this computer"
   done
-  [ ! -e "$place/bin/runner" ] || renewed=1
+  # Kept until setup has started the new one, however often this has to be run for that.
+  [ ! -e "$place/bin/runner" ] || : >"$place/restart"
   mkdir -p "$place/bin"
   rm -f "$place/harbor.sha256"
   for program in runner harbor; do
@@ -225,17 +235,19 @@ else
 fi
 
 step "4. Your shell"
-harbor=$place/bin/harbor found=''
+# $use is what to type for harbor, and $new whether a new terminal finds it by its name.
+harbor=$place/bin/harbor use=$place/bin/harbor new=0
 mkdir -p "${link%/*}"
 if { [ -e "$link" ] || [ -L "$link" ]; } && [ "$(readlink "$link" 2>/dev/null)" != "$harbor" ]; then
   say "$link is another program, and is left alone: Harbor's is $harbor"
 else
   ln -sf "$harbor" "$link"
+  use=$link
   before=$(command -v harbor 2>/dev/null || :)
   case ":$PATH:" in
     *":${link%/*}:"*)
       if [ "$before" = "$link" ] || [ -z "$before" ]; then
-        say "it finds harbor" && found=1
+        say "it finds harbor" && use=harbor
       else
         say "$before comes before Harbor's in your shell: use $link"
       fi
@@ -244,17 +256,24 @@ else
       line="export PATH=\"\$HOME/.local/bin:\$PATH\""
       case ${SHELL##*/} in
         zsh) settings=${ZDOTDIR:-$HOME}/.zshrc ;;
-        # A Mac's terminal starts bash as a login shell, which reads another file.
-        bash) if [ "$os" = Darwin ]; then settings=$HOME/.bash_profile; else settings=$HOME/.bashrc; fi ;;
+        # A Mac's terminal starts bash as a login shell, which reads the first of these that is there and no other.
+        bash)
+          settings=$HOME/.bashrc
+          if [ "$os" = Darwin ]; then
+            settings=$HOME/.bash_profile
+            for theirs in .profile .bash_login .bash_profile; do [ ! -e "$HOME/$theirs" ] || settings=$HOME/$theirs; done
+          fi
+          ;;
         *) settings='' ;;
       esac
       if [ "$path" = 0 ] || [ -z "$settings" ]; then
         say "to use harbor by its name, put ${link%/*} on your PATH"
       elif grep -qF "$line" "$settings" 2>/dev/null; then
-        say "a new terminal finds harbor: $settings has the line for it"
+        say "a new terminal finds harbor: $settings has the line for it" && new=1
+      elif { printf '\n# Added by Harbor, so that the command harbor is found.\n%s\n' "$line" >>"$settings"; } 2>/dev/null; then
+        say "a new terminal finds harbor, by a line added to $settings" && new=1
       else
-        printf '\n# Added by Harbor, so that the command harbor is found.\n%s\n' "$line" >>"$settings"
-        say "a new terminal finds harbor, by a line added to $settings"
+        say "$settings cannot be written: to use harbor by its name, put ${link%/*} on your PATH"
       fi
       ;;
   esac
@@ -267,9 +286,13 @@ if [ "$setup" = 0 ]; then
 fi
 
 step "5. harbor setup"
-[ "$renewed" = 0 ] || set -- --restart "$@"
+[ ! -e "$place/restart" ] || set -- --restart "$@"
 "$harbor" setup "$@"
-if [ -z "$found" ]; then
+rm -f "$place/restart"
+if [ "$new" = 1 ]; then
   say
-  say "In this terminal harbor is not found by its name yet. Open a new one, or use $link"
+  say "In this terminal harbor is not found by its name yet. Open a new one, or type $use for it"
+elif [ "$use" != harbor ]; then
+  say
+  say "For harbor, type $use"
 fi

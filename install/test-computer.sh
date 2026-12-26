@@ -29,6 +29,8 @@ case $(uname -m) in arm64) arch=aarch64 ;; *) arch=$(uname -m) ;; esac
 if [ "$(uname -s)" = Darwin ]; then
   os=macos prefix=MAC
   mkdir "$out/home"
+  # What bash reads on this Mac, until there is a .bash_profile.
+  echo '# mine' >"$out/home/.profile"
   export HOME="$out/home"
   service=$HOME/Library/LaunchAgents/town.harbor.runner.plist
   [ ! -e "$service" ] && ! launchctl list town.harbor.runner >/dev/null 2>&1 || fail "this Mac already keeps a runner"
@@ -71,7 +73,7 @@ grep -q 'is not the file this installer pins' "$out/other" || fail "it does not 
 [ ! -e "$place/bin" ] || fail "a file with another SHA-256 was installed"
 ok "a file with another SHA-256 is refused"
 
-[ "$os" = macos ] && shell=$HOME/.bash_profile || shell=$HOME/.bashrc
+[ "$os" = macos ] && shell=$HOME/.profile || shell=$HOME/.bashrc
 install --no-setup >"$out/first" 2>&1 || fail "it does not install" "$out/first"
 "$link" --version | grep -q '^harbor [0-9]' || fail "harbor does not start from its link"
 "$place/node/bin/node" --version >/dev/null || fail "Node was not installed where there was none" "$out/first"
@@ -79,6 +81,8 @@ install --no-setup >"$out/first" 2>&1 || fail "it does not install" "$out/first"
 install --no-setup >"$out/second" 2>&1 || fail "a second run fails" "$out/second"
 [ "$(grep -c 'already installed' "$out/second")" = 2 ] || fail "a second run installs again" "$out/second"
 [ "$(grep -c 'Added by Harbor' "$shell")" = 1 ] || fail "the line for the shell is not there once" "$shell"
+[ "$os" = linux ] || [ ! -e "$HOME/.bash_profile" ] || fail "a new .bash_profile hides the .profile there was"
+(cd "$files/.." && install --no-setup --from "${files##*/}") >"$out/relative" 2>&1 || fail "a folder named from here is not found" "$out/relative"
 ok "it installs harbor, the runner and Node, without root, and once"
 
 # A switchboard, and someone signed in to it as `harbor login` leaves them.
@@ -110,6 +114,9 @@ install </dev/null >"$out/again" 2>&1 || fail "it cannot be run again" "$out/aga
 ok "run again it leaves the runner alone"
 
 echo older >"$place/harbor.sha256"
+# Cut short after the programs were replaced: the next run has nothing to install, and starts the new runner all the same.
+install --no-setup >"$out/short" 2>&1 || fail "another version cannot be put in its place" "$out/short"
+[ "$(running)" = "$first" ] || fail "--no-setup stopped the runner" "$out/short"
 install </dev/null >"$out/newer" 2>&1 || fail "another version cannot be put in its place" "$out/newer"
 [ -n "$(running)" ] && [ "$(running)" != "$first" ] || fail "the runner is still the one from before" "$out/newer"
 "$link" ask --no-input scout "and now" >"$out/answer" 2>&1 || fail "the agent does not answer after an update" "$out/answer"

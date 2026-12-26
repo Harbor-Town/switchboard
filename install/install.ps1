@@ -76,7 +76,8 @@ $Prefix = Join-Path $env:ProgramFiles 'Harbor'
 $Home_ = Join-Path $env:ProgramData 'Harbor'
 $Task = 'HarborRunner'
 $RunnerExe = Join-Path $Prefix 'bin\runner.exe'
-$HarborExe = Join-Path $Prefix 'bin\harbor.exe'
+# In a folder of its own, which goes on the Path: the runner's own command would act on the settings of whoever types it.
+$HarborExe = Join-Path $Prefix 'command\harbor.exe'
 $NodeDir = Join-Path $Prefix 'node'
 
 function Step($text) { Write-Output ''; Write-Output "== $text" }
@@ -167,7 +168,7 @@ function StopRunner {
 }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) "harbor-install-$PID"
-New-Item -ItemType Directory -Force -Path $work, $Prefix, (Join-Path $Prefix 'bin') | Out-Null
+New-Item -ItemType Directory -Force -Path $work, $Prefix, (Join-Path $Prefix 'bin'), (Split-Path $HarborExe) | Out-Null
 try {
     Step "2. Node $NodeVersion"
     $stamp = Join-Path $Prefix 'node.sha256'
