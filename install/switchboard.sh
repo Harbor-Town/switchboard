@@ -515,6 +515,14 @@ fi
 [ -z "$admin" ] || [ -n "$issuer" ] || [ -n "$invite_address" ] ||
   die "--admin is invited by a link, which needs the address they will reach the switchboard at: give --domain, or --url with a proxy of your own"
 
+# Another program by the command's name is left alone: one where the command goes, or one this shell finds, which the
+# command could come before. One only on somebody else's PATH is not seen from here.
+theirs=''
+for found in "$COMMAND" "$(command -v "${COMMAND##*/}" 2>/dev/null || :)"; do
+  [ -n "$found" ] && [ -e "$found" ] || continue
+  grep -q "^# Written by Harbor's installer (switchboard.sh)" "$found" 2>/dev/null || theirs=$found
+done
+
 step "The plan"
 say "machine      $(uname -m), $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
 say "switchboard  $image"
@@ -557,7 +565,11 @@ else
 fi
 if [ -n "$org" ]; then say "organization $org, with ${admin:-no admin yet}${admin:+ as an admin}"; else say "organization none made: --org makes one"; fi
 say "kept in      $DIR, which only root can read"
-say "command      $COMMAND, to add admins and more from this machine"
+if [ -n "$theirs" ]; then
+  say "command      none: $theirs is another program. docker exec $PROJECT-switchboard-1 switchboard is the same"
+else
+  say "command      $COMMAND, to add admins and more from this machine"
+fi
 if [ "$guided" = 1 ]; then
   say ""
   say "The same without the questions, for a script or another machine:"
@@ -848,11 +860,8 @@ until curl -fsS -m 5 "http://$local_address/healthz" >/dev/null 2>&1; do
   sleep 2
 done
 say "answering    http://$local_address/healthz"
-# The switchboard's own commands, under a short name. Another program of that name is left alone, here or elsewhere
-# on the PATH, where this one would come before it.
-theirs=$(command -v "${COMMAND##*/}" 2>/dev/null) || theirs=''
-[ -n "$theirs" ] || [ ! -e "$COMMAND" ] || theirs=$COMMAND
-if [ -n "$theirs" ] && ! grep -q "^# Written by Harbor's installer (switchboard.sh)" "$theirs" 2>/dev/null; then
+# The switchboard's own commands, under a short name, unless it is another program's.
+if [ -n "$theirs" ]; then
   command="docker exec $PROJECT-switchboard-1 switchboard"
   say "left alone   $theirs, which this did not write: use $command"
 else

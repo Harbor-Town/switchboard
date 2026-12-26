@@ -132,7 +132,8 @@ and runs it, passing on whatever it is given.
   The switchboard is asked what it has first, so a run that stopped part way goes on where it stopped.
 - `harbor`, which it puts in `/usr/local/bin`, runs the switchboard's own commands in its container:
   `sudo harbor --help` lists them. Where sudo does not look there (Fedora, Amazon Linux), give the whole
-  path. A file of that name that the installer did not write is left alone.
+  path. Where the machine has another program called `harbor`, that one is left alone and there is no command: use
+  `docker exec harbor-switchboard-switchboard-1 switchboard` in its place, here and in the other guides.
 - To try one out with no address yet, `--database-here --org acme --admin ann@example.com` is enough: the invite's
   link is then for the Harbor app on that machine, or on yours through the `ssh -L` line it prints.
 - `--metrics 127.0.0.1:4601` serves what the switchboard counts at `http://127.0.0.1:4601/metrics`, for your

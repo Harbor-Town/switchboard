@@ -180,6 +180,8 @@ mv $short /usr/bin/harbor
 sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run beside someone else's command elsewhere failed" "$out/theirs"
 [ ! -e $short ] || fail "it put its command before another of that name"
 grep -q '^left alone   /usr/bin/harbor,' "$out/theirs" || fail "it does not say whose command it left alone" "$out/theirs"
+sh "$installer" --dry-run >"$out/theirs" 2>&1 || fail "a dry run beside someone else's command failed" "$out/theirs"
+grep -q '^command      none: /usr/bin/harbor is another program' "$out/theirs" || fail "the plan promises a command it will not make" "$out/theirs"
 rm /usr/bin/harbor
 mount --bind /usr/local/bin /usr/local/bin && mount -o remount,bind,ro /usr/local/bin
 sh "$installer" "$@" >"$out/theirs" 2>&1 || { umount -l /usr/local/bin; fail "it stopped where the command cannot be written" "$out/theirs"; }
