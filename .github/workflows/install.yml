@@ -38,6 +38,8 @@ jobs:
           persist-credentials: false
       - name: The shell scripts
         run: shellcheck install/*.sh
+      - name: The command harbor is one for both installers, and nobody else's is touched
+        run: sudo sh install/test-command.sh
       - name: The PowerShell scripts parse
         shell: pwsh
         run: |

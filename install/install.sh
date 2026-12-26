@@ -60,6 +60,59 @@ die() {
   exit 1
 }
 
+# == The command harbor. These lines are the same in install.sh and switchboard.sh, and test-command.sh holds them to
+# it: either installer may be the first on a machine, or the only one. It is one program for both, in a folder of its
+# own, so that taking one of the two off the machine leaves the other its command.
+HARBOR=/opt/harbor-command/harbor
+COMMAND=/usr/local/bin/harbor
+# harbors_own <path>: whether it is Harbor's: the link this makes, or the short script 0.4.1 put there.
+harbors_own() {
+  [ "$(readlink "$1" 2>/dev/null)" = "$HARBOR" ] || grep -q "^# Written by Harbor's installer (switchboard.sh)" "$1" 2>/dev/null
+}
+# another_harbor: another program by that name, where the command goes or where this shell finds it, which the command
+# could come before. One only on somebody else's PATH is not seen from here.
+another_harbor() {
+  for found in "$COMMAND" "$(command -v harbor 2>/dev/null || :)"; do
+    if [ -e "$found" ] || [ -L "$found" ]; then
+      harbors_own "$found" || { printf '%s' "$found" && return; }
+    fi
+  done
+}
+# version_of <program>: what it says it is, or nothing.
+version_of() { "$1" --version 2>/dev/null | sed -n '1s/^harbor \([0-9][^ ]*\).*/\1/p'; }
+# put_harbor <file>: keep this one, unless a newer one is there: the other installer may be ahead of this one.
+put_harbor() {
+  (umask 022 && mkdir -p "${HARBOR%/*}" && cp "$1" "$HARBOR.new" && chmod 755 "$HARBOR.new") 2>/dev/null || return 1
+  new=$(version_of "$HARBOR.new") has=$(version_of "$HARBOR")
+  if [ -z "$new" ]; then
+    rm -f "$HARBOR.new"
+    return 1
+  elif [ -n "$has" ] && [ "$has" != "$new" ] && [ "$(printf '%s\n' "$has" "$new" | sort -V | tail -n 1)" = "$has" ]; then
+    rm -f "$HARBOR.new"
+    say "command      harbor $has is here already and newer than $new, so it stays"
+  else
+    mv -f "$HARBOR.new" "$HARBOR"
+  fi
+}
+# link_harbor: have it found by its name, and leave in $command what to type for it.
+link_harbor() {
+  command=$HARBOR
+  theirs=$(another_harbor)
+  if [ -n "$theirs" ]; then
+    say "left alone   $theirs, which is another program: Harbor's is $HARBOR"
+    return
+  fi
+  # A system whose /usr is read-only goes without the short name.
+  if [ "$(readlink "$COMMAND" 2>/dev/null)" != "$HARBOR" ] &&
+    ! { (umask 022 && mkdir -p "${COMMAND%/*}") && ln -sf "$HARBOR" "$COMMAND"; } 2>/dev/null; then
+    say "went without $COMMAND, which cannot be written here: use $HARBOR"
+    return
+  fi
+  # Where sudo does not look in /usr/local/bin (Fedora, Amazon Linux), the whole path is what works.
+  case ":$PATH:" in *":${COMMAND%/*}:"*) command=harbor ;; *) command=$COMMAND ;; esac
+}
+# == The end of the lines that are the same.
+
 url='' name='' harness='' code='' from='' given='' dry_run=0
 # give <how>: how the sign-in is handed over, which is one way at most.
 give() {
@@ -210,12 +263,18 @@ else
   # Put beside the old one and renamed over it, so a runner that is running keeps the file it started from.
   install -m 755 "$work/$runner_file/runner" "$PREFIX/bin/runner.new"
   mv -f "$PREFIX/bin/runner.new" "$PREFIX/bin/runner"
+  # The command harbor comes with the runner from 0.4.2 on.
+  if [ -f "$work/$runner_file/harbor" ]; then
+    put_harbor "$work/$runner_file/harbor" || die "the command harbor does not start on this machine, or $HARBOR cannot be written"
+  fi
   say "$runner_sha" >"$PREFIX/runner.sha256"
   say "installed in $PREFIX/bin"
   changed=1
 fi
 "$PREFIX/bin/runner" --version >/dev/null || die "this runner does not start on this machine: its C library may be too old"
 ln -sf "$PREFIX/bin/runner" /usr/local/bin/runner
+command=''
+if [ -x "$HARBOR" ]; then link_harbor; fi
 
 step "4. AppArmor"
 # Ubuntu 24.04 and later refuse user namespaces to a program without an AppArmor profile, and bubblewrap has none.
@@ -355,4 +414,5 @@ step "Done"
 say "runner       $("$PREFIX/bin/runner" --version)"
 say "node         $("$PREFIX/node/bin/node" --version)"
 say "sandbox      $(bwrap --version)"
+[ -z "$command" ] || say "command      $command, as in $command help"
 if [ "$changed" = 1 ]; then say "changed      yes"; else say "changed      nothing: the machine was already as this installer leaves it"; fi

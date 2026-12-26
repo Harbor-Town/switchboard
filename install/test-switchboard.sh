@@ -165,31 +165,38 @@ if [ $# = 0 ]; then
   ok "a candidate's installer runs the candidate until the version is released"
 fi
 
+# The command harbor, which is in the image from 0.4.2 on. test-command.sh has what happens beside other programs of that
+# name and other versions; this is that it reaches this switchboard.
 short=/usr/local/bin/harbor
-[ "$(stat -c %a $short)" = 755 ] || fail "the short command is not there for everyone to run"
-$short >"$out/short" 2>&1 || fail "the short command with no words failed" "$out/short"
-grep -q '^switchboard admin add' "$out/short" || fail "the short command with no words does not list the commands" "$out/short"
-$short org add acme >"$out/short" 2>&1 || fail "the short command failed" "$out/short"
-grep -q '^acme is there already$' "$out/short" || fail "the short command did not reach the switchboard" "$out/short"
-if $short no such command >"$out/short" 2>&1; then fail "the short command hides that a command failed" "$out/short"; fi
-printf '#!/bin/sh\necho theirs\n' >$short
-sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run beside someone else's command failed" "$out/theirs"
-[ "$($short)" = theirs ] || fail "it wrote over a command that is not its own"
-grep -q 'use docker exec harbor-switchboard-switchboard-1 switchboard' "$out/theirs" || fail "it does not say what to use in its place" "$out/theirs"
-mv $short /usr/bin/harbor
-sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run beside someone else's command elsewhere failed" "$out/theirs"
-[ ! -e $short ] || fail "it put its command before another of that name"
-grep -q '^left alone   /usr/bin/harbor,' "$out/theirs" || fail "it does not say whose command it left alone" "$out/theirs"
-sh "$installer" --dry-run >"$out/theirs" 2>&1 || fail "a dry run beside someone else's command failed" "$out/theirs"
-grep -q '^command      none: /usr/bin/harbor is another program' "$out/theirs" || fail "the plan promises a command it will not make" "$out/theirs"
-rm /usr/bin/harbor
-mount --bind /usr/local/bin /usr/local/bin && mount -o remount,bind,ro /usr/local/bin
-sh "$installer" "$@" >"$out/theirs" 2>&1 || { umount -l /usr/local/bin; fail "it stopped where the command cannot be written" "$out/theirs"; }
-umount -l /usr/local/bin
-grep -q '^went without /usr/local/bin/harbor,' "$out/theirs" || fail "it does not say it went without the command" "$out/theirs"
-sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run that puts the command back failed" "$out/theirs"
-[ -x $short ] || fail "the command was not put back"
-ok "harbor runs the switchboard's own commands, and one that is not the installer's is left alone"
+if docker cp harbor-switchboard-switchboard-1:/usr/local/bin/harbor "$out/harbor" >/dev/null 2>&1; then
+  has_command=1
+  [ "$(readlink $short)" = /opt/harbor-command/harbor ] || fail "the command harbor is not there"
+  [ "$(stat -Lc %a $short)" = 755 ] || fail "the command harbor is not there for everyone to run"
+  $short >"$out/short" 2>&1 || fail "the command with no words failed" "$out/short"
+  grep -q 'harbor admin|member add' "$out/short" || fail "the command with no words does not list the commands" "$out/short"
+  $short org add acme >"$out/short" 2>&1 || fail "the command failed" "$out/short"
+  grep -q '^acme is there already$' "$out/short" || fail "the command did not reach the switchboard" "$out/short"
+  if $short org no such command >"$out/short" 2>&1; then fail "the command hides that a command failed" "$out/short"; fi
+  rm $short
+  printf '#!/bin/sh\necho theirs\n' >$short && chmod 755 $short
+  sh "$installer" --dry-run >"$out/theirs" 2>&1 || fail "a dry run beside someone else's command failed" "$out/theirs"
+  grep -q '^command      /opt/harbor-command/harbor, as /usr/local/bin/harbor is another program' "$out/theirs" || fail "the plan promises a command it will not make" "$out/theirs"
+  sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run beside someone else's command failed" "$out/theirs"
+  [ "$($short)" = theirs ] || fail "it wrote over a command that is not its own"
+  grep -q '^  commands   /opt/harbor-command/harbor --help' "$out/theirs" || fail "it does not say what to use in its place" "$out/theirs"
+  rm $short
+  mount --bind /usr/local/bin /usr/local/bin && mount -o remount,bind,ro /usr/local/bin
+  sh "$installer" "$@" >"$out/theirs" 2>&1 || { umount -l /usr/local/bin; fail "it stopped where the command cannot be written" "$out/theirs"; }
+  umount -l /usr/local/bin
+  grep -q '^went without /usr/local/bin/harbor,' "$out/theirs" || fail "it does not say it went without the command" "$out/theirs"
+  sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run that puts the command back failed" "$out/theirs"
+  [ -x $short ] || fail "the command was not put back"
+  ok "harbor reaches the switchboard, and one that is not Harbor's is left alone"
+else
+  has_command=0
+  [ ! -e $short ] || fail "there is a command harbor, and this image has none"
+  ok "an older image, with no command harbor in it, is run all the same"
+fi
 
 sh "$installer" "$@" >"$out/second" 2>&1 || fail "a second run failed" "$out/second"
 grep -q '^changed      nothing$' "$out/second" || fail "a second run, with nothing given, changed something" "$out/second"
@@ -239,12 +246,13 @@ if [ "$(cat "$out/status")" = 200 ]; then
   # shellcheck disable=SC2086  # two options and their values
   sh "$installer" "$@" $issuer --join later >"$out/later" 2>&1 || fail "a run with no admin failed" "$out/later"
   grep -q '^made         the organization later$' "$out/later" || fail "the organization everyone joins was not made" "$out/later"
-  grep -q 'harbor admin add you@example.com --org later' "$out/later" || fail "it does not say how to add an admin" "$out/later"
+  grep -q ' admin add you@example.com --org later' "$out/later" || fail "it does not say how to add an admin" "$out/later"
   grep -q 'SB_OIDC_JOIN: "later"' $dir/compose.yaml || fail "the switchboard is not told who joins" $dir/compose.yaml
   sh "$installer" "$@" --org later --admin ann@example.com >"$out/admin1" 2>&1 || fail "an admin could not be added later" "$out/admin1"
   grep -q '^admin        ann@example.com can sign in, as an admin of later$' "$out/admin1" || fail "the admin was not let in" "$out/admin1"
   sh "$installer" "$@" --org later --admin ann@example.com >/dev/null 2>&1 || fail "the same admin could not be named again"
-  harbor admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
+  if [ $has_command = 1 ]; then command=harbor; else command="docker exec harbor-switchboard-switchboard-1 switchboard"; fi
+  $command admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
   later=$(cat $dir/org.later.id)
   if sh "$installer" "$@" --admin cy@example.com >"$out/which" 2>&1; then fail "an admin was added with two organizations to choose from" "$out/which"; fi
   grep -q 'has made acme, later, so say which' "$out/which" || fail "it does not name the organizations to choose from" "$out/which"

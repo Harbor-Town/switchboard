@@ -37,11 +37,11 @@ serve:
 
 # Make an org, a person and a runner, and save their tokens to .harbor.json.
 init org="demo":
-    cargo run -q --release -p switchboard --bin harbor -- init --org {{org}}
+    cargo run -q --release -p harbor -- init --org {{org}}
 
 # The command-line client: `just harbor agent fox`, `just harbor send fox hello`, `just harbor tokens`, `just harbor rotate`.
 harbor *args:
-    cargo run -q --release -p switchboard --bin harbor -- {{args}}
+    cargo run -q --release -p harbor -- {{args}}
 
 # Harbor as an ACP agent, the way an editor starts it. Reads .harbor.json, or HARBOR_URL, HARBOR_TOKEN and HARBOR_AGENT.
 acp *args:

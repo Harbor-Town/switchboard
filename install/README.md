@@ -130,10 +130,12 @@ and runs it, passing on whatever it is given.
   deploy does. With no issuer, run the installer again with `--admin`, which prints an invite link. From elsewhere, `POST /v1/admin/orgs/{id}/allowed` with the server's admin
   token does the same (PROTOCOL.md, Admin).
   The switchboard is asked what it has first, so a run that stopped part way goes on where it stopped.
-- `harbor`, which it puts in `/usr/local/bin`, runs the switchboard's own commands in its container:
-  `sudo harbor --help` lists them. Where sudo does not look there (Fedora, Amazon Linux), give the whole
-  path. Where the machine has another program called `harbor`, that one is left alone and there is no command: use
-  `docker exec harbor-switchboard-switchboard-1 switchboard` in its place, here and in the other guides.
+- `harbor`, which it puts in `/usr/local/bin`, hands the switchboard's own commands to its container:
+  `harbor help` lists them. It is the same program the runner's installer puts there, kept at
+  `/opt/harbor-command/harbor`: a machine with both has one, the newer. Where sudo does not look in `/usr/local/bin`
+  (Fedora, Amazon Linux), or where the machine has another program called `harbor`, which is left alone, give that
+  whole path. A switchboard from before 0.4.2 has no such program in its image: there it is
+  `docker exec harbor-switchboard-switchboard-1 switchboard`.
 - To try one out with no address yet, `--database-here --org acme --admin ann@example.com` is enough: the invite's
   link is then for the Harbor app on that machine, or on yours through the `ssh -L` line it prints.
 - `--metrics 127.0.0.1:4601` serves what the switchboard counts at `http://127.0.0.1:4601/metrics`, for your

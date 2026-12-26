@@ -116,3 +116,24 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
         _ => bail!("{USAGE}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use harbor_sdk::commands::{Owner, of};
+
+    /// `harbor` hands a line to this program by its first word, so what this program does and what `harbor` hands it
+    /// must be the same words.
+    #[test]
+    fn harbor_hands_over_the_commands_there_are_and_no_other() {
+        let mut here: Vec<_> = super::USAGE
+            .lines()
+            .filter_map(|l| l.strip_prefix("switchboard ")?.split_whitespace().next())
+            .filter(|w| !w.starts_with('-') && *w != "run")
+            .collect();
+        here.sort_unstable();
+        here.dedup();
+        let mut listed: Vec<_> = of(Owner::Switchboard).collect();
+        listed.sort_unstable();
+        assert_eq!(here, listed);
+    }
+}
