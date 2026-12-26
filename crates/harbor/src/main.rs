@@ -33,7 +33,7 @@ You:
   harbor chat <agent>                        talk with an agent
   harbor say <person or group> <text...>     send a message; in a group, those named with an @ are asked
   harbor log <agent, person or group>        what was said
-  harbor stop <agent or task>                ask an agent to stop
+  harbor stop <agent or task>                stop what you asked an agent for; --all, others' too
   A script or a build server sets HARBOR_URL and HARBOR_TOKEN instead of signing in (`harbor token new`).
 
 Your organization:

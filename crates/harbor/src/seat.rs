@@ -28,6 +28,12 @@ fn place() -> Kept {
     secret::place("person-cli", &settings::dir())
 }
 
+/// Harbor's site, for a switchboard that is hosted Harbor's however someone signed in to it: it mails invites, and
+/// forgets the sign-in of an account that is deleted.
+fn site_of(url: &str) -> Value {
+    if harbor_sdk::signin::is_harbors(url) && url.starts_with("https://") { SITE.into() } else { Value::Null }
+}
+
 /// Where the token of this sign-in is: the place written down with it, since `HARBOR_TOKEN_STORE` may have been set for
 /// the sign-in and not be now.
 fn kept(saved: &Value) -> Kept {
@@ -40,6 +46,9 @@ pub fn signed_in() -> Result<Option<Value>> {
     let mut saved = harbor_sdk::read_saved(&file());
     let Some(url) = saved["url"].as_str() else { return Ok(None) };
     let Some(token) = kept(&saved).load_for(url).context("could not read who is signed in")? else { return Ok(None) };
+    if saved["site"].is_null() {
+        saved["site"] = site_of(url);
+    }
     saved["person_token"] = token.into();
     Ok(Some(saved))
 }
@@ -49,7 +58,8 @@ fn handed() -> Result<Option<Value>> {
     let given = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let Some(token) = given("HARBOR_TOKEN") else { return Ok(None) };
     let url = given("HARBOR_URL").context("HARBOR_TOKEN is set, so set HARBOR_URL too: the switchboard it is for")?;
-    Ok(Some(json!({"url": address(&url), "person_token": token})))
+    let url = address(&url);
+    Ok(Some(json!({"url": url, "person_token": token, "site": site_of(&url)})))
 }
 
 /// Who to act as: `HARBOR_TOKEN`, else whoever is signed in, else this folder's `.harbor.json`. With `here`, the

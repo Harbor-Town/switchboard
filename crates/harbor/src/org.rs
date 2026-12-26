@@ -47,6 +47,16 @@ impl Org {
         self.named(handle).with_context(|| format!("no one here is called @{}", handle.trim_start_matches('@')))
     }
 
+    /// The same, for something they are to take part in: someone removed is still listed, so that what they said keeps
+    /// its name.
+    fn present(&self, handle: &str) -> Result<&Value> {
+        let actor = self.actor(handle)?;
+        if actor["removed_at"].is_string() {
+            bail!("@{} was removed from this organization", text(actor, "handle"));
+        }
+        Ok(actor)
+    }
+
     /// An actor's handle, as it is written.
     fn handle(&self, id: &Value) -> String {
         self.actors.iter().find(|a| a["id"] == *id).map_or("@?".into(), |a| format!("@{}", text(a, "handle")))
@@ -103,12 +113,18 @@ fn asked<'a>(said: &str, members: &[&'a Value]) -> Vec<&'a str> {
 
 /// `harbor say`: a message to a person or a group, with nothing waited for.
 pub async fn say(args: Vec<String>, here: bool) -> Result<()> {
-    const SAY: &str = "harbor say <person or group> <text...>\n       in a group, those named with an @ are asked";
-    let mut args = args.into_iter();
+    const SAY: &str =
+        "harbor say [--no-input] <person or group> <text...>\n       in a group, those named with an @ are asked";
+    let mut args = args.into_iter().peekable();
+    let no_input = args.next_if(|a| a == "--no-input").is_some();
     let name = args.next().filter(|a| !a.starts_with('-')).context(SAY)?;
-    let said = text_of(args.collect(), false)?.context(SAY)?;
+    let no_input = args.next_if(|a| a == "--no-input").is_some() || no_input;
+    let said = text_of(args.collect(), no_input)?.context(SAY)?;
     let org = Org::read(here).await?;
     let body = match org.place(&name).await? {
+        Place::Actor(a) if a["removed_at"].is_string() => {
+            bail!("{} was removed from this organization", org.handle(&a["id"]))
+        }
         Place::Actor(a) => json!({"to": [a["id"]], "text": said}),
         Place::Group(g) => {
             let ids = list(&g, "members");
@@ -126,7 +142,6 @@ pub async fn say(args: Vec<String>, here: bool) -> Result<()> {
 /// `harbor log`: what was said with someone or in a group, the oldest first.
 pub async fn log(mut args: Vec<String>, here: bool) -> Result<()> {
     let last = take(&mut args, "--last").map(|n| n.parse::<usize>()).transpose().context("--last takes a number")?;
-    let last = last.unwrap_or(20);
     let as_json = take_flag(&mut args, "--json");
     let [name] = args.as_slice() else { bail!("harbor log <agent, person or group> [--last N] [--json]") };
     let org = Org::read(here).await?;
@@ -136,26 +151,41 @@ pub async fn log(mut args: Vec<String>, here: bool) -> Result<()> {
             .conversations()
             .await?
             .into_iter()
-            .find(|c| c["kind"] == "dm" && list(c, "members").contains(&a["id"]) && a["id"] != org.me.as_str())
+            .find(|c| {
+                let mut others = list(c, "members");
+                others.retain(|m| *m != org.me.as_str());
+                // What someone says to themself is between them alone.
+                c["kind"] == "dm"
+                    && if a["id"] == org.me.as_str() { others.is_empty() } else { others == [a["id"].clone()] }
+            })
             .with_context(|| format!("nothing was said with @{} yet", text(&a, "handle")))?,
     };
     let id = text(&conversation, "id");
+    // Without a number, all that is new to them is shown, however much that is.
+    let unread = conversation["unread"].as_u64().unwrap_or(0) as usize;
+    let theirs = |m: &[Value]| m.iter().filter(|e| e["actor"] != org.me.as_str()).count();
+    let enough = |m: &[Value]| m.len() >= last.unwrap_or(20) && (last.is_some() || theirs(m) >= unread);
     // A turn has many steps between its messages, so pages are read until there are enough messages.
     let (mut messages, mut before, mut newest) = (Vec::new(), i64::MAX, None);
-    while messages.len() < last {
+    while !enough(&messages) {
         let path = format!("/v1/events?conversation={id}&before={before}&limit={PAGE}");
         let page = list(&org.api.get(&path).await.map_err(explained)?, "events");
         newest = newest.or_else(|| page.last().and_then(|e| e["seq"].as_i64()));
-        messages.extend(page.iter().rev().filter(|e| e["kind"] == "message").cloned());
+        for e in page.iter().rev().filter(|e| e["kind"] == "message") {
+            if !enough(&messages) {
+                messages.push(e.clone());
+            }
+        }
         match page.first().and_then(|e| e["seq"].as_i64()) {
             Some(first) if page.len() == PAGE => before = first,
             _ => break,
         }
     }
-    messages.truncate(last);
+    let terminal = std::io::stdout().is_terminal();
     for e in messages.iter().rev() {
         if as_json {
-            println!("{e}");
+            let line = e.to_string();
+            println!("{}", if terminal { shown(&line) } else { line });
             continue;
         }
         let how = match () {
@@ -166,10 +196,11 @@ pub async fn log(mut args: Vec<String>, here: bool) -> Result<()> {
         let at = text(e, "at").get(..16).unwrap_or_default().replace('T', " ");
         println!("{} · {at} UTC{how}\n{}\n", org.handle(&e["actor"]), shown(text(&e["body"], "text")).trim_end());
     }
-    // Read by a person, as in the app. A script that reads has read it for nobody.
+    // Read by a person, as in the app: a script that reads has read it for nobody, and what was left out is unread.
     if let Some(seq) = newest
         && !as_json
-        && std::io::stdout().is_terminal()
+        && terminal
+        && theirs(&messages) >= unread
         && conversation["left"] != true
     {
         let _ = org.api.put(&format!("/v1/conversations/{id}/read"), &json!({"seq": seq})).await;
@@ -203,7 +234,7 @@ pub async fn group(args: Vec<String>, here: bool) -> Result<()> {
     match words.as_slice() {
         ["new", title, who @ ..] => {
             let org = Org::read(here).await?;
-            let members = who.iter().map(|h| Ok(org.actor(h)?["id"].clone())).collect::<Result<Vec<_>>>()?;
+            let members = who.iter().map(|h| Ok(org.present(h)?["id"].clone())).collect::<Result<Vec<_>>>()?;
             org.api.post("/v1/conversations", &json!({"title": title, "members": members})).await.map_err(explained)?;
             println!("made group {title}");
         }
@@ -214,7 +245,7 @@ pub async fn group(args: Vec<String>, here: bool) -> Result<()> {
             // All are looked up before any is changed, so a slip in one name leaves the group as it was.
             let who = std::iter::once(first)
                 .chain(rest)
-                .map(|h| Ok(text(org.actor(h)?, "id")))
+                .map(|h| Ok(text(if *what == "add" { org.present(h)? } else { org.actor(h)? }, "id")))
                 .collect::<Result<Vec<_>>>()?;
             for id in who {
                 let done = if *what == "add" {
@@ -239,27 +270,46 @@ pub async fn group(args: Vec<String>, here: bool) -> Result<()> {
     Ok(())
 }
 
-/// `harbor stop`: a task by its id, or all an agent has to do.
-pub async fn stop(args: Vec<String>, here: bool) -> Result<()> {
-    let [what] = args.as_slice() else { bail!("harbor stop <agent, or a task's id>") };
-    let tasks = if what.len() == 36 && what.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) {
-        vec![what.clone()]
-    } else {
-        let org = Org::read(here).await?;
-        let agent = org.actor(what)?;
-        let path = format!("/v1/tasks?assignee={}", text(agent, "id"));
-        let tasks = list(&org.api.get(&path).await.map_err(explained)?, "tasks");
-        if tasks.is_empty() {
-            println!("@{} has nothing to stop", text(agent, "handle"));
-        }
-        tasks.iter().map(|t| text(t, "id").to_owned()).collect()
-    };
-    let api = client(here)?;
-    for task in tasks {
-        let e = api.post(&format!("/v1/tasks/{task}/stop"), &json!({})).await.map_err(explained)?;
+/// `harbor stop`: a task by its id, or what the caller asked an agent for. With `--all`, what others asked it too.
+pub async fn stop(mut args: Vec<String>, here: bool) -> Result<()> {
+    let all = take_flag(&mut args, "--all");
+    let [what] = args.as_slice() else { bail!("harbor stop <agent, or a task's id> [--all]") };
+    if what.len() == 36 && what.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) {
+        let e = client(here)?.post(&format!("/v1/tasks/{what}/stop"), &json!({})).await.map_err(explained)?;
         println!("asked as #{}; the task closes when its agent has stopped", e["seq"]);
+        return Ok(());
     }
-    Ok(())
+    let org = Org::read(here).await?;
+    let agent = org.actor(what)?;
+    let handle = text(agent, "handle");
+    let path = format!("/v1/tasks?assignee={}", text(agent, "id"));
+    let tasks = list(&org.api.get(&path).await.map_err(explained)?, "tasks");
+    let (mine, others): (Vec<_>, Vec<_>) = tasks.iter().partition(|t| all || t["waiter"] == org.me.as_str());
+    let (mut asked, mut stopping, mut failed) = (0, 0, None);
+    for task in mine {
+        if !task["stop_seq"].is_null() {
+            stopping += 1;
+            continue;
+        }
+        match org.api.post(&format!("/v1/tasks/{}/stop", text(task, "id")), &json!({})).await {
+            Ok(_) => asked += 1,
+            // It closed, or someone else asked, since the list was read.
+            Err(Error::Status(409, _)) => stopping += 1,
+            // The rest are asked all the same.
+            Err(e) => failed = Some(e),
+        }
+    }
+    match (asked, stopping) {
+        (0, 0) if failed.is_none() => println!("@{handle} is doing nothing of yours"),
+        (0, 0) => {}
+        (0, _) => println!("@{handle} was asked to stop already"),
+        (1, _) => println!("asked @{handle} to stop"),
+        (n, _) => println!("asked @{handle} to stop {n} things"),
+    }
+    if !others.is_empty() {
+        println!("It goes on with {} that others asked for; --all stops those too", others.len());
+    }
+    failed.map_or(Ok(()), |e| Err(explained(e)))
 }
 
 /// `harbor computers`: the runners here, and those that were asked for and have not come yet.
@@ -378,10 +428,26 @@ pub async fn account(args: Vec<String>) -> Result<()> {
             .bearer_auth(api.token())
             .json(&json!({"organization": org}))
             .timeout(std::time::Duration::from_secs(90));
-        let (status, said) = harbor_sdk::signin::answer(request, "Harbor").await?;
-        if !(200..300).contains(&status) {
-            let why = said["statusMessage"].as_str().or(said["message"].as_str()).unwrap_or_default();
-            bail!("it was not deleted: {status} {why}");
+        let failed = match harbor_sdk::signin::answer(request, "Harbor").await {
+            Ok((200..=299, _)) => None,
+            Ok((status, said)) => {
+                let why = said["statusMessage"].as_str().or(said["message"].as_str()).unwrap_or_default();
+                Some(anyhow::anyhow!("{status} {why}"))
+            }
+            Err(e) => Some(e),
+        };
+        // The answer can be lost after it was done. A token that no longer works says that it was, or that this sign-in
+        // had ended before: either way there is nothing left here to keep.
+        if let Some(why) = failed {
+            match api.get("/v1/me").await {
+                Err(Error::Refused(_)) => {
+                    seat::forget()?;
+                    bail!(
+                        "this sign-in no longer works, which is so once an account is deleted: {why:#}. `harbor login` says whether it is gone"
+                    );
+                }
+                _ => return Err(why.context("it was not deleted")),
+            }
         }
     } else {
         api.post_once("/v1/me/delete", &json!({})).await.map_err(|e| match e {

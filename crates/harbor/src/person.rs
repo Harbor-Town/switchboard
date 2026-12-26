@@ -505,7 +505,11 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
             let days: Option<i64> =
                 take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
             // Signed in through Harbor's site, which mails invites, as the app has it do.
-            let site = saved["site"].as_str().map(|site| (site, saved["org"].as_str().unwrap_or_default()));
+            let me = match saved["site"].as_str() {
+                Some(_) => call(http.get(format!("{url}/v1/me")).bearer_auth(token)).await?,
+                None => Value::Null,
+            };
+            let site = saved["site"].as_str().map(|site| (site, me["org_slug"].as_str().unwrap_or_default()));
             let email = args.first().context("harbor invite <email> [--admin] [--days N]")?;
             println!(
                 "invited {email} as {}: {}",

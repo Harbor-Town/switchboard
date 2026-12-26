@@ -40,7 +40,7 @@ fn plain(v: Value) -> Value {
 }
 
 /// Whether this address is hosted Harbor's own.
-fn is_harbors(url: &str) -> bool {
+pub fn is_harbors(url: &str) -> bool {
     reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_owned()))

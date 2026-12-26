@@ -585,13 +585,65 @@ async fn what_was_said_between_two_is_read_past_a_turn_of_many_steps() {
 async fn an_agent_is_stopped_by_its_name() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
+    // On the test's runner fox takes asks from its owner alone, so what is not mine here is asked by another agent.
+    let owl = org.agent("owl").await;
     let dir = signed_in(&org);
+    let stop = |args: &'static [&'static str]| run(harbor(dir.path(), args), "");
     let tasks = [org.ask(&fox, "one").await, org.ask(&fox, "two").await];
-    let (code, said, err) = run(harbor(dir.path(), &["stop", "fox"]), "").await;
-    assert_eq!((code, said.lines().count()), (Some(0), 2), "{said}{err}");
-    for task in tasks {
-        assert!(!org.task(&task).await["stop_seq"].is_null());
+    let group = org.me.post("/v1/conversations", json!({"title": "g", "members": [fox, owl]})).await.ok();
+    let asked = json!({"as": owl, "conversation": group["conversation"], "to": [fox], "text": "three"});
+    let theirs =
+        org.runner.post("/v1/messages", asked).await.ok()["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
+
+    // One was asked already, and does not keep the other from it.
+    org.me.post(&format!("/v1/tasks/{}/stop", tasks[0]), json!({})).await.ok();
+    let (code, said, err) = stop(&["stop", "fox"]).await;
+    assert_eq!(code, Some(0), "{said}{err}");
+    assert!(
+        said.starts_with("asked @fox to stop\n") && said.contains("goes on with 1 that others asked for"),
+        "{said}"
+    );
+    assert!(!org.task(&tasks[1]).await["stop_seq"].is_null());
+    assert!(org.task(&theirs).await["stop_seq"].is_null(), "it is not mine to stop unasked");
+    assert_eq!(stop(&["stop", "fox", "--all"]).await.1, "asked @fox to stop\n");
+    assert!(!org.task(&theirs).await["stop_seq"].is_null());
+    assert_eq!(stop(&["stop", "fox", "--all"]).await.1, "@fox was asked to stop already\n");
+}
+
+#[tokio::test]
+async fn what_is_said_goes_to_someone_who_is_here() {
+    let org = Org::new().await;
+    let (_, bob) = org.person("bob").await;
+    let dir = signed_in(&org);
+    let dir = dir.path();
+    let go = |args: &'static [&'static str]| run(harbor(dir, args), "");
+    assert_eq!(go(&["say", "me", "the", "keys"]).await.0, Some(0));
+    assert!(go(&["log", "me"]).await.1.contains("the keys"), "a note to oneself is read back");
+    // A pipe that stays open is not waited for where that is asked.
+    let mut child = harbor(dir, &["say", "--no-input", "bob", "hi"]).stdin(Stdio::piped()).spawn().unwrap();
+    let held = child.stdin.take();
+    assert!(child.wait().await.unwrap().success());
+    drop(held);
+    org.me.post(&format!("/v1/people/{bob}/remove"), json!({})).await.ok();
+    for args in [&["say", "bob", "hi"][..], &["group", "new", "g", "bob"]] {
+        let (code, _, err) = run(harbor(dir, args), "").await;
+        assert!(code == Some(1) && err.contains("@bob was removed"), "{err}");
     }
+    assert!(go(&["log", "bob"]).await.1.contains("hi"), "what was said is still there");
+}
+
+/// Without a number, all that is new is shown.
+#[tokio::test]
+async fn all_that_is_unread_is_shown() {
+    let org = Org::new().await;
+    let (bob, _) = org.person("bob").await;
+    let dir = signed_in(&org);
+    for n in 0..25 {
+        bob.post("/v1/messages", json!({"to": [org.me_id], "text": format!("n{n}")})).await.ok();
+    }
+    let count = |said: String| said.lines().filter(|l| l.starts_with('n')).count();
+    assert_eq!(count(run(harbor(dir.path(), &["log", "bob"]), "").await.1), 25);
+    assert_eq!(count(run(harbor(dir.path(), &["log", "bob", "--last", "3"]), "").await.1), 3);
 }
 
 #[tokio::test]
