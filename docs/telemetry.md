@@ -44,7 +44,14 @@ conversation, a file's name or path, a token, a domain or address, what an agent
 or harness an agent uses.
 
 The post carries no cookie, no key and no header that names the sender. As with any connection, the receiving
-side sees the address it came from; ours does not store it or log it.
+side sees the address it came from. Ours writes it nowhere and logs no request: it counts each sender's posts in
+memory for an hour, under a hash that is gone with the hour, so that one sender cannot flood it.
+
+## What is kept
+
+The fields above and the day a report came, as one row for an installation a day. Not the hour, and nothing of
+how it arrived. A report is deleted after 400 days. The reports are in a database of their own, which holds no
+account and no organization and is joined to nothing that does.
 
 ## Reading it yourself
 
