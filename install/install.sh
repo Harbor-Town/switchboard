@@ -38,9 +38,9 @@ umask 022
 
 # What is installed. Only install/pins.sh changes these lines, and `pins.sh --check` compares them with the lists
 # their publishers serve.
-RUNNER_VERSION=0.2.3
-RUNNER_SHA256_x86_64=70c25702b16ac98b6b9b49e5e50fe04dfad7503ec51d3fb58a77abb0fe6d6783
-RUNNER_SHA256_aarch64=40d5a1fec286bfc5e54ccf250cfb1b24559063409f535dba6c688172f4ada4c0
+RUNNER_VERSION=0.4.0
+RUNNER_SHA256_x86_64=7d4af1eaee3c88621517625ec01a1c355b0af058ae26720c86daa16c0fd265c6
+RUNNER_SHA256_aarch64=9d7fc82a2fa39685bbb0f834545121305534c81ec7e2fba754dd599a7f6122ce
 NODE_VERSION=22.12.0
 NODE_SHA256_x64=22982235e1b71fa8850f82edd09cdae7e3f32df1764a9ec298c72d25ef2c164f
 NODE_SHA256_arm64=8cfd5a8b9afae5a2e0bd86b0148ca31d2589c0ea669c2d0b11c132e35d90ed68

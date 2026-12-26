@@ -3,8 +3,10 @@
 # containers of other distributions, which test that the installer finds its commands there and installs the pinned
 # programs (a container may be refused the sandbox by its host, and then the test is that the installer says so).
 #
-# It installs the released runner the installers pin, not a build of this commit, so it needs no Rust. Every week it
-# runs again, as what it downloads and the machines it runs on change without a commit here.
+# It installs the newest release, not a build of this commit, so it needs no Rust: each job pins the installers to it
+# first, as that release's own are, since the pins in the repository are moved only now and then. Every week it runs
+# again, as what it downloads and the machines it runs on change without a commit here. A candidate's own image is
+# installed by release.yml, before the candidate passes.
 #
 # Not tested here: the sign-in that works, and the service that then starts. Both need a switchboard.
 name: install
@@ -59,9 +61,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Pin the newest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          sh install/pins.sh "${tag#v}"
       - run: sudo sh install/test.sh
 
-  # The installer that runs a switchboard (install/switchboard.sh), with the released image it pins: Postgres beside
+  # The installer that runs a switchboard (install/switchboard.sh), with the released image: Postgres beside
   # it, Caddy in front with a certificate of the test's own, an organization and its first admin's invite.
   switchboard:
     name: switchboard on ${{ matrix.machine }}
@@ -75,6 +84,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Pin the newest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          sh install/pins.sh "${tag#v}"
       - run: sudo sh install/test-switchboard.sh
 
   containers:
@@ -89,6 +105,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Pin the newest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          sh install/pins.sh "${tag#v}"
       - run: docker run --rm --privileged -v "$PWD/install:/src/install:ro" "${{ matrix.image }}" sh /src/install/test.sh --container
 
   windows:
@@ -103,6 +126,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Pin the newest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          sh install/pins.sh "${tag#v}"
       # Windows PowerShell 5.1, which every Windows has, not the newer one GitHub's machines also carry.
       - shell: powershell
         run: ./install/test.ps1

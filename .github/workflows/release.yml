@@ -354,10 +354,33 @@ jobs:
       - name: Tests
         run: HARBOR_RUNNER="$RUNNER" HARBOR_ACP="$ACP" cargo nextest run --locked --no-fail-fast -p runner -p harbor-acp -E 'kind(test)'
 
+  # The installer a customer will run, on a fresh machine, with the image that was just pushed: as the release's own is
+  # before the release, when only the candidate's image is there.
+  installer:
+    name: the switchboard's installer (${{ matrix.machine }})
+    if: github.event_name == 'push'
+    needs: [version, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      IMAGE: ${{ needs.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sed -i "s|^SWITCHBOARD_VERSION=.*|SWITCHBOARD_VERSION=$VERSION|; s|^SWITCHBOARD_CANDIDATE=.*|SWITCHBOARD_CANDIDATE=$IMAGE|" install/switchboard.sh
+          sudo sh install/test-switchboard.sh
+
   publish:
     name: the candidate's release
     if: github.event_name == 'push'
-    needs: [version, programs, windows, image, e2e, windows-e2e]
+    needs: [version, programs, windows, image, installer, e2e, windows-e2e]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -388,17 +411,21 @@ jobs:
       - name: Its installers
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          IMAGE: ${{ needs.version.outputs.image }}
         run: |
           sh repo/install/pins.sh --from files/SHA256SUMS "$VERSION"
           cp repo/install/install.sh "files/harbor-install-$VERSION-linux.sh"
           cp repo/install/install.ps1 "files/harbor-install-$VERSION-windows.ps1"
           # And the one that runs a switchboard, naming this version's image, which promote.yml tags once it ships.
+          # Until then the version has no image, so it also names the candidate's, which is the same one.
+          sed -i "s|^SWITCHBOARD_CANDIDATE=.*|SWITCHBOARD_CANDIDATE=$IMAGE|" repo/install/switchboard.sh
           cp repo/install/switchboard.sh "files/harbor-install-switchboard-$VERSION-linux.sh"
           cd files
           sh "harbor-install-$VERSION-linux.sh" --dry-run
           grep -Fxq "RUNNER_VERSION=$VERSION" "harbor-install-$VERSION-linux.sh"
           grep -Fxq "\$RunnerVersion = '$VERSION'" "harbor-install-$VERSION-windows.ps1"
           grep -Fxq "SWITCHBOARD_VERSION=$VERSION" "harbor-install-switchboard-$VERSION-linux.sh"
+          grep -Fxq "SWITCHBOARD_CANDIDATE=$IMAGE" "harbor-install-switchboard-$VERSION-linux.sh"
           sh "harbor-install-switchboard-$VERSION-linux.sh" --dry-run --database-here | grep -F "switchboard:$VERSION"
           sha256sum "harbor-install-$VERSION-linux.sh" "harbor-install-$VERSION-windows.ps1" "harbor-install-switchboard-$VERSION-linux.sh" >> SHA256SUMS
           sort -k2 -o SHA256SUMS SHA256SUMS

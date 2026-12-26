@@ -97,8 +97,9 @@ sudo sh switchboard.sh --database-url-file /root/database-url --domain switchboa
 
 It ends with the switchboard answering at `https://switchboard.example.com`, an organization `acme`, and an invite
 for its first admin. Every release from 0.3.0 on has its own among its files, naming that release's image:
-`harbor-install-switchboard-<version>-linux.sh`. `curl -fsSL https://harbor.town/install/switchboard | sh` downloads
-the one the site offers and runs it, passing on whatever it is given.
+`harbor-install-switchboard-<version>-linux.sh`. A release candidate's runs the candidate's image until the version
+is released, and says so. `curl -fsSL https://harbor.town/install/switchboard | sh` downloads the one the site offers
+and runs it, passing on whatever it is given.
 
 - It keeps everything in `/opt/harbor-switchboard`, which only root can read: `compose.yaml`, which it writes anew
   each run, and `secrets.env`: the admin token, made on the machine, and the database's address. Neither is
@@ -121,10 +122,15 @@ the one the site offers and runs it, passing on whatever it is given.
   they sign in with that email, and nothing is sent to them; without one an invite link is printed once, and the
   person that makes the invite, `setup`, is left with no token.
 - Admins are also added on the machine at any time, where there is an issuer:
-  `docker exec harbor-switchboard-switchboard-1 switchboard admin add ann@example.com --org acme`. It can be run again
-  with the same emails, as a deploy does. From elsewhere, `POST /v1/admin/orgs/{id}/allowed` with the server's admin
+  `sudo harbor-switchboard admin add ann@example.com --org acme`. It can be run again with the same emails, as a
+  deploy does. With no issuer, run the installer again with `--admin`, which prints an invite link. From elsewhere, `POST /v1/admin/orgs/{id}/allowed` with the server's admin
   token does the same (PROTOCOL.md, Admin).
   The switchboard is asked what it has first, so a run that stopped part way goes on where it stopped.
+- `harbor-switchboard`, which it puts in `/usr/local/bin`, runs the switchboard's own commands in its container:
+  `sudo harbor-switchboard --help` lists them. Where sudo does not look there (Fedora, Amazon Linux), give the whole
+  path. A file of that name that the installer did not write is left alone.
+- To try one out with no address yet, `--database-here --org acme --admin ann@example.com` is enough: the invite's
+  link is then for the Harbor app on that machine, or on yours through the `ssh -L` line it prints.
 - `--metrics 127.0.0.1:4601` serves what the switchboard counts at `http://127.0.0.1:4601/metrics`, for your
   monitoring to read (the README's Watching a switchboard lists it). It needs no token, so give it an address only
   your monitoring reaches.
@@ -137,7 +143,7 @@ the one the site offers and runs it, passing on whatever it is given.
   sent. `off`, `none` and `forever` take each back. docs/observability.md has the addresses for Datadog and others.
 - `--telemetry on` has the switchboard send its makers one usage report a day: version, system and rough counts,
   under a random id, and never a name, an email or a message. It is off unless you give it, and `--telemetry off`
-  stops it. `docker compose exec switchboard switchboard telemetry show` prints the report (docs/telemetry.md).
+  stops it. `sudo harbor-switchboard telemetry show` prints the report (docs/telemetry.md).
 - `--dry-run` prints the plan and changes nothing. A second run keeps every setting and secret, changes only what
   is said, and says `changed      nothing` when that is nothing. A newer installer run on the same machine starts
   the newer switchboard, which applies its own changes to the database.

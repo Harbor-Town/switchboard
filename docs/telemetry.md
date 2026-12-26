@@ -55,17 +55,18 @@ account and no organization and is joined to nothing that does.
 
 ## Reading it yourself
 
-On the server's machine:
+On the server's machine, where the installer put the command (elsewhere, `switchboard telemetry show` in the
+server's container):
 
 ```sh
-docker compose exec switchboard switchboard telemetry show
+sudo harbor-switchboard telemetry show
 ```
 
 prints the report this server sends, or would send if reports were on. It sends nothing. The list of fields in
 the code is `FIELDS` in `crates/switchboard/src/telemetry.rs`, and a test fails if a report holds anything else.
 
 ```sh
-docker compose exec switchboard switchboard telemetry forget
+sudo harbor-switchboard telemetry forget
 ```
 
 drops the random id. The next report, if one is sent, is under a new one that nothing ties to the old. It is
