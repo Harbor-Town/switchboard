@@ -64,6 +64,13 @@ if (-not ((Get-Content -Raw "$out\planted") -match 'belongs to neither')) { Fail
 Remove-Item -Recurse -Force $settings
 Ok 'a settings folder that someone else made is refused'
 
+# The machine's Path as it is kept, with a variable in it, which is to be there still when harbor's folder is added.
+$environment = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($environment, $true)
+$before = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames').TrimEnd(';') + ';%SystemRoot%\harbor-test'
+$key.SetValue('Path', $before, 'ExpandString')
+$key.Close()
+
 if (-not (Install $installer "$out\first")) { Fail 'the install failed' "$out\first" }
 $runner = "$prefix\bin\runner.exe"
 if (-not ((& $runner --version) -like "runner $runnerVersion*")) { Fail "the runner is not ${runnerVersion}: $(& $runner --version)" }
@@ -77,10 +84,9 @@ if ([version]$runnerVersion -ge [version]'0.4.2') {
     if (-not ((& "$prefix\command\harbor.exe" --version) -like "harbor $runnerVersion*")) { Fail "harbor is not $runnerVersion" "$out\first" }
     if (-not ((& "$prefix\command\harbor.exe" runner --version) -like "runner $runnerVersion*")) { Fail 'harbor does not reach the runner' "$out\first" }
     if (-not ((& "$prefix\command\harbor.exe" runner config path) -like "$settings\*")) { Fail "harbor runner is not on the machine's own settings: $(& "$prefix\command\harbor.exe" runner config path)" }
-    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($environment)
     $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-    if (@($path -split ';' | Where-Object { $_ -eq "$prefix\command" }).Count -ne 1) { Fail "the machine's Path has not harbor's folder once: $path" }
-    if ($path -notmatch '%SystemRoot%' -or $key.GetValueKind('Path') -ne 'ExpandString') { Fail "the machine's Path lost its variables: $path" }
+    if ($path -ne "$before;$prefix\command" -or $key.GetValueKind('Path') -ne 'ExpandString') { Fail "the machine's Path was '$before' and is '$path'" }
     Ok 'it puts the command harbor on the machine, and leaves the rest of its Path as it was'
 }
 
