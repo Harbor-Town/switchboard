@@ -177,6 +177,10 @@ sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run beside someone else's co
 [ "$($short)" = theirs ] || fail "it wrote over a command that is not its own"
 grep -q 'use docker exec harbor-switchboard-switchboard-1 switchboard' "$out/theirs" || fail "it does not say what to use in its place" "$out/theirs"
 rm $short
+mount --bind /usr/local/bin /usr/local/bin && mount -o remount,bind,ro /usr/local/bin
+sh "$installer" "$@" >"$out/theirs" 2>&1 || { umount -l /usr/local/bin; fail "it stopped where the command cannot be written" "$out/theirs"; }
+umount -l /usr/local/bin
+grep -q '^went without /usr/local/bin/harbor-switchboard' "$out/theirs" || fail "it does not say it went without the command" "$out/theirs"
 sh "$installer" "$@" >"$out/theirs" 2>&1 || fail "a run that puts the command back failed" "$out/theirs"
 [ -x $short ] || fail "the command was not put back"
 ok "harbor-switchboard runs the switchboard's own commands, and one that is not the installer's is left alone"
@@ -188,6 +192,13 @@ grep -q 'https://sb.test.internal' "$out/second" || fail "a second run forgot th
 grep -q '^database     postgres:' "$out/second" || fail "a second run forgot where the database is" "$out/second"
 [ "$(sed -n 's/^SB_ADMIN_TOKEN=//p' $dir/secrets.env)" = "$token" ] || fail "a second run made new secrets"
 ok "a second run keeps every setting and secret, and changes nothing"
+
+sh "$installer" "$@" --domain none --org acme --admin zoe@example.com >"$out/here" 2>&1 || fail "an admin could not be invited with no address" "$out/here"
+grep -q '^  http://127.0.0.1:4600/v1/sign-in#invite=' "$out/here" || fail "the invite's link is not for this machine" "$out/here"
+sh "$installer" "$@" --domain sb.test.internal --cert /etc/harbor-test-tls/cert.pem --key /etc/harbor-test-tls/key.pem --bind 127.0.0.1 --org acme --admin zoe@example.com >"$out/there" 2>&1 || fail "an admin could not be invited again at the new address" "$out/there"
+grep -q '^  https://sb.test.internal/v1/sign-in#invite=' "$out/there" || fail "the invite for this machine stood in for the one at the address" "$out/there"
+printf 'ann@example.com\n' >$dir/org.acme.invited
+ok "a trial's invite is for that machine, and one for the address follows once there is one"
 
 sh "$installer" "$@" --org acme --admin ann@example.com >"$out/third" 2>&1 || fail "a run that names the same organization failed" "$out/third"
 grep -q 'invited already' "$out/third" || fail "the same organization and admin were made again" "$out/third"

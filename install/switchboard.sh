@@ -342,6 +342,8 @@ fi
 step "The plan"
 say "machine      $(uname -m), $(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null)"
 say "switchboard  $image"
+[ -n "$image_given" ] || [ -z "$SWITCHBOARD_CANDIDATE" ] ||
+  say "             or its candidate $SWITCHBOARD_CANDIDATE, the same image, while $SWITCHBOARD_VERSION is not released"
 say "  listens    $listen, in plain HTTP"
 [ -z "$metrics" ] || say "  metrics    http://$metrics/metrics, with no token: for your monitoring alone"
 [ -z "$log" ] || say "  logs       one JSON object a line, for a log collector"
@@ -389,10 +391,14 @@ command -v docker >/dev/null 2>&1 || die "this needs Docker. Install it first (h
 docker compose version >/dev/null 2>&1 || die "this needs Docker's compose plugin (\`docker compose\`). Docker's own packages have it; on Debian and Ubuntu's, install docker-compose-v2"
 docker info >/dev/null 2>&1 || die "Docker is installed but not running: start it (systemctl start docker), then run this again"
 command -v curl >/dev/null 2>&1 || die "this needs curl"
-# A candidate's installer is the release's, from before there is one. Only when the version's image is not to be had
-# and the candidate's is: with no network neither is, and starting says so.
-there() { docker image inspect "$1" >/dev/null 2>&1 || docker manifest inspect "$1" >/dev/null 2>&1; }
-if [ -z "$image_given" ] && [ -n "$SWITCHBOARD_CANDIDATE" ] && ! there "$image" && there "$SWITCHBOARD_IMAGE:$SWITCHBOARD_CANDIDATE"; then
+# A candidate's installer is the release's, from before there is one. Only when the registry itself says that there is
+# no such image: one that cannot be reached or is busy says nothing of whether the version is out.
+missing() {
+  ! docker image inspect "$1" >/dev/null 2>&1 || return 1
+  if asked=$(docker manifest inspect "$1" 2>&1 >/dev/null); then return 1; fi
+  case $asked in *"no such manifest"* | *"manifest unknown"* | *"not found"*) ;; *) return 1 ;; esac
+}
+if [ -z "$image_given" ] && [ -n "$SWITCHBOARD_CANDIDATE" ] && missing "$image"; then
   image=$SWITCHBOARD_IMAGE:$SWITCHBOARD_CANDIDATE
   say "not out yet  $SWITCHBOARD_VERSION is not released: this runs its candidate, $image"
 fi
@@ -653,6 +659,31 @@ until curl -fsS -m 5 "http://$local_address/healthz" >/dev/null 2>&1; do
   sleep 2
 done
 say "answering    http://$local_address/healthz"
+# The switchboard's own commands, under a short name. A file of that name that is not this script's is left alone.
+if [ -e "$COMMAND" ] && ! grep -q "^# Written by Harbor's installer" "$COMMAND" 2>/dev/null; then
+  command="docker exec $PROJECT-switchboard-1 switchboard"
+  say "left alone   $COMMAND, which this did not write: use $command"
+else
+  # With no words of its own the program is the server, and one runs in there already.
+  cat >command.new <<SHORT
+#!/bin/sh
+# Written by Harbor's installer (switchboard.sh), which writes it anew each run. It runs one of the switchboard's
+# own commands in its container: harbor-switchboard --help lists them.
+[ \$# -gt 0 ] || set -- --help
+exec docker exec $PROJECT-switchboard-1 switchboard "\$@"
+SHORT
+  chmod 755 command.new
+  # Where sudo does not look in /usr/local/bin (Fedora, Amazon Linux), the whole path is what works.
+  case ":$PATH:" in *":${COMMAND%/*}:"*) command=${COMMAND##*/} ;; *) command=$COMMAND ;; esac
+  if cmp -s command.new "$COMMAND" 2>/dev/null; then rm command.new; else
+    # A system whose /usr is read-only goes without: the switchboard runs all the same.
+    { { [ -d "${COMMAND%/*}" ] || (umask 022 && mkdir -p "${COMMAND%/*}"); } && mv command.new "$COMMAND"; } 2>/dev/null || {
+      rm -f command.new
+      command="docker exec $PROJECT-switchboard-1 switchboard"
+      say "went without $COMMAND, which cannot be written here: use $command"
+    }
+  fi
+fi
 if [ -n "$metrics" ]; then
   case $metrics in 0.0.0.0:* | '[::]':*) metrics_address=127.0.0.1:$metrics_port ;; *) metrics_address=$metrics ;; esac
   curl -fsS -m 5 "http://$metrics_address/metrics" 2>/dev/null | grep -q '^sb_build_info' ||
@@ -671,30 +702,7 @@ fi
 if [ -n "$telemetry" ]; then
   curl -fsS -m 5 "http://$local_address/v1/version" 2>/dev/null | grep -q '"telemetry":true' ||
     die "this switchboard ($image) sends no usage reports: it is from before them. Use a newer installer, or give --telemetry off"
-  say "usage        a report a day; read it with: ${COMMAND##*/} telemetry show"
-fi
-
-# The switchboard's own commands, under a short name. A file of that name that is not this script's is left alone.
-if [ -e "$COMMAND" ] && ! grep -q "^# Written by Harbor's installer" "$COMMAND" 2>/dev/null; then
-  command="docker exec $PROJECT-switchboard-1 switchboard"
-  say "left alone   $COMMAND, which this did not write: use $command"
-else
-  # With no words of its own the program is the server, and one runs in there already.
-  cat >command.new <<SHORT
-#!/bin/sh
-# Written by Harbor's installer (switchboard.sh), which writes it anew each run. It runs one of the switchboard's
-# own commands in its container: harbor-switchboard --help lists them.
-[ \$# -gt 0 ] || set -- --help
-exec docker exec $PROJECT-switchboard-1 switchboard "\$@"
-SHORT
-  if cmp -s command.new "$COMMAND" 2>/dev/null; then rm command.new; else
-    [ -d "${COMMAND%/*}" ] || (umask 022 && mkdir -p "${COMMAND%/*}")
-    chmod 755 command.new
-    mv command.new "$COMMAND"
-  fi
-  # Where sudo does not look in /usr/local/bin (Fedora, Amazon Linux), the whole path is what works.
-  command=${COMMAND##*/}
-  command -v "$command" >/dev/null 2>&1 || command=$COMMAND
+  say "usage        a report a day; read it with: $command telemetry show"
 fi
 say "sign-in      $(curl -fsS -m 5 "http://$local_address/v1/sign-in")"
 
@@ -760,6 +768,9 @@ if [ -n "$org" ]; then
       *) die "the switchboard refused to let $admin in ($status): $(head -c 300 answer)" ;;
     esac
   fi
+  # An invite for this machine alone is not the one for the address it is given later: that run makes another.
+  invited=$admin
+  [ "$invite_here" = 0 ] || invited="$admin on this machine"
   if [ -z "$admin" ]; then
     [ "$keeps_list" = 1 ] && add="$command admin add you@example.com --org $org" || add="this again, with --org $org --admin you@example.com"
     say "admin        none named. To add one, at any time: $add"
@@ -772,7 +783,7 @@ if [ -n "$org" ]; then
     esac
     [ "$allowed" != allowed ] ||
       say "             They sign in with that email in the Harbor app: \"Use your own switchboard\", then ${address:-its address}"
-  elif [ -s "org.$org.invited" ] && [ "$(cat "org.$org.invited")" = "$admin" ]; then
+  elif [ -s "org.$org.invited" ] && [ "$(cat "org.$org.invited")" = "$invited" ]; then
     say "kept         $org, with $admin invited already"
   else
     # An invite is made by a person of the organization, so its first person is one this script makes and then
@@ -798,7 +809,7 @@ if [ -n "$org" ]; then
     code=$(field code answer)
     [ -n "$code" ] || die "the switchboard made the invite but gave no code"
     call admin.header "/v1/admin/orgs/$id/tokens/revoke-all" "{\"person\":\"$setup\"}"
-    printf '%s\n' "$admin" >"org.$org.invited"
+    printf '%s\n' "$invited" >"org.$org.invited"
     say "invited      $admin, as an admin of $org, for 7 days"
     if [ -n "$issuer" ]; then
       say "             They sign in with that email in the Harbor app: \"Use your own switchboard\", then ${address:-its address}"
@@ -810,7 +821,7 @@ if [ -n "$org" ]; then
       [ "$invite_here" = 0 ] || {
         say ""
         say "             The link is for this machine alone. To open it on another, first run there and leave open:"
-        say "             ssh -L $port:$local_address <this machine>"
+        say "             ssh -L $local_address:$local_address <this machine>"
       }
     fi
     code=''

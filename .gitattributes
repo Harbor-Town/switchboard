@@ -1,0 +1,3 @@
+# The scripts run under sh and are matched line by line, on Windows machines too.
+*.sh text eol=lf
+install/*.ps1 text eol=lf
