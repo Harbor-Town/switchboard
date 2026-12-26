@@ -95,7 +95,7 @@
 #   --image NAME     another image of the switchboard, such as a candidate's or a copy in your own registry. It is
 #                    not kept: each run starts the version its installer pins unless it is told otherwise, which
 #                    is how a newer installer upgrades a switchboard
-#   --guide          ask the questions, whatever else is given here
+#   --guide          ask the questions, on a machine with no switchboard yet: beside it only --dry-run and --image go
 #   --dry-run        print the plan and stop
 set -eu
 
@@ -132,15 +132,22 @@ ready() {
 }
 
 # The questions. They are asked at the terminal itself, since standard input may be the script (curl … | sh).
-guided_file='' guided=0
+guided_file='' guided=0 unfinished=0 same=''
 # What must not outlive this: files that hold a secret, and a terminal that shows nothing typed.
 clean() {
   [ -z "$guided_file" ] || rm -f "$guided_file"
   [ "$guided" = 0 ] || stty echo </dev/tty 2>/dev/null || :
+  # The answers are not kept as they were given, so a guided run that stopped part way says how to go on with them.
+  if [ "$guided" = 1 ] && [ "$unfinished" = 1 ]; then
+    grep -q '^DATABASE_URL=' "$DIR/secrets.env" 2>/dev/null && same=$(printf '%s' "$same" | sed 's| --database-url-file /root/database-url||')
+    say ""
+    say "It did not finish. Once what stopped it is put right, run it again with your answers as options:"
+    say "  sh switchboard.sh$same"
+  fi
   [ ! -d "$DIR" ] || rm -f "$DIR/admin.header" "$DIR/setup.header" "$DIR/answer" 2>/dev/null || :
 }
 trap clean EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 tell() { printf '%s\n' "$*" >/dev/tty; }
 answer=''
 question() { # question <words> [<what Enter means>]: the answer goes to $answer
@@ -157,7 +164,7 @@ yes_no() { # yes_no <words> <y or n, which Enter means>
 pick() { # pick <how many> : one of the choices just listed, 1 when Enter is pressed
   while :; do
     question "Which one?" 1
-    case $answer in *[!0-9]* | '' | ???*) ;; *) if [ "$answer" -ge 1 ] && [ "$answer" -le "$1" ]; then return 0; fi ;; esac
+    case $answer in [1-9]) [ "$answer" -gt "$1" ] || return 0 ;; esac
     tell "  A number from 1 to $1, please."
   done
 }
@@ -176,12 +183,24 @@ ask_for() { # ask_for <what> <words>: asked again until it is one
 }
 
 guide=0
-if [ $# = 0 ] && [ ! -e "$DIR" ] && [ -t 1 ]; then guide=1; fi
-if [ "${1:-}" = --guide ]; then guide=1 && shift; fi
+if [ $# = 0 ] && [ ! -e "$DIR/settings.env" ] && [ -t 1 ]; then guide=1; fi
+case " $* " in *" --guide "*)
+  guide=1 plan_only='' given_image='' was=''
+  for word in "$@"; do
+    if [ "$was" = --image ]; then given_image=$word was='' && continue; fi
+    case $word in
+      --guide) ;;
+      --dry-run) plan_only=1 ;;
+      --image) was=$word ;;
+      *) die "--guide asks for everything else: beside it only --dry-run and --image go, not $word" ;;
+    esac
+  done
+  [ ! -e "$DIR/settings.env" ] || die "there is a switchboard here already, and --guide is for a first install: give what is to change as options (--help lists them)"
+  set -- ${plan_only:+--dry-run} ${given_image:+--image "$given_image"}
+  ;;
+esac
 if [ "$guide" = 1 ] && [ "$(uname -s)" = Linux ]; then
   (: </dev/tty) 2>/dev/null || die "the questions need a terminal. Without one, give the options: --help lists them"
-  # Found out now, not after ten questions.
-  case " $* " in *" --dry-run "*) ;; *) ready ;; esac
   guided=1
   tell ""
   tell "This sets up a Harbor switchboard: the server your people and agents talk through."
@@ -200,6 +219,8 @@ if [ "$guide" = 1 ] && [ "$(uname -s)" = Linux ]; then
     tell "The guide: https://harbor.town/docs/switchboard"
     exit 0
   fi
+  # Found out now, not after ten questions.
+  case " $* " in *" --dry-run "*) ;; *) ready ;; esac
 
   tell ""
   tell "What is it for?"
@@ -265,7 +286,7 @@ if [ "$guide" = 1 ] && [ "$(uname -s)" = Linux ]; then
     set -- "$@" --telemetry on
   fi
   # The options that say the same, for the plan. The database's address was typed, so its file is one to make.
-  same='' was=''
+  was=''
   for word in "$@"; do
     [ "$word" != --dry-run ] || continue
     [ "$was" != --database-url-file ] || [ -z "$guided_file" ] || word=/root/database-url
@@ -580,6 +601,7 @@ fi
 step "Secrets and settings"
 # Said outright as well as by the umask: a folder above may hand down other rights (a default ACL, say).
 umask 077
+unfinished=1
 mkdir -p "$DIR"
 chmod 700 "$DIR"
 cd "$DIR"
@@ -995,6 +1017,7 @@ if [ -n "$org" ]; then
   rm -f admin.header setup.header answer
 fi
 
+unfinished=0
 step "Done"
 say "The switchboard is running, and starts again with the machine."
 if [ -n "$address" ]; then

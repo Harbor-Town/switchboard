@@ -12,6 +12,8 @@ import os
 import pty
 import re
 import select
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -88,9 +90,10 @@ if os.path.exists(DIR):
 
 # For a team, with every question asked. Each kind of answer is given wrongly once.
 SECRET = "postgres://sb:hunter2-secret@db.example.com:5432/switchboard"
-t = Terminal("--guide", "--dry-run")
+t = Terminal("--dry-run", "--guide")
 t.answer("Where will it run?", "")
 t.answer("What is it for?", "7")
+t.answer("A number from 1 to 2", "02")
 t.answer("A number from 1 to 2", "2")
 t.answer("The name people will reach it at", "Not A Name")
 t.answer("A whole name in lower case", "sb.example.com")
@@ -168,6 +171,34 @@ if status != 0 or "Nothing was changed." not in t.screen:
 untouched("saying no to the plan")
 ok("Ctrl-C, or no to the plan, changes nothing")
 
+# A terminal that goes away leaves no password behind.
+t = Terminal("--guide", "--dry-run")
+t.answer("Where will it run?", "")
+t.answer("What is it for?", "2")
+t.answer("The name people will reach it at", "sb.example.com")
+t.answer("Can the internet reach", "")
+t.answer("Where is the database?", "")
+t.answer("(not shown)", SECRET)
+t.expect("How do people sign in?")
+os.kill(t.pid, signal.SIGHUP)
+t.ends()
+if subprocess.run(["grep", "-rlq", "hunter2", "/tmp"]).returncode == 0:
+    fail("a terminal that went away left the database's address behind")
+t = Terminal("--guide", "--domain", "sb.example.com")
+if t.ends() == 0 or "beside it only" not in t.screen:
+    fail("an option the questions would ask for again was taken beside them", t.screen)
+
+# One that stops part way says how to go on: here something else has the port.
+with socket.create_server(("127.0.0.1", 4600)):
+    t, status = trial("")
+if status == 0 or "--database-here --org acme --admin ann@example.com" not in t.screen.split("It did not finish.")[-1]:
+    fail("one that stopped part way does not say how to go on", t.screen)
+again = subprocess.run(["docker", "compose", "-p", "harbor-switchboard", "down", "-v"], cwd=DIR, capture_output=True, text=True)
+if again.returncode != 0:
+    fail("what stopped part way could not be cleared", again.stderr)
+subprocess.run(["rm", "-rf", DIR], check=True)
+ok("one that stops part way says how to go on, and a terminal that goes away leaves no secret")
+
 t, status = trial("")
 if status != 0:
     fail("the install failed", t.screen)
@@ -188,6 +219,9 @@ ok("five answers and a yes end with a switchboard answering and an invite that m
 t = Terminal(*IMAGE)
 if t.ends() != 0 or "Where will it run?" in t.screen or "changed      nothing" not in t.screen:
     fail("a second run asked again, or changed something", t.screen)
+t = Terminal("--guide")
+if t.ends() == 0 or "there is a switchboard here already" not in t.screen:
+    fail("the questions were asked where a switchboard is", t.screen)
 ok("run again it asks nothing and changes nothing")
 
 print(f"{passed} guided installer checks passed")

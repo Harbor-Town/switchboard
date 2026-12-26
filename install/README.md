@@ -97,7 +97,7 @@ sudo sh switchboard.sh --database-url-file /root/database-url --domain switchboa
 
 With no options, at a terminal, it asks instead: whether this is a trial or for a team, the name, the database, how
 people sign in, the organization and its first admin. It checks each answer, shows the plan, changes nothing until you
-say yes, and prints the options that say the same. `--guide` asks on a machine that has a switchboard already.
+say yes, and prints the options that say the same. A machine that has a switchboard is changed by options.
 
 It ends with the switchboard answering at `https://switchboard.example.com`, an organization `acme`, and an invite
 for its first admin. Every release from 0.3.0 on has its own among its files, naming that release's image:
