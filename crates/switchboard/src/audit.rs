@@ -18,6 +18,7 @@ use diesel::QueryableByName;
 use diesel::sql_types as st;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde_json::{Value, json};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::db::{Pool, Who};
@@ -54,16 +55,16 @@ pub async fn scope<F: Future>(from: IpAddr, client: &str, request: Uuid, work: F
     CAUSE.scope(Arc::new(Cause { from, client, request, by: Mutex::new(By::Nobody) }), work).await
 }
 
-/// `tokio::spawn`, for work a request starts and that must end even if the caller hangs up: what it records still
-/// says whose request it was.
+/// `tokio::spawn`, for work a request starts and that must end even if the caller hangs up: what it records and
+/// what it logs still say whose request it was.
 pub fn spawn<F>(work: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
     match CAUSE.try_with(Arc::clone) {
-        Ok(cause) => tokio::spawn(CAUSE.scope(cause, work)),
-        Err(_) => tokio::spawn(work),
+        Ok(cause) => tokio::spawn(CAUSE.scope(cause, work).in_current_span()),
+        Err(_) => tokio::spawn(work.in_current_span()),
     }
 }
 

@@ -7,7 +7,8 @@ A switchboard offers two things to whatever you already watch your servers with,
   "Watching a switchboard", with what is worth an alert.
 - **Logs**, as one JSON object a line on standard output (`SB_LOG=json`, or the installer's `--log json`). Under
   Docker they are what `docker logs` shows, so a collector that reads containers' logs has them. A line has
-  `timestamp`, `level`, `message` and `target`, and what a request caused has its `request_id` too. Logs can name
+  `timestamp`, `level`, `message` and `target`. A request the server failed has its `request_id` beside them, and
+  whatever else was logged while a request was answered has it as `span.request_id`. Logs can name
   people: an email that was refused at sign-in, for one.
 
 Nothing here sends anything anywhere. Your collector comes to the switchboard, and the settings below are all it

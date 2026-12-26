@@ -235,3 +235,48 @@ async fn the_server_logs_json_when_asked_and_a_line_to_read_when_not() {
     let refused = first_log_line("xml").await.unwrap_err();
     assert!(refused.contains("SB_LOG: `xml` is neither `text` nor `json`"), "{refused}");
 }
+
+#[tokio::test]
+async fn a_request_the_server_failed_is_logged_with_the_id_it_was_answered_with() {
+    use diesel_async::SimpleAsyncConnection;
+    use tokio::io::AsyncBufReadExt;
+    let org = Org::new().await;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_switchboard"))
+        .env("DATABASE_URL", org.server.database_url())
+        .env("SB_LISTEN", "127.0.0.1:0")
+        .env("SB_LOG", "json")
+        .env("RUST_LOG", "info")
+        .env_remove("SB_METRICS")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("switchboard runs");
+    let mut lines = tokio::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut next = async || -> Value {
+        let line = tokio::time::timeout(switchboard::testing::PATIENCE, lines.next_line()).await;
+        serde_json::from_str(&line.expect("it says something").unwrap().expect("a line")).expect("JSON")
+    };
+    let said = next().await;
+    let url = said["message"].as_str().unwrap().split("listening on ").nth(1).expect("its address").to_owned();
+
+    // A database with a table gone is the server's failure and not the caller's.
+    let (person, _) = org.person("ada").await;
+    org.server.pool().get().await.unwrap().batch_execute("ALTER TABLE conversation RENAME TO gone").await.unwrap();
+    let asked = reqwest::Client::new().get(format!("{url}/v1/conversations")).bearer_auth(&person.token);
+    let answer = asked.send().await.unwrap();
+    assert_eq!(answer.status(), 500);
+    let id = answer.headers()["x-request-id"].to_str().unwrap().to_owned();
+
+    let failed = loop {
+        let line = next().await;
+        if line["message"] == "a request failed" {
+            break line;
+        }
+    };
+    assert_eq!(failed["request_id"], id, "{failed}");
+    assert_eq!(failed["level"], "WARN");
+    assert_eq!(failed["method"], "GET");
+    assert_eq!(failed["route"], "/v1/conversations");
+    assert_eq!(failed["status"], 500);
+    assert!(failed["seconds"].is_number(), "{failed}");
+}

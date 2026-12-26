@@ -349,7 +349,7 @@ pub async fn render(app: &App) -> String {
     );
     one(
         &mut out,
-        "sb_listen_heard_seconds",
+        "sb_listen_heard_timestamp_seconds",
         "gauge",
         "When that connection last heard anything, in seconds since 1970. The server asks it every few seconds, so one that falls behind the clock is dead and about to be made again.",
         app.metrics.heard_at.load(Ordering::Relaxed),

@@ -139,6 +139,6 @@ async fn a_task_is_counted_once_however_often_its_message_is_sent() {
 async fn when_the_listening_connection_last_heard_anything_is_reported() {
     let server = TestServer::start().await;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-    let heard = value(&server.metrics().await, "sb_listen_heard_seconds ");
+    let heard = value(&server.metrics().await, "sb_listen_heard_timestamp_seconds ");
     assert!((now - 60.0..=now + 60.0).contains(&heard), "heard at {heard}, and it is {now}");
 }

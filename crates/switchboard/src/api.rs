@@ -159,14 +159,16 @@ async fn caused(State(app): State<Arc<App>>, req: axum::extract::Request, next: 
     // log. The route is the one that matched, never the path that was sent.
     let method = parts.method.clone();
     let route = parts.extensions.get::<axum::extract::MatchedPath>().map_or("unmatched", |p| p.as_str()).to_owned();
-    let span = tracing::info_span!("request", request_id = %request);
+    // An error span, so that no setting of RUST_LOG turns it off.
+    let span = tracing::error_span!("request", request_id = %request);
     let req = axum::extract::Request::from_parts(parts, body);
     let start = std::time::Instant::now();
-    let mut response = audit::scope(from, &client, request, next.run(req)).instrument(span.clone()).await;
+    let mut response = audit::scope(from, &client, request, next.run(req)).instrument(span).await;
     // A request the server failed is logged, so its id can be looked for. The rest are counted (src/metrics.rs).
+    // The id is a field of the line itself, where a search finds it.
     if response.status().is_server_error() {
-        let _in = span.enter();
         tracing::warn!(
+            request_id = %request,
             %method,
             route,
             status = response.status().as_u16(),
@@ -387,15 +389,14 @@ async fn sender(app: &App, p: Principal, as_: Option<&str>) -> Result<Arc<db::Ac
     }
 }
 
-/// Counts what a stored event did to tasks, for whoever watches the server (src/metrics.rs). A task's times are read
-/// after the write and are for the metrics alone: if they cannot be read the task is counted without them.
-async fn count_tasks(app: &App, org: Uuid, opened: usize, mv: Option<&str>, task: Option<Uuid>, event: &db::Event) {
+/// Counts what a stored event did to tasks, for whoever watches the server (src/metrics.rs). A task's times are
+/// for the metrics alone: without them the task is counted all the same.
+fn count_tasks(app: &App, opened: usize, mv: Option<&str>, event: &db::Event, times: Option<db::TaskTimes>) {
     use crate::metrics::Closed;
     if opened > 0 {
         app.metrics.tasks_opened(opened);
     }
-    let (Some(mv @ ("running" | "closed")), Some(task)) = (mv, task) else { return };
-    let times = db::task_times(&app.pool, org, task).await.ok().flatten();
+    let Some(mv @ ("running" | "closed")) = mv else { return };
     let since = |then: chrono::DateTime<chrono::Utc>| (event.created_at - then).to_std().ok();
     if mv == "running" {
         app.metrics.task_started(times.and_then(|(opened, _)| since(opened)));
@@ -413,13 +414,11 @@ async fn count_tasks(app: &App, org: Uuid, opened: usize, mv: Option<&str>, task
 async fn append(app: &Arc<App>, org: Uuid, a: db::Append) -> Result<db::Event, ApiError> {
     let app = app.clone();
     audit::spawn(async move {
-        let (opened, mv, task) = (a.open.len(), a.mv, a.task);
-        let done = db::append(&app.pool, a).await;
-        if let Ok(event) = &done {
-            app.hub.poke(org);
-            count_tasks(&app, org, opened, mv, task, event).await;
-        }
-        done
+        let (opened, mv) = (a.open.len(), a.mv);
+        let (event, times) = db::append(&app.pool, a).await?;
+        app.hub.poke(org);
+        count_tasks(&app, opened, mv, &event, times);
+        Ok::<_, diesel::result::Error>(event)
     })
     .await
     .map_err(|_| ApiError::new(500, "the write was cut short"))?

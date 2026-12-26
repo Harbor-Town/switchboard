@@ -35,9 +35,9 @@
 //!   SB_METRICS        an address to serve `GET /metrics` on, for whoever runs this server to watch it, such as
 //!                     127.0.0.1:4601 (default: none, and it is not served). It needs no token, so give it an address
 //!                     only your monitoring reaches, never the one people do
-//!   SB_LOG            `json`: each line the server logs is one JSON object, with `timestamp`, `level`, `message` and,
-//!                     for what a request caused, its `request_id`. For a log collector. (default: `text`, a line
-//!                     for a person to read). RUST_LOG says how much is logged, as `info` or `debug`
+//!   SB_LOG            `json`: each line the server logs is one JSON object, with `timestamp`, `level` and `message`.
+//!                     A request the server failed is logged with its `request_id`. For a log collector. (default:
+//!                     `text`, a line for a person to read). RUST_LOG says how much is logged, as `info` or `debug`
 //!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
 
 use switchboard::limit::{Limits, Net, Rate};
@@ -56,7 +56,8 @@ async fn main() -> anyhow::Result<()> {
     let logs = tracing_subscriber::fmt().with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()));
     match std::env::var("SB_LOG").ok().as_deref().map(str::trim) {
         None | Some("" | "text") => logs.init(),
-        // One object a line, with what a request's span holds (its id) beside the message, not nested under it.
+        // One object a line, a line's own fields beside its message. What a request's span holds (its id) is under
+        // `span`.
         Some("json") => logs.json().flatten_event(true).with_current_span(true).with_span_list(false).init(),
         Some(other) => anyhow::bail!("SB_LOG: `{other}` is neither `text` nor `json`"),
     }
