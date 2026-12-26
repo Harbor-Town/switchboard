@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod audit;
+pub mod audit_out;
 pub mod body;
 pub mod commands;
 pub mod db;
@@ -46,6 +47,8 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// Where `GET /metrics` is served, for whoever runs this server to watch it (src/metrics.rs). None by default.
     pub metrics: Option<std::net::TcpListener>,
+    /// Where the audit log is sent, and how long it is kept (src/audit_out.rs). Nowhere and for good by default.
+    pub audit: audit_out::Out,
 }
 
 /// Who is calling. A token belongs to one org, and to either a person or a runner.
@@ -592,6 +595,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         ),
     }
     tracing::info!("hearing announcements; serving");
+    audit_out::start(&app, cfg.audit);
     if let Some(listener) = cfg.metrics {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;

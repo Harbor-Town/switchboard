@@ -14,8 +14,8 @@ A switchboard offers two things to whatever you already watch your servers with,
 Nothing here sends anything anywhere. Your collector comes to the switchboard, and the settings below are all it
 needs. The metric names, their labels and the fields of a log line are kept from one version to the next.
 
-The audit log, of who changed who can get in, is a third thing with its own way out: see "The audit log" in the
-README.
+The audit log, of who changed who can get in, is a third thing, and the one a switchboard does send when asked:
+see [The audit log](#the-audit-log) below.
 
 ## Datadog
 
@@ -94,8 +94,52 @@ receivers:
 
 Add your exporter and name both receivers in `service.pipelines`.
 
+## The audit log
+
+The audit log is the record of who was let in, invited, removed or made an admin, and by whom. It lives in the
+switchboard's database, and a company usually wants it where its other audit records are, under that place's
+retention. There are three ways out, all off until asked for. PROTOCOL.md, under "Sending the log out", has the
+exact shape of what is sent.
+
+**Through the collector that reads the logs.** `SB_AUDIT_STDOUT=on` (the installer's `--audit-stdout on`) prints
+each entry among the log lines, as a JSON object with `"target": "audit"` and the entry under `audit`. Whatever
+reads the switchboard's logs above has them with no more settings. Route them by `target`: in Datadog, a
+pipeline or index filter of `@target:audit`; in the Collector, a `filter` or `routing` processor on
+`attributes.target`. Turn `SB_LOG=json` on too, so that every line is JSON.
+
+**Straight to an intake.** `SB_AUDIT_WEBHOOK` (the installer's `--audit-webhook` and
+`--audit-webhook-header-file`) posts entries as a JSON array, and posts the same ones again until a 2xx answer
+takes them, so an intake that was down misses nothing. The switchboard must be able to reach the address.
+
+| To | `SB_AUDIT_WEBHOOK` | `SB_AUDIT_WEBHOOK_HEADERS` |
+| --- | --- | --- |
+| Datadog Logs | `https://http-intake.logs.datadoghq.com/api/v2/logs?ddsource=harbor&service=switchboard` (your site's address, such as `datadoghq.eu`) | `DD-API-KEY: …` |
+| Vector, and through it Loki, Elastic, Splunk and others | your Vector's `http_server` source, with `decoding.codec: json` | what you set it to ask for |
+| A service of your own | any address that takes a `POST` of a JSON array and answers 2xx once it has kept it | what it asks for, such as `Authorization: Bearer …` |
+
+Splunk's HTTP Event Collector and Elastic's `_bulk` each want a body of their own shape, not a plain array, which
+is why they are behind a collector here, or read the lines from standard output.
+
+**As a file a day.** `switchboard audit export --day 2027-01-04` prints one UTC day's entries, every org's, as the
+same lines. Under the installer's layout:
+
+```sh
+docker exec harbor-switchboard-switchboard-1 switchboard audit export --day "$(date -u -d yesterday +%F)" >audit.jsonl
+```
+
+Kept in a bucket with S3 Object Lock, or any store that cannot be rewritten, that is a copy even an admin of the
+server cannot change.
+
+`SB_AUDIT_KEEP=400d` (the installer's `--audit-keep 400d`) then lets the switchboard delete what is older than that
+and already sent. Watch `sb_audit_out_waiting`: above zero for minutes means the log is not arriving.
+
+An entry can be sent twice, rarely. Each has `audit.id`, which a receiver that must have each once can tell by.
+
 ## What was tried
 
 The Datadog Agent (7.87) and the Collector (contrib 0.141) were each run against a switchboard with these settings:
 every metric arrived under the names above, and the Collector read each log line's time, level and message. The
 Datadog log settings and the `container` operator were not tried against a real account or Docker's own files.
+
+The audit log's posts were tried against a receiver in the switchboard's own tests, which refuses them and then
+takes them. Datadog's intake and Vector were not tried.

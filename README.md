@@ -223,6 +223,7 @@ route it matched (`/v1/tasks/{id}`), never the path that was sent. Each instance
 | `sb_listening`, `sb_listens_total`, `sb_listen_heard_timestamp_seconds` | Whether the connection that hears the other instances is up, how often it was made, and when it last heard anything. It is asked every ten seconds, and one that does not hear is made again. |
 | `sb_tasks_opened_total`, `sb_tasks_started_total`, `sb_tasks_closed_total{outcome}` | Tasks: an agent was asked, a runner started the turn, and the reply came, as `answered`, `stopped` or `failed`. |
 | `sb_task_wait_seconds`, `sb_task_run_seconds` | How long a task waited for a runner to start it, and how long its turn took, as histograms. |
+| `sb_audit_out_sent_total{to}`, `sb_audit_out_failed_total{to}`, `sb_audit_out_waiting{to}` | The audit log as it is sent out, to `stdout` or `webhook`: entries sent, tries that failed, and entries not yet sent, as this instance last counted them. Only when it is sent somewhere. |
 | `sb_db_up`, `sb_db_ping_seconds` | Whether Postgres answered this scrape within two seconds, and how fast, on a connection kept for scrapes: one more than `SB_POOL`. A busy pool shows in `sb_db_waiting`, not here. |
 | `sb_db_connections{state}`, `sb_db_waiting` | The pool: `max`, `open` and `idle` connections, and requests waiting for one. |
 | `sb_build_info{version,protocol}`, `process_start_time_seconds` | What is running, and since when. |
@@ -230,8 +231,9 @@ route it matched (`/v1/tasks/{id}`), never the path that was sent. Each instance
 Worth an alert: `sb_db_up == 0`; `sb_listening == 0` for a minute (what other instances post is not reaching this
 one's streams); `sb_db_waiting > 0` for minutes (raise `SB_POOL`, or the database is slow); any steady rate of 5xx;
 the 99th percentile of `sb_http_request_seconds` for `POST /v1/messages` above a second; a rising share of
-`sb_tasks_closed_total{outcome="failed"}`; and `sb_task_wait_seconds` growing, which is runners that are away or
-have too much to do. `GET /healthz` says only that the process answers, and is what a load balancer asks.
+`sb_tasks_closed_total{outcome="failed"}`; `sb_task_wait_seconds` growing, which is runners that are away or
+have too much to do; and `sb_audit_out_waiting` above zero for minutes, which is an audit log that is not
+arriving where you keep it. `GET /healthz` says only that the process answers, and is what a load balancer asks.
 
 `SB_LOG=json` (the installer's `--log json`) makes each line the server logs one JSON object, for a log collector:
 `timestamp`, `level`, `message` and `target`. A request the server failed is logged as `a request failed` with its
@@ -287,8 +289,23 @@ curl -H "Authorization: Bearer $SB_ADMIN_TOKEN" "$URL/v1/admin/orgs/$ORG/audit?a
 curl -H "Authorization: Bearer $SB_ADMIN_TOKEN" "$URL/v1/admin/audit"
 ```
 
-To keep a copy elsewhere, ask again with `after=` set to the last `seq` you have: entries are numbered with no gaps,
-so nothing is missed. [PROTOCOL.md](PROTOCOL.md#the-audit-log) lists what an entry holds and every action.
+To keep a copy elsewhere, have the server send it. Nothing is sent until you ask:
+
+| Setting | What it does |
+| --- | --- |
+| `SB_AUDIT_STDOUT=on` | Prints every entry with the server's logs, one JSON object a line with `"target": "audit"`, for the collector that already reads them. |
+| `SB_AUDIT_WEBHOOK=https://…` | Posts every entry there as a JSON array, in each org's order, again and again until it is taken: Datadog's, Splunk's or Elastic's intake, or a service of your own. `SB_AUDIT_WEBHOOK_HEADERS` holds the key it asks for, as `Name: value`. |
+| `SB_AUDIT_KEEP=400d` | Deletes entries older than that, once they have been sent everywhere named above. Without it every entry is kept. |
+
+The installer has them as `--audit-stdout`, `--audit-webhook`, `--audit-webhook-header-file` and `--audit-keep`, and
+keeps them through upgrades. `switchboard audit export --day 2027-01-04`, run on the server's machine, prints a
+day's entries as the same lines, for a file kept where nothing can change it. A place is sent the whole log from its
+first entry, and an entry at least once: each has an `id` to tell a second copy by.
+[docs/observability.md](docs/observability.md#the-audit-log) has the settings for Datadog, Splunk and collectors, and
+[PROTOCOL.md](PROTOCOL.md#the-audit-log) lists what an entry holds, every action, and exactly what is sent.
+
+You can also read it yourself: ask again with `after=` set to the last `seq` you have. Entries are numbered with
+no gaps, so nothing is missed.
 
 ## Harbor in an editor
 

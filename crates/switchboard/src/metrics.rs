@@ -97,6 +97,17 @@ struct Requests {
     took: BTreeMap<(&'static str, String), Times>,
 }
 
+/// What is counted of the audit log sent to one place.
+#[derive(Default)]
+pub struct AuditOut {
+    /// Entries the place took.
+    pub sent: AtomicU64,
+    /// Times it could not be sent to.
+    pub failed: AtomicU64,
+    /// Entries it has not taken yet, as of the last look.
+    pub waiting: AtomicU64,
+}
+
 pub struct Metrics {
     /// When this process started, in seconds since 1970.
     started: f64,
@@ -105,6 +116,8 @@ pub struct Metrics {
     /// When the connection that hears the other instances last heard anything, its own probe included, in seconds
     /// since 1970. 0 until it has.
     pub heard_at: AtomicU64,
+    /// The audit log as it is sent out (src/audit_out.rs), by the place it is sent to. Empty when it is sent nowhere.
+    audit_out: Mutex<BTreeMap<&'static str, Arc<AuditOut>>>,
     /// Streams that have been opened, ever. How many are open now is counted where they are limited.
     pub streams_opened: AtomicU64,
     /// Times a stream read too slowly to keep up and went back to the database for what it missed.
@@ -125,6 +138,7 @@ impl Default for Metrics {
             requests: Mutex::default(),
             tasks: Mutex::default(),
             heard_at: AtomicU64::new(0),
+            audit_out: Mutex::default(),
             streams_opened: AtomicU64::new(0),
             streams_behind: AtomicU64::new(0),
             listening: tokio::sync::watch::Sender::new(false),
@@ -196,6 +210,11 @@ impl Metrics {
         if let Some(ran) = ran {
             t.ran.took(TASK_BOUNDS, ran.as_secs_f64());
         }
+    }
+
+    /// The counts for a place the audit log is sent to.
+    pub fn audit_out(&self, to: &'static str) -> Arc<AuditOut> {
+        self.audit_out.lock().unwrap().entry(to).or_default().clone()
     }
 
     /// The connection that hears the other instances heard something just now.
@@ -313,6 +332,32 @@ pub async fn render(app: &App) -> String {
         t.waited.write(&mut out, "sb_task_wait_seconds", "", TASK_BOUNDS);
         head(&mut out, "sb_task_run_seconds", "histogram", "How long a turn took, from its start to its reply.");
         t.ran.write(&mut out, "sb_task_run_seconds", "", TASK_BOUNDS);
+    }
+
+    {
+        let places = app.metrics.audit_out.lock().unwrap();
+        if !places.is_empty() {
+            let each = [
+                ("sb_audit_out_sent_total", "counter", "Audit entries a place they are sent to has taken."),
+                ("sb_audit_out_failed_total", "counter", "Times the audit log could not be sent to a place."),
+                (
+                    "sb_audit_out_waiting",
+                    "gauge",
+                    "Audit entries a place has not taken yet. One that stays above 0 is not receiving the log.",
+                ),
+            ];
+            for (name, kind, help) in each {
+                head(&mut out, name, kind, help);
+                for (to, counted) in places.iter() {
+                    let n = match name {
+                        "sb_audit_out_sent_total" => &counted.sent,
+                        "sb_audit_out_failed_total" => &counted.failed,
+                        _ => &counted.waiting,
+                    };
+                    let _ = writeln!(out, "{name}{{to=\"{to}\"}} {}", n.load(Ordering::Relaxed));
+                }
+            }
+        }
     }
 
     let (people, runners) = app.streams_open();

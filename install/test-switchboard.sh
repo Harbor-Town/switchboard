@@ -56,6 +56,21 @@ grep -q 'taken as verified' "$out/assumed" || fail "the plan does not say emails
 refused "a word for --log that it does not know" --log xml
 sh "$installer" --dry-run --database-here --log json >"$out/log" 2>&1 || fail "a dry run with --log json failed" "$out/log"
 grep -q 'one JSON object a line' "$out/log" || fail "the plan does not say the logs are JSON" "$out/log"
+refused "a word for --audit-stdout that it does not know" --audit-stdout yes
+refused "an audit address that is no web address" --audit-webhook ftp://logs.example.com
+refused "an audit address with a quote in it" --audit-webhook 'https://logs.example.com/"x'
+refused "a header for an audit address nobody gave" --audit-webhook-header-file /root/header
+refused "a header file not named from the root" --audit-webhook https://logs.example.com/in --audit-webhook-header-file header
+refused "an --audit-keep that is no number of days" --audit-keep 13months
+refused "an --audit-keep of no days" --audit-keep 0d
+refused "an --audit-keep longer than a century" --audit-keep 40000d
+sh "$installer" --dry-run --database-here --audit-stdout on --audit-webhook 'https://logs.example.com/in?ddsource=switchboard' \
+  --audit-webhook-header-file /root/header --audit-keep 400d >"$out/audit" 2>&1 || fail "a dry run with the audit options failed" "$out/audit"
+grep -q 'audit log  printed too' "$out/audit" || fail "the plan does not say the audit log is printed" "$out/audit"
+grep -q 'audit log  posted to https://logs.example.com/in?ddsource=switchboard, with the header in /root/header' "$out/audit" || fail "the plan does not say where the audit log is posted" "$out/audit"
+grep -q 'audit log  entries older than 400d are deleted, once sent' "$out/audit" || fail "the plan does not say how long audit entries are kept" "$out/audit"
+sh "$installer" --dry-run --database-here --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit" 2>&1 || fail "a dry run taking the audit options back failed" "$out/audit"
+if grep -q 'audit log' "$out/audit"; then fail "the audit options could not be taken back" "$out/audit"; fi
 refused "a domain with a space in it" --domain 'sb.example.com evil'
 refused "an admin of no organization" --admin ann@example.com
 refused "everyone joining with no issuer to say who they are" --join acme
@@ -208,6 +223,30 @@ elif grep -q 'from before them' "$out/metrics"; then
   printf 'skipped  the check of metrics: this switchboard is from before them\n'
 else
   fail "the run with --metrics failed" "$out/metrics"
+fi
+
+# The audit log, printed for a collector and posted to an address with its key. Nothing listens at the address: what
+# is checked here is what is kept, and that the switchboard runs with it.
+printf 'DD-API-KEY: test-only\n' >"$out/header"
+if sh "$installer" "$@" --audit-stdout on --audit-webhook 'http://127.0.0.1:9/in?ddsource=switchboard' --audit-webhook-header-file "$out/header" --audit-keep 400d >"$out/audit" 2>&1; then
+  grep -q "^SB_AUDIT_WEBHOOK_HEADERS='DD-API-KEY: test-only'$" $dir/secrets.env || fail "the header was not kept with the secrets" "$out/audit"
+  if grep -q 'test-only' $dir/compose.yaml $dir/settings.env; then fail "the header's key is kept outside the secrets"; fi
+  tries=0
+  until docker logs harbor-switchboard-switchboard-1 2>/dev/null | grep -q '"target":"audit"'; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 30 ] || fail "the audit log was not printed with --audit-stdout on" "$out/audit"
+    sleep 1
+  done
+  sh "$installer" "$@" >"$out/audit-kept" 2>&1 || fail "a run after the audit options failed" "$out/audit-kept"
+  grep -q '^changed      nothing$' "$out/audit-kept" || fail "a second run forgot the audit options" "$out/audit-kept"
+  sh "$installer" "$@" --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit-none" 2>&1 || fail "the audit options could not be taken back" "$out/audit-none"
+  if grep -q 'SB_AUDIT' $dir/compose.yaml $dir/secrets.env $dir/.env; then fail "an audit setting outlived being taken back" $dir/compose.yaml; fi
+  ok "the audit log is printed and posted where asked, its key is kept with the secrets, and all of it is taken back"
+elif grep -q 'from before that' "$out/audit"; then
+  sh "$installer" "$@" --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit-none" 2>&1 || fail "the audit options could not be taken back" "$out/audit-none"
+  printf 'skipped  the check of the audit log: this switchboard is from before it is sent anywhere\n'
+else
+  fail "the run with the audit options failed" "$out/audit"
 fi
 
 # A Postgres of the company's own, with a certificate from the company's own authority.

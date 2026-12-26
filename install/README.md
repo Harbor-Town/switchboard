@@ -130,6 +130,11 @@ the one the site offers and runs it, passing on whatever it is given.
   your monitoring reaches.
 - `--log json` has the switchboard log one JSON object a line, for a log collector to read from Docker
   (docs/observability.md has the collectors' settings). `--log text` goes back to lines for a person.
+- `--audit-stdout on` prints every entry of the audit log among those lines, for the same collector.
+  `--audit-webhook URL` posts every entry to your log service or SIEM instead, or as well, until it is taken, and
+  `--audit-webhook-header-file FILE` gives the header it asks for, such as `DD-API-KEY: …` on FILE's one line: it is
+  kept with the secrets, so delete FILE after. `--audit-keep 400d` deletes entries older than that once they are
+  sent. `off`, `none` and `forever` take each back. docs/observability.md has the addresses for Datadog and others.
 - `--dry-run` prints the plan and changes nothing. A second run keeps every setting and secret, changes only what
   is said, and says `changed      nothing` when that is nothing. A newer installer run on the same machine starts
   the newer switchboard, which applies its own changes to the database.

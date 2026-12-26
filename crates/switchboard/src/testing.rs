@@ -98,6 +98,7 @@ struct Server {
 struct Accounts {
     oidc: Option<crate::OidcConfig>,
     origins: Vec<String>,
+    audit: crate::audit_out::Out,
 }
 
 /// One running switchboard: how to stop it, and the thread its runtime is on.
@@ -146,6 +147,7 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
         oidc: accounts.oidc,
         allowed_origins: accounts.origins,
         metrics: Some(metrics),
+        audit: accounts.audit,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
@@ -189,9 +191,18 @@ impl TestServer {
     pub async fn trusting(oidc: crate::OidcConfig, origins: &[&str]) -> Self {
         Self::with(
             crate::limit::Limits::off(),
-            Accounts { oidc: Some(oidc), origins: origins.iter().map(|o| (*o).into()).collect() },
+            Accounts {
+                oidc: Some(oidc),
+                origins: origins.iter().map(|o| (*o).into()).collect(),
+                ..Accounts::default()
+            },
         )
         .await
+    }
+
+    /// A server that sends its audit log out as this says.
+    pub async fn sending_audit(audit: crate::audit_out::Out) -> Self {
+        Self::with(crate::limit::Limits::off(), Accounts { audit, ..Accounts::default() }).await
     }
 
     async fn with(limits: crate::limit::Limits, accounts: Accounts) -> Self {
