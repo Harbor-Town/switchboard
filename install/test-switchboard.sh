@@ -71,6 +71,13 @@ grep -q 'audit log  posted to https://logs.example.com/in?ddsource=switchboard, 
 grep -q 'audit log  entries older than 400d are deleted, once sent' "$out/audit" || fail "the plan does not say how long audit entries are kept" "$out/audit"
 sh "$installer" --dry-run --database-here --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit" 2>&1 || fail "a dry run taking the audit options back failed" "$out/audit"
 if grep -q 'audit log' "$out/audit"; then fail "the audit options could not be taken back" "$out/audit"; fi
+refused "a word for --telemetry that it does not know" --telemetry yes
+sh "$installer" --dry-run --database-here >"$out/usage" 2>&1 || fail "a dry run failed" "$out/usage"
+if grep -qi 'usage\|telemetry' "$out/usage"; then fail "a usage report is planned that nobody asked for" "$out/usage"; fi
+sh "$installer" --dry-run --database-here --telemetry on >"$out/usage" 2>&1 || fail "a dry run with --telemetry on failed" "$out/usage"
+grep -q 'usage      a report a day to its makers' "$out/usage" || fail "the plan does not say a usage report is sent" "$out/usage"
+sh "$installer" --dry-run --database-here --telemetry off >"$out/usage" 2>&1 || fail "a dry run with --telemetry off failed" "$out/usage"
+if grep -q 'usage  ' "$out/usage"; then fail "--telemetry could not be taken back" "$out/usage"; fi
 refused "a domain with a space in it" --domain 'sb.example.com evil'
 refused "an admin of no organization" --admin ann@example.com
 refused "everyone joining with no issuer to say who they are" --join acme
@@ -247,6 +254,28 @@ elif grep -q 'from before that' "$out/audit"; then
   printf 'skipped  the check of the audit log: this switchboard is from before it is sent anywhere\n'
 else
   fail "the run with the audit options failed" "$out/audit"
+fi
+
+# Usage reports: off until asked for, kept from run to run once they are, and off again when taken back.
+if grep -q 'SB_TELEMETRY' $dir/compose.yaml $dir/.env; then fail "usage reports are set that nobody asked for" $dir/compose.yaml; fi
+if sh "$installer" "$@" --telemetry on >"$out/usage" 2>&1; then
+  # The first report is ten minutes after a start and this takes seconds, so none is sent. Whatever is wrong
+  # is said only after reports are off again, so that a failure here never leaves a test server reporting.
+  wrong='' shows=''
+  grep -q 'SB_TELEMETRY: "on"' $dir/compose.yaml || wrong="--telemetry on did not reach the switchboard" shows="$out/usage"
+  docker compose -f $dir/compose.yaml exec -T switchboard switchboard telemetry show >"$out/usage-shown" 2>&1 || wrong="the usage report could not be shown" shows="$out/usage-shown"
+  grep -q '^Sent once a day to ' "$out/usage-shown" || wrong="the switchboard does not say its usage report is sent" shows="$out/usage-shown"
+  sh "$installer" "$@" >"$out/usage-kept" 2>&1 || wrong="a run after --telemetry on failed" shows="$out/usage-kept"
+  grep -q '^changed      nothing$' "$out/usage-kept" || wrong="a second run forgot --telemetry on" shows="$out/usage-kept"
+  sh "$installer" "$@" --telemetry off >"$out/usage-none" 2>&1 || fail "--telemetry could not be taken back" "$out/usage-none"
+  [ -z "$wrong" ] || fail "$wrong" "$shows"
+  if grep -q 'SB_TELEMETRY' $dir/compose.yaml; then fail "usage reports outlived being taken back" $dir/compose.yaml; fi
+  ok "usage reports are sent only when asked for, kept through a second run, and taken back"
+elif grep -q 'from before them' "$out/usage"; then
+  sh "$installer" "$@" --telemetry off >"$out/usage-none" 2>&1 || fail "--telemetry could not be taken back" "$out/usage-none"
+  printf 'skipped  the check of usage reports: this switchboard is from before them\n'
+else
+  fail "the run with --telemetry on failed" "$out/usage"
 fi
 
 # A Postgres of the company's own, with a certificate from the company's own authority.

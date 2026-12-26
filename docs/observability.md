@@ -33,16 +33,21 @@ instances:
 They arrive as `harbor.sb_db_up`, `harbor.sb_http_requests.count`, `harbor.sb_task_wait_seconds.bucket` and so on:
 Datadog drops `_total` from a counter and adds `.count`. Datadog bills them as custom metrics.
 
-For the logs, turn on `logs_enabled: true` in `datadog.yaml` and have the Agent read the container. With the
-installer's layout that is a label on the service, or in `conf.d/harbor.d/conf.yaml`:
+For the logs, turn on `logs_enabled: true` in `datadog.yaml` and tell the Agent which container to read. It finds
+one by its image's short name, so in `conf.d/harbor.d/conf.yaml`:
 
 ```yaml
+ad_identifiers:
+  - switchboard
 logs:
-  - type: docker
-    name: harbor-switchboard-switchboard-1
-    service: switchboard
+  - service: switchboard
     source: harbor
 ```
+
+The same can be a label on the container, `com.datadoghq.ad.logs: '[{"source": "harbor", "service": "switchboard"}]'`.
+A `type: docker` entry with only a `name` is not enough: the Agent takes it and reads nothing ("has no container
+identifier" in its own log). An Agent that runs in a container needs `/var/run/docker.sock` and
+`/var/lib/docker/containers` given to it, read-only, as Datadog's own instructions for Docker say.
 
 Datadog reads `timestamp`, `level` and `message` from a JSON line by itself.
 
@@ -138,9 +143,14 @@ An entry can be sent twice, rarely. Each has `audit.id`, which a receiver that m
 
 ## What was tried
 
-The Datadog Agent (7.87) and the Collector (contrib 0.141) were each run against a switchboard with these settings:
-every metric arrived under the names above, and the Collector read each log line's time, level and message. The
-Datadog log settings and the `container` operator were not tried against a real account or Docker's own files.
+The Datadog Agent (7.87) was run in a container beside a switchboard under Docker Compose, with the settings above
+and with a receiver of our own in the place of Datadog's intake: every metric arrived under the names above, and the
+Agent read the container's log and posted each line, audit entries among them, as `source: harbor` and
+`service: switchboard`. The switchboard's own posts of the audit log, to the same receiver at the path of Datadog's
+log intake and with a `DD-API-KEY` header, were taken too, and the ones made while the receiver was down arrived
+once it was up. None of it was tried against a real Datadog account: that an Agent's posts are taken there, and that
+Datadog opens the JSON of a line by itself, rest on Datadog's word. The label was not tried either.
 
-The audit log's posts were tried against a receiver in the switchboard's own tests, which refuses them and then
-takes them. Datadog's intake and Vector were not tried.
+The Collector (contrib 0.141) was run against a switchboard with these settings: every metric arrived, and it read
+each log line's time, level and message. The `container` operator was not tried against Docker's own files, nor was
+Vector tried.

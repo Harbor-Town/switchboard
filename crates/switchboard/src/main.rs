@@ -45,6 +45,10 @@
 //!   SB_AUDIT_WEBHOOK_HEADERS  headers sent with each post, one `Name: value` a line, such as the key it asks for
 //!   SB_AUDIT_KEEP     audit entries older than this are deleted, once every place above has them: `400d` (default:
 //!                     all are kept)
+//!   SB_TELEMETRY      `on`: once a day a usage report goes to the server's makers: its version, its system and a
+//!                     few rough counts, under a random id; never a name, an email, a message or an address
+//!                     (default: off). `switchboard telemetry show` prints the report; docs/telemetry.md
+//!   SB_TELEMETRY_URL  where usage reports are posted (default: https://telemetry.harbor.town/v1/report)
 //!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
 
 use switchboard::limit::{Limits, Net, Rate};
@@ -142,6 +146,20 @@ async fn main() -> anyhow::Result<()> {
                 .map(|s| switchboard::audit_out::keep(&s))
                 .transpose()
                 .map_err(|e| anyhow::anyhow!(e))?,
+            ..Default::default()
+        },
+        telemetry: switchboard::telemetry::Usage {
+            on: match set("SB_TELEMETRY").as_deref().map(str::trim) {
+                None | Some("off") => false,
+                Some("on") => true,
+                Some(other) => anyhow::bail!("SB_TELEMETRY: `{other}` is neither `on` nor `off`"),
+            },
+            url: match set("SB_TELEMETRY_URL") {
+                Some(url) => {
+                    switchboard::telemetry::address(&url).map_err(|e| anyhow::anyhow!("SB_TELEMETRY_URL: {e}"))?
+                }
+                None => switchboard::telemetry::Usage::default().url,
+            },
             ..Default::default()
         },
         admin_token: env("SB_ADMIN_TOKEN", "dev-admin"),

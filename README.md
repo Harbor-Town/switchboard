@@ -307,6 +307,13 @@ first entry, and an entry at least once: each has an `id` to tell a second copy 
 You can also read it yourself: ask again with `after=` set to the last `seq` you have. Entries are numbered with
 no gaps, so nothing is missed.
 
+## Usage reports
+
+A switchboard says nothing to its makers unless you turn that on. With `SB_TELEMETRY=on` (the installer's
+`--telemetry on`) it sends one report a day: its version, its system and a few rough counts such as `6-20` people,
+under a random id. Never a name, an email, a message or an address. `switchboard telemetry show` prints the report,
+`GET /v1/version` says whether a server sends one, and [docs/telemetry.md](docs/telemetry.md) lists every field.
+
 ## Harbor in an editor
 
 `harbor-acp` makes Harbor an agent in any editor that speaks ACP. The editor starts it and talks ACP on stdio; it

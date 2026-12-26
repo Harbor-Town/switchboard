@@ -62,6 +62,9 @@ thing such a client could ask for: a new route, a new field or a new kind
 of event does not raise it, and a client ignores what it does not know. A client that speaks a different number than
 the server says so to its person, with which of the two to update, and does not go on. `version` is for showing.
 
+The answer may also carry `"telemetry": true`, on a server whose owner has it send a daily usage report to the
+switchboard's makers (docs/telemetry.md). It is `false` or missing on one that sends none. It is not in `hello`.
+
 ## Who a post is from
 
 A person's token posts as that person. A runner's token must say which of its agents it posts as, with `"as":

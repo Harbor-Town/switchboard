@@ -183,9 +183,10 @@ async fn caused(State(app): State<Arc<App>>, req: axum::extract::Request, next: 
 }
 
 /// What this server is: its build, and the version of the protocol it speaks. Needs no token, so a client can tell
-/// it is too old or too new for a server before it signs in.
-async fn version() -> Json<Value> {
-    Json(json!({"version": harbor_sdk::VERSION, "protocol": harbor_sdk::PROTOCOL}))
+/// it is too old or too new for a server before it signs in. `telemetry` is whether it sends usage reports to its
+/// makers (src/telemetry.rs), so that whoever uses a server can tell without asking whoever runs it.
+async fn version(State(app): Ctx) -> Json<Value> {
+    Json(json!({"version": harbor_sdk::VERSION, "protocol": harbor_sdk::PROTOCOL, "telemetry": app.telemetry}))
 }
 
 /// The token in the Authorization header.

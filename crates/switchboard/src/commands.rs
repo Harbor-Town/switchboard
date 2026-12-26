@@ -16,6 +16,8 @@ switchboard admin add <email>... --org <slug>  let them sign in to the org as an
 switchboard member add <email>... --org <slug> let them sign in to the org as a member
     --bring-back                               and those among them who were removed from it, too
 switchboard audit export [--day <yyyy-mm-dd>]  print the audit log, one JSON object a line: all of it, or one day's (UTC)
+switchboard telemetry show                     print the usage report this server sends its makers, or would if it were on
+switchboard telemetry forget                   drop the random id its reports are under; the next has a new one
 switchboard --version";
 
 fn said(e: ApiError) -> anyhow::Error {
@@ -65,6 +67,22 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
         return Ok(String::new());
     }
     match (words.as_slice(), org) {
+        (["telemetry", "show"], None) if name.is_none() && !bring_back => {
+            let report = crate::telemetry::report(&pool, crate::telemetry::About::of(cfg)).await?;
+            let sent = if cfg.telemetry.on {
+                format!("Sent once a day to {}, and this is all of it:", crate::telemetry::place(&cfg.telemetry.url))
+            } else {
+                "Not sent: usage reports are off (SB_TELEMETRY). Were they on, this would be all of it:".into()
+            };
+            Ok(format!("{sent}\n{}", serde_json::to_string_pretty(&report)?))
+        }
+        (["telemetry", "forget"], None) if name.is_none() && !bring_back => {
+            Ok(if crate::telemetry::forget(&pool).await? {
+                "the id is dropped: the next report, if any is sent, is a day after the last and under a new one".into()
+            } else {
+                "there is no id: no report was ever shown or sent".into()
+            })
+        }
         (["org", "add", slug], None) if !bring_back => {
             let slug = api::slug(slug).map_err(said)?;
             if db::org_named(&pool, slug).await?.is_some() {
