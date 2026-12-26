@@ -98,6 +98,8 @@ struct Server {
 struct Accounts {
     oidc: Option<crate::OidcConfig>,
     origins: Vec<String>,
+    audit: crate::audit_out::Out,
+    telemetry: crate::telemetry::Usage,
 }
 
 /// One running switchboard: how to stop it, and the thread its runtime is on.
@@ -146,6 +148,8 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
         oidc: accounts.oidc,
         allowed_origins: accounts.origins,
         metrics: Some(metrics),
+        audit: accounts.audit,
+        telemetry: accounts.telemetry,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
@@ -189,9 +193,23 @@ impl TestServer {
     pub async fn trusting(oidc: crate::OidcConfig, origins: &[&str]) -> Self {
         Self::with(
             crate::limit::Limits::off(),
-            Accounts { oidc: Some(oidc), origins: origins.iter().map(|o| (*o).into()).collect() },
+            Accounts {
+                oidc: Some(oidc),
+                origins: origins.iter().map(|o| (*o).into()).collect(),
+                ..Accounts::default()
+            },
         )
         .await
+    }
+
+    /// A server that sends its audit log out as this says.
+    pub async fn sending_audit(audit: crate::audit_out::Out) -> Self {
+        Self::with(crate::limit::Limits::off(), Accounts { audit, ..Accounts::default() }).await
+    }
+
+    /// A server that sends usage reports as this says.
+    pub async fn reporting_usage(telemetry: crate::telemetry::Usage) -> Self {
+        Self::with(crate::limit::Limits::off(), Accounts { telemetry, ..Accounts::default() }).await
     }
 
     async fn with(limits: crate::limit::Limits, accounts: Accounts) -> Self {
@@ -230,6 +248,38 @@ impl TestServer {
     /// This server's database, for tools that connect to it themselves.
     pub fn database_url(&self) -> &str {
         &self.0.database_url
+    }
+
+    /// Take this server's database away, as one that is restarting: its connections end and no new one is let in.
+    /// It comes back only once every connection is gone.
+    pub async fn database_away(&self) {
+        let database = &self.0.database;
+        let mut c = admin_connection().await;
+        c.batch_execute(&format!("ALTER DATABASE {database} ALLOW_CONNECTIONS false")).await.unwrap();
+        #[derive(diesel::QueryableByName)]
+        struct Left {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            n: i64,
+        }
+        // With a time to wait, Postgres answers only once the connection is gone, and false if it is not by then.
+        let left: Left = diesel::sql_query(format!(
+            "SELECT count(*) FILTER (WHERE NOT pg_terminate_backend(pid, 10000)) AS n \
+             FROM pg_stat_activity WHERE datname = '{database}'"
+        ))
+        .get_result(&mut c)
+        .await
+        .unwrap();
+        assert_eq!(left.n, 0, "every connection to the database ended");
+    }
+
+    /// Let connections in again, after `database_away`.
+    pub async fn database_back(&self) {
+        let database = &self.0.database;
+        admin_connection()
+            .await
+            .batch_execute(&format!("ALTER DATABASE {database} ALLOW_CONNECTIONS true"))
+            .await
+            .unwrap();
     }
 
     /// Make it as if the issuer last vouched for everyone this long ago (`2 hours`), and have every open stream

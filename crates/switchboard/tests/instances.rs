@@ -85,3 +85,74 @@ async fn a_stream_closes_when_its_token_is_revoked_on_any_instance() {
         "a stream on another token stays open"
     );
 }
+
+/// Stands between a client and Postgres, and can stop passing anything on without closing either side: a connection
+/// that died without a word, as when a load balancer drops it.
+async fn stallable(database_url: &str) -> (String, tokio::sync::watch::Sender<bool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (before, rest) = database_url.split_once('@').expect("a user in the address");
+    let (real, after) = rest.split_once('/').expect("a database in the address");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("{before}@{}/{after}", listener.local_addr().unwrap());
+    let (stall, stalled) = tokio::sync::watch::channel(false);
+    let real = real.to_owned();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect(&real).await.expect("Postgres is there");
+            let (client_r, client_w) = client.into_split();
+            let (server_r, server_w) = server.into_split();
+            for (mut from, mut to) in [(client_r, server_w), (server_r, client_w)] {
+                let mut stalled = stalled.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        tokio::select! {
+                            // Both ends are kept open and nothing more is read: neither side is told.
+                            _ = async { stalled.wait_for(|s| *s).await.map(|_| ()) } => {
+                                std::future::pending::<()>().await;
+                            }
+                            n = from.read(&mut buf) => match n {
+                                Ok(n) if n > 0 && to.write_all(&buf[..n]).await.is_ok() => {}
+                                _ => return,
+                            },
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (url, stall)
+}
+
+/// The connection that hears the other instances dies without being closed. Nothing would ever be read from it
+/// again, so it is asked on a timer, and when it does not hear it is given up, for the caller to make it again.
+#[tokio::test]
+async fn a_listening_connection_that_died_without_a_word_is_given_up() {
+    use switchboard::db::{self, Heard, Probe};
+    let server = switchboard::testing::TestServer::start().await;
+    let (url, stall) = stallable(server.database_url()).await;
+    let pool = server.pool();
+    let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let up = tokio::sync::watch::Sender::new(false);
+    let (probed_tx, mut probed) = tokio::sync::mpsc::unbounded_channel();
+    let listening = tokio::spawn({
+        let up = up.clone();
+        async move {
+            let on_heard = move || {
+                let _ = probed_tx.send(());
+            };
+            let probe = Probe { pool: &pool, every: Duration::from_millis(100), heard: &on_heard };
+            db::listen(url, switchboard::postgres::Tls::system(), heard_tx, &up, probe).await
+        }
+    });
+    assert!(matches!(tokio::time::timeout(PATIENCE, heard.recv()).await, Ok(Some(Heard::Listening))));
+    // Once when it began to listen, and again for each probe it hears: while it hears them it is kept.
+    for _ in 0..3 {
+        tokio::time::timeout(PATIENCE, probed.recv()).await.expect("it hears its probe").unwrap();
+    }
+    assert!(!listening.is_finished(), "a connection that hears is kept");
+    stall.send_replace(true);
+    let gave_up = tokio::time::timeout(PATIENCE, listening).await.expect("it was given up").unwrap();
+    let why = gave_up.expect_err("a dead connection is an error").to_string();
+    assert!(why.contains("did not hear"), "{why}");
+}

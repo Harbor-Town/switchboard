@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod audit;
+pub mod audit_out;
 pub mod body;
 pub mod commands;
 pub mod db;
@@ -13,6 +14,7 @@ pub mod metrics;
 pub mod oidc;
 pub mod postgres;
 pub mod schema;
+pub mod telemetry;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -46,6 +48,10 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// Where `GET /metrics` is served, for whoever runs this server to watch it (src/metrics.rs). None by default.
     pub metrics: Option<std::net::TcpListener>,
+    /// Where the audit log is sent, and how long it is kept (src/audit_out.rs). Nowhere and for good by default.
+    pub audit: audit_out::Out,
+    /// Whether a usage report goes to the server's makers once a day (src/telemetry.rs). Off by default.
+    pub telemetry: telemetry::Usage,
 }
 
 /// Who is calling. A token belongs to one org, and to either a person or a runner.
@@ -76,6 +82,8 @@ pub struct App {
     /// The issuer this server trusts, if it is set to trust one.
     pub oidc: Option<oidc::Oidc>,
     pub allowed_origins: Vec<String>,
+    /// Whether this server sends usage reports (src/telemetry.rs). Anyone may ask: `GET /v1/version` says.
+    pub telemetry: bool,
     /// What is counted for whoever runs this server (src/metrics.rs).
     pub metrics: metrics::Metrics,
     tokens: Mutex<HashMap<[u8; 32], (Principal, Instant)>>,
@@ -473,6 +481,7 @@ impl App {
             admin_token,
             oidc: None,
             allowed_origins: Vec::new(),
+            telemetry: false,
             metrics: metrics::Metrics::default(),
             tokens: Mutex::default(),
             forgotten: AtomicU64::new(0),
@@ -497,6 +506,10 @@ impl App {
 /// How long `serve` waits to hear announcements before it gives up, having answered nobody. Only metrics are served meanwhile.
 const LISTEN_WITHIN: Duration = Duration::from_secs(30);
 
+/// How often the connection that hears announcements is asked whether it still does (see `db::Probe`). One that
+/// died without a word is made again within twice this.
+const LISTEN_PROBE: Duration = Duration::from_secs(10);
+
 pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Result<()> {
     db::migrate(&cfg.database_url, &cfg.database_tls).await?;
     let pool = db::pool(&cfg.database_url, &cfg.database_tls, cfg.pool)?;
@@ -515,9 +528,11 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
             tracing::warn!("SB_OIDC_JOIN: there is no org {slug} yet, so nobody can join it");
         }
     }
+    let about = telemetry::About::of(&cfg);
     let mut app = App::new(pool, cfg.pool, cfg.admin_token, cfg.limits);
     app.oidc = cfg.oidc.map(oidc::Oidc::new);
     app.allowed_origins = cfg.allowed_origins;
+    app.telemetry = cfg.telemetry.on;
     app.metrics.database = Some((cfg.database_url.clone(), cfg.database_tls.clone()));
     let app = Arc::new(app);
 
@@ -529,7 +544,9 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     tokio::spawn(async move {
         loop {
             let listening = &listening_app.metrics.listening;
-            if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone(), listening).await {
+            let heard = || listening_app.metrics.heard();
+            let probe = db::Probe { pool: &listening_app.pool, every: LISTEN_PROBE, heard: &heard };
+            if let Err(e) = db::listen(url.clone(), tls.clone(), heard_tx.clone(), listening, probe).await {
                 tracing::warn!("listen: {e}; reconnecting");
             }
             listening.send_replace(false);
@@ -599,6 +616,8 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         ),
     }
     tracing::info!("hearing announcements; serving");
+    audit_out::start(&app, cfg.audit);
+    telemetry::start(&app, cfg.telemetry, about);
     // The caller's address is kept with each request, for limiting wrong admin tokens.
     axum::serve(listener, api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())

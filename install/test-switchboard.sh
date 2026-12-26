@@ -53,6 +53,32 @@ refused "emails taken as verified with no issuer to say them" --email-verified a
 refused "a word for --email-verified that it does not know" --issuer https://id.example.com --audience abc --email-verified yes
 sh "$installer" --dry-run --database-here --issuer https://id.example.com --audience abc --email-verified assumed >"$out/assumed" 2>&1 || fail "a dry run with --email-verified assumed failed" "$out/assumed"
 grep -q 'taken as verified' "$out/assumed" || fail "the plan does not say emails are taken as verified" "$out/assumed"
+refused "a word for --log that it does not know" --log xml
+sh "$installer" --dry-run --database-here --log json >"$out/log" 2>&1 || fail "a dry run with --log json failed" "$out/log"
+grep -q 'one JSON object a line' "$out/log" || fail "the plan does not say the logs are JSON" "$out/log"
+refused "a word for --audit-stdout that it does not know" --audit-stdout yes
+refused "an audit address that is no web address" --audit-webhook ftp://logs.example.com
+refused "an audit address with a quote in it" --audit-webhook 'https://logs.example.com/"x'
+refused "a header for an audit address nobody gave" --audit-webhook-header-file /root/header
+refused "a header file not named from the root" --audit-webhook https://logs.example.com/in --audit-webhook-header-file header
+refused "an --audit-keep that is no number of days" --audit-keep 13months
+refused "an --audit-keep of no days" --audit-keep 0d
+refused "an --audit-keep longer than a century" --audit-keep 40000d
+sh "$installer" --dry-run --database-here --audit-stdout on --audit-webhook 'https://logs.example.com/in?ddsource=switchboard' \
+  --audit-webhook-header-file /root/header --audit-keep 400d >"$out/audit" 2>&1 || fail "a dry run with the audit options failed" "$out/audit"
+grep -q 'audit log  printed too' "$out/audit" || fail "the plan does not say the audit log is printed" "$out/audit"
+grep -q 'audit log  posted to https://logs.example.com/in?ddsource=switchboard, with the header in /root/header' "$out/audit" || fail "the plan does not say where the audit log is posted" "$out/audit"
+grep -q 'audit log  entries older than 400d are deleted, once sent' "$out/audit" || fail "the plan does not say how long audit entries are kept" "$out/audit"
+grep -q 'both ways: .* that$' "$out/audit" || fail "the plan does not say that both ways can be each entry twice" "$out/audit"
+sh "$installer" --dry-run --database-here --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit" 2>&1 || fail "a dry run taking the audit options back failed" "$out/audit"
+if grep -q 'audit log' "$out/audit"; then fail "the audit options could not be taken back" "$out/audit"; fi
+refused "a word for --telemetry that it does not know" --telemetry yes
+sh "$installer" --dry-run --database-here >"$out/usage" 2>&1 || fail "a dry run failed" "$out/usage"
+if grep -qi 'usage\|telemetry' "$out/usage"; then fail "a usage report is planned that nobody asked for" "$out/usage"; fi
+sh "$installer" --dry-run --database-here --telemetry on >"$out/usage" 2>&1 || fail "a dry run with --telemetry on failed" "$out/usage"
+grep -q 'usage      a report a day to its makers' "$out/usage" || fail "the plan does not say a usage report is sent" "$out/usage"
+sh "$installer" --dry-run --database-here --telemetry off >"$out/usage" 2>&1 || fail "a dry run with --telemetry off failed" "$out/usage"
+if grep -q 'usage  ' "$out/usage"; then fail "--telemetry could not be taken back" "$out/usage"; fi
 refused "a domain with a space in it" --domain 'sb.example.com evil'
 refused "an admin of no organization" --admin ann@example.com
 refused "everyone joining with no issuer to say who they are" --join acme
@@ -139,6 +165,11 @@ sh "$installer" "$@" --org acme --admin ann@example.com >"$out/third" 2>&1 || fa
 grep -q 'invited already' "$out/third" || fail "the same organization and admin were made again" "$out/third"
 ok "naming the same organization again makes nothing"
 
+sh "$installer" "$@" --admin ann@example.com >"$out/alone" 2>&1 || fail "an admin of the one organization made here needed it named" "$out/alone"
+grep -q '^organization acme, with ann@example.com as an admin$' "$out/alone" || fail "the admin was not taken as acme's" "$out/alone"
+grep -q 'invited already' "$out/alone" || fail "the admin named alone was invited again" "$out/alone"
+ok "an admin named alone is one of the only organization made here"
+
 # What follows needs a switchboard that can be asked what it has, and that reaches Postgres over TLS: 0.2.6 on.
 status=$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:4600/v1/admin/organizations?slug=acme" -H @"$out/admin")
 if [ "$status" != 200 ]; then
@@ -170,6 +201,8 @@ if [ "$(cat "$out/status")" = 200 ]; then
   sh "$installer" "$@" --org later --admin ann@example.com >/dev/null 2>&1 || fail "the same admin could not be named again"
   docker exec harbor-switchboard-switchboard-1 switchboard admin add bob@example.com --org later >"$out/command" 2>&1 || fail "the server's command failed" "$out/command"
   later=$(cat $dir/org.later.id)
+  if sh "$installer" "$@" --admin cy@example.com >"$out/which" 2>&1; then fail "an admin was added with two organizations to choose from" "$out/which"; fi
+  grep -q 'has made acme, later, so say which' "$out/which" || fail "it does not name the organizations to choose from" "$out/which"
   curl -fsS "http://127.0.0.1:4600/v1/admin/orgs/$later/allowed" -H @"$out/admin" >"$out/listed"
   [ "$(tr '{' '\n' <"$out/listed" | grep -c '"role":"admin"')" = 2 ] || fail "the two admins are not on the list, once each" "$out/listed"
   [ ! -e $dir/setup.later.id ] || fail "it made a setup person where none was needed"
@@ -205,6 +238,52 @@ elif grep -q 'from before them' "$out/metrics"; then
   printf 'skipped  the check of metrics: this switchboard is from before them\n'
 else
   fail "the run with --metrics failed" "$out/metrics"
+fi
+
+# The audit log, printed for a collector and posted to an address with its key. Nothing listens at the address: what
+# is checked here is what is kept, and that the switchboard runs with it.
+printf 'DD-API-KEY: test-only\n' >"$out/header"
+if sh "$installer" "$@" --audit-stdout on --audit-webhook 'http://127.0.0.1:9/in?ddsource=switchboard' --audit-webhook-header-file "$out/header" --audit-keep 400d >"$out/audit" 2>&1; then
+  grep -q "^SB_AUDIT_WEBHOOK_HEADERS='DD-API-KEY: test-only'$" $dir/secrets.env || fail "the header was not kept with the secrets" "$out/audit"
+  if grep -q 'test-only' $dir/compose.yaml $dir/settings.env; then fail "the header's key is kept outside the secrets"; fi
+  tries=0
+  until docker logs harbor-switchboard-switchboard-1 2>/dev/null | grep -q '"target":"audit"'; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 30 ] || fail "the audit log was not printed with --audit-stdout on" "$out/audit"
+    sleep 1
+  done
+  sh "$installer" "$@" >"$out/audit-kept" 2>&1 || fail "a run after the audit options failed" "$out/audit-kept"
+  grep -q '^changed      nothing$' "$out/audit-kept" || fail "a second run forgot the audit options" "$out/audit-kept"
+  sh "$installer" "$@" --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit-none" 2>&1 || fail "the audit options could not be taken back" "$out/audit-none"
+  if grep -q 'SB_AUDIT' $dir/compose.yaml $dir/secrets.env $dir/.env; then fail "an audit setting outlived being taken back" $dir/compose.yaml; fi
+  ok "the audit log is printed and posted where asked, its key is kept with the secrets, and all of it is taken back"
+elif grep -q 'from before that' "$out/audit"; then
+  sh "$installer" "$@" --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit-none" 2>&1 || fail "the audit options could not be taken back" "$out/audit-none"
+  printf 'skipped  the check of the audit log: this switchboard is from before it is sent anywhere\n'
+else
+  fail "the run with the audit options failed" "$out/audit"
+fi
+
+# Usage reports: off until asked for, kept from run to run once they are, and off again when taken back.
+if grep -q 'SB_TELEMETRY' $dir/compose.yaml $dir/.env; then fail "usage reports are set that nobody asked for" $dir/compose.yaml; fi
+if sh "$installer" "$@" --telemetry on >"$out/usage" 2>&1; then
+  # The first report is ten minutes after a start and this takes seconds, so none is sent. Whatever is wrong
+  # is said only after reports are off again, so that a failure here never leaves a test server reporting.
+  wrong='' shows=''
+  grep -q 'SB_TELEMETRY: "on"' $dir/compose.yaml || wrong="--telemetry on did not reach the switchboard" shows="$out/usage"
+  docker compose -f $dir/compose.yaml exec -T switchboard switchboard telemetry show >"$out/usage-shown" 2>&1 || wrong="the usage report could not be shown" shows="$out/usage-shown"
+  grep -q '^Sent once a day to ' "$out/usage-shown" || wrong="the switchboard does not say its usage report is sent" shows="$out/usage-shown"
+  sh "$installer" "$@" >"$out/usage-kept" 2>&1 || wrong="a run after --telemetry on failed" shows="$out/usage-kept"
+  grep -q '^changed      nothing$' "$out/usage-kept" || wrong="a second run forgot --telemetry on" shows="$out/usage-kept"
+  sh "$installer" "$@" --telemetry off >"$out/usage-none" 2>&1 || fail "--telemetry could not be taken back" "$out/usage-none"
+  [ -z "$wrong" ] || fail "$wrong" "$shows"
+  if grep -q 'SB_TELEMETRY' $dir/compose.yaml; then fail "usage reports outlived being taken back" $dir/compose.yaml; fi
+  ok "usage reports are sent only when asked for, kept through a second run, and taken back"
+elif grep -q 'from before them' "$out/usage"; then
+  sh "$installer" "$@" --telemetry off >"$out/usage-none" 2>&1 || fail "--telemetry could not be taken back" "$out/usage-none"
+  printf 'skipped  the check of usage reports: this switchboard is from before them\n'
+else
+  fail "the run with --telemetry on failed" "$out/usage"
 fi
 
 # A Postgres of the company's own, with a certificate from the company's own authority.

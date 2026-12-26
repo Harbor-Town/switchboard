@@ -62,6 +62,9 @@ thing such a client could ask for: a new route, a new field or a new kind
 of event does not raise it, and a client ignores what it does not know. A client that speaks a different number than
 the server says so to its person, with which of the two to update, and does not go on. `version` is for showing.
 
+The answer may also carry `"telemetry": true`, on a server whose owner has it send a daily usage report to the
+switchboard's makers (docs/telemetry.md). It is `false` or missing on one that sends none. It is not in `hello`.
+
 ## Who a post is from
 
 A person's token posts as that person. A runner's token must say which of its agents it posts as, with `"as":
@@ -706,7 +709,8 @@ whether it was let. Messages and tasks are not in it: an org's events are their 
 An entry is written with the change it records, in one transaction, so there is no change without its entry. What
 changes nothing, such as revoking a token twice, writes nothing. The server never changes or deletes an entry, and
 the database refuses both, and emptying the table, to anything that has not first said it is pruning old entries
-(`sb.audit_prune`). Nothing in the server prunes yet.
+(`sb.audit_prune`). The server prunes only when it is told how long to keep entries (`SB_AUDIT_KEEP`), and then
+only what it has already sent wherever it was told to send them: see "Sending the log out" below.
 
 | Route | Who | Returns |
 | --- | --- | --- |
@@ -772,6 +776,68 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `agent.made`, `agent.changed` | | `owner`, `runner`, `harness`, `model`; `changed` (which fields, never the instructions) and `runner` |
 | `conversation.member_added`, `conversation.member_removed` | who is in a group changes; the target is the actor | `conversation` |
 | `server_admin.refused` | a wrong admin token is sent (in the server's log) | `method`, `path` |
+
+### Sending the log out
+
+A server can send every entry elsewhere as it is written, so that a company's own log service or SIEM holds the
+record and its retention. Nothing is sent until it is asked for:
+
+- `SB_AUDIT_STDOUT=on` prints each entry on the server's standard output, one JSON object a line, among its log
+  lines. A collector that reads the server's output tells them apart by `"target": "audit"`.
+- `SB_AUDIT_WEBHOOK=https://…` posts entries to that address as a JSON array of the same objects, at most 200 in a
+  post, with `content-type: application/json` and the headers in `SB_AUDIT_WEBHOOK_HEADERS` (one `Name: value` a
+  line: the key the address asks for). Any 2xx answer takes them. Anything else, or no answer in fifteen seconds, and
+  the same entries are posted again, after two seconds at first and up to a minute apart, until they are taken. A
+  redirect is not followed and takes nothing. After a 4xx the other orgs' entries are still posted on that pass;
+  after anything else the pass ends there.
+- `switchboard audit export [--day 2027-01-04]`, run on the server's machine, prints the same lines for every org,
+  for all time or for one UTC day: for a file kept somewhere that cannot be changed.
+
+What is sent for an entry, by all three:
+
+```json
+{
+  "timestamp": "2027-01-04T10:15:00.123456Z",
+  "level": "INFO",
+  "target": "audit",
+  "service": "switchboard",
+  "message": "person.role_changed",
+  "audit": {
+    "id": "…",
+    "org": "…",
+    "seq": 12,
+    "at": "2027-01-04T10:15:00.123456Z",
+    "action": "person.role_changed",
+    "outcome": "ok",
+    "by": {"kind": "person", "id": "…", "name": "ann", "token": "…"},
+    "target": {"kind": "person", "id": "…", "name": "bob"},
+    "from": "203.0.113.7",
+    "client": "Harbor/0.3.2",
+    "request": "…",
+    "detail": {"from": "member", "to": "admin"}
+  }
+}
+```
+
+`audit` is the entry as the routes above return it, with two more fields: `org`, the org's id, or null for the
+server's own entries, and `id`, which is the entry's own and never changes.
+
+- Each org's entries are sent in `seq` order, and a place is sent the whole log that is kept when it is first
+  named. Another address is another place, even one that differs only after the `?`: it is sent the whole log, and
+  the address before it is no longer waited for. Orgs are sent apart, so entries of two orgs may arrive in either
+  order.
+- An entry is sent at least once. One is sent again when the place took a post and the server could not write that
+  down, which is rare: a receiver that must have each once drops an `audit.id` it has seen.
+- How far each place has been sent is kept in the database, so a restart, an upgrade or another instance goes on
+  where the last left off, and of several instances one sends at a time.
+- `SB_AUDIT_KEEP=400d` deletes entries older than that many days, once every place named above has been sent them.
+  With no place named it deletes by age alone. After that an org's log starts at a `seq` above 1, still with no
+  gaps after it. The server takes an entry as sent to its standard output once it is printed: whether a collector
+  read it is not something it can know.
+- The server counts what it sent, what failed and what is waiting (`sb_audit_out_sent_total`,
+  `sb_audit_out_failed_total` and `sb_audit_out_waiting`, each by `to`), where `SB_METRICS` is served.
+
+The fields above `audit` are kept from one version to the next, as the entry's are.
 
 ## Limits
 

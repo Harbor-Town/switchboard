@@ -35,6 +35,7 @@ async fn every_table_has_a_uuid_id_as_its_primary_key() {
             "allowed_email",
             "audit",
             "audit_head",
+            "audit_sent",
             "conversation",
             "conversation_member",
             "enrolment",
@@ -45,6 +46,7 @@ async fn every_table_has_a_uuid_id_as_its_primary_key() {
             "runner",
             "spent_sign_in",
             "task",
+            "telemetry",
             "token"
         ]
     );
@@ -68,6 +70,7 @@ async fn every_row_carries_its_org() {
             "actor",
             "allowed_email",
             "audit",
+            "audit_sent",
             "conversation",
             "conversation_member",
             "enrolment",

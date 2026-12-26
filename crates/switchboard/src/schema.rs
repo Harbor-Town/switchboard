@@ -61,6 +61,15 @@ diesel::table! {
 }
 
 diesel::table! {
+    audit_sent (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        sink -> Text,
+        seq -> Int8,
+    }
+}
+
+diesel::table! {
     conversation (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -194,6 +203,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    telemetry (id) {
+        id -> Uuid,
+        single -> Bool,
+        sent_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
     token (id) {
         id -> Uuid,
         hash -> Bytea,
@@ -224,6 +241,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     allowed_email,
     audit,
     audit_head,
+    audit_sent,
     conversation,
     conversation_member,
     enrolment,
@@ -234,5 +252,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     runner,
     spent_sign_in,
     task,
+    telemetry,
     token,
 );

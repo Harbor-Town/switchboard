@@ -128,6 +128,16 @@ the one the site offers and runs it, passing on whatever it is given.
 - `--metrics 127.0.0.1:4601` serves what the switchboard counts at `http://127.0.0.1:4601/metrics`, for your
   monitoring to read (the README's Watching a switchboard lists it). It needs no token, so give it an address only
   your monitoring reaches.
+- `--log json` has the switchboard log one JSON object a line, for a log collector to read from Docker
+  (docs/observability.md has the collectors' settings). `--log text` goes back to lines for a person.
+- `--audit-stdout on` prints every entry of the audit log among those lines, for the same collector.
+  `--audit-webhook URL` posts every entry to your log service or SIEM instead, or as well, until it is taken, and
+  `--audit-webhook-header-file FILE` gives the header it asks for, such as `DD-API-KEY: …` on FILE's one line: it is
+  kept with the secrets, so delete FILE after. `--audit-keep 400d` deletes entries older than that once they are
+  sent. `off`, `none` and `forever` take each back. docs/observability.md has the addresses for Datadog and others.
+- `--telemetry on` has the switchboard send its makers one usage report a day: version, system and rough counts,
+  under a random id, and never a name, an email or a message. It is off unless you give it, and `--telemetry off`
+  stops it. `docker compose exec switchboard switchboard telemetry show` prints the report (docs/telemetry.md).
 - `--dry-run` prints the plan and changes nothing. A second run keeps every setting and secret, changes only what
   is said, and says `changed      nothing` when that is nothing. A newer installer run on the same machine starts
   the newer switchboard, which applies its own changes to the database.
