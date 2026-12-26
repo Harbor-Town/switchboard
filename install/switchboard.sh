@@ -5,6 +5,9 @@
 #   sh switchboard.sh --database-url-file /root/database-url --domain switchboard.example.com \
 #     --org acme --admin ann@example.com
 #
+# With no options, at a terminal, on a machine with no switchboard yet, it asks for what it needs one question at a
+# time, shows the plan, and changes nothing until you say yes. It then prints the options that say the same.
+#
 # It does the same things in the same order every time, and a second run changes only what is not yet as it should be:
 #
 #   1. checks the machine: Linux, Docker, `docker compose`, curl;
@@ -92,6 +95,7 @@
 #   --image NAME     another image of the switchboard, such as a candidate's or a copy in your own registry. It is
 #                    not kept: each run starts the version its installer pins unless it is told otherwise, which
 #                    is how a newer installer upgrades a switchboard
+#   --guide          ask the questions, on a machine with no switchboard yet: beside it only --dry-run and --image go
 #   --dry-run        print the plan and stop
 set -eu
 
@@ -117,6 +121,178 @@ die() {
   printf 'switchboard.sh: %s\n' "$*" >&2
   exit 1
 }
+
+# What this needs of the machine, asked before anything is changed.
+ready() {
+  [ "$(id -u)" = 0 ] || die "run this as root: it keeps secrets only root can read, and starts containers"
+  command -v docker >/dev/null 2>&1 || die "this needs Docker. Install it first (https://docs.docker.com/engine/install/), then run this again"
+  docker compose version >/dev/null 2>&1 || die "this needs Docker's compose plugin (\`docker compose\`). Docker's own packages have it; on Debian and Ubuntu's, install docker-compose-v2"
+  docker info >/dev/null 2>&1 || die "Docker is installed but not running: start it (systemctl start docker), then run this again"
+  command -v curl >/dev/null 2>&1 || die "this needs curl"
+}
+
+# The questions. They are asked at the terminal itself, since standard input may be the script (curl … | sh).
+guided_file='' guided=0 unfinished=0 same=''
+# What must not outlive this: files that hold a secret, and a terminal that shows nothing typed.
+clean() {
+  [ -z "$guided_file" ] || rm -f "$guided_file"
+  [ "$guided" = 0 ] || stty echo </dev/tty 2>/dev/null || :
+  # The answers are not kept as they were given, so a guided run that stopped part way says how to go on with them.
+  if [ "$guided" = 1 ] && [ "$unfinished" = 1 ]; then
+    grep -q '^DATABASE_URL=' "$DIR/secrets.env" 2>/dev/null && same=$(printf '%s' "$same" | sed 's| --database-url-file /root/database-url||')
+    say ""
+    say "It did not finish. Once what stopped it is put right, run it again with your answers as options:"
+    say "  sh switchboard.sh$same"
+  fi
+  [ ! -d "$DIR" ] || rm -f "$DIR/admin.header" "$DIR/setup.header" "$DIR/answer" 2>/dev/null || :
+}
+trap clean EXIT
+trap 'exit 130' INT TERM HUP
+tell() { printf '%s\n' "$*" >/dev/tty; }
+answer=''
+question() { # question <words> [<what Enter means>]: the answer goes to $answer
+  printf '%s%s ' "$1" "${2:+ [$2]}" >/dev/tty
+  IFS= read -r answer </dev/tty || die "the terminal closed: nothing was changed"
+  answer=${answer:-${2:-}}
+}
+yes_no() { # yes_no <words> <y or n, which Enter means>
+  while :; do
+    question "$1 (y/n)" "$2"
+    case $answer in [Yy] | [Yy][Ee][Ss]) return 0 ;; [Nn] | [Nn][Oo]) return 1 ;; *) tell "  y or n, please." ;; esac
+  done
+}
+pick() { # pick <how many> : one of the choices just listed, 1 when Enter is pressed
+  while :; do
+    question "Which one?" 1
+    case $answer in [1-9]) [ "$answer" -gt "$1" ] || return 0 ;; esac
+    tell "  A number from 1 to $1, please."
+  done
+}
+ask_for() { # ask_for <what> <words>: asked again until it is one
+  while :; do
+    question "$2"
+    case $1 in
+      name) case $answer in *[!a-z0-9.-]* | .* | -* | *. | *..*) ;; ?*.?*) return 0 ;; esac && tell "  A whole name in lower case, such as switchboard.example.com." ;;
+      slug) case $answer in *[!a-z0-9-]* | -* | *- | '' | ?) ;; *) [ ${#answer} -gt 40 ] || return 0 ;; esac && tell "  2 to 40 lower-case letters, digits and hyphens, such as acme." ;;
+      email) case $answer in *[!A-Za-z0-9._%+@-]* | *@*@*) ;; ?*@?*.?*) return 0 ;; esac && tell "  An email address, such as ann@example.com." ;;
+      issuer) case $answer in *[!A-Za-z0-9._~:/-]*) ;; https://?*) return 0 ;; esac && tell "  Its https:// address, as it names itself in its tokens." ;;
+      client) case $answer in *[!A-Za-z0-9._~@:/-]* | '') ;; *) return 0 ;; esac && tell "  The client id it gave the Harbor apps." ;;
+      file) case $answer in *[!A-Za-z0-9._/-]*) ;; /*) [ ! -f "$answer" ] || return 0 ;; esac && tell "  The whole path, from /, of a file that is on this machine." ;;
+    esac
+  done
+}
+
+guide=0
+if [ $# = 0 ] && [ ! -e "$DIR/settings.env" ] && [ -t 1 ]; then guide=1; fi
+case " $* " in *" --guide "*)
+  guide=1 plan_only='' given_image='' was=''
+  for word in "$@"; do
+    if [ "$was" = --image ]; then given_image=$word was='' && continue; fi
+    case $word in
+      --guide) ;;
+      --dry-run) plan_only=1 ;;
+      --image) was=$word ;;
+      *) die "--guide asks for everything else: beside it only --dry-run and --image go, not $word" ;;
+    esac
+  done
+  [ ! -e "$DIR/settings.env" ] || die "there is a switchboard here already, and --guide is for a first install: give what is to change as options (--help lists them)"
+  set -- ${plan_only:+--dry-run} ${given_image:+--image "$given_image"}
+  ;;
+esac
+if [ "$guide" = 1 ] && [ "$(uname -s)" = Linux ]; then
+  (: </dev/tty) 2>/dev/null || die "the questions need a terminal. Without one, give the options: --help lists them"
+  guided=1
+  tell ""
+  tell "This sets up a Harbor switchboard: the server your people and agents talk through."
+  tell "Nothing is changed until you have seen the plan. Enter takes the answer in [brackets]; Ctrl-C stops."
+  tell ""
+  tell "Where will it run?"
+  tell "  1  this machine"
+  tell "  2  AWS, and this is not the machine yet"
+  pick 2
+  if [ "$answer" = 2 ]; then
+    tell ""
+    tell "This does not make anything in AWS for you yet. Make these there, then run this again on the machine:"
+    tell "  - an EC2 instance with Ubuntu 24.04 (t4g.small is enough to start) and Docker with its compose plugin"
+    tell "  - an RDS for PostgreSQL 18 database that the instance can reach on port 5432"
+    tell "  - ports 443 and 80 open to the instance, and a name in your DNS that points at it"
+    tell "The guide: https://harbor.town/docs/switchboard"
+    exit 0
+  fi
+  # Found out now, not after ten questions.
+  case " $* " in *" --dry-run "*) ;; *) ready ;; esac
+
+  tell ""
+  tell "What is it for?"
+  tell "  1  to try it: on this machine alone, with a database here that nothing backs up"
+  tell "  2  for a team: at an address of its own, over HTTPS"
+  pick 2
+  if [ "$answer" = 1 ]; then
+    set -- "$@" --database-here
+  else
+    tell ""
+    ask_for name "The name people will reach it at, such as switchboard.example.com:"
+    set -- "$@" --domain "$answer"
+    if ! yes_no "Can the internet reach this machine at $answer, on ports 80 and 443?" y; then
+      tell "Then Let's Encrypt cannot give it a certificate, and it needs yours for that name."
+      ask_for file "The certificate, as PEM with its chain (its whole path):"
+      set -- "$@" --cert "$answer"
+      ask_for file "Its private key (its whole path):"
+      set -- "$@" --key "$answer"
+    fi
+    tell ""
+    tell "Where is the database? It holds everything, so for a team it should be one that is backed up."
+    tell "  1  a Postgres of ours, 18 or newer, such as Amazon RDS"
+    tell "  2  on this machine, which nothing backs up"
+    pick 2
+    if [ "$answer" = 2 ]; then
+      set -- "$@" --database-here
+    else
+      guided_file=$(umask 077 && mktemp)
+      # Not shown as it is typed, nor between one try and the next: there is a password in it.
+      stty -echo </dev/tty
+      while :; do
+        question "Its address, postgres://user:password@host:5432/database (not shown):"
+        tell ""
+        case $answer in *"'"* | *' '*) tell "  It has a quote or a space in it. Write those as %27 and %20." ;; postgres://?*@?*/?* | postgresql://?*@?*/?*) break ;; *) tell "  An address that starts with postgres:// and ends with the database's name." ;; esac
+      done
+      stty echo </dev/tty
+      printf '%s\n' "$answer" >"$guided_file"
+      answer=''
+      set -- "$@" --database-url-file "$guided_file"
+    fi
+    tell ""
+    tell "How do people sign in?"
+    tell "  1  by invite links"
+    tell "  2  with our own sign-in: Okta, Entra, Keycloak or another OpenID Connect issuer"
+    pick 2
+    if [ "$answer" = 2 ]; then
+      ask_for issuer "The issuer's address:"
+      set -- "$@" --issuer "$answer"
+      ask_for client "The client id it gave the Harbor apps:"
+      set -- "$@" --audience "$answer"
+    fi
+  fi
+
+  tell ""
+  if yes_no "Create your organization now?" y; then
+    ask_for slug "A short name for it, such as acme:"
+    set -- "$@" --org "$answer"
+    ask_for email "The email of its first admin:"
+    set -- "$@" --admin "$answer"
+  fi
+  tell ""
+  if yes_no "Send Harbor's makers a usage report a day? Version, system and rough counts; never names or messages." n; then
+    set -- "$@" --telemetry on
+  fi
+  # The options that say the same, for the plan. The database's address was typed, so its file is one to make.
+  was=''
+  for word in "$@"; do
+    [ "$word" != --dry-run ] || continue
+    [ "$was" != --database-url-file ] || [ -z "$guided_file" ] || word=/root/database-url
+    same="$same $word" was=$word
+  done
+fi
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
 domain='' cert='' key='' bind='' listen='' metrics='' log='' audit_stdout='' audit_webhook='' audit_header_file='' audit_keep='' telemetry='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
@@ -356,7 +532,9 @@ audit_sent=$audit_stdout$audit_webhook
 [ -z "$audit_keep" ] || say "  audit log  entries older than $audit_keep are deleted${audit_sent:+, once sent}"
 [ -z "$telemetry" ] || say "  usage      a report a day to its makers: version, system and rough counts, under a random id; no names"
 if [ "$own_database" = 1 ]; then
-  say "database     yours, named in ${database_file:-$DIR/secrets.env}, over TLS unless its address says otherwise"
+  from="named in ${database_file:-$DIR/secrets.env}"
+  [ -z "$guided_file" ] || from="at the address you typed"
+  say "database     yours, $from, over TLS unless its address says otherwise"
   [ -z "$database_ca" ] || say "  trusting   the certificate authority in $database_ca"
 else
   say "database     $POSTGRES_IMAGE on this machine, to try it out: kept in the Docker volume ${PROJECT}_db, which"
@@ -380,17 +558,22 @@ fi
 if [ -n "$org" ]; then say "organization $org, with ${admin:-no admin yet}${admin:+ as an admin}"; else say "organization none made: --org makes one"; fi
 say "kept in      $DIR, which only root can read"
 say "command      $COMMAND, to add admins and more from this machine"
+if [ "$guided" = 1 ]; then
+  say ""
+  say "The same without the questions, for a script or another machine:"
+  say "  sh switchboard.sh$same"
+fi
 if [ "$dry_run" = 1 ]; then
   say ""
   say "A dry run: nothing was changed."
   exit 0
 fi
 
-[ "$(id -u)" = 0 ] || die "run this as root: it keeps secrets only root can read, and starts containers"
-command -v docker >/dev/null 2>&1 || die "this needs Docker. Install it first (https://docs.docker.com/engine/install/), then run this again"
-docker compose version >/dev/null 2>&1 || die "this needs Docker's compose plugin (\`docker compose\`). Docker's own packages have it; on Debian and Ubuntu's, install docker-compose-v2"
-docker info >/dev/null 2>&1 || die "Docker is installed but not running: start it (systemctl start docker), then run this again"
-command -v curl >/dev/null 2>&1 || die "this needs curl"
+ready
+if [ "$guided" = 1 ]; then
+  tell ""
+  yes_no "Install this?" y || { say "Nothing was changed." && exit 0; }
+fi
 # A candidate's installer is the release's, from before there is one. Only when the registry itself says that there is
 # no such image: one that cannot be reached or is busy says nothing of whether the version is out.
 missing() {
@@ -418,6 +601,7 @@ fi
 step "Secrets and settings"
 # Said outright as well as by the umask: a folder above may hand down other rights (a default ACL, say).
 umask 077
+unfinished=1
 mkdir -p "$DIR"
 chmod 700 "$DIR"
 cd "$DIR"
@@ -446,7 +630,12 @@ if [ -n "$database_file" ]; then
   { grep -v '^DATABASE_URL=' secrets.env || :; printf "DATABASE_URL='%s'\n" "$database_url"; } >secrets.env.new
   chmod 600 secrets.env.new
   mv secrets.env.new secrets.env
-  say "kept         your database's address, in $DIR/secrets.env: delete $database_file now"
+  if [ -n "$guided_file" ]; then
+    rm -f "$guided_file" && guided_file=''
+    say "kept         your database's address, in $DIR/secrets.env"
+  else
+    say "kept         your database's address, in $DIR/secrets.env: delete $database_file now"
+  fi
   database_url=''
 fi
 # The header the audit log's address asks for is a key, so it is kept here. One for another address is let go.
@@ -724,7 +913,6 @@ ask() { # ask <path>: the admin's question; the answer goes to ./answer, and how
 if [ -n "$org" ]; then
   step "The organization"
   sed -n 's/^SB_ADMIN_TOKEN=/authorization: Bearer /p' secrets.env >admin.header
-  trap 'rm -f "$DIR/admin.header" "$DIR/setup.header" "$DIR/answer"' EXIT
   # What each step made is also kept in a file by the organization's name. A switchboard from before it could be
   # asked is taken at those files' word; one that can be asked is believed over them, as they may be from another
   # database.
@@ -829,6 +1017,7 @@ if [ -n "$org" ]; then
   rm -f admin.header setup.header answer
 fi
 
+unfinished=0
 step "Done"
 say "The switchboard is running, and starts again with the machine."
 if [ -n "$address" ]; then
