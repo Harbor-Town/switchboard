@@ -8,6 +8,7 @@
 mod org;
 mod person;
 mod seat;
+mod setup;
 mod talk;
 
 use std::path::PathBuf;
@@ -25,6 +26,9 @@ const CONTAINER: &str = "harbor-switchboard-switchboard-1";
 
 const USAGE: &str = "\
 harbor <command>
+
+Start here:
+  harbor setup                               make this computer a home for an agent of yours: sign in, and talk to it
 
 You:
   harbor login [--url <your switchboard>]    sign in, or sign up; logout, whoami

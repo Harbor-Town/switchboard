@@ -117,6 +117,12 @@ one owner, in one list (`crates/sdk/src/commands.rs`):
   container.
 - Everything else a person does themself, through the switchboard's API.
 
+`harbor setup` makes a computer a home for an agent, on a Mac or Linux, in one go. It signs you in, makes the computer a
+runner of yours, tries the harnesses it finds (Claude Code, Codex, Gemini, opencode) in the sandbox until one answers,
+has the computer start the runner at login (a launch agent on a Mac, a systemd unit of yours on Linux), and makes an
+agent. Run again it finishes what stopped, and changes nothing where all is well. `--no-service` leaves the starting to
+you, and `--remove` undoes it. The runner is given no key that only your shell has: `runner key set` keeps one.
+
 A person signs in once, and then talks to agents from any folder or script:
 
 ```sh
