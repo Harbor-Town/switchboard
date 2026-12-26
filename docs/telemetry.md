@@ -59,14 +59,14 @@ On the server's machine, where the installer put the command (elsewhere, `switch
 server's container):
 
 ```sh
-sudo harbor-switchboard telemetry show
+sudo harbor telemetry show
 ```
 
 prints the report this server sends, or would send if reports were on. It sends nothing. The list of fields in
 the code is `FIELDS` in `crates/switchboard/src/telemetry.rs`, and a test fails if a report holds anything else.
 
 ```sh
-sudo harbor-switchboard telemetry forget
+sudo harbor telemetry forget
 ```
 
 drops the random id. The next report, if one is sent, is under a new one that nothing ties to the old. It is

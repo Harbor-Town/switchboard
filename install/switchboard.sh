@@ -16,8 +16,8 @@
 #   3. writes compose.yaml there: the switchboard, pinned below to one version, and Caddy in front, when you give a
 #      --domain;
 #   4. starts them, to start again with the machine, and waits until the switchboard answers;
-#   5. puts the command harbor-switchboard in /usr/local/bin, which runs the switchboard's own commands in its
-#      container, as in `harbor-switchboard admin add ann@example.com --org acme`;
+#   5. puts the command harbor in /usr/local/bin, which runs the switchboard's own commands in its
+#      container, as in `harbor admin add ann@example.com --org acme`;
 #   6. with --org, makes your organization, and with --admin lets its first admin in by email.
 #
 # The switchboard keeps everything in Postgres (18 or newer), and the database is yours: one your company runs and
@@ -46,7 +46,7 @@
 #                    caused has its request_id (--log text: lines for a person to read, which is the default)
 #   --telemetry on   once a day the switchboard sends its makers a usage report: its version, its system and a
 #                    few rough counts (6-20 people), under a random id. Never a name, an email, a message or an
-#                    address. `harbor-switchboard telemetry show` prints it
+#                    address. `harbor telemetry show` prints it
 #                    (--telemetry off: nothing is sent, which is the default)
 #   --audit-stdout on   every entry of the audit log (who was let in, invited, removed, given a role) is also
 #                    printed, one JSON object a line with "target":"audit", for a log collector that reads the
@@ -113,7 +113,7 @@ CADDY_IMAGE=caddy:2
 # Where it goes.
 DIR=/opt/harbor-switchboard
 PROJECT=harbor-switchboard
-COMMAND=/usr/local/bin/harbor-switchboard
+COMMAND=/usr/local/bin/harbor
 
 say() { printf '%s\n' "$*"; }
 step() { printf '\n== %s\n' "$*"; }
@@ -848,16 +848,19 @@ until curl -fsS -m 5 "http://$local_address/healthz" >/dev/null 2>&1; do
   sleep 2
 done
 say "answering    http://$local_address/healthz"
-# The switchboard's own commands, under a short name. A file of that name that is not this script's is left alone.
-if [ -e "$COMMAND" ] && ! grep -q "^# Written by Harbor's installer" "$COMMAND" 2>/dev/null; then
+# The switchboard's own commands, under a short name. Another program of that name is left alone, here or elsewhere
+# on the PATH, where this one would come before it.
+theirs=$(command -v "${COMMAND##*/}" 2>/dev/null) || theirs=''
+[ -n "$theirs" ] || [ ! -e "$COMMAND" ] || theirs=$COMMAND
+if [ -n "$theirs" ] && ! grep -q "^# Written by Harbor's installer (switchboard.sh)" "$theirs" 2>/dev/null; then
   command="docker exec $PROJECT-switchboard-1 switchboard"
-  say "left alone   $COMMAND, which this did not write: use $command"
+  say "left alone   $theirs, which this did not write: use $command"
 else
   # With no words of its own the program is the server, and one runs in there already.
   cat >command.new <<SHORT
 #!/bin/sh
 # Written by Harbor's installer (switchboard.sh), which writes it anew each run. It runs one of the switchboard's
-# own commands in its container: harbor-switchboard --help lists them.
+# own commands in its container: harbor --help lists them.
 [ \$# -gt 0 ] || set -- --help
 exec docker exec $PROJECT-switchboard-1 switchboard "\$@"
 SHORT
