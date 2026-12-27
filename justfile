@@ -43,13 +43,13 @@ init org="demo":
 harbor *args:
     cargo run -q --release -p harbor -- {{args}}
 
-# Harbor as an ACP agent, the way an editor starts it. Reads .harbor.json, or HARBOR_URL, HARBOR_TOKEN and HARBOR_AGENT.
+# Harbor as an ACP agent, the way an editor starts it, with this folder's .harbor.json.
 acp *args:
-    cargo build -q --release -p harbor-acp && ./target/release/harbor-acp {{args}}
+    cargo build -q --release -p harbor && ./target/release/harbor acp --config .harbor.json {{args}}
 
-# Check harbor-acp as an editor would use it: the runner's probe is the ACP client, and a runner must be hosting the agent.
+# Check `harbor acp` as an editor would use it: the runner's probe is the ACP client, and a runner must be hosting the agent.
 probe-harbor agent="fox" *args:
-    cargo build -q --release -p harbor-acp -p runner && ./target/release/runner probe "./target/release/harbor-acp --agent {{agent}}" {{args}}
+    cargo build -q --release -p harbor -p runner && ./target/release/runner probe "./target/release/harbor acp --config .harbor.json --agent {{agent}}" {{args}}
 
 # Run the runner for the agents in .harbor.json's org. harness: what an agent that names none of its own runs on: mock, claude,
 # codex, gemini, opencode, or a command line.

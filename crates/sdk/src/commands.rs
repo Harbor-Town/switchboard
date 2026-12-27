@@ -18,6 +18,7 @@ pub enum Owner {
 
 pub const COMMANDS: &[(&str, Owner)] = &[
     ("account", Owner::Person),
+    ("acp", Owner::Person),
     ("agent", Owner::Person),
     ("agents", Owner::Person),
     ("ask", Owner::Person),

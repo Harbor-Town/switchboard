@@ -188,6 +188,9 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     if cmd == "whoami" {
         return crate::seat::whoami(here).await;
     }
+    if cmd == "acp" {
+        return crate::acp::acp(args, here).await;
+    }
     if cmd == "agents" {
         return crate::talk::agents(args, here).await;
     }

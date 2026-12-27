@@ -367,27 +367,29 @@ under a random id. Never a name, an email, a message or an address. `switchboard
 
 ## Harbor in an editor
 
-`harbor-acp` makes Harbor an agent in any editor that speaks ACP. The editor starts it and talks ACP on stdio; it
+`harbor acp` makes Harbor an agent in any editor that speaks ACP. The editor starts it and talks ACP on stdio; it
 turns each prompt into a message to a Harbor agent and plays that agent's turn back as ACP updates. The agent runs
 wherever its runner is, on whatever harness that runner uses.
 
 ```
-editor ──ACP──► harbor-acp ──HTTP + WebSocket──► switchboard ──► runner ──ACP──► harness
+editor ──ACP──► harbor acp ──HTTP + WebSocket──► switchboard ──► runner ──ACP──► harness
 ```
 
-It reads `--url` and `--agent`, or `HARBOR_URL`, `HARBOR_TOKEN` (a person's token) and `HARBOR_AGENT`, or
-`.harbor.json` in its working directory. `--config <path>` (or `HARBOR_CONFIG`) says where that file is, so an editor
-that starts it in another folder needs no token in its own settings. For Zed, in `settings.json`:
+It acts as whoever `harbor login` signed in, so no token goes in the editor's settings. For Zed, in `settings.json`:
 
 ```json
 "agent_servers": {
-  "Harbor": {
-    "type": "custom",
-    "command": "/path/to/switchboard/target/release/harbor-acp",
-    "args": ["--config", "/path/to/switchboard/.harbor.json", "--agent", "fox"]
-  }
+  "Harbor": { "type": "custom", "command": "harbor", "args": ["acp", "--agent", "fox"] }
 }
 ```
+
+An editor that does not find `harbor` is given its whole path, which `which harbor` prints. `HARBOR_URL` and
+`HARBOR_TOKEN` (a person's token) stand in for a sign-in, `HARBOR_AGENT` for `--agent`, and `--config <path>` takes the
+address and the token from a `.harbor.json` instead of either.
+
+`harbor-acp`, a download of its own, is the same thing for an editor already set up with it. It knows nothing of
+`harbor login`: it reads `--url` and `--agent`, or those variables, or `.harbor.json` in its working directory or where
+`--config` (or `HARBOR_CONFIG`) says.
 
 - A chat is with one agent, and there are two ways to say which. With `--agent fox`, as above, every chat is with
   `@fox`: one entry in the editor's list per agent. Without `--agent`, a chat starts with no agent, and the org's
@@ -414,6 +416,15 @@ that starts it in another folder needs no token in its own settings. For Zed, in
 just test     # cargo nextest run --workspace, after starting `just test-db`: Postgres in memory on 127.0.0.1:54330,
               # in which each test makes a database of its own
 ```
+
+They are few and fast, and stay so:
+
+- A test is there for something that matters and that no other test covers. Before adding one, look for one that is
+  nearly it, and add a line to that instead. When two show the same thing, one goes.
+- Check a thing once, at the lowest level that shows it. What a unit test shows is not shown again through a server.
+- Nothing waits on a clock when it could wait on what it is waiting for, and what is measured once is measured by hand
+  and written in the pull request, not run by CI for ever.
+- What a change adds to the time `just test` takes is part of the change.
 
 On Linux those of `harbor setup` run an agent in the sandbox, so bubblewrap must be installed and allowed to start.
 
