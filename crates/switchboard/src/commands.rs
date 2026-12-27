@@ -84,7 +84,7 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
             })
         }
         (["org", "add", slug], None) if !bring_back => {
-            let slug = api::slug(slug).map_err(said)?;
+            let slug = api::new_slug(slug).map_err(said)?;
             if db::org_named(&pool, slug).await?.is_some() {
                 return Ok(format!("{slug} is there already"));
             }

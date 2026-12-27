@@ -238,7 +238,8 @@ async fn an_org_and_its_admins_are_added_from_the_servers_command_line() {
     let ann = sign_in(&issuer, &org, "ann@example.test", "ann").await.ok();
     assert_eq!((&ann["org_name"], &ann["person"]["role"]), (&json!("Late Ltd"), &json!("admin")));
     assert_eq!(run(&add).await, "ann@example.test is in late already");
-    run(&["member", "add", "bob@example.test", "eve@example.test", "--org", "late"]).await;
+    // By its id as well as its name.
+    run(&["member", "add", "bob@example.test", "eve@example.test", "--org", ann["org"].as_str().unwrap()]).await;
     let bob = sign_in(&issuer, &org, "bob@example.test", "bob").await.ok();
     assert_eq!(bob["person"]["role"], "member");
     // The running server hears that bob is an admin now: he may do what only one can.

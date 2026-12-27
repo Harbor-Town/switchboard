@@ -36,8 +36,8 @@ the server's admin can change it, and the admin routes take its id after that.
 A handle is 1 to 32 of `a-z`, `0-9`, `_` and `-`, starting with a letter or a digit. It can change; the id cannot.
 
 An org's slug is one DNS label, so a host can use it as the org's name in an address (`acme` in `acme.example.com`):
-1 to 63 of `a-z`, `0-9` and `-`, with a letter or a digit at each end. The server never reads the address a request
-came to. The token alone says which org a request is for.
+1 to 63 of `a-z`, `0-9` and `-`, with a letter or a digit at each end, and never one that reads as an id. The server never
+reads the address a request came to. The token alone says which org a request is for.
 
 ## Transport
 
@@ -680,7 +680,7 @@ until they are allowed again.
 | `POST /v1/allowed/remove` | an admin | `emails` | Takes them off. `{"removed": [...]}`: those that were on it. Someone who has joined is not touched. |
 
 `everyone` is true for the one org, if any, that the server is set to let everyone join whom the issuer signs in
-(`SB_OIDC_JOIN`). They join as members, whether or not the org has an admin yet. Someone an admin removed stays out, until they are
+(`SB_OIDC_JOIN`, by its id or its slug). They join as members, whether or not the org has an admin yet. Someone an admin removed stays out, until they are
 invited or allowed again. They are known by the account they were and the email they had when they were removed:
 someone who has a second account at the issuer under another email can come in as someone new by it, so take them out
 at the issuer as well.

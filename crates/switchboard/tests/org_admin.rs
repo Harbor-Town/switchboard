@@ -105,6 +105,7 @@ async fn a_name_that_is_taken_or_cannot_be_one_is_refused() {
     let admin = server.admin();
     admin.post(&to(&acme, "name"), json!({"slug": "bread", "name": "Acme"})).await.fails(409);
     admin.post(&to(&acme, "name"), json!({"slug": "Not One", "name": "Acme"})).await.fails(422);
+    admin.post(&to(&acme, "name"), json!({"slug": acme.me_id, "name": "An id"})).await.fails(422);
     admin.post(&to(&acme, "name"), json!({"slug": "acme", "name": "  "})).await.fails(422);
     assert_eq!(acme.me.get("/v1/me").await.ok()["org_slug"], "acme");
     // Nobody in the org may, not even its admin.
@@ -161,19 +162,20 @@ async fn an_open_org_is_not_deleted() {
     org.me.get("/v1/directory").await.ok();
 }
 
-/// The issuer lets everyone in to the org of one name, so that name is no other org's to have.
+/// The issuer lets everyone in to the org of one name, so that name is no other org's to have. Set by its id, it is
+/// that org whatever it is called.
 #[tokio::test]
-async fn the_org_everyone_joins_keeps_its_name() {
+async fn the_org_everyone_joins_is_never_another() {
     let issuer = Issuer::start();
-    let oidc = switchboard::OidcConfig {
+    let set_to = |org: &str| switchboard::OidcConfig {
         issuer: issuer.url.clone(),
         audience: AUDIENCE.into(),
         amr: None,
         email_assumed: false,
-        everyone_joins: Some("acme".into()),
+        everyone_joins: Some(org.into()),
         sessions: None,
     };
-    let server = TestServer::trusting(oidc, &[]).await;
+    let server = TestServer::trusting(set_to("acme"), &[]).await;
     let (acme, bread) = (server.org("acme").await, server.org("bread").await);
     let admin = server.admin();
     let why = admin.post(&to(&acme, "name"), json!({"slug": "cake", "name": "Cake"})).await.fails(409);
@@ -183,6 +185,19 @@ async fn the_org_everyone_joins_keeps_its_name() {
     admin.post(&to(&acme, "delete"), json!({})).await.fails(409);
     // What it is shown as is not what it is found by.
     admin.post(&to(&acme, "name"), json!({"slug": "acme", "name": "Everyone"})).await.ok();
+
+    let id = "0199f0aa-0000-7000-8000-000000000001";
+    let server = TestServer::trusting(set_to(id), &[]).await;
+    let mut c = server.pool().get().await.unwrap();
+    let made = "INSERT INTO organization (id, slug, name) VALUES ($1::uuid, 'acme', 'Acme')";
+    diesel::sql_query(made).bind::<Text, _>(id).execute(&mut c).await.unwrap();
+    let at = |what: &str| format!("/v1/admin/orgs/{id}/{what}");
+    server.admin().post(&at("name"), json!({"slug": "cake", "name": "Cake"})).await.ok();
+    server.org("acme").await;
+    let eve = json!({"id_token": issuer.token("eve@example.test"), "handle": "eve"});
+    assert_eq!(Client::new(server.url(), "").post("/v1/sign-in", eve).await.ok()["org"], id);
+    server.admin().post(&at("limits"), json!({"ends_at": PAST})).await.ok();
+    server.admin().post(&at("delete"), json!({})).await.fails(409);
 }
 
 /// When the issuer last vouched for someone goes with the last org they were in.

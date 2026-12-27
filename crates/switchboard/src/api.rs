@@ -327,6 +327,15 @@ fn group_title(s: &str) -> Result<&str, ApiError> {
     }
 }
 
+/// A slug for an org to have from now on. Never one that reads as an id: wherever an org is said by its id or its slug,
+/// that one could only mean the id.
+pub(crate) fn new_slug(s: &str) -> Result<&str, ApiError> {
+    if Uuid::parse_str(s).is_ok() {
+        return Err(ApiError::new(422, format!("`{s}` cannot be a slug: it reads as an id")));
+    }
+    slug(s)
+}
+
 /// An org's slug is one DNS label, so it can be the org's name in an address: 1 to 63 of a-z, 0-9 and `-`, with a
 /// letter or a digit at each end. The database holds the same rule.
 pub(crate) fn slug(s: &str) -> Result<&str, ApiError> {
@@ -1374,7 +1383,9 @@ async fn admin_set_limits(State(app): Ctx, _: Admin, Path(org): Path<String>, Js
     // Tokens refused because it had ended are read again when next shown, and tokens taken until now are too: the other
     // instances hear of it, and this one does not answer before it holds here.
     app.proved();
-    app.forget_token(Uuid::nil());
+    if b.ends_at.is_some() {
+        app.forget_tokens_of(org);
+    }
     Ok(limits_of(org, now))
 }
 
@@ -1394,7 +1405,7 @@ fn not_everyones(app: &App, slug: &str) -> Result<(), ApiError> {
 /// Give an org another slug and name. Nothing in it changes, and whoever is signed in stays so.
 async fn admin_rename_org(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewOrg>) -> Reply {
     let org = id(&org)?;
-    let (slug, name) = (slug(&b.slug)?, name("name", &b.name)?);
+    let (slug, name) = (new_slug(&b.slug)?, name("name", &b.name)?);
     let (was, _) = db::org_info(&app.pool, org).await.map_err(|e| in_org(org, e))?;
     if was != slug {
         not_everyones(&app, &was)?;
@@ -1411,14 +1422,18 @@ async fn admin_delete_org(State(app): Ctx, _: Admin, Path(org): Path<String>) ->
     if app.everyone_joins().is_some_and(|e| e.is(org, &slug)) {
         return Err(ApiError::new(409, "SB_OIDC_JOIN names that org: change that setting first"));
     }
-    let deleted = db::delete_org(&app.pool, org).await.map_err(|e| match e {
-        diesel::result::Error::NotFound => ApiError::new(404, format!("no org has the id {org}")),
-        // Something refers to it that is not deleted with it. That is ours to mend, and it is all still there.
-        e => {
-            tracing::error!("org {org} could not be deleted: {e}");
-            ApiError::new(500, "the org could not be deleted, and nothing of it was")
-        }
-    })?;
+    // Gone on with if whoever asked hangs up, or one too large for their patience would never be deleted.
+    let pool = app.pool.clone();
+    let deleting = audit::spawn(async move { db::delete_org(&pool, org).await });
+    let deleted =
+        deleting.await.map_err(|_| ApiError::new(500, "the org could not be deleted"))?.map_err(|e| match e {
+            diesel::result::Error::NotFound => ApiError::new(404, format!("no org has the id {org}")),
+            // Something refers to it that is not deleted with it. That is ours to mend, and it is all still there.
+            e => {
+                tracing::error!("org {org} could not be deleted: {e}");
+                ApiError::new(500, "the org could not be deleted, and nothing of it was")
+            }
+        })?;
     match deleted {
         db::Deleted::Gone => Ok(Json(json!({"id": org, "deleted": true}))),
         db::Deleted::Open => {
@@ -1428,7 +1443,9 @@ async fn admin_delete_org(State(app): Ctx, _: Admin, Path(org): Path<String>) ->
 }
 
 async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
-    Ok(Json(json!({"id": db::create_org(&app.pool, slug(&b.slug)?, name("name", &b.name)?).await?, "slug": b.slug})))
+    Ok(Json(
+        json!({"id": db::create_org(&app.pool, new_slug(&b.slug)?, name("name", &b.name)?).await?, "slug": b.slug}),
+    ))
 }
 
 #[derive(Deserialize)]

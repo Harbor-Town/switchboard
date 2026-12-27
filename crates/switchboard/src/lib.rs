@@ -344,6 +344,13 @@ impl App {
         let _ = self.revoked.send(id);
     }
 
+    /// The org's tokens are to be read again when next shown to this instance. Its open streams hear from the database.
+    pub fn forget_tokens_of(&self, org: Uuid) {
+        let mut tokens = self.tokens.lock().unwrap();
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
+        tokens.retain(|_, (p, _)| p.org != org);
+    }
+
     /// Count a stream as open for as long as the guard lives. Refused if the caller has as many open as allowed.
     pub fn open_stream(self: &Arc<Self>, who: Who) -> Result<StreamGuard, ApiError> {
         let mut open = self.streams.lock().unwrap();
