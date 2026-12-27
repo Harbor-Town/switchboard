@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use harbor_sdk::shown;
-use serde_json::Value;
+use harbor_sdk::{latest, shown};
 
 use crate::person::{take, take_flag};
 use crate::{CONTAINER, RUNNER, SWITCHBOARD, folder, setup};
@@ -27,7 +26,6 @@ harbor update [--check] [--to <version>] [--image <image>]
 
 /// The switchboard's image, unless its installer was given another.
 const IMAGE: &str = "ghcr.io/harbor-town/switchboard";
-const DOWNLOADS: &str = "https://dl.harbor.town/harbor";
 /// Where a candidate's files are, until it is released.
 const CANDIDATES: &str = "https://github.com/Harbor-Town/switchboard/releases/download";
 
@@ -173,19 +171,20 @@ fn files(version: &str) -> String {
     match std::env::var("HARBOR_DOWNLOADS") {
         Ok(its) if !its.is_empty() => format!("{its}/{version}"),
         _ if version.contains('-') => format!("{CANDIDATES}/v{version}"),
-        _ => format!("{DOWNLOADS}/{version}"),
+        _ => format!("{}/{version}", latest::DOWNLOADS),
     }
 }
 
-/// The newest release, as the site offers it: the app's on a Mac, whose programs are signed with it.
+/// The newest release: the app's on a Mac, whose programs are signed with it. A test signs its own, with the key it names
+/// in `HARBOR_RELEASE_KEY`.
 async fn newest() -> Result<String> {
-    let site = std::env::var("HARBOR_SITE").unwrap_or_else(|_| crate::seat::SITE.into());
-    let url = format!("{site}/install/latest");
-    let said = async { harbor_sdk::tls::client().get(&url).send().await?.error_for_status()?.json::<Value>().await };
-    let said = said.await.with_context(|| format!("could not ask {site} for the newest release"))?;
-    let version = said[if cfg!(target_os = "macos") { "app" } else { "switchboard" }].as_str().unwrap_or_default();
-    number(version).with_context(|| format!("{site} did not say what the newest release is"))?;
-    Ok(version.to_owned())
+    let own =
+        |name: &str, ours: &str| std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| ours.into());
+    let said =
+        latest::read(&own("HARBOR_DOWNLOADS", latest::DOWNLOADS), &own("HARBOR_RELEASE_KEY", latest::KEY)).await?;
+    let version = if cfg!(target_os = "macos") { said.app } else { said.switchboard };
+    number(&version).with_context(|| format!("the newest release is not a version: {}", shown(&version)))?;
+    Ok(version)
 }
 
 pub async fn update(mut args: Vec<String>) -> Result<()> {

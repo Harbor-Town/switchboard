@@ -1,0 +1,74 @@
+//! What Harbor's newest releases are: one small file, `latest.json`, beside the releases' own files, and its signature,
+//! `latest.json.sig`. It is the one place that says so: the app, `harbor update` and harbor.town all read it.
+//!
+//!   {"version": "0.4.2", "url": "https://harbor.town/download", "switchboard": "0.4.3"}
+//!
+//! `version` is the app's, and the Mac's programs come with it. `switchboard` is the switchboard's, which the programs for
+//! Linux and Windows come with. Apps that are out read the first two, so a field may be added and none ever changed.
+//!
+//! It is believed only if the signature was made with Harbor's release key, whose public half is `KEY`: whoever serves the
+//! file, or stands between, can keep the news from arriving but cannot name a release that is not the newest we signed.
+
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
+
+/// Where the releases are, each in a folder of its version, and `latest.json` beside them.
+pub const DOWNLOADS: &str = "https://dl.harbor.town/harbor";
+
+/// The public half of the key it is signed with (Ed25519). The private half is the ship workflow's alone.
+pub const KEY: &str = "pMlgNQYlekxTISASWR16C4JEei2LlwJ71pwsbE/Z2vk=";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Latest {
+    /// The app's version.
+    #[serde(rename = "version")]
+    pub app: String,
+    pub switchboard: String,
+}
+
+/// What a file says, if `signature` is `key`'s for it.
+fn signed(body: &[u8], signature: &[u8], key: &str) -> Result<Latest> {
+    let key = STANDARD.decode(key).context("not a key")?;
+    let signature = STANDARD.decode(signature.trim_ascii()).unwrap_or_default();
+    if aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, key)
+        .verify(body, &signature)
+        .is_err()
+    {
+        bail!("it is not signed by Harbor, so it is not believed");
+    }
+    Ok(serde_json::from_slice(body)?)
+}
+
+/// Read it from the folder the releases are in.
+pub async fn read(downloads: &str, key: &str) -> Result<Latest> {
+    let url = format!("{downloads}/latest.json");
+    let http = crate::tls::http().timeout(std::time::Duration::from_secs(20)).build()?;
+    let get = async |url: &str| http.get(url).send().await?.error_for_status()?.bytes().await;
+    let said = async { signed(&get(&url).await?, &get(&format!("{url}.sig")).await?, key) };
+    said.await.with_context(|| format!("could not learn the newest release from {url}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn only_what_harbors_key_signed_is_believed() {
+        let pair = Ed25519KeyPair::generate().unwrap();
+        let key = STANDARD.encode(pair.public_key().as_ref());
+        let body = br#"{"version": "0.4.2", "url": "https://harbor.town/download", "switchboard": "0.4.3", "more": 1}"#;
+        let signature = STANDARD.encode(pair.sign(body).as_ref()) + "\n";
+        let said = signed(body, signature.as_bytes(), &key).unwrap();
+        assert_eq!(said, Latest { app: "0.4.2".into(), switchboard: "0.4.3".into() });
+
+        let changed = String::from_utf8_lossy(body).replace("0.4.3", "0.4.9");
+        assert!(signed(changed.as_bytes(), signature.as_bytes(), &key).is_err(), "another file under the signature");
+        assert!(signed(body, signature.as_bytes(), KEY).is_err(), "another's key");
+        assert!(signed(body, b"", &key).is_err(), "no signature");
+    }
+}

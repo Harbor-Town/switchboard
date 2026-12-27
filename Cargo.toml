@@ -32,6 +32,8 @@ diesel-async = { version = "0.10", features = ["postgres", "deadpool"] }
 axum = { version = "0.8", features = ["ws"] }
 sha2 = "0.10"
 base64 = "0.22"
+# Already here under rustls: what checks the signature on latest.json.
+aws-lc-rs = "1"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 tower-http = { version = "0.6", features = ["cors"] }
 rstest = "0.29"
