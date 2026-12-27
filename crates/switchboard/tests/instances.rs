@@ -58,6 +58,26 @@ async fn a_stream_on_another_instance_gets_the_post() {
     assert_eq!(s.within(Duration::from_millis(200)).await, None, "and only once");
 }
 
+/// An instance keeps who is in an org in memory, which can be a moment behind the database. A runner's stream does not
+/// go by it: an ask of an agent the runner has just been given comes down it, both live and in what it catches up on.
+#[tokio::test]
+async fn a_runners_stream_knows_its_agents_before_the_instance_does() {
+    use diesel_async::RunQueryDsl;
+    let org = Org::new().await;
+    let elsewhere = org.me.post("/v1/runners", json!({"name": "elsewhere"})).await.ok()["id"].clone();
+    let owl =
+        org.agent_with(json!({"handle": "owl", "runner": elsewhere})).await.ok()["id"].as_str().unwrap().to_owned();
+    let mut live = org.runner.stream(None).await;
+    org.me.get("/v1/directory").await.ok();
+    // Not through the API, so no instance is told: each still has the agent on the other runner.
+    let given = format!("UPDATE actor SET runner_id = '{}' WHERE id = '{owl}'", org.runner_id);
+    diesel::sql_query(given).execute(&mut org.server.pool().get().await.unwrap()).await.unwrap();
+    let asked = org.say(&owl, "hi").await;
+    assert_eq!(live.until(|e| e["kind"] == "message").await, asked, "live");
+    let mut late = org.runner.stream(Some(0)).await;
+    assert_eq!(late.until(|e| e["kind"] == "message").await, asked, "caught up on");
+}
+
 /// Another instance trusted the token a moment ago. It hears of the revoke and refuses it from then on.
 #[tokio::test]
 async fn a_token_revoked_on_one_instance_is_refused_on_another() {

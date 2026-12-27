@@ -378,6 +378,15 @@ async fn readers(app: &App, p: Principal) -> Result<Vec<Uuid>, ApiError> {
     })
 }
 
+/// `readers` for a stream, which passes over for good what they may not read: read from the database each time, as
+/// the directory kept in memory can be a moment behind an agent that was just made, and an ask of it would be lost.
+async fn stream_readers(app: &App, p: Principal) -> Result<Vec<Uuid>, diesel::result::Error> {
+    match p.who {
+        Who::Person(id) => Ok(vec![id]),
+        Who::Runner(r) => db::hosted(&app.pool, p.org, r).await,
+    }
+}
+
 fn no_one(id: Uuid) -> ApiError {
     ApiError::new(404, format!("no one here has the id {id}"))
 }
@@ -1860,9 +1869,10 @@ async fn pump(
     let mut behind = true;
     loop {
         if behind {
-            let readers = readers(&app, p).await.map_err(|ApiError(_, why, _)| anyhow::anyhow!(why))?;
             // Everything up to here is read from the database. The channel has whatever comes after.
             let upto = db::org_seq(&app.pool, p.org).await?;
+            // Read after it: whoever was made by then is among them, so nothing asked of them by then is passed over.
+            let readers = stream_readers(&app, p).await?;
             loop {
                 let rows = db::events_for(&app.pool, p.org, &readers, last, Some(upto), 500).await?;
                 let full = rows.len() == 500;
@@ -1894,7 +1904,7 @@ async fn pump(
                             let moved = f.about.is_some_and(|a| scope.actors.contains(&a) || (f.conversation.is_none() && matches!(p.who, Who::Runner(_))));
                             let stranger = f.conversation.is_some_and(|c| !scope.knows(c) && !strangers.contains(&c));
                             if moved || stranger {
-                                let readers = readers(&app, p).await.map_err(|ApiError(_, why, _)| anyhow::anyhow!(why))?;
+                                let readers = stream_readers(&app, p).await?;
                                 scope = db::scope(&app.pool, p.org, readers).await?;
                                 if moved {
                                     strangers.clear();

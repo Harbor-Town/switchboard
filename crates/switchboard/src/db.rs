@@ -546,6 +546,17 @@ pub async fn actors(pool: &Pool, org: Uuid) -> Result<Vec<Actor>, diesel::result
         .await
 }
 
+/// The agents a runner hosts now, as the database has them.
+pub async fn hosted(pool: &Pool, org: Uuid, runner: Uuid) -> Result<Vec<Uuid>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    actor::table
+        .filter(actor::organization_id.eq(org))
+        .filter(actor::runner_id.eq(runner))
+        .select(actor::id)
+        .load(&mut c)
+        .await
+}
+
 /// Tasks that are not closed, oldest first, that `actors` may know of: those one of them owns, and those in a
 /// conversation one of them is in now. With `assignee`, only that actor's: its inbox.
 pub async fn inbox(
