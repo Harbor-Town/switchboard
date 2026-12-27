@@ -25,6 +25,12 @@ pub fn who_invites() -> String {
     )
 }
 
+/// Whether a switchboard turned someone away because nobody there has invited their email, and not for another reason
+/// that has advice of its own (they were removed, say).
+pub fn not_invited(why: &str) -> bool {
+    why.contains("no invite is open")
+}
+
 /// What a sign-in is for, in the words shown to whoever is signing in.
 pub struct For {
     /// How the line that shows the page begins: "To sign this runner in".
@@ -67,7 +73,12 @@ pub async fn by_invitation(http: &reqwest::Client, url: &str) -> bool {
         return false;
     }
     let asked = http.get(format!("{SITE}/api/config")).timeout(Duration::from_secs(5));
-    answer(asked, "Harbor").await.is_ok_and(|(_, config)| config["sign_up"] == false)
+    answer(asked, "Harbor").await.is_ok_and(|(_, config)| closed(&config))
+}
+
+/// Whether the site says, in its `/api/config`, that nobody signs up there.
+fn closed(config: &Value) -> bool {
+    config["sign_up"] == false
 }
 
 /// Whether a switchboard that is not hosted Harbor's sends people to sign in at hosted Harbor, by any of these addresses.
@@ -156,7 +167,10 @@ pub async fn who(
         if opens && std::io::stdin().is_terminal() {
             print!("Press Enter to sign in in your browser, or Ctrl-C to stop: ");
             std::io::stdout().flush()?;
-            std::io::stdin().read_line(&mut String::new())?;
+            if std::io::stdin().read_line(&mut String::new())? == 0 {
+                println!();
+                bail!("the sign-in was stopped");
+            }
             println!();
         }
     }
@@ -201,7 +215,8 @@ pub async fn who(
             "slow_down" if Instant::now() < until => pause += Duration::from_secs(5),
             "access_denied" => bail!("the sign-in was refused in the browser"),
             "authorization_pending" | "slow_down" | "expired_token" if invited_only => bail!(
-                "nobody signed in before the code ran out. If no mail came, that email has probably not been invited to Harbor: ask for an invite at {ASK_US}. If it came, run `{}` again",
+                "nobody signed in before the code ran out. If no mail came, that email has probably not been invited to Harbor. {}. If it came, run `{}` again",
+                who_invites(),
                 purpose.again
             ),
             "authorization_pending" | "slow_down" | "expired_token" => {
@@ -308,6 +323,15 @@ mod tests {
         #[case] good: bool,
     ) {
         assert_eq!(meant_for(switchboard, &["https://other.example", place]).is_ok(), good);
+    }
+
+    #[rstest]
+    #[case::closed(json!({"sign_up": false}), true)]
+    #[case::open(json!({"sign_up": true}), false)]
+    #[case::not_said(json!({}), false)]
+    #[case::not_an_answer(Value::Null, false)]
+    fn sign_up_is_closed_only_where_the_site_says_so(#[case] config: Value, #[case] is: bool) {
+        assert_eq!(closed(&config), is);
     }
 
     #[test]

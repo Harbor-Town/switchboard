@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use harbor_sdk::settings::Settings;
-use harbor_sdk::signin::{Answer, answer, by_invitation, machine, sign_in, who, who_invites};
+use harbor_sdk::signin::{Answer, answer, by_invitation, machine, not_invited, sign_in, who, who_invites};
 use harbor_sdk::{Client, secret};
 use serde_json::{Value, json};
 
@@ -55,7 +55,7 @@ async fn person(
         Answer::Handle { .. } => bail!(
             "you have not joined an org on this switchboard yet. Accept your invite in the Harbor app or with `harbor login` first, then run this again"
         ),
-        Answer::Refused(403, why) if invited_only => {
+        Answer::Refused(403, why) if invited_only && not_invited(&why) => {
             bail!("the switchboard would not sign you in: {why}. {}", who_invites())
         }
         // Signed up at the sign-in service on the way, perhaps, and in no organization yet: only `harbor login` makes one.

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use harbor_sdk::secret::{self, Kept};
-use harbor_sdk::signin::{Answer, For, answer, by_invitation, machine, sign_in, who, who_invites};
+use harbor_sdk::signin::{Answer, For, answer, by_invitation, machine, not_invited, sign_in, who, who_invites};
 use harbor_sdk::{Client, Error, settings, shown};
 use serde_json::{Value, json};
 
@@ -331,7 +331,7 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
                 println!("{why}");
                 handle = Some(ask("Your handle", "")?);
             }
-            Answer::Refused(403, why) if invited_only => {
+            Answer::Refused(403, why) if invited_only && not_invited(&why) => {
                 bail!("the switchboard would not sign you in: {why}. {}", who_invites())
             }
             Answer::Refused(status, why) => bail!("the switchboard would not sign you in: {status} {why}"),

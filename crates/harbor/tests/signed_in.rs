@@ -294,6 +294,7 @@ async fn a_code_that_ran_out_says_an_invite_may_be_missing_only_where_one_is_nee
     };
     let (_, err) = ran_out(&["login", "--no-browser"], &site(&server, false).await.0).await;
     assert!(err.contains("has probably not been invited") && err.contains("hello@harbor.town"), "{err}");
+    assert!(err.contains("An admin of your organization can invite"), "{err}");
 
     let open = site(&server, true).await.0;
     for args in [&["login", "--no-browser"][..], &["login", "--no-browser", "--url", server.url()]] {
