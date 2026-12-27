@@ -181,7 +181,7 @@ pub struct Actor {
     /// are shown it.
     #[serde(skip)]
     pub email: Option<String>,
-    /// Who a person is at the issuer: the `sub` of the ID token they first signed in with. Shown to nobody.
+    /// Who a person is at the issuer: the `sub` of the ID token they first signed in with. Shown to them alone.
     #[serde(skip)]
     pub subject: Option<String>,
     /// A person's: `admin` or `member`.
@@ -2832,6 +2832,40 @@ pub async fn rename_org(pool: &Pool, org: Uuid, slug: &str, name: &str) -> Resul
             record(c, Entry { org: log, action: "org.renamed", target, detail }).await?;
         }
         Ok(())
+    })
+    .await
+}
+
+/// Give a person of an org another handle and name. They stay who they are. `NotFound` if the org has no such person,
+/// and a unique violation if someone or an agent there has the handle.
+pub async fn name_person(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+    handle: &str,
+    name: &str,
+) -> Result<Actor, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let seq = next_seq(c, org).await?;
+        let was: Actor = actor::table
+            .filter(actor::organization_id.eq(org))
+            .filter(actor::id.eq(id))
+            .filter(actor::kind.eq("person"))
+            .filter(actor::removed_at.is_null())
+            .select(Actor::as_select())
+            .first(c)
+            .await?;
+        let now: Actor = diesel::update(actor::table.find(id))
+            .set((actor::handle.eq(handle), actor::name.eq(name)))
+            .returning(Actor::as_returning())
+            .get_result(c)
+            .await?;
+        logged(c, seq, id, &now).await?;
+        let detail = json!({"handle_before": was.handle, "handle": handle, "name_before": was.name, "name": name});
+        let target = Some(("person", Some(id), handle));
+        record(c, Entry { org: Some(org), action: "person.renamed", target, detail }).await?;
+        Ok(now)
     })
     .await
 }

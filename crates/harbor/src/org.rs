@@ -418,7 +418,7 @@ pub async fn account(args: Vec<String>) -> Result<()> {
     let api = Client::new(text(&me, "url"), text(&me, "person_token"), None);
     // What it is called now: it may have been renamed since they signed in.
     let now = api.get("/v1/me").await.map_err(explained)?;
-    let (org, handle) = (text(&now, "org_slug"), text(&me, "person"));
+    let (org, handle) = (text(&now, "org_slug"), text(&now["person"], "handle"));
     println!(
         "This deletes @{handle} in {org} for good: you are signed out everywhere and your computers stop working for you. What you said stays."
     );

@@ -119,6 +119,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/delete", post(admin_delete_org))
         .route("/v1/admin/orgs/{id}/limits", get(admin_limits).post(admin_set_limits))
         .route("/v1/admin/orgs/{id}/people", get(admin_people).post(admin_person))
+        .route("/v1/admin/orgs/{id}/people/{person}/name", post(admin_name_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
         .route("/v1/tokens", get(my_tokens).post(new_my_token))
         .route("/v1/tokens/{id}/revoke", post(revoke_my_token))
@@ -818,7 +819,12 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
         Who::Person(id) => {
             let dir = app.directory(p.org).await?;
             let person = dir.by_id.get(&id);
-            json!({"org": p.org, "person": person, "email": person.and_then(|a| a.email.as_deref())})
+            json!({
+                "org": p.org,
+                "person": person,
+                "email": person.and_then(|a| a.email.as_deref()),
+                "subject": person.and_then(|a| a.subject.as_deref()),
+            })
         }
         Who::Runner(id) => {
             let dir = app.directory(p.org).await?;
@@ -1451,6 +1457,8 @@ async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
 #[derive(Deserialize)]
 struct Known {
     email: Option<String>,
+    /// Who the issuer says has that email, by its `sub`.
+    subject: Option<String>,
     slug: Option<String>,
 }
 
@@ -1462,12 +1470,13 @@ async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) 
     let found = |organizations: Vec<(Uuid, String, String)>| -> Vec<Value> {
         organizations.into_iter().map(accounts::organization).collect()
     };
+    let subject = q.subject.as_deref();
     match (accounts::given(q.email.as_deref())?, q.slug.as_deref()) {
         (Some(email), None) => {
-            let organizations = found(db::orgs_of(&app.pool, &email, None, app.everyone_joins()).await?);
+            let organizations = found(db::orgs_of(&app.pool, &email, subject, app.everyone_joins()).await?);
             Ok(Json(json!({"email": email, "organizations": organizations})))
         }
-        (None, Some(named)) => {
+        (None, Some(named)) if subject.is_none() => {
             let organizations = found(db::org_named(&app.pool, slug(named)?).await?.into_iter().collect());
             Ok(Json(json!({"slug": named, "organizations": organizations})))
         }
@@ -1523,6 +1532,29 @@ fn in_org(org: Uuid, e: diesel::result::Error) -> ApiError {
         }
         e => e.into(),
     }
+}
+
+#[derive(Deserialize)]
+struct Naming {
+    handle: String,
+    name: String,
+}
+
+/// Give a person of an org another handle and name: for a service that made them before they had said either.
+async fn admin_name_person(
+    State(app): Ctx,
+    _: Admin,
+    Path((org, them)): Path<(String, String)>,
+    Json(b): Json<Naming>,
+) -> Reply {
+    let (org, them) = (id(&org)?, id(&them)?);
+    let (handle, name) = (handle(&b.handle)?, name("name", &b.name)?);
+    let now = db::name_person(&app.pool, org, them, handle, name).await.map_err(|e| match e {
+        diesel::result::Error::NotFound => ApiError::new(404, format!("no person in that org has the id {them}")),
+        e => e.into(),
+    })?;
+    app.directory_changed(org);
+    Ok(Json(json!(now)))
 }
 
 async fn admin_person(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewPerson>) -> Reply {

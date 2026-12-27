@@ -199,14 +199,16 @@ async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, n
     }
 }
 
-/// Keep what the organization is called now, and its id, from what the switchboard says of whoever is signed in.
+/// Keep what the organization and the person are called now, and the organization's id, from what the switchboard says of whoever is signed in.
 fn keep_name(me: &Value) -> Result<()> {
     let Ok(kept) = std::fs::read_to_string(file()) else { return Ok(()) };
     let mut kept: Value = serde_json::from_str(&kept)?;
-    if kept["org"] == me["org_slug"] && kept["org_id"] == me["org"] {
+    let before = kept.clone();
+    (kept["org"], kept["org_id"]) = (me["org_slug"].clone(), me["org"].clone());
+    kept["person"] = me["person"]["handle"].clone();
+    if kept == before {
         return Ok(());
     }
-    (kept["org"], kept["org_id"]) = (me["org_slug"].clone(), me["org"].clone());
     Ok(secret::write_private(&file(), &serde_json::to_string_pretty(&kept)?)?)
 }
 
@@ -238,7 +240,8 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         match api.get("/v1/me").await {
             Ok(me) => {
                 let named = me["org_slug"].as_str().unwrap_or(text("org"));
-                let who = format!("signed in as @{} in {named}, at {}", text("person"), text("url"));
+                let handle = me["person"]["handle"].as_str().unwrap_or(text("person"));
+                let who = format!("signed in as @{handle} in {named}, at {}", text("url"));
                 if url.as_deref().is_some_and(|u| u != text("url"))
                     || org.as_deref().is_some_and(|o| {
                         // The name kept may be one it had before, which `setup` asks by where 0.4.2 kept no id.

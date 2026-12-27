@@ -292,7 +292,7 @@ conversation listing again, as is an event in a conversation it does not know.
 
 | Route | Body | Returns |
 | --- | --- | --- |
-| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "name", "owner", "open_to_org", "keys_only", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
+| `GET /v1/me` | | A person: `{"org", "person", "email", "subject", "token"}`, where `subject` is the `sub` the issuer knows them by, or null for one who never signed in through it. A runner: `{"org", "runner", "name", "owner", "open_to_org", "keys_only", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
 | `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
 | `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. 403 unless the caller may put agents on that runner, see Runners and their owners. |
 | `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model`, `runner` | The agent, changed. For its owner. The id stays. `runner` moves it to another runner the caller may put agents on. |
@@ -460,10 +460,11 @@ These take the server's admin token.
 | Route | Body | Returns |
 | --- | --- | --- |
 | `POST /v1/admin/orgs` | `slug`, `name` | `{"id", "slug"}` |
-| `GET /v1/admin/organizations?email=` | | `{"email", "organizations": [{"id", "slug", "name"}]}`: the organizations the email is known to, as `POST /v1/sign-in/organizations` answers its owner. Percent-encode the email: a bare `+` reads as a space. |
+| `GET /v1/admin/organizations?email=` | | `{"email", "organizations": [{"id", "slug", "name"}]}`: the organizations the email is known to, as `POST /v1/sign-in/organizations` answers its owner. With `&subject=` as well, the `sub` the issuer knows them by, those that account is in under an earlier email are there too. Percent-encode the email: a bare `+` reads as a space. |
 | `GET /v1/admin/organizations?slug=` | | `{"slug", "organizations": [{"id", "slug", "name"}]}`: the organization of that name, or none. For whoever made one and did not hear its id. |
 | `GET /v1/admin/orgs/{id}/people?handle=` | | `{"handle", "people": [...]}`: the person of the org with that handle, as the directory shows them, or none. Never an agent. |
 | `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
+| `POST /v1/admin/orgs/{id}/people/{person}/name` | `handle`, `name` | The person, as the directory shows them. Their id, tokens and everything they said stay. 409 if someone in the org, an agent among them, has the handle. |
 | `GET /v1/admin/orgs/{id}/allowed`, `POST`, `POST …/allowed/remove` | as `/v1/allowed` | The same for the server's admin: how an org gets its first admin, or another, by email alone. Whoever runs the server can do it there with `switchboard admin add <email> --org <slug>`. |
 | `POST /v1/admin/orgs/{id}/runners` | `name`, `owner` (a person's id), optionally `open_to_org`, `days` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`: a runner that person owns, shared with the org if `open_to_org` is true. 422 without `owner`. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
@@ -786,6 +787,7 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `org.deleted` | an org is deleted with everything in it (in the server's log and the org's) | |
 | `person.added` | the server's admin adds a person | `role`, `email` |
 | `person.joined`, `person.came_back` | someone signs in for the first time, or again after being removed | `role`, `invite` |
+| `person.renamed` | the server's admin gives a person another handle or name | `handle_before`, `handle`, `name_before`, `name` |
 | `person.role_changed` | a role changes | `from`, `to`; or `role`, `by: "allowed"` for an email allowed as an admin's |
 | `person.email_changed` | a person's email is set, changed or cleared; the issuer gives their account another; or it goes to a new person who joined with it as another account | `from`, `to`, and `by` for the last two (`issuer`, `another_account`) |
 | `person.account_reset` | an admin has the account at the issuer that a person is forgotten; their tokens and their runners' are revoked | `had_account`, `tokens_revoked`, `enrolments_withdrawn` |

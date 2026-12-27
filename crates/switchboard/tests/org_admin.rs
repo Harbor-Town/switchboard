@@ -228,3 +228,38 @@ async fn a_deleted_org_takes_what_was_known_of_its_people() {
         assert_eq!(proofs().await, left);
     }
 }
+
+/// A service that makes someone before they have said what to be called gives them their handle later. It knows them by
+/// their account at the issuer, whatever their email is.
+#[tokio::test]
+async fn a_person_is_given_another_handle_and_found_by_their_account() {
+    let issuer = Issuer::start();
+    let server = TestServer::with_oidc(&issuer.url, AUDIENCE, None, &[]).await;
+    let (acme, bread) = (server.org("acme").await, server.org("bread").await);
+    acme.agent("fox").await;
+    let admin = server.admin();
+    acme.me.post("/v1/invites", json!({"email": "ann@example.test"})).await.ok();
+    let asked = json!({"id_token": issuer.token("ann@example.test"), "handle": "guest-1", "org": acme.id});
+    let entered = Client::new(server.url(), "").post("/v1/sign-in", asked).await.ok();
+    let ann = Client::new(server.url(), entered["token"].as_str().unwrap());
+    let id = entered["person"]["id"].as_str().unwrap();
+
+    let mut stream = acme.me.stream(None).await;
+    let at = |org: &Org| to(org, &format!("people/{id}/name"));
+    let named = admin.post(&at(&acme), json!({"handle": "ann", "name": "Ann Lee"})).await.ok();
+    assert_eq!((&named["id"], &named["handle"], &named["name"]), (&json!(id), &json!("ann"), &json!("Ann Lee")));
+    assert_eq!(stream.until(|e| e["kind"] == "actor.changed").await["body"]["handle"], "ann");
+    let me = ann.get("/v1/me").await.ok();
+    assert_eq!(me["person"]["handle"], "ann");
+    admin.post(&at(&acme), json!({"handle": "fox", "name": "Ann"})).await.fails(409);
+    admin.post(&at(&bread), json!({"handle": "ann", "name": "Ann"})).await.fails(404);
+    acme.me.post(&at(&acme), json!({"handle": "mine", "name": "Ann"})).await.fails(401);
+
+    let known = async |more: &str| {
+        let path = format!("/v1/admin/organizations?email=ann@new.test{more}");
+        admin.get(&path).await.ok()["organizations"].as_array().unwrap().len()
+    };
+    let subject = me["subject"].as_str().unwrap();
+    assert_eq!((known("").await, known(&format!("&subject={subject}")).await), (0, 1));
+    assert!(acme.me.get("/v1/me").await.ok()["subject"].is_null());
+}
