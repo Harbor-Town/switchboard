@@ -131,6 +131,14 @@ pub fn shown(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
+/// The one of these that someone means by what they typed: its id, or what it is called, which is under `alias`. An id is
+/// looked for first, so nothing can be given a name that is another's id and be taken for it.
+pub fn meant<'a>(all: impl IntoIterator<Item = &'a Value> + Clone, alias: &str, said: &str) -> Option<&'a Value> {
+    let id = said.to_ascii_lowercase();
+    let by_id = all.clone().into_iter().find(|it| it["id"] == id.as_str());
+    by_id.or_else(|| all.into_iter().find(|it| it[alias] == said))
+}
+
 /// The saved file, or nothing if it is missing or not JSON.
 pub fn read_saved(file: &Path) -> Value {
     std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)

@@ -279,7 +279,7 @@ pub async fn sign_in(
         match (status, a["needs"].as_str()) {
             (200..=299, _) => {
                 let slug = a["org_slug"].as_str().unwrap_or_default();
-                if let Some(meant) = org.filter(|meant| *meant != slug) {
+                if let Some(meant) = org.filter(|meant| *meant != slug && a["org"] != **meant) {
                     let (token, id) = (a["token"].as_str().unwrap_or_default(), a["id"].as_str().unwrap_or_default());
                     let _ = Client::new(url, token, None).post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
                     bail!("you are in {slug}, not {meant}");
@@ -288,7 +288,9 @@ pub async fn sign_in(
             }
             (409, Some("org")) if !chosen => {
                 let Some(meant) = org else { return Ok(Answer::WhichOrg(slugs())) };
-                let found = orgs().find(|o| o["slug"] == meant).and_then(|o| o["id"].as_str());
+                // By its id, or by the name someone typed.
+                let found = crate::meant(orgs().collect::<Vec<_>>(), "slug", meant);
+                let found = found.and_then(|o| o["id"].as_str());
                 asked["org"] = json!(found.with_context(|| {
                     format!("you are not in an org called {meant}; you are in: {}", slugs().join(", "))
                 })?);

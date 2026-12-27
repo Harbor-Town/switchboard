@@ -36,7 +36,7 @@ async fn agent(api: &Client, handle: &str) -> Result<Agent> {
     let handle = handle.trim_start_matches('@');
     let dir = api.get("/v1/directory").await.map_err(explained)?;
     let agents = || dir["actors"].as_array().into_iter().flatten().filter(|a| a["kind"] == "agent");
-    let Some(found) = agents().find(|a| a["handle"] == handle) else {
+    let Some(found) = harbor_sdk::meant(agents().collect::<Vec<_>>(), "handle", handle) else {
         let all: Vec<_> = agents().filter_map(|a| a["handle"].as_str()).map(|h| format!("@{h}")).collect();
         if all.is_empty() {
             bail!("there is no agent @{handle}: your organization has no agents yet");

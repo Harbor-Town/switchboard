@@ -238,14 +238,11 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
         Ok::<_, anyhow::Error>(harbor_sdk::tls::connect(req).await?.0)
     };
 
-    // A person types a handle; the switchboard is sent the id the directory gives for it.
+    // A person types a handle or an id; the switchboard is sent the id.
     let id_of = async |handle: &str| {
         let dir = call(http.get(format!("{url}/v1/directory")).bearer_auth(token)).await?;
-        let id = dir["actors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|a| a["handle"] == handle)
+        let actors = dir["actors"].as_array().cloned().unwrap_or_default();
+        let id = harbor_sdk::meant(&actors, "handle", handle.trim_start_matches('@'))
             .with_context(|| format!("no one here is called {handle}"))?["id"]
             .clone();
         Ok::<_, anyhow::Error>(id.as_str().unwrap_or_default().to_owned())
@@ -277,7 +274,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
                     (_, []) => {
                         bail!("you have no runner to put an agent on. `harbor runner login` makes this machine one")
                     }
-                    (Some(n), _) => *mine.iter().find(|r| name(r) == *n).with_context(|| {
+                    (Some(n), _) => harbor_sdk::meant(mine.to_vec(), "name", n).with_context(|| {
                         format!("there is no runner called {n} that you can put an agent on. There is {}", all())
                     })?,
                     (None, [one]) => one,

@@ -146,7 +146,8 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
                 args.extend([flag.to_owned(), value.to_owned()]);
             }
         };
-        again("--org", &before["org"]);
+        // What 0.4.2 and before kept has only its name.
+        again("--org", if before["org_id"].is_string() { &before["org_id"] } else { &before["org"] });
         if !before["url"].as_str().is_some_and(harbor_sdk::signin::is_harbors) {
             again("--url", &before["url"]);
         }
@@ -239,7 +240,7 @@ async fn this_computer(api: &Client, runner: &Path, who: &Value, name: Option<St
         let it = all.iter().find(|r| here && r["id"] == id.as_str());
         if it.is_none() && (!here || org != text(&who["org_slug"])) {
             bail!(
-                "this computer hosts agents for {org}, at {}, and you are signed in somewhere else. `harbor runner logout` first, to have it host yours here",
+                "this computer hosts agents for {org}, at {}, and it is not one of the computers where you are signed in. `harbor runner logout` first, to have it host yours here",
                 settings.url
             );
         }
@@ -394,7 +395,7 @@ async fn first_agent(api: &Client, runner: &str, named: Option<String>) -> Resul
     let handle = |a: &Value| a["handle"].as_str().unwrap_or_default().to_owned();
     let mut living =
         actors.iter().filter(|a| a["kind"] == "agent" && a["runner"] == runner && a["removed_at"].is_null());
-    if let Some(it) = living.find(|a| named.as_ref().is_none_or(|n| handle(a) == *n)) {
+    if let Some(it) = living.find(|a| named.as_ref().is_none_or(|n| a["id"] == n.as_str() || handle(a) == *n)) {
         return Ok((handle(it), it["harness"].as_str().map(shown)));
     }
     let taken = |h: &str| actors.iter().any(|a| a["handle"] == h);

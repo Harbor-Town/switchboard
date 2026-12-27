@@ -40,7 +40,7 @@ impl Org {
 
     fn named(&self, handle: &str) -> Option<&Value> {
         let handle = handle.trim_start_matches('@');
-        self.actors.iter().find(|a| a["handle"] == handle)
+        harbor_sdk::meant(&self.actors, "handle", handle)
     }
 
     fn actor(&self, handle: &str) -> Result<&Value> {
@@ -69,9 +69,9 @@ impl Org {
     pub async fn group(&self, title: &str) -> Result<Value> {
         let title = title.strip_prefix("group:").unwrap_or(title);
         let groups = self.conversations().await?;
-        groups
-            .into_iter()
-            .find(|c| c["kind"] == "group" && c["title"] == title)
+        let groups: Vec<Value> = groups.into_iter().filter(|c| c["kind"] == "group").collect();
+        harbor_sdk::meant(&groups, "title", title)
+            .cloned()
             .with_context(|| format!("you are in no group called {title}. `harbor groups` lists yours"))
     }
 
@@ -102,7 +102,7 @@ fn asked<'a>(said: &str, members: &[&'a Value]) -> Vec<&'a str> {
     for word in said.split_whitespace() {
         let Some(handle) = word.strip_prefix('@') else { continue };
         let handle = handle.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
-        if let Some(a) = members.iter().find(|a| a["handle"] == handle)
+        if let Some(a) = harbor_sdk::meant(members.to_vec(), "handle", handle)
             && !to.contains(&text(a, "id"))
         {
             to.push(text(a, "id"));
@@ -380,9 +380,9 @@ pub async fn computer(mut args: Vec<String>, here: bool) -> Result<()> {
             let org = Org::read(here).await?;
             let runners = list(&org.api.get("/v1/runners").await.map_err(explained)?, "runners");
             let coming = list(&org.api.get("/v1/enrolments").await.map_err(explained)?, "enrolments");
-            let path = if let Some(r) = runners.iter().find(|r| r["name"] == *name) {
+            let path = if let Some(r) = harbor_sdk::meant(&runners, "name", name) {
                 format!("/v1/runners/{}/remove", text(r, "id"))
-            } else if let Some(e) = coming.iter().find(|e| e["name"] == *name) {
+            } else if let Some(e) = harbor_sdk::meant(&coming, "name", name) {
                 format!("/v1/enrolments/{}/withdraw", text(e, "id"))
             } else {
                 bail!("there is no computer called {name}. `harbor computers` lists them");

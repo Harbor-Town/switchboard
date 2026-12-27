@@ -261,6 +261,17 @@ async fn someone_new_to_harbor_makes_their_organization() {
     run(to_site(&["logout"]), "").await;
     let (code, said, err) = login(&server, to_site(&["login", "--no-browser"]), "new@example.test", "").await;
     assert!(code == Some(0) && said.contains("Signed in as @new"), "{said}{err}");
+
+    // An organization is asked for by its id, whatever it is called by then.
+    let id = kept(dir)["org_id"].as_str().unwrap().to_owned();
+    let bread = json!({"slug": "bread", "name": "Bread"});
+    server.admin().post(&format!("/v1/admin/orgs/{id}/name"), bread).await.ok();
+    site.made.lock().unwrap()[0]["slug"] = json!("bread");
+    run(to_site(&["logout"]), "").await;
+    let (code, said, err) =
+        login(&server, to_site(&["login", "--no-browser", "--org", &id]), "new@example.test", "").await;
+    assert!(code == Some(0) && said.contains("Signed in as @new"), "{said}{err}");
+    assert_eq!((&kept(dir)["org"], &kept(dir)["org_id"]), (&json!("bread"), &json!(id)));
 }
 
 #[tokio::test]
@@ -434,9 +445,10 @@ async fn an_ask_with_no_answer_fails_and_prints_none() {
 #[tokio::test]
 async fn an_ask_can_be_left_to_the_agent() {
     let org = Org::new().await;
-    org.agent("fox").await;
+    let fox = org.agent("fox").await;
     let dir = signed_in(&org);
-    let (code, out, err) = run(harbor(dir.path(), &["ask", "--no-wait", "fox", "later"]), "").await;
+    // By its id, which is as good as its handle anywhere.
+    let (code, out, err) = run(harbor(dir.path(), &["ask", "--no-wait", &fox, "later"]), "").await;
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(org.task(out.trim()).await["state"], "open");
     let (_, out, _) = run(harbor(dir.path(), &["agents"]), "").await;

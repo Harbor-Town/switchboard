@@ -138,6 +138,8 @@ harbor computer add shed                      # the line to run on another compu
 harbor invite bob@example.com                 # on hosted Harbor they are mailed how to join
 ```
 
+Wherever a command takes the name of an agent, a person, a group, a computer or an organization, it takes its id too.
+
 `harbor help` has the rest. What a person can do through the API and the command for it are one list (`ABILITIES` in
 `crates/sdk/src/commands.rs`), for the Harbor app to be held to: it may do nothing for a person that `harbor` cannot.
 

@@ -67,7 +67,7 @@ The runner on this machine, which hosts agents:
 
 The switchboard on this machine, for whoever runs the server (with sudo):
   harbor org add <slug> [--name <name>]      make an organization
-  harbor admin|member add <email>... --org <slug> [--bring-back]
+  harbor admin|member add <email>... --org <slug or id> [--bring-back]
                                              let them in; --bring-back, those who were removed too
   harbor audit export [--day <yyyy-mm-dd>]   print the audit log
   harbor telemetry show|forget               the usage report

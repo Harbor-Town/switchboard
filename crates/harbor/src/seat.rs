@@ -194,6 +194,17 @@ async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, n
     }
 }
 
+/// Keep what the organization is called now, and its id, from what the switchboard says of whoever is signed in.
+fn keep_name(me: &Value) -> Result<()> {
+    let Ok(kept) = std::fs::read_to_string(file()) else { return Ok(()) };
+    let mut kept: Value = serde_json::from_str(&kept)?;
+    if kept["org"] == me["org_slug"] && kept["org_id"] == me["org"] {
+        return Ok(());
+    }
+    (kept["org"], kept["org_id"]) = (me["org_slug"].clone(), me["org"].clone());
+    Ok(secret::write_private(&file(), &serde_json::to_string_pretty(&kept)?)?)
+}
+
 /// `harbor login`: sign in, joining an organization or making one on the way if there is none, and keep it.
 pub async fn login(mut args: Vec<String>) -> Result<()> {
     let url = take(&mut args, "--url").map(|u| address(&u));
@@ -220,12 +231,16 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         let text = |key: &str| p[key].as_str().unwrap_or_default();
         let api = Client::new(text("url"), text("person_token"), None);
         match api.get("/v1/me").await {
-            Ok(_) => {
-                let who = format!("signed in as @{} in {}, at {}", text("person"), text("org"), text("url"));
-                if url.as_deref().is_some_and(|u| u != text("url")) || org.as_deref().is_some_and(|o| o != text("org"))
+            Ok(me) => {
+                // It may have been given another name since, and either is meant for it.
+                let named = me["org_slug"].as_str().unwrap_or(text("org"));
+                let who = format!("signed in as @{} in {named}, at {}", text("person"), text("url"));
+                if url.as_deref().is_some_and(|u| u != text("url"))
+                    || org.as_deref().is_some_and(|o| me["org"] != o && o != text("org") && o != named)
                 {
                     bail!("you are already {who}. `harbor logout` first, to sign in somewhere else");
                 }
+                keep_name(&me)?;
                 println!("You are already {who}.");
                 return Ok(());
             }
@@ -297,13 +312,15 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
                 None if slugs.len() == 1 => slugs[0].clone(),
                 None => choose(&slugs)?,
             };
-            let its = orgs.iter().find(|o| o["slug"] == slug.as_str()).with_context(|| {
+            // By its id, as this computer keeps it, or by the name someone typed.
+            let its = harbor_sdk::meant(orgs, "slug", &slug).with_context(|| {
                 format!("you are not in an organization called {slug}; you are in: {}", slugs.join(", "))
             })?;
+            let id = its["id"].as_str().unwrap_or(&slug).to_owned();
             if let Some(url) = its["url"].as_str() {
                 at = url.to_owned();
             }
-            org = Some(slug);
+            org = Some(id);
         }
         at = at.trim_end_matches('/').to_owned();
         through = Some(site);
@@ -345,8 +362,7 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     }
     let (slug, person) = (text(&got["org_slug"]), text(&got["person"]["handle"]));
     let at_rest = place();
-    let person_file =
-        json!({"url": at, "org": slug, "person": person, "token_id": id, "token": at_rest, "site": through});
+    let person_file = json!({"url": at, "org": slug, "org_id": got["org"], "person": person, "token_id": id, "token": at_rest, "site": through});
     let api = Client::new(&at, &token, None);
     let saved = at_rest
         .save_for(&token, &at)

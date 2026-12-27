@@ -78,6 +78,10 @@ async fn a_new_computer_gets_an_agent_that_answers_and_asking_again_makes_no_sec
     let (ok, said) = harbor(dir.path(), &["setup", "--no-service"]).await;
     assert!(ok, "{said}");
     assert_eq!(on_it(&org, "laptop").await, (1, vec!["scout".to_owned()]));
+    // What it is called now is kept, so that signing in again later asks for the org by a name it has.
+    let kept: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("harbor").join("person.json")).unwrap()).unwrap();
+    assert_eq!((&kept["org"], &kept["org_id"]), (&json!("bread"), &json!(org.id)));
 
     let _runner = at(&runner_program(), dir.path(), &["run"]).stderr(Stdio::null()).spawn().unwrap();
     let (ok, said) = harbor(dir.path(), &["ask", "scout", "hello there"]).await;
