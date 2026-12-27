@@ -108,8 +108,7 @@ with a reply that says it was cut short.
 
 ## The command harbor
 
-`harbor` is one program, whichever installer put it on a Linux machine: the runner's or the switchboard's. (On Windows it
-is in the runner's download, and the installer does not put it on the machine yet.) A word after it has
+`harbor` is one program, whichever installer put it on a machine: the runner's or the switchboard's. A word after it has
 one owner, in one list (`crates/sdk/src/commands.rs`):
 
 - `harbor runner ...` is handed to the runner on the machine, as in `harbor runner config`. `runner` works as before.
@@ -117,7 +116,7 @@ one owner, in one list (`crates/sdk/src/commands.rs`):
   container.
 - Everything else a person does themself, through the switchboard's API.
 
-`harbor setup` makes a computer a home for an agent, on a Mac or Linux, in one go. It signs you in, makes the computer a
+`harbor setup`, which `install/computer.sh` ends in, makes a computer a home for an agent, on a Mac or Linux, in one go. It signs you in, makes the computer a
 runner of yours, tries the harnesses it finds (Claude Code, Codex, Gemini, opencode) in the sandbox until one answers,
 has the computer start the runner at login (a launch agent on a Mac, a systemd unit of yours on Linux), and makes an
 agent. Run again it finishes what stopped, and changes nothing where all is well. `--no-service` leaves the starting to

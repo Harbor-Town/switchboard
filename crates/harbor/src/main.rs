@@ -20,7 +20,9 @@ use harbor_sdk::commands::{Owner, owner};
 /// Where the switchboard's installer keeps what it made. Only root can look inside, but anyone can see it is there.
 const SWITCHBOARD: &str = "/opt/harbor-switchboard";
 /// Where the runner's installer puts the runner.
-const RUNNER: &str = "/opt/harbor/bin";
+const RUNNER: &str = if cfg!(windows) { r"C:\Program Files\Harbor\bin" } else { "/opt/harbor/bin" };
+/// Where it keeps that runner's settings and token on Windows, where only administrators can look.
+const WINDOWS_SETTINGS: &str = r"C:\ProgramData\Harbor";
 /// The switchboard's container, as its installer names it.
 const CONTAINER: &str = "harbor-switchboard-switchboard-1";
 
@@ -92,7 +94,19 @@ fn run(args: Vec<String>) -> Result<()> {
                         "there is no runner on this machine. To host agents here: https://harbor.town/docs. On a Mac it comes with the Harbor app"
                     );
                 };
-                return become_(Command::new(program).args(&args[1..]));
+                let mut command = Command::new(&program);
+                // What it starts needs Node, which may be one that only Harbor's installer knows of.
+                if cfg!(unix) {
+                    command.env("PATH", setup::path());
+                }
+                // The machine's own runner on Windows, not one of whoever types this.
+                if cfg!(windows)
+                    && program.starts_with(RUNNER)
+                    && std::env::var_os("HARBOR_HOME").is_none_or(|home| home.is_empty())
+                {
+                    command.env("HARBOR_HOME", WINDOWS_SETTINGS).env("HARBOR_TOKEN_STORE", "file");
+                }
+                return become_(command.args(&args[1..]));
             }
             Some(Owner::Switchboard) => {
                 if !folder("HARBOR_SWITCHBOARD_DIR", SWITCHBOARD).is_dir() {

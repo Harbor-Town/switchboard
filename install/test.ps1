@@ -55,6 +55,14 @@ if (-not ((Get-Content -Raw "$out\tampered") -match 'is not the file this')) { F
 if (Test-Path "$prefix\node") { Fail 'a Node with another SHA-256 was left on the machine' }
 Ok 'a download with another SHA-256 is refused and nothing of it is kept'
 
+# The machine's Path as it is kept, with a variable in it, which is to be there still when harbor's folder is added: by the next
+# run, which gets as far as the programs.
+$environment = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($environment, $true)
+$before = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames').TrimEnd(';') + ';%SystemRoot%\harbor-test'
+$key.SetValue('Path', $before, 'ExpandString')
+$key.Close()
+
 # Any user can make a folder in C:\ProgramData: one that is not the system's or the administrators' is not taken.
 $settings = Join-Path $env:ProgramData 'Harbor'
 New-Item -ItemType Directory -Path $settings | Out-Null
@@ -71,6 +79,17 @@ if ((& "$prefix\node\node.exe" --version) -ne "v$nodeVersion") { Fail "Node is n
 if (-not (Get-ScheduledTask -TaskName HarborRunner -ErrorAction SilentlyContinue)) { Fail 'there is no task' "$out\first" }
 if (-not (Select-String -Quiet -SimpleMatch 'not signed in' "$out\first")) { Fail 'it did not say that nothing is signed in' "$out\first" }
 Ok "it installs the runner $runnerVersion and Node $nodeVersion, and makes the task"
+
+# The command harbor comes with the runner from 0.4.2 on.
+if ([version]$runnerVersion -ge [version]'0.4.2') {
+    if (-not ((& "$prefix\command\harbor.exe" --version) -like "harbor $runnerVersion*")) { Fail "harbor is not $runnerVersion" "$out\first" }
+    if (-not ((& "$prefix\command\harbor.exe" runner --version) -like "runner $runnerVersion*")) { Fail 'harbor does not reach the runner' "$out\first" }
+    if (-not ((& "$prefix\command\harbor.exe" runner config path) -like "$settings\*")) { Fail "harbor runner is not on the machine's own settings: $(& "$prefix\command\harbor.exe" runner config path)" }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($environment)
+    $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    if ($path -ne "$before;$prefix\command" -or $key.GetValueKind('Path') -ne 'ExpandString') { Fail "the machine's Path was '$before' and is '$path'" }
+    Ok 'it puts the command harbor on the machine, and leaves the rest of its Path as it was'
+}
 
 if (-not (Install $installer "$out\second")) { Fail 'a second run failed' "$out\second" }
 if (-not (Select-String -Quiet -Pattern '^changed      nothing' "$out\second")) { Fail 'a second run changed something' "$out\second" }
