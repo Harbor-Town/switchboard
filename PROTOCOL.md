@@ -30,8 +30,8 @@ handle. `(org, seq)` is the only order there is. A client that remembers the las
 
 Every actor, runner, conversation and task has an `id`, a UUID that never changes. **A request names things by id.** A handle
 is a label for people to read and type. A client turns a handle into an id with `GET /v1/directory` before it posts,
-and a handle where an id belongs gets a 422. That holds for the org too: its `slug` is given once, when it is made,
-and the admin routes take its id after that.
+and a handle where an id belongs gets a 422. That holds for the org too: its `slug` is given when it is made, only
+the server's admin can change it, and the admin routes take its id after that.
 
 A handle is 1 to 32 of `a-z`, `0-9`, `_` and `-`, starting with a letter or a digit. It can change; the id cannot.
 
@@ -472,6 +472,8 @@ These take the server's admin token.
 | `POST /v1/admin/orgs/{id}/tokens/revoke-all` | `person` or `runner` (an id) | Revokes every working token of that holder. |
 | `POST /v1/admin/orgs/{id}/asks` | `paused` (true or false), optionally `reason` (1 to 500 characters, only when pausing) | `{"id", "asks_paused_since", "asks_paused_reason"}`, both null once resumed. Pausing again keeps when it began and takes the new reason. |
 | `GET /v1/admin/orgs/{id}/limits`, `POST` | for the post, `most_people` (1 to 1000000, or null for no limit), `ends_at` (a time, or null for never); what is left out stays as it is | `{"id", "most_people", "ends_at", "people", "places_held"}`: see Limits on an org. |
+| `POST /v1/admin/orgs/{id}/name` | `slug`, `name` | `{"id", "slug", "name"}`. The org's id and everything in it stay, and every token goes on working. The old slug is free for another org from then on. 409 if another org has the new one. A client that kept the slug shows the new one from its next `GET /v1/me`. |
+| `POST /v1/admin/orgs/{id}/delete` | `slug` | `{"id", "deleted": true}`: the org and everything in it is deleted, for good. `slug` is the org's, so that a wrong id deletes nothing: 409 if it is not. 409 too if the org is open: set its `ends_at` first, which stops everyone who is signed in. Its audit log stays, under its id, for as long as the server keeps entries. It holds the names and emails of who did what, and nothing that was said. |
 
 ### Limits on an org
 
@@ -780,6 +782,8 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `org.made` | an org is made (in the server's log and the org's) | `name` |
 | `org.asks_paused`, `org.asks_resumed` | asks to agents are paused or resumed | `reason` |
 | `org.limits_changed` | how many people an org has room for, or when it closes, is changed | `most_people`, `ends_at` |
+| `org.renamed` | an org is given another slug or name (in the server's log and the org's) | `slug_before`, `slug`, `name_before`, `name` |
+| `org.deleted` | an org is deleted with everything in it (in the server's log and the org's) | |
 | `person.added` | the server's admin adds a person | `role`, `email` |
 | `person.joined`, `person.came_back` | someone signs in for the first time, or again after being removed | `role`, `invite` |
 | `person.role_changed` | a role changes | `from`, `to`; or `role`, `by: "allowed"` for an email allowed as an admin's |

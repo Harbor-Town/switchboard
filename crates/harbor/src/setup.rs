@@ -234,13 +234,16 @@ async fn this_computer(api: &Client, runner: &Path, who: &Value, name: Option<St
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     if let Some(id) = settings.runner {
         let org = settings.org.unwrap_or_default();
-        if settings.url.trim_end_matches('/') != api.url() || org != text(&who["org_slug"]) {
+        let here = settings.url.trim_end_matches('/') == api.url();
+        // It is found by its id: the org may have another name since this was kept.
+        let it = all.iter().find(|r| here && r["id"] == id.as_str());
+        if it.is_none() && (!here || org != text(&who["org_slug"])) {
             bail!(
                 "this computer hosts agents for {org}, at {}, and you are signed in somewhere else. `harbor runner logout` first, to have it host yours here",
                 settings.url
             );
         }
-        let Some(it) = all.iter().find(|r| r["id"] == id.as_str()) else {
+        let Some(it) = it else {
             bail!("this computer was removed from {org}. `harbor runner logout`, then run this again to add it anew");
         };
         if !it["owner"].is_null() && it["owner"] != who["person"]["id"] {

@@ -2759,6 +2759,96 @@ pub async fn set_limits(
     .await
 }
 
+/// Give an org another slug and name. Its id stays, and everything in it. `NotFound` if there is no such org, and a
+/// unique violation if another has the slug.
+pub async fn rename_org(pool: &Pool, org: Uuid, slug: &str, name: &str) -> Result<(), diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let was: (String, String) = organization::table
+            .find(org)
+            .select((organization::slug, organization::name))
+            .for_no_key_update()
+            .first(c)
+            .await?;
+        if (was.0.as_str(), was.1.as_str()) == (slug, name) {
+            return Ok(());
+        }
+        diesel::update(organization::table.find(org))
+            .set((organization::slug.eq(slug), organization::name.eq(name)))
+            .execute(c)
+            .await?;
+        // In the server's own log too, as `org.made` is: that is where the old name leads to the new one.
+        for log in [None, Some(org)] {
+            let detail = json!({"slug_before": was.0, "slug": slug, "name_before": was.1, "name": name});
+            let target = Some(("org", Some(org), slug));
+            record(c, Entry { org: log, action: "org.renamed", target, detail }).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// How deleting an org went.
+#[derive(Debug, PartialEq)]
+pub enum Deleted {
+    Gone,
+    /// It is called something else than was said.
+    OtherSlug,
+    /// It is open: only one whose time is up is deleted.
+    Open,
+}
+
+/// Delete an org that has closed and everything in it, for good. `slug` is what the caller believes it is called.
+/// `NotFound` if there is no such org.
+///
+/// The audit log stays, as it is made to outlast what it is about: `SB_AUDIT_KEEP` says for how long.
+pub async fn delete_org(pool: &Pool, org: Uuid, slug: &str) -> Result<Deleted, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        // Whatever would add a row to the org waits on this lock, and then finds no org.
+        let named: String = organization::table.find(org).select(organization::slug).for_update().first(c).await?;
+        if named != slug {
+            return Ok(Deleted::OtherSlug);
+        }
+        if !has_ended(c, org).await? {
+            return Ok(Deleted::Open);
+        }
+        diesel::sql_query("SELECT pg_notify('sb_token', id::text) FROM token WHERE organization_id = $1")
+            .bind::<st::Uuid, _>(org)
+            .execute(c)
+            .await?;
+        // One statement, as people, runners and agents refer to each other: what refers to what is checked at its end.
+        // A table that is added with an org's rows in it is added here; until it is, this fails and deletes nothing.
+        diesel::sql_query(
+            "WITH a AS (DELETE FROM event WHERE organization_id = $1), \
+                  b AS (DELETE FROM task WHERE organization_id = $1), \
+                  c AS (DELETE FROM conversation_member WHERE organization_id = $1), \
+                  d AS (DELETE FROM conversation WHERE organization_id = $1), \
+                  e AS (DELETE FROM token WHERE organization_id = $1), \
+                  f AS (DELETE FROM enrolment WHERE organization_id = $1), \
+                  g AS (DELETE FROM invite WHERE organization_id = $1), \
+                  h AS (DELETE FROM allowed_email WHERE organization_id = $1), \
+                  i AS (DELETE FROM spent_sign_in WHERE organization_id = $1), \
+                  j AS (DELETE FROM actor WHERE organization_id = $1), \
+                  k AS (DELETE FROM runner WHERE organization_id = $1) \
+             DELETE FROM organization WHERE id = $1",
+        )
+        .bind::<st::Uuid, _>(org)
+        .execute(c)
+        .await?;
+        for log in [None, Some(org)] {
+            let target = Some(("org", Some(org), slug));
+            record(c, Entry { org: log, action: "org.deleted", target, detail: json!({}) }).await?;
+        }
+        diesel::sql_query("SELECT pg_notify('sb_directory', $1)")
+            .bind::<st::Text, _>(org.to_string())
+            .execute(c)
+            .await?;
+        Ok(Deleted::Gone)
+    })
+    .await
+}
+
 /// Whether the org's time is up.
 async fn has_ended(c: &mut AsyncPgConnection, org: Uuid) -> Result<bool, diesel::result::Error> {
     let ends_at: Option<DateTime<Utc>> = organization::table.find(org).select(organization::ends_at).first(c).await?;

@@ -72,6 +72,13 @@ async fn a_new_computer_gets_an_agent_that_answers_and_asking_again_makes_no_sec
         assert_eq!(on_it(&org, "laptop").await, (1, vec!["scout".to_owned()]));
     }
 
+    // The org is called something else now, and this is the same computer in it.
+    let name = format!("/v1/admin/orgs/{}/name", org.id);
+    server.admin().post(&name, json!({"slug": "bread", "name": "Bread"})).await.ok();
+    let (ok, said) = harbor(dir.path(), &["setup", "--no-service"]).await;
+    assert!(ok, "{said}");
+    assert_eq!(on_it(&org, "laptop").await, (1, vec!["scout".to_owned()]));
+
     let _runner = at(&runner_program(), dir.path(), &["run"]).stderr(Stdio::null()).spawn().unwrap();
     let (ok, said) = harbor(dir.path(), &["ask", "scout", "hello there"]).await;
     assert!(ok && said.contains("hello there"), "{said}");

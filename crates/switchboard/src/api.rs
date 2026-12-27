@@ -38,6 +38,7 @@
 //!
 //!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
 //!   GET, POST /v1/admin/orgs/{id}/limits   how many people an org has room for, and when it closes (admin token)
+//!   POST /v1/admin/orgs/{id}/name, /v1/admin/orgs/{id}/delete   rename an org; delete one that has closed (admin token)
 //!   GET  /v1/admin/audit, /v1/admin/orgs/{id}/audit   the server's own audit log, and an org's (admin token)
 //!
 //! A request names an org, an actor or a runner by its id, never by its slug, handle or name. Those are labels to
@@ -114,6 +115,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs", post(admin_org))
         .route("/v1/admin/organizations", get(admin_organizations))
         .route("/v1/admin/orgs/{id}/asks", post(admin_asks))
+        .route("/v1/admin/orgs/{id}/name", post(admin_rename_org))
+        .route("/v1/admin/orgs/{id}/delete", post(admin_delete_org))
         .route("/v1/admin/orgs/{id}/limits", get(admin_limits).post(admin_set_limits))
         .route("/v1/admin/orgs/{id}/people", get(admin_people).post(admin_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
@@ -1371,6 +1374,32 @@ async fn admin_set_limits(State(app): Ctx, _: Admin, Path(org): Path<String>, Js
     // Tokens refused because it had ended are read again when next shown.
     app.proved();
     Ok(limits_of(org, now))
+}
+
+/// Give an org another slug and name. Nothing in it changes, and whoever is signed in stays so.
+async fn admin_rename_org(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewOrg>) -> Reply {
+    let org = id(&org)?;
+    let (slug, name) = (slug(&b.slug)?, name("name", &b.name)?);
+    db::rename_org(&app.pool, org, slug, name).await.map_err(|e| in_org(org, e))?;
+    Ok(Json(json!({"id": org, "slug": slug, "name": name})))
+}
+
+#[derive(Deserialize)]
+struct Doomed {
+    /// What the org is called, so that a wrong id deletes nothing.
+    slug: String,
+}
+
+/// Delete an org and everything in it, for good. Only one that has closed.
+async fn admin_delete_org(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Doomed>) -> Reply {
+    let org = id(&org)?;
+    match db::delete_org(&app.pool, org, &b.slug).await.map_err(|e| in_org(org, e))? {
+        db::Deleted::Gone => Ok(Json(json!({"id": org, "deleted": true}))),
+        db::Deleted::OtherSlug => Err(ApiError::new(409, "that org has another slug")),
+        db::Deleted::Open => {
+            Err(ApiError::new(409, "that org is open: only one that has closed is deleted. Set its `ends_at` first"))
+        }
+    }
 }
 
 async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
