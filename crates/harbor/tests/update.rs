@@ -30,8 +30,8 @@ fn program(at: &Path, text: &str) {
 async fn site(newest: &'static str) -> (String, String) {
     let pair = Ed25519KeyPair::generate().unwrap();
     let key = STANDARD.encode(pair.public_key().as_ref());
-    let latest =
-        format!(r#"{{"version": "{newest}", "url": "https://harbor.town/download", "switchboard": "{newest}"}}"#);
+    let release = format!(r#"{{"latest": "{newest}"}}"#);
+    let latest = format!(r#"{{"releases": {{"app": {release}, "switchboard": {release}}}}}"#);
     let signature = STANDARD.encode(pair.sign(latest.as_bytes()).as_ref());
     let answer = |State((latest, signature)): State<(String, String)>, uri: Uri| async move {
         match uri.path() {
