@@ -52,6 +52,14 @@ impl Method {
     }
 }
 
+/// Gemini's sign-in with Google, by the id it gives it. It names it for everyone, and Google has taken it from
+/// business accounts alone since June 18, 2026, so what a person reads of it is ours.
+const GOOGLE: (&str, &str, &str) = (
+    "oauth-personal",
+    "Google, for business accounts",
+    "For Gemini Code Assist Standard or Enterprise. Any other Google account needs an API key",
+);
+
 /// The ways a harness started as `cmd` said it can be signed in, from its answer to `initialize`.
 fn methods(info: &Value, cmd: &[String]) -> Vec<Method> {
     let text = |v: &Value| v.as_str().unwrap_or_default().trim().to_owned();
@@ -64,7 +72,10 @@ fn methods(info: &Value, cmd: &[String]) -> Vec<Method> {
         .flatten()
         .filter(|m| m["id"].is_string())
         .map(|m| {
-            let (id, name, description) = (text(&m["id"]), text(&m["name"]), text(&m["description"]));
+            let (id, mut name, mut description) = (text(&m["id"]), text(&m["name"]), text(&m["description"]));
+            if id == GOOGLE.0 {
+                (name, description) = (GOOGLE.1.to_owned(), GOOGLE.2.to_owned());
+            }
             let terminal = &m["_meta"]["terminal-auth"];
             // A key by its id, when the harness does not mark it as one. What it is described as is not gone by:
             // a sign-in may well say that it needs no API key.
@@ -260,6 +271,10 @@ mod tests {
                 ("gateway".to_owned(), How::Other)
             ]
         );
+        // Its own name for it promises a sign-in that Google takes from business accounts alone.
+        let google = methods(&gemini, &line("gemini --acp")).remove(0);
+        assert_eq!(google.name, "Google, for business accounts");
+        assert!(google.description.contains("needs an API key"), "{}", google.description);
         assert_eq!(
             how(&opencode, "npx -y opencode-ai@1.19.6 acp"),
             [

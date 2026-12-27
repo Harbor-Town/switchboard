@@ -10,8 +10,8 @@
 //! providers, so it is handed every kept key it has a name for (`OPENCODE`), and uses the one its model is of.
 //!
 //! Any other harness with no key is started all the same, and runs on what it is signed in to itself on the machine:
-//! a Claude, ChatGPT or Google plan, which is how a person's own computer mostly runs. Whose sign-in a machine holds
-//! is its owner's business, and a key always comes before it. A harness with neither says so when it is asked for a
+//! a Claude or ChatGPT plan, which is how a person's own computer mostly runs. Gemini is to be given a key: Google
+//! takes its sign-in from business accounts alone since June 18, 2026. Whose sign-in a machine holds is its owner's business, and a key always comes before it. A harness with neither says so when it is asked for a
 //! session, and `not_signed_in` is what the agent then answers.
 //!
 //! That is a runner of one person's, which takes asks from them alone. A runner shared with the org (`open_to_org`
@@ -194,6 +194,7 @@ pub struct Shared<'a> {
 /// What an agent answers when its harness `cmd` says it is neither signed in nor given a key.
 pub fn not_signed_in(cmd: &[String]) -> String {
     match which(cmd) {
+        Some("gemini") => "gemini needs an API key, and my runner has none for it: Google no longer lets personal accounts sign in to it. Make a key at https://aistudio.google.com/apikey and give it to me in the Harbor app's Keys, or on my runner's machine with `harbor runner key set gemini`. A business account with Gemini Code Assist Standard or Enterprise can sign in there instead".to_owned(),
         Some(name) => format!(
             "{name} is not signed in on my runner's machine, and my runner has no API key for it. Give it a key in the Harbor app's Keys, or on that machine with `harbor runner key set {name}`; or sign {name} in there"
         ),
@@ -478,6 +479,7 @@ mod tests {
 
     #[rstest]
     #[case::a_known_harness("claude", &["claude", "runner key set claude", "Keys"])]
+    #[case::gemini_which_is_to_have_a_key("gemini", &["needs an API key", "runner key set gemini", "Keys", "business"])]
     #[case::a_command_line_of_the_runners_own("mock", &["not signed in"])]
     fn an_agent_whose_harness_is_not_signed_in_says_how_to_mend_it(#[case] harness: &str, #[case] says: &[&str]) {
         let said = not_signed_in(&known(harness).unwrap());
