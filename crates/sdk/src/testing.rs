@@ -248,6 +248,11 @@ impl Issuer {
         self.call("approve", json!({"user_code": user_code, "email": email})).await;
     }
 
+    /// Have the code of a sign-in begun from a terminal run out, with nobody signed in.
+    pub async fn expire(&self, user_code: &str) {
+        self.call("expire", json!({"user_code": user_code})).await;
+    }
+
     async fn call(&self, what: &str, body: Value) -> Value {
         let answer = self.http.post(format!("{}/test/{what}", self.url)).json(&body).send().await.unwrap();
         assert!(answer.status().is_success(), "the test issuer refused to {what}: {}", answer.status());

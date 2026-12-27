@@ -26,3 +26,7 @@ pretty_assertions.workspace = true
 rstest.workspace = true
 # Stands in for Harbor's site, where someone new makes an organization.
 axum.workspace = true
+
+# A terminal of the tests' own, for what is asked only at one.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

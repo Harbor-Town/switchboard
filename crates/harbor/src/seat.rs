@@ -7,14 +7,14 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use harbor_sdk::secret::{self, Kept};
-use harbor_sdk::signin::{Answer, For, answer, machine, sign_in, who};
+use harbor_sdk::signin::{Answer, For, answer, by_invitation, machine, sign_in, who, who_invites};
 use harbor_sdk::{Client, Error, settings, shown};
 use serde_json::{Value, json};
 
 use crate::person::{take, take_flag};
 
 /// The site hosted Harbor's sign-in and sign-up go through. A test names its own in `HARBOR_SITE`.
-pub const SITE: &str = "https://harbor.town";
+pub use harbor_sdk::signin::SITE;
 const LOCAL: &str = ".harbor.json";
 
 const FOR_PERSON: For = For { what: "To sign in", again: "harbor login", otherwise: "" };
@@ -244,6 +244,7 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     let mut asked = json!({"label": format!("harbor on {}", machine())});
     let mut at;
     let mut through = None;
+    let mut invited_only = false;
     let proof;
     if let Some(url) = url {
         at = url;
@@ -261,7 +262,8 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             asked["invite"] = code.into();
             proof = None;
         } else {
-            proof = Some(who(&http, &at, no_browser, &FOR_PERSON).await?);
+            invited_only = by_invitation(&http, &at).await;
+            proof = Some(who(&http, &at, no_browser, &FOR_PERSON, invited_only).await?);
         }
     } else {
         let site = std::env::var("HARBOR_SITE").unwrap_or_else(|_| SITE.into());
@@ -272,21 +274,19 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             .with_context(|| format!("{site} did not say where its switchboard is ({status})"))?
             .trim_end_matches('/')
             .to_owned();
-        let open = config["sign_up"] == true;
-        if open {
+        invited_only = config["sign_up"] != true;
+        if !invited_only {
             println!("New to Harbor? Sign in with your email all the same, and you are signed up.\n");
-        } else {
-            println!("Harbor is by invitation for now: use the email you were invited with.\n");
         }
-        let id_token = who(&http, &at, no_browser, &FOR_PERSON).await?;
+        let id_token = who(&http, &at, no_browser, &FOR_PERSON, invited_only).await?;
         let (status, found) = answer(http.get(format!("{site}/api/orgs")).bearer_auth(&id_token), "Harbor").await?;
         let orgs = found["orgs"]
             .as_array()
             .with_context(|| format!("Harbor would not say which organizations you are in ({status})"))?;
         let email = found["email"].as_str().unwrap_or("your email");
         if orgs.is_empty() {
-            if !open {
-                bail!("{email} is not in an organization. Ask someone in yours to invite that email");
+            if invited_only {
+                bail!("{email} is not in an organization on Harbor yet. {}", who_invites());
             }
             let (slug, url) = make(&http, &site, &id_token, email, &new).await?;
             (org, at) = (Some(slug), url);
@@ -330,6 +330,9 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             Answer::Refused(422, why) if handle.is_some() && new.handle.is_none() && why.contains("handle") => {
                 println!("{why}");
                 handle = Some(ask("Your handle", "")?);
+            }
+            Answer::Refused(403, why) if invited_only => {
+                bail!("the switchboard would not sign you in: {why}. {}", who_invites())
             }
             Answer::Refused(status, why) => bail!("the switchboard would not sign you in: {status} {why}"),
         }

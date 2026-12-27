@@ -45,6 +45,9 @@ async fn run(mut c: Command, input: &str) -> (Option<i32>, String, String) {
     (out.status.code(), text(&out.stdout), text(&out.stderr))
 }
 
+/// Who signs in where the code runs out with nobody signed in.
+const NOBODY: &str = "";
+
 /// Run a sign-in, with `email` signing in at the page it shows and `typed` at its questions.
 async fn login(server: &TestServer, mut c: Command, email: &str, typed: &str) -> (Option<i32>, String, String) {
     let mut child = c.stdin(Stdio::piped()).spawn().unwrap();
@@ -55,7 +58,10 @@ async fn login(server: &TestServer, mut c: Command, email: &str, typed: &str) ->
     let mut said = String::new();
     while let Some(line) = lines.next_line().await.unwrap() {
         if line.trim().starts_with("TEST-") {
-            server.issuer().approve(line.trim(), email).await;
+            match email {
+                NOBODY => server.issuer().expire(line.trim()).await,
+                email => server.issuer().approve(line.trim(), email).await,
+            }
         }
         said.push_str(&line);
         said.push('\n');
@@ -265,9 +271,99 @@ async fn nobody_signs_up_where_that_is_not_open() {
     let mut c = harbor(dir.path(), &["login", "--no-browser"]);
     c.env("HARBOR_SITE", &url);
     let (code, said, err) = login(&server, c, "new@example.test", "").await;
-    assert!(code == Some(1) && said.contains("by invitation"), "{said}");
+    // Said before the page is, and in a script nothing waits for an answer.
+    let (before, _) = said.split_once("/activate").unwrap();
+    assert!(before.contains("invite-only") && before.contains("hello@harbor.town"), "{said}");
+    assert!(code == Some(1) && !said.contains("Press Enter"), "{said}");
     assert!(err.contains("new@example.test is not in an organization"), "{err}");
+    assert!(err.contains("An admin of your organization can invite") && err.contains("hello@harbor.town"), "{err}");
     assert!(site.made.lock().unwrap().is_empty());
+}
+
+/// Someone who was not invited is mailed nothing, so the code runs out on them. Only hosted Harbor by invitation says so.
+#[tokio::test]
+async fn a_code_that_ran_out_says_an_invite_may_be_missing_only_where_one_is_needed() {
+    let server = TestServer::with_oidc().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ran_out = async |args: &[&str], site: &str| {
+        let mut c = harbor(dir.path(), args);
+        c.env("HARBOR_SITE", site);
+        let (code, said, err) = login(&server, c, NOBODY, "").await;
+        assert_eq!(code, Some(1), "{said}{err}");
+        (said, err)
+    };
+    let (_, err) = ran_out(&["login", "--no-browser"], &site(&server, false).await.0).await;
+    assert!(err.contains("has probably not been invited") && err.contains("hello@harbor.town"), "{err}");
+
+    let open = site(&server, true).await.0;
+    for args in [&["login", "--no-browser"][..], &["login", "--no-browser", "--url", server.url()]] {
+        let (said, err) = ran_out(args, &open).await;
+        assert_eq!(err, "harbor: nobody signed in before the code ran out; run `harbor login` again\n");
+        assert!(!said.contains("invite") && !said.contains("hello@harbor.town"), "{said}");
+    }
+}
+
+/// At a terminal the line about invites is not lost behind the browser: that opens once Enter is pressed. With sign-up
+/// open, or `--no-browser`, nothing waits.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_waits_for_enter_before_the_browser_opens_where_an_invite_is_needed() {
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
+    use std::ptr::null_mut;
+
+    let server = TestServer::with_oidc().await;
+    for (open, no_browser, waits) in [(false, false, true), (true, false, false), (false, true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        // Stands in for what opens a browser, and leaves the address it was given.
+        let opened = dir.path().join("opened");
+        for name in ["open", "xdg-open"] {
+            let program = dir.path().join(name);
+            std::fs::write(&program, format!("#!/bin/sh\necho \"$1\" >'{}'\n", opened.display())).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fifo = std::ffi::CString::new(opened.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let (mut ours, mut theirs) = (0, 0);
+        assert_eq!(unsafe { libc::openpty(&mut ours, &mut theirs, null_mut(), null_mut(), null_mut()) }, 0);
+        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+        let mut c = harbor(dir.path(), if no_browser { &["login", "--no-browser"] } else { &["login"] });
+        c.env("HARBOR_SITE", site(&server, open).await.0)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .stdin(theirs.try_clone().unwrap())
+            .stdout(theirs);
+        let _running = c.spawn().unwrap();
+        // It holds the terminal's other end, which is to close when the program ends.
+        drop(c);
+
+        let mut screen = std::fs::File::from(ours);
+        let shows = tokio::task::spawn_blocking(move || {
+            let mut said = String::new();
+            let mut until = |screen: &mut std::fs::File, end: &str| {
+                let mut some = [0; 1024];
+                while !said.contains(end) {
+                    let n = screen.read(&mut some).unwrap_or(0);
+                    assert!(n > 0, "it ended with no {end:?}: {said}");
+                    said.push_str(&String::from_utf8_lossy(&some[..n]));
+                }
+                said.clone()
+            };
+            if waits {
+                let asked = until(&mut screen, "Press Enter");
+                assert!(asked.contains("invite-only") && !asked.contains("TEST-"), "{asked}");
+                screen.write_all(b"\n").unwrap();
+            }
+            until(&mut screen, "Waiting for you")
+        });
+        let said = shows.await.unwrap();
+        assert_eq!((said.contains("Press Enter"), said.contains("invite-only")), (waits, !open), "{said}");
+        if !no_browser {
+            let page = tokio::task::spawn_blocking(move || std::fs::read_to_string(opened).unwrap()).await.unwrap();
+            assert!(page.contains("/activate?user_code=TEST-"), "{page}");
+        }
+    }
 }
 
 #[tokio::test]

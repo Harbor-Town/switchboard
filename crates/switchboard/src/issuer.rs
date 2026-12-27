@@ -86,7 +86,7 @@ impl Issuer {
             }),
         );
         // The same for a test in another process, which has only this issuer's address (see bin/test-switchboard).
-        let (signer, approver) = (url.clone(), devices.clone());
+        let (signer, approver, expirer) = (url.clone(), devices.clone(), devices.clone());
         let app = app
             .route(
                 "/test/token",
@@ -104,6 +104,15 @@ impl Issuer {
                             *state = Some(field("email"));
                             StatusCode::NO_CONTENT
                         }
+                        None => StatusCode::NOT_FOUND,
+                    }
+                }),
+            )
+            .route(
+                "/test/expire",
+                post(move |Json(body): Json<Value>| async move {
+                    match expirer.lock().unwrap().remove(body["user_code"].as_str().unwrap_or_default()) {
+                        Some(_) => StatusCode::NO_CONTENT,
                         None => StatusCode::NOT_FOUND,
                     }
                 }),

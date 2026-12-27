@@ -1100,6 +1100,7 @@ dependencies = [
  "axum",
  "futures-util",
  "harbor-sdk",
+ "libc",
  "pretty_assertions",
  "reqwest",
  "rstest",
