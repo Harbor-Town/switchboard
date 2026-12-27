@@ -182,7 +182,7 @@ async fn newest() -> Result<String> {
         |name: &str, ours: &str| std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| ours.into());
     let said =
         latest::read(&own("HARBOR_DOWNLOADS", latest::DOWNLOADS), &own("HARBOR_RELEASE_KEY", latest::KEY)).await?;
-    let version = if cfg!(target_os = "macos") { said.app } else { said.switchboard };
+    let version = if cfg!(target_os = "macos") { said.releases.app } else { said.releases.switchboard }.latest;
     number(&version).with_context(|| format!("the newest release is not a version: {}", shown(&version)))?;
     Ok(version)
 }

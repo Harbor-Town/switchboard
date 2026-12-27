@@ -1,10 +1,19 @@
 //! What Harbor's newest releases are: one small file, `latest.json`, beside the releases' own files, and its signature,
 //! `latest.json.sig`. It is the one place that says so: the app, `harbor update` and harbor.town all read it.
 //!
-//!   {"version": "0.4.2", "url": "https://harbor.town/download", "switchboard": "0.4.3"}
+//!   {
+//!     "version": "0.4.2", "url": "https://harbor.town/download",
+//!     "published": "2026-12-27T06:00:00Z",
+//!     "releases": {
+//!       "app": {"latest": "0.4.2", "oldest_supported": "0.4.1"},
+//!       "switchboard": {"latest": "0.4.3", "oldest_supported": "0.4.2"}
+//!     }
+//!   }
 //!
-//! `version` is the app's, and the Mac's programs come with it. `switchboard` is the switchboard's, which the programs for
-//! Linux and Windows come with. Apps that are out read the first two, so a field may be added and none ever changed.
+//! There is one entry in `releases` for each thing that is released by itself. The Mac's programs come with the app, and
+//! those for Linux and Windows with the switchboard. `version` and `url` are the app's, for the apps from before there was
+//! anything else in it. What is out there reads this file for good, so a field may be added, and none is ever taken away
+//! or given another meaning; a reader passes over those it does not know.
 //!
 //! It is believed only if the signature was made with Harbor's release key, whose public half is `KEY`: whoever serves the
 //! file, or stands between, can keep the news from arriving but cannot name a release that is not the newest we signed.
@@ -22,10 +31,19 @@ pub const KEY: &str = "pMlgNQYlekxTISASWR16C4JEei2LlwJ71pwsbE/Z2vk=";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Latest {
-    /// The app's version.
-    #[serde(rename = "version")]
-    pub app: String,
-    pub switchboard: String,
+    pub releases: Releases,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Releases {
+    pub app: Release,
+    pub switchboard: Release,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Release {
+    /// The newest version of it.
+    pub latest: String,
 }
 
 /// What a file says, if `signature` is `key`'s for it.
@@ -61,10 +79,11 @@ mod tests {
     fn only_what_harbors_key_signed_is_believed() {
         let pair = Ed25519KeyPair::generate().unwrap();
         let key = STANDARD.encode(pair.public_key().as_ref());
-        let body = br#"{"version": "0.4.2", "url": "https://harbor.town/download", "switchboard": "0.4.3", "more": 1}"#;
+        let body = br#"{"version": "0.4.2", "url": "https://harbor.town/download", "releases": {"later": {},
+            "app": {"latest": "0.4.2", "oldest_supported": "0.4.1"}, "switchboard": {"latest": "0.4.3", "more": 1}}}"#;
         let signature = STANDARD.encode(pair.sign(body).as_ref()) + "\n";
         let said = signed(body, signature.as_bytes(), &key).unwrap();
-        assert_eq!(said, Latest { app: "0.4.2".into(), switchboard: "0.4.3".into() });
+        assert_eq!((&*said.releases.app.latest, &*said.releases.switchboard.latest), ("0.4.2", "0.4.3"));
 
         let changed = String::from_utf8_lossy(body).replace("0.4.3", "0.4.9");
         assert!(signed(changed.as_bytes(), signature.as_bytes(), &key).is_err(), "another file under the signature");
