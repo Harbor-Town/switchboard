@@ -2,7 +2,6 @@
 //! `latest.json.sig`. It is the one place that says so: the app, `harbor update` and harbor.town all read it.
 //!
 //!   {
-//!     "version": "0.4.2", "url": "https://harbor.town/download",
 //!     "published": "2026-12-27T06:00:00Z",
 //!     "releases": {
 //!       "app": {"latest": "0.4.2", "oldest_supported": "0.4.1"},
@@ -11,9 +10,9 @@
 //!   }
 //!
 //! There is one entry in `releases` for each thing that is released by itself. The Mac's programs come with the app, and
-//! those for Linux and Windows with the switchboard. `version` and `url` are the app's, for the apps from before there was
-//! anything else in it. What is out there reads this file for good, so a field may be added, and none is ever taken away
-//! or given another meaning; a reader passes over those it does not know.
+//! those for Linux and Windows with the switchboard. An app older than `oldest_supported` goes no further until it is
+//! updated. What is out there reads this file for good, so a field may be added, and none is ever taken away or given
+//! another meaning; a reader passes over those it does not know.
 //!
 //! It is believed only if the signature was made with Harbor's release key, whose public half is `KEY`: whoever serves the
 //! file, or stands between, can keep the news from arriving but cannot name a release that is not the newest we signed.
@@ -44,6 +43,8 @@ pub struct Releases {
 pub struct Release {
     /// The newest version of it.
     pub latest: String,
+    /// The oldest version that still works with the rest, and can be updated from.
+    pub oldest_supported: String,
 }
 
 /// What a file says, if `signature` is `key`'s for it.
@@ -79,8 +80,9 @@ mod tests {
     fn only_what_harbors_key_signed_is_believed() {
         let pair = Ed25519KeyPair::generate().unwrap();
         let key = STANDARD.encode(pair.public_key().as_ref());
-        let body = br#"{"version": "0.4.2", "url": "https://harbor.town/download", "releases": {"later": {},
-            "app": {"latest": "0.4.2", "oldest_supported": "0.4.1"}, "switchboard": {"latest": "0.4.3", "more": 1}}}"#;
+        let body = br#"{"published": "2026-12-27T06:00:00Z", "releases": {"later": {},
+            "app": {"latest": "0.4.2", "oldest_supported": "0.4.1"},
+            "switchboard": {"latest": "0.4.3", "oldest_supported": "0.4.2", "more": 1}}}"#;
         let signature = STANDARD.encode(pair.sign(body).as_ref()) + "\n";
         let said = signed(body, signature.as_bytes(), &key).unwrap();
         assert_eq!((&*said.releases.app.latest, &*said.releases.switchboard.latest), ("0.4.2", "0.4.3"));
