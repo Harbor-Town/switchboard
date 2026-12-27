@@ -279,7 +279,7 @@ pub async fn sign_in(
         match (status, a["needs"].as_str()) {
             (200..=299, _) => {
                 let slug = a["org_slug"].as_str().unwrap_or_default();
-                if let Some(meant) = org.filter(|meant| *meant != slug && a["org"] != **meant) {
+                if let Some(meant) = org.filter(|meant| !crate::means(meant, &a["org"], &a["org_slug"])) {
                     let (token, id) = (a["token"].as_str().unwrap_or_default(), a["id"].as_str().unwrap_or_default());
                     let _ = Client::new(url, token, None).post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
                     bail!("you are in {slug}, not {meant}");

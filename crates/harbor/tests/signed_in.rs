@@ -714,7 +714,9 @@ async fn an_agent_is_stopped_by_its_name() {
     );
     assert!(!org.task(&tasks[1]).await["stop_seq"].is_null());
     assert!(org.task(&theirs).await["stop_seq"].is_null(), "it is not mine to stop unasked");
-    assert_eq!(stop(&["stop", "fox", "--all"]).await.1, "asked @fox to stop\n");
+    // By its id, which is not taken for a task's.
+    let by_id = run(harbor(dir.path(), &["stop", &fox, "--all"]), "").await;
+    assert_eq!(by_id.1, "asked @fox to stop\n");
     assert!(!org.task(&theirs).await["stop_seq"].is_null());
     assert_eq!(stop(&["stop", "fox", "--all"]).await.1, "@fox was asked to stop already\n");
 }

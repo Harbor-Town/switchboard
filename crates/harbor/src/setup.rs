@@ -395,7 +395,7 @@ async fn first_agent(api: &Client, runner: &str, named: Option<String>) -> Resul
     let handle = |a: &Value| a["handle"].as_str().unwrap_or_default().to_owned();
     let mut living =
         actors.iter().filter(|a| a["kind"] == "agent" && a["runner"] == runner && a["removed_at"].is_null());
-    if let Some(it) = living.find(|a| named.as_ref().is_none_or(|n| a["id"] == n.as_str() || handle(a) == *n)) {
+    if let Some(it) = living.find(|a| named.as_ref().is_none_or(|n| harbor_sdk::means(n, &a["id"], &a["handle"]))) {
         return Ok((handle(it), it["harness"].as_str().map(shown)));
     }
     let taken = |h: &str| actors.iter().any(|a| a["handle"] == h);

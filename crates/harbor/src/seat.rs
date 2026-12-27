@@ -232,15 +232,19 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         let api = Client::new(text("url"), text("person_token"), None);
         match api.get("/v1/me").await {
             Ok(me) => {
-                // It may have been given another name since, and either is meant for it.
                 let named = me["org_slug"].as_str().unwrap_or(text("org"));
                 let who = format!("signed in as @{} in {named}, at {}", text("person"), text("url"));
                 if url.as_deref().is_some_and(|u| u != text("url"))
-                    || org.as_deref().is_some_and(|o| me["org"] != o && o != text("org") && o != named)
+                    || org.as_deref().is_some_and(|o| {
+                        // The name kept may be one it had before, which `setup` asks by where 0.4.2 kept no id.
+                        let kept = p["org_id"].is_null() && o == text("org");
+                        !kept && !harbor_sdk::means(o, &me["org"], &me["org_slug"])
+                    })
                 {
                     bail!("you are already {who}. `harbor logout` first, to sign in somewhere else");
                 }
-                keep_name(&me)?;
+                // They are signed in all the same if it cannot be written.
+                let _ = keep_name(&me);
                 println!("You are already {who}.");
                 return Ok(());
             }
