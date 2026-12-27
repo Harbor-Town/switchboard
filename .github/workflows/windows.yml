@@ -11,10 +11,10 @@ name: windows
 on:
   workflow_dispatch:
   pull_request:
-    paths: [crates/runner/**, crates/sdk/**, crates/harbor-acp/**, Cargo.lock, .github/workflows/windows.yml]
+    paths: [crates/runner/**, crates/sdk/**, crates/harbor-acp/**, crates/harbor/**, Cargo.lock, .github/workflows/windows.yml]
   push:
     branches: [main]
-    paths: [crates/runner/**, crates/sdk/**, crates/harbor-acp/**, Cargo.lock, .github/workflows/windows.yml]
+    paths: [crates/runner/**, crates/sdk/**, crates/harbor-acp/**, crates/harbor/**, Cargo.lock, .github/workflows/windows.yml]
 
 permissions:
   contents: read
