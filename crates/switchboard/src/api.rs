@@ -37,6 +37,7 @@
 //!   Accounts (see api/accounts.rs): /v1/sign-in, /v1/sign-in/organizations, /v1/invites, /v1/allowed, /v1/people
 //!
 //!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
+//!   GET, POST /v1/admin/orgs/{id}/limits   how many people an org has room for, and when it closes (admin token)
 //!   GET  /v1/admin/audit, /v1/admin/orgs/{id}/audit   the server's own audit log, and an org's (admin token)
 //!
 //! A request names an org, an actor or a runner by its id, never by its slug, handle or name. Those are labels to
@@ -113,6 +114,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs", post(admin_org))
         .route("/v1/admin/organizations", get(admin_organizations))
         .route("/v1/admin/orgs/{id}/asks", post(admin_asks))
+        .route("/v1/admin/orgs/{id}/limits", get(admin_limits).post(admin_set_limits))
         .route("/v1/admin/orgs/{id}/people", get(admin_people).post(admin_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
         .route("/v1/tokens", get(my_tokens).post(new_my_token))
@@ -799,6 +801,7 @@ async fn events(State(app): Ctx, p: Principal, Query(q): Query<EventsQuery>) -> 
 
 async fn me(State(app): Ctx, p: Principal) -> Reply {
     let (org_slug, org_name) = db::org_info(&app.pool, p.org).await?;
+    let limits = db::limits(&app.pool, p.org).await?;
     let mut me = match p.who {
         Who::Person(id) => {
             let dir = app.directory(p.org).await?;
@@ -815,6 +818,7 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
     };
     me["org_slug"] = json!(org_slug);
     me["org_name"] = json!(org_name);
+    me["org_ends_at"] = json!(limits.ends_at);
     me["token"] =
         json!({"id": p.token, "expires_at": p.expires_at, "expires_in_days": days_left(p.expires_at - Utc::now())});
     Ok(Json(me))
@@ -1328,6 +1332,44 @@ async fn admin_asks(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b):
     }
     let (since, why) = db::set_asks_paused(&app.pool, org, b.paused, reason).await.map_err(|e| in_org(org, e))?;
     Ok(Json(json!({"id": org, "asks_paused_since": since, "asks_paused_reason": why})))
+}
+
+/// Told apart: a limit that is not given, which stays as it is, and one given as `null`, which is taken away.
+fn given_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct NewLimits {
+    /// The most people it has room for, the emails that are invited or may join among them.
+    #[serde(default, deserialize_with = "given_or_null")]
+    most_people: Option<Option<i32>>,
+    /// When it closes.
+    #[serde(default, deserialize_with = "given_or_null")]
+    ends_at: Option<Option<chrono::DateTime<Utc>>>,
+}
+
+fn limits_of(org: Uuid, l: db::Limits) -> Json<Value> {
+    let mut v = json!(l);
+    v["id"] = json!(org);
+    Json(v)
+}
+
+async fn admin_limits(State(app): Ctx, _: Admin, Path(org): Path<String>) -> Reply {
+    let org = id(&org)?;
+    Ok(limits_of(org, db::limits(&app.pool, org).await.map_err(|e| in_org(org, e))?))
+}
+
+/// Set how many people an org has room for and when it closes. An org over the new number keeps everyone it has.
+async fn admin_set_limits(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewLimits>) -> Reply {
+    let org = id(&org)?;
+    if b.most_people.flatten().is_some_and(|n| !(1..=1_000_000).contains(&n)) {
+        return Err(ApiError::new(422, "an org has room for 1 to 1000000 people, or `null` for no limit"));
+    }
+    let now = db::set_limits(&app.pool, org, b.most_people, b.ends_at).await.map_err(|e| in_org(org, e))?;
+    // Tokens refused because it had ended are read again when next shown.
+    app.proved();
+    Ok(limits_of(org, now))
 }
 
 async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {

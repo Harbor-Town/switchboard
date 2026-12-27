@@ -471,6 +471,23 @@ These take the server's admin token.
 | `POST /v1/admin/orgs/{id}/tokens/{token}/revoke` | `{}` | Revokes anyone's token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens/revoke-all` | `person` or `runner` (an id) | Revokes every working token of that holder. |
 | `POST /v1/admin/orgs/{id}/asks` | `paused` (true or false), optionally `reason` (1 to 500 characters, only when pausing) | `{"id", "asks_paused_since", "asks_paused_reason"}`, both null once resumed. Pausing again keeps when it began and takes the new reason. |
+| `GET /v1/admin/orgs/{id}/limits`, `POST` | for the post, `most_people` (1 to 1000000, or null for no limit), `ends_at` (a time, or null for never); what is left out stays as it is | `{"id", "most_people", "ends_at", "people", "places_held"}`: see Limits on an org. |
+
+### Limits on an org
+
+The admin can say how many people an org has room for, and when it closes. An org has neither limit unless it was given
+one. Who sets them, and why, is not part of this protocol.
+
+**`most_people`.** An open invite holds a place, and so does an allowed email that nobody has joined with; `places_held`
+counts them, and `people` those who are in. When every place is taken, inviting or allowing another email, or adding a
+person, is a 403 that says how many the org has room for. An email that has a place already can be invited again. An org
+that has more people than a new, lower limit keeps them all, and nobody new gets in until there is room: signing in with
+an invite made before is a 403 then, and the invite stays open. Agents and runners are not counted.
+
+**`ends_at`.** From that moment nobody signs in to the org and every token of it is refused with 403, a person's or a
+runner's; open streams close with `1013`. Nothing is revoked or deleted. If the time is moved or taken away, the same
+tokens work again, so a client keeps its token and tries again later, as it does for a server it cannot reach. `GET
+/v1/me` has it as `org_ends_at`, null if there is none.
 
 ## Accounts
 
@@ -668,7 +685,7 @@ at the issuer as well.
 
 | Route | Who | Body | Does |
 | --- | --- | --- | --- |
-| `GET /v1/people` | anyone in the org | | `{"people": [...]}`: the org's people as the directory has them, removed ones too. An admin sees everyone's `email`; anyone else sees their own, and null for the rest. |
+| `GET /v1/people` | anyone in the org | | `{"people": [...], "most_people", "places_held"}`: the org's people as the directory has them, removed ones too, how many it has room for (null for no limit) and how many places are held for emails that have not joined. An admin sees everyone's `email`; anyone else sees their own, and null for the rest. |
 | `PUT /v1/people/{id}/role` | an admin | `role` | Makes them an `admin` or a `member`. |
 | `POST /v1/people/{id}/remove` | an admin | `{}` | Removes them. Every token of theirs is revoked, so their streams close with `4001`, and no new token can be made for them. Their runners are removed with them. What they said stays. |
 | `POST /v1/me/delete` | the person themself | `{}` | Deletes their own account in the org. They are removed as above, and their email is forgotten, with the invites sent to it (the audit log keeps the entries that name it): an invite to that email later makes someone new. What they said stays, under the name they had. 409 if they are the org's only admin and others are in it. |
@@ -760,13 +777,14 @@ The actions a server writes now. A reader must expect others: new ones are added
 | --- | --- | --- |
 | `org.made` | an org is made (in the server's log and the org's) | `name` |
 | `org.asks_paused`, `org.asks_resumed` | asks to agents are paused or resumed | `reason` |
+| `org.limits_changed` | how many people an org has room for, or when it closes, is changed | `most_people`, `ends_at` |
 | `person.added` | the server's admin adds a person | `role`, `email` |
 | `person.joined`, `person.came_back` | someone signs in for the first time, or again after being removed | `role`, `invite` |
 | `person.role_changed` | a role changes | `from`, `to`; or `role`, `by: "allowed"` for an email allowed as an admin's |
 | `person.email_changed` | a person's email is set, changed or cleared; the issuer gives their account another; or it goes to a new person who joined with it as another account | `from`, `to`, and `by` for the last two (`issuer`, `another_account`) |
 | `person.account_reset` | an admin has the account at the issuer that a person is forgotten; their tokens and their runners' are revoked | `had_account`, `tokens_revoked`, `enrolments_withdrawn` |
 | `person.removed`, `person.deleted_account` | an admin removes someone, or they delete their account | `tokens_revoked`, `runners_removed`, `enrolments_withdrawn` |
-| `sign_in.refused` | a proved email is turned away, or an invite's code that no longer works is tried | `why` (`not_invited`, `removed`, `invite_not_open`, `other_account`), `by`, and `invite` for a code |
+| `sign_in.refused` | a proved email is turned away, or an invite's code that no longer works is tried | `why` (`not_invited`, `removed`, `invite_not_open`, `other_account`, `org_full`, `org_ended`), `by`, and `invite` for a code |
 | `invite.made`, `invite.revoked` | | `role`, `expires_at`, `replaced_one_waiting` |
 | `allowed.added`, `allowed.removed` | an email is put on or taken off the allowed list | `role` |
 | `token.made`, `token.revoked` | | `for`, `expires_at`. A token revoked as it was made, because its person's account was reset at that moment, has `for` and `by: "account_reset"`. |

@@ -149,6 +149,8 @@ diesel::table! {
         asks_paused_since -> Nullable<Timestamptz>,
         asks_paused_reason -> Nullable<Text>,
         created_at -> Timestamptz,
+        most_people -> Nullable<Int4>,
+        ends_at -> Nullable<Timestamptz>,
     }
 }
 
