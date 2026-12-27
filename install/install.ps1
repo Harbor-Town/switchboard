@@ -155,11 +155,12 @@ function Runner {
 
 # Windows does not let a program that is running be replaced, and stopping the task does not wait for what it
 # started: so stop it, and wait until nothing of this installer's programs still runs.
+# All but the `harbor update` that started this one, which waits for it to end.
 function StopRunner {
     Stop-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
     $until = (Get-Date).AddSeconds(30)
     do {
-        $ours = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$Prefix\", [StringComparison]::OrdinalIgnoreCase) })
+        $ours = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith("$Prefix\", [StringComparison]::OrdinalIgnoreCase) -and "$($_.Id)" -ne $env:HARBOR_UPDATING })
         if ($ours.Count -eq 0) { return }
         if ((Get-Date) -ge $until) { $ours | Stop-Process -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 200
@@ -205,7 +206,12 @@ try {
         if (Test-Path $with) { Remove-Item -Force $with }
         $harbor = Join-Path $work "$RunnerFile\harbor.exe"
         if (Test-Path $harbor) {
+            # One that runs cannot be written over, and can be moved aside: it is deleted now, or by the next update.
+            $aside = "$HarborExe.old"
+            if (Test-Path $aside) { Remove-Item -Force $aside }
+            if (Test-Path $HarborExe) { Move-Item -Path $HarborExe -Destination $aside }
             Copy-Item -Force -Path $harbor -Destination $HarborExe
+            Remove-Item -Force $aside -ErrorAction SilentlyContinue
             Set-Content -Encoding ASCII -Path $with -Value $RunnerVersion
         }
         Set-Content -Encoding ASCII -Path $stamp -Value $RunnerSha256

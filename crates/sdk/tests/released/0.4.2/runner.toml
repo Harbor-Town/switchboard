@@ -1,0 +1,21 @@
+version = 1
+url = "https://switchboard.example"
+runner = "0199f0aa-0000-7000-8000-000000000001"
+name = "laptop"
+org = "acme"
+harness = "opencode"
+model = "opencode/big-pickle"
+sandbox = true
+tools = false
+keep_awake = true
+folder = "/home/ann/Harbor/acme"
+harness_key = "OPENAI_API_KEY"
+stopped = true
+
+[token]
+in = "file"
+path = "runner-tokens/runner-0199f0aa-0000-7000-8000-000000000001.token"
+
+[agents.0199f0aa-0000-7000-8000-0000000000a1]
+handle = "fox"
+folder = "/home/ann/Harbor/acme/fox"

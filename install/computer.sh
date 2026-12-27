@@ -16,6 +16,8 @@
 # The runner and its agents run as you, in the sandbox, so that an agent can use the Claude or Codex you are signed in to.
 # A server, where they are to have a user of their own, is what install.sh is for.
 #
+# `harbor update` brings it to a later release: it runs that release's own computer.sh, and starts the runner anew.
+#
 # To take it off: `harbor setup --remove`, `harbor runner logout`, then delete ~/.local/share/harbor and
 # ~/.local/bin/harbor.
 #
@@ -224,13 +226,15 @@ else
   # Kept until setup has started the new one, however often this has to be run for that.
   [ ! -e "$place/bin/runner" ] || : >"$place/restart"
   mkdir -p "$place/bin"
-  rm -f "$place/harbor.sha256"
+  rm -f "$place/harbor.sha256" "$place/version"
   for program in runner harbor; do
     # Put beside the old one and renamed over it, so one that is running keeps the file it started from.
     cp "$work/$file/$program" "$place/bin/$program.new"
     chmod 755 "$place/bin/$program.new"
     mv -f "$place/bin/$program.new" "$place/bin/$program"
   done
+  # What `harbor update` goes by.
+  say "$version" >"$place/version"
   say "$sha" >"$place/harbor.sha256"
   say "installed in $place/bin"
 fi

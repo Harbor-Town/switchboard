@@ -243,6 +243,37 @@ const STATE: &[&str] = &[
     "Library/Logs",
 ];
 
+/// Those of `STATE` a harness writes, by its name in `acp::HARNESSES`. They are made before it is started
+/// (`make_state`): inside the sandbox it could not make them itself, and would end without saying why. One whose
+/// folders are not all here does not start on a computer it was never used on.
+const KEEPS: &[(&str, &[&str])] = &[
+    ("claude", &[".claude"]),
+    ("codex", &[".codex"]),
+    ("gemini", &[".gemini"]),
+    ("opencode", &[".config/opencode", ".local/share/opencode", ".local/state"]),
+    ("mock", &[]),
+];
+
+/// What any harness is given: the caches of the package managers that start them.
+const CACHES: &[&str] = &[".cache", ".npm"];
+
+/// Make what the harness `cmd` starts keeps its state in, under `home`. Only that harness's: another's folder would be
+/// a sign that it is used here, which is what `harbor setup` goes by. One that cannot be made is said and no more: a
+/// harness set up to keep its state elsewhere starts without it.
+fn make_state(cmd: &[String], home: &Path) {
+    let its = crate::acp::HARNESSES
+        .iter()
+        .find(|(name, _)| crate::acp::known(name).as_deref() == Some(cmd))
+        .and_then(|(name, _)| KEEPS.iter().find(|(n, _)| n == name))
+        .map_or(&[][..], |(_, folders)| folders);
+    for folder in CACHES.iter().chain(its) {
+        let folder = home.join(folder);
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            say!("runner: could not make {}, which the harness may keep its state in: {e}", folder.display());
+        }
+    }
+}
+
 /// Under the home folder: what a harness that runs on its owner's plan writes besides, to stay signed in. Only a
 /// harness started that way may (`wrap`).
 const PLAN_STATE: &str = "Library/Keychains";
@@ -305,8 +336,11 @@ fn beside(file: &Path) -> (PathBuf, String) {
 
 /// The command that runs `cmd` in this machine's sandbox, writing only under `folder` and reading none of `hidden`
 /// (from `own_files`). `plan` is `acp::Given::plan`: the harness runs on what it is signed in to on this computer,
-/// and may keep that sign-in up to date.
+/// and may keep that sign-in up to date. The folders the harness keeps its state in are made, if they are not there.
 pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf], plan: bool) -> Result<Vec<String>> {
+    if matches!(kind(), Kind::Seatbelt | Kind::Bubblewrap) {
+        make_state(cmd, &home());
+    }
     let wrapped = match kind() {
         Kind::Container => return Ok(cmd.to_vec()),
         Kind::Seatbelt => {
@@ -438,6 +472,28 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A harness is started on a computer it was never used on, so what it writes is made for it, and nothing of the
+    /// others' is.
+    #[test]
+    fn each_harness_is_given_the_folders_it_keeps_its_state_in_and_no_others() {
+        let own = vec!["npx".to_owned(), "one-of-my-own".to_owned()];
+        let known = crate::acp::HARNESSES.iter().map(|(name, _)| {
+            let (_, its) = KEEPS.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} is not in KEEPS"));
+            (*name, crate::acp::known(name).unwrap(), *its)
+        });
+        for (name, cmd, its) in known.chain([("own", own, &[][..])]) {
+            let home = std::env::temp_dir().join(format!("harbor-state-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            make_state(&cmd, &home);
+            let made: Vec<_> = STATE.iter().filter(|f| home.join(f).is_dir()).copied().collect();
+            std::fs::remove_dir_all(&home).unwrap();
+            // Each of them one the sandbox lets it write.
+            let mut want: Vec<_> = its.iter().chain(CACHES).copied().collect();
+            want.sort_by_key(|f| STATE.iter().position(|s| s == f));
+            assert_eq!(made, want, "{name}");
+        }
+    }
 
     #[test]
     fn the_seatbelt_profile_lets_an_agent_write_its_folder_and_hides_the_keys() {

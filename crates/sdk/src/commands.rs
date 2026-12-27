@@ -46,6 +46,7 @@ pub const COMMANDS: &[(&str, Owner)] = &[
     ("tail", Owner::Person),
     ("token", Owner::Person),
     ("tokens", Owner::Person),
+    ("update", Owner::Person),
     ("whoami", Owner::Person),
     ("runner", Owner::Runner),
     ("admin", Owner::Switchboard),

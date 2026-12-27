@@ -10,6 +10,7 @@ mod person;
 mod seat;
 mod setup;
 mod talk;
+mod update;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -57,6 +58,9 @@ Your organization:
   harbor init, send <agent> <text...>        for a switchboard being developed on: sign in through a .harbor.json in
                                              this folder, and watch every event of a turn. Where you are signed in
                                              too, `harbor <command> --here` uses the folder's
+
+This machine:
+  harbor update [--check] [--to <version>]   bring what is Harbor's here to the newest release, settings and all
 
 The runner on this machine, which hosts agents:
   harbor runner login|logout|run|config|key|sign-in|probe

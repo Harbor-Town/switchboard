@@ -13,6 +13,7 @@ agent. The runner and its agents run as you, in the sandbox, so an agent can use
 Linux it asks for sudo only if the sandbox, bubblewrap, is not there or not allowed to start.
 
 Run again it leaves alone what is well; a later release's puts its own version in place and starts the runner anew.
+`harbor update` does that by itself (see Bringing a machine up to date).
 To take it off: `harbor setup --remove`, `harbor runner logout`, then delete those two.
 
 Windows has no sandbox, so there is none of this for it yet: its Linux (WSL) can be used, or the next part.
@@ -105,6 +106,37 @@ restart. Until there is one, an agent answers that its harness is not signed in,
   Linux, Fedora and Rocky Linux. `just install-test debian:13` runs one in a container here.
 - The sign-in that works and the service it starts need a switchboard, and are tested in the lab
   (`infrastructure/lab`), not yet in CI.
+
+# Bringing a machine up to date
+
+A switchboard, a server's runner and a person's own computer are brought up to date the same way: the installer of the
+release they are to become is run again. It keeps every setting, sign-in, token and agent, and changes nothing where
+all is as it leaves it. From 0.4.3 the command does it:
+
+```sh
+harbor update --check          # what is here, and what is newest
+harbor update                  # the newest release
+harbor update --to 0.4.3-rc.1  # one release, or a candidate for one
+```
+
+It asks harbor.town for the newest version, downloads that release's installers for what is on this machine, and runs
+them, with sudo where they need root (on Windows, from a terminal opened as an administrator): the switchboard first,
+then the runner. A machine from before 0.4.3 is brought up by the line that installed it, run again. A switchboard that
+runs from a registry of your own needs the new image there, named with `--image`. A Mac takes releases of the app, and
+no candidates.
+
+- **Order across machines**: the switchboard first, then the runners and the apps. A switchboard answers the runners and
+  apps of the releases before it, from 0.4.2 on; a runner is not promised an older switchboard.
+- **Before a switchboard**: take a backup of its database. The newer one changes the database as it starts.
+- **Going back** is not an update: an older release is not promised to read what a newer one wrote, and `harbor update`
+  refuses it. Restore the backup from before, and install the older release on it.
+- **A runner's turns** end when it is replaced, and the agent says so to whoever asked. A machine that is up to date
+  already keeps its runner, and its turns.
+- **Before 0.3.0** a runner's settings were another file (`runner.json`), which nothing reads now: sign that runner in
+  anew.
+- A container (Helm, the images) is brought up to date by its tag, and the Harbor app by its own download.
+
+What a release may change, so that this stays true, is in [CLAUDE.md](../CLAUDE.md).
 
 # Running a switchboard
 

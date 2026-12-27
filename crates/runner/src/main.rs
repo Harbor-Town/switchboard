@@ -275,6 +275,11 @@ fn start(
         Ok(s) => s,
         // Handed its token and told where the switchboard is, as a container is, a runner needs no file to begin with.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && given.is_some() => Settings::default(),
+        // The one break there was, before what a release leaves on a machine was promised to the next.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && file.with_extension("json").exists() => bail!(
+            "this runner was signed in by a Harbor from before 0.3.0, whose settings this one does not read. Sign it in anew with `runner login --url <switchboard>`, give its agents to the new one, and delete {}",
+            file.with_extension("json").display()
+        ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
             "there are no settings at {}: sign this runner in with `runner login --url <switchboard>`",
             file.display()
