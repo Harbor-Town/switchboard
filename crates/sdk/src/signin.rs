@@ -1,4 +1,4 @@
-//! Signing a person in from a terminal, for every program that does: `runner login`, which makes a runner of theirs with
+//! Signing a person in from a terminal, for every program that does: `harbor runner login`, which makes a runner of theirs with
 //! it, and `harbor login`, which keeps it.
 //!
 //! It shows a short code and a page of the switchboard's sign-in service to type it into, in any browser on any machine,

@@ -52,14 +52,16 @@ RUN cargo build --release --locked --target "$(cat /triple)" -p switchboard --bi
     && mkdir /out && cp "target/$(cat /triple)/release/switchboard" "target/$(cat /triple)/release/harbor" /out/
 
 FROM source AS build-runner
-RUN cargo build --release --locked --target "$(cat /triple)" -p runner \
-    && mkdir /out && cp "target/$(cat /triple)/release/runner" "target/$(cat /triple)/release/mock-harness" /out/
+RUN cargo build --release --locked --target "$(cat /triple)" -p runner -p harbor \
+    && mkdir /out && cp "target/$(cat /triple)/release/runner" "target/$(cat /triple)/release/harbor" \
+       "target/$(cat /triple)/release/mock-harness" /out/
 
 # Node, because the harnesses are started with npx.
 FROM node:22-bookworm-slim AS runner
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client curl ripgrep && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home harbor && mkdir -p /data /work && chown harbor:harbor /work && chmod 700 /data
-COPY --from=build-runner /out/runner /out/mock-harness /usr/local/bin/
+# harbor is there for `harbor runner ...`, which is how every message of the runner names its commands.
+COPY --from=build-runner /out/runner /out/harbor /out/mock-harness /usr/local/bin/
 # The runner is root and starts each harness as `harbor`, so an agent can neither read nor change what is in /data:
 # the runner's settings, and its token if it keeps one. /work and its own home are all `harbor` can write. Started
 # as another user (`--user`), the runner and its agents are one user as they were, and it says so.

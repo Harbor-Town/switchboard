@@ -1,6 +1,6 @@
 //! A runner's settings file: the one place that says which switchboard it signs in to, where its token is kept, how
 //! its agents run, and which folder each works in. The runner reads it, and so does whatever sits on top of the
-//! runner (its own `runner config` commands, the Harbor app's settings screen): both write the same file, and a
+//! runner (its own `harbor runner config` commands, the Harbor app's settings screen): both write the same file, and a
 //! running runner picks up a change within a few seconds.
 //!
 //! `OPTIONS` describes every setting a person can change, so a screen can draw them all without knowing them.
@@ -78,7 +78,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_key: Option<String>,
     /// The person stopped this runner, so whatever starts it for them (the Harbor app, when it opens) leaves it
-    /// stopped until they start it again. `runner run` is the person starting it, and does not read this.
+    /// stopped until they start it again. `harbor runner run` is the person starting it, and does not read this.
     #[serde(default, skip_serializing_if = "no")]
     pub stopped: bool,
     /// By agent id, so that an agent keeps its folder when it is renamed.
@@ -119,9 +119,9 @@ impl Default for Settings {
 
 /// One setting a person can change.
 pub struct Opt {
-    /// Its name in the file and in `runner config set`.
+    /// Its name in the file and in `harbor runner config set`.
     pub key: &'static str,
-    /// The flag of `runner run` that overrides it for one run, if there is one.
+    /// The flag of `harbor runner run` that overrides it for one run, if there is one.
     pub flag: Option<&'static str>,
     /// `switch`, `text`, `choice` or `folder`: how a screen should draw it.
     pub kind: &'static str,
@@ -234,7 +234,7 @@ pub fn dir() -> PathBuf {
 }
 
 /// Hold the lock on a settings file while it is read and written again, so that two programs changing it at once
-/// (the app, `runner config`, a running runner) each keep the other's change. It is a file beside it, released
+/// (the app, `harbor runner config`, a running runner) each keep the other's change. It is a file beside it, released
 /// when what this returns is dropped.
 fn lock(file: &Path) -> io::Result<std::fs::File> {
     if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -340,7 +340,7 @@ impl Settings {
         (folder, true)
     }
 
-    /// Change one setting from its written form, as `runner config set` and a settings screen give it.
+    /// Change one setting from its written form, as `harbor runner config set` and a settings screen give it.
     pub fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
         let text = || Some(value.trim().to_owned()).filter(|v| !v.is_empty());
         match key {

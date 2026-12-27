@@ -2,19 +2,19 @@
 //! message opens a task for one of the agents it hosts, it gives that agent's harness the turn and posts back what
 //! the harness says. When someone asks for a task to stop, it cancels that turn, or drops it if it has not begun.
 //!
-//!   runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
-//!                 [--no-keep-awake] [--parent-pipe] [--refused-is-done]
-//!   runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
-//!   runner login  --url URL [--org SLUG] [--name NAME] [--shared] [--no-browser]
-//!                 [--token-stdin | --code-stdin] [--config FILE]
-//!   runner logout [--config FILE]
-//!   runner key    [list [--json] | set NAME | remove NAME]
-//!   runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
-//!                 [--shared]
-//!   runner --version [--json]
+//!   harbor runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
+//!                        [--no-keep-awake] [--parent-pipe] [--refused-is-done]
+//!   harbor runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
+//!   harbor runner login  --url URL [--org SLUG] [--name NAME] [--shared] [--no-browser]
+//!                        [--token-stdin | --code-stdin] [--config FILE]
+//!   harbor runner logout [--config FILE]
+//!   harbor runner key    [list [--json] | set NAME | remove NAME]
+//!   harbor runner probe  <harness> [--model M] [--prompt TEXT] [--handshake-only] [--timeout SECS] [--trace] [--sandbox]
+//!                        [--shared]
+//!   harbor runner --version [--json]
 //!
 //! A runner goes by its settings file (`harbor_sdk::settings`): which switchboard, where its token is kept, how its
-//! agents run, and the folder each works in. `runner config` shows and edits it, and so does the Harbor app; a
+//! agents run, and the folder each works in. `harbor runner config` shows and edits it, and so does the Harbor app; a
 //! running runner reads it again when it changes. The flags of `run` override the file for that run and are never
 //! saved. Each agent works in a folder of its own, kept in the file by the agent's id; `--cwd` puts every agent in
 //! one folder for that run instead.
@@ -33,14 +33,14 @@
 //! sign-in when 14 days or fewer are left on its token.
 //!
 //! A harness runs on an API key: one in the runner's environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-//! `GEMINI_API_KEY`), or one kept on the machine with `runner key set claude`, which reads it from standard input and
+//! `GEMINI_API_KEY`), or one kept on the machine with `harbor runner key set claude`, which reads it from standard input and
 //! keeps it where the runner's token is. A harness with no key runs on what it is signed in to itself on the
 //! machine, such as its owner's Claude plan (see `keys`).
 //!
-//! That is a runner of one person's, whose agents only they ask. One made shared with the org (`runner login
+//! That is a runner of one person's, whose agents only they ask. One made shared with the org (`harbor runner login
 //! --shared`, or chosen in the app as it is added) stays so. It is asked by everyone in the org, and starts a
 //! harness on an API key alone: an agent whose harness has none says so and runs nothing, and so does one on
-//! opencode, or on a command line of the owner's own until the owner says which key it runs on (`runner config set
+//! opencode, or on a command line of the owner's own until the owner says which key it runs on (`harbor runner config set
 //! harness_key`). `probe --shared` tries a harness that way.
 //!
 //! A harness runs inside the machine's sandbox (see `sandbox`), where it writes only in its agent's folder and cannot
@@ -208,7 +208,7 @@ async fn main() -> Result<()> {
             ended
         }
         _ => bail!(
-            "usage: runner login --url <switchboard> | runner run | runner config | runner key | runner sign-in <harness> | runner logout | runner probe <harness> | runner --version"
+            "usage: harbor runner login --url <switchboard> | harbor runner run | harbor runner config | harbor runner key | harbor runner sign-in <harness> | harbor runner logout | harbor runner probe <harness> | harbor runner --version"
         ),
     }
 }
@@ -277,11 +277,11 @@ fn start(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && given.is_some() => Settings::default(),
         // The one break there was, before what a release leaves on a machine was promised to the next.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && file.with_extension("json").exists() => bail!(
-            "this runner was signed in by a Harbor from before 0.3.0, whose settings this one does not read. Sign it in anew with `runner login --url <switchboard>`, give its agents to the new one, and delete {}",
+            "this runner was signed in by a Harbor from before 0.3.0, whose settings this one does not read. Sign it in anew with `harbor runner login --url <switchboard>`, give its agents to the new one, and delete {}",
             file.with_extension("json").display()
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
-            "there are no settings at {}: sign this runner in with `runner login --url <switchboard>`",
+            "there are no settings at {}: sign this runner in with `harbor runner login --url <switchboard>`",
             file.display()
         ),
         Err(e) => return Err(e.into()),
@@ -297,7 +297,7 @@ fn start(
     let now = conf.now()?;
     if now.url.is_empty() {
         bail!(
-            "{} names no switchboard: `runner config set url <address>`, or sign in with `runner login`",
+            "{} names no switchboard: `harbor runner config set url <address>`, or sign in with `harbor runner login`",
             file.display()
         );
     }
@@ -313,7 +313,9 @@ fn start(
             .token
             .load_for(&now.url)
             .with_context(|| format!("could not read the runner's token from {}", now.token))?
-            .with_context(|| format!("there is no token in {}: sign this runner in with `runner login`", now.token))?,
+            .with_context(|| {
+                format!("there is no token in {}: sign this runner in with `harbor runner login`", now.token)
+            })?,
     };
     Ok((conf, Client::new(&now.url, &token, None), renews))
 }

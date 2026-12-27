@@ -373,7 +373,7 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
     bail!("nothing here answered. Put one of these right and run this again:\n\n{}", why.join("\n\n"))
 }
 
-/// Whether `runner key list --json` names a kept key for this harness.
+/// Whether `harbor runner key list --json` names a kept key for this harness.
 fn keeps(listed: &str, harness: &str) -> bool {
     let listed: Value = serde_json::from_str(listed).unwrap_or(Value::Null);
     listed["harnesses"]

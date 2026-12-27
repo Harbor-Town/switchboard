@@ -1,5 +1,5 @@
 //! What a running runner goes by: its settings file, read again whenever it changes, with this run's flags laid over
-//! it. And `runner config`, which shows and edits that file.
+//! it. And `harbor runner config`, which shows and edits that file.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use harbor_sdk::settings::{OPTIONS, Settings};
 
-/// The flags of `runner run` that override a setting for one run, with the setting and the value each stands for.
+/// The flags of `harbor runner run` that override a setting for one run, with the setting and the value each stands for.
 /// A flag whose value is None takes the next argument.
 pub const FLAGS: &[(&str, &str, Option<&str>)] = &[
     ("--url", "url", None),
@@ -88,13 +88,13 @@ impl Conf {
             Some(cwd) => cwd.clone(),
             None => {
                 let mut saved = self.saved.lock().unwrap();
-                // What was changed in the file a moment ago, from the app or `runner config`, is kept: the file is
+                // What was changed in the file a moment ago, from the app or `harbor runner config`, is kept: the file is
                 // written from what it says now, not from what it said when it was last looked at.
                 self.read_again(&mut saved);
                 let (folder, new) = saved.0.folder_of(id, handle);
                 match (new, &self.file) {
                     // Written under the file's lock, from what the file says then, so a change made at that moment
-                    // by the app or `runner config` is kept too.
+                    // by the app or `harbor runner config` is kept too.
                     (true, Some(file)) => {
                         match Settings::change(file, false, |s| Ok((s.folder_of(id, handle).0, s.clone())))
                             // No file yet: it is made from what this runner runs with, which now has the folder.
@@ -153,7 +153,7 @@ fn written(v: &serde_json::Value) -> String {
     }
 }
 
-/// `runner config [show [--json] | path | set KEY VALUE | agent ID FOLDER]`
+/// `harbor runner config [show [--json] | path | set KEY VALUE | agent ID FOLDER]`
 pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
     let s = load_or_new(file)?;
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -167,7 +167,7 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
                     s.org.as_deref().unwrap_or("?"),
                     s.token
                 ),
-                _ => println!("  not signed in: `runner login --url <switchboard>`"),
+                _ => println!("  not signed in: `harbor runner login --url <switchboard>`"),
             }
             let d = s.describe();
             for o in d["options"].as_array().into_iter().flatten() {
@@ -209,7 +209,7 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
             })?;
         }
         _ => bail!(
-            "usage: runner config [show [--json] | path | set <{}> <value> | agent <handle or id> <folder>]",
+            "usage: harbor runner config [show [--json] | path | set <{}> <value> | agent <handle or id> <folder>]",
             OPTIONS.iter().map(|o| o.key).collect::<Vec<_>>().join("|")
         ),
     }
