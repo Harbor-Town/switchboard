@@ -369,7 +369,7 @@ that person's files and logins, so it belongs to one person:
 
 A person who is signed in on one machine adds another without signing in on it. They ask for an enrolment with
 `POST /v1/enrolments`, naming the runner, and carry its `code` to the new machine, which gives it to
-`POST /v1/enrol` and gets a runner that person owns and the runner's token (`runner login --code-stdin` does this).
+`POST /v1/enrol` and gets a runner that person owns and the runner's token (`harbor runner login --code-stdin` does this).
 
 - A code is `harbor_e_` and 64 hex digits. A server stores only its hash.
 - It works once. Of several requests with one code, at once or one after another, exactly one gets the runner.

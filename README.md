@@ -51,12 +51,12 @@ git-ignored `.env` here or in the folder above:
 | `gemini` | `GEMINI_API_KEY` |
 | `opencode` | none for its free models; `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` or another provider's for the rest |
 
-A harness with a key runs on the key. Besides the environment, a key can be kept on the machine: `runner key set
+A harness with a key runs on the key. Besides the environment, a key can be kept on the machine: `harbor runner key set
 claude` reads it from standard input and keeps it where the runner's token is (the keychain on a Mac and on
-Windows, elsewhere a file only its owner reads), out of reach of the agents in the sandbox. `runner key list` says
-where each harness's key comes from, never the key, and `runner key remove claude` forgets it. The Harbor app's
+Windows, elsewhere a file only its owner reads), out of reach of the agents in the sandbox. `harbor runner key list` says
+where each harness's key comes from, never the key, and `harbor runner key remove claude` forgets it. The Harbor app's
 Keys screen does the same. opencode runs models of many providers, so it is handed every kept key it has a name
-for: `runner key set openrouter_api_key` keeps one by its name, and `runner key list --json` names them all.
+for: `harbor runner key set openrouter_api_key` keeps one by its name, and `harbor runner key list --json` names them all.
 
 A harness with no key runs on what it is signed in to itself on the machine: a Claude, ChatGPT or Google plan,
 which is how a person's own computer mostly runs, with nothing to set up. The order is the same on every machine: a
@@ -64,20 +64,20 @@ key in the environment, then a kept key, then the harness's own sign-in. Whose s
 owner's business, and a personal runner takes asks from its owner alone. A harness with neither a key nor a sign-in
 says so when it is asked for a session, and its agent answers with how to give it one.
 
-A runner shared with the org (`runner login --shared`) never uses a sign-in: a plan is one person's, not for an org
-to spend. It starts a harness on an API key alone, from the environment or kept with `runner key set`:
+A runner shared with the org (`harbor runner login --shared`) never uses a sign-in: a plan is one person's, not for an org
+to spend. It starts a harness on an API key alone, from the environment or kept with `harbor runner key set`:
 `ANTHROPIC_API_KEY` (or Bedrock or Vertex) for claude, `OPENAI_API_KEY` or `CODEX_API_KEY` for codex,
 `GEMINI_API_KEY` for gemini. opencode on a shared runner is coming soon. A command line of your own runs there once
-you say which of those keys it runs on, with `runner config set harness_key <name>`. An agent whose harness has no
-such key answers with why, and nothing is started. `runner key list --json` says, per harness, whether a shared
+you say which of those keys it runs on, with `harbor runner config set harness_key <name>`. An agent whose harness has no
+such key answers with why, and nothing is started. `harbor runner key list --json` says, per harness, whether a shared
 runner would start it.
 
-`runner sign-in` signs a harness in, by the ways the harness itself offers, as an editor does:
+`harbor runner sign-in` signs a harness in, by the ways the harness itself offers, as an editor does:
 
 ```sh
-runner sign-in codex --list      # chat-gpt, and api-key, which is `runner key set`
-runner sign-in codex chat-gpt    # codex opens the browser and waits for you there
-runner sign-in claude claude-ai-login
+harbor runner sign-in codex --list      # chat-gpt, and api-key, which is `harbor runner key set`
+harbor runner sign-in codex chat-gpt    # codex opens the browser and waits for you there
+harbor runner sign-in claude claude-ai-login
 ```
 
 The runner knows no provider's sign-in. It starts the harness outside the sandbox, asks it to sign in or runs the
@@ -94,7 +94,7 @@ Three things the runner does not check:
 - **A key replaces that harness's own sign-in on the machine.** `codex` and `gemini` are signed in with the key in
   their own folders (`~/.codex`, `~/.gemini`), which the same programs use outside Harbor. Someone signed in to
   Gemini with Google who then gives the runner a Gemini key will find the Gemini CLI on that key too, and may need to
-  sign in again after removing the key. And `runner key remove` takes the key from the runner, not from the harness:
+  sign in again after removing the key. And `harbor runner key remove` takes the key from the runner, not from the harness:
   `codex` goes on with the key it saved until `codex logout`.
 
 A key kept or removed is taken up at an agent's next task: its harness starts again with the keys kept then.
@@ -121,7 +121,7 @@ runner of yours, tries the harnesses it finds (Claude Code, Codex, Gemini, openc
 has the computer start the runner at login (a launch agent on a Mac, a systemd unit of yours on Linux), and makes an
 agent. Run again it finishes what stopped, and changes nothing where all is well. `--no-service` leaves the starting to
 you. `--remove` stops the runner and keeps it from starting; `harbor runner logout` and `harbor computer remove <name>`
-then take the computer away. The runner is given no key that only your shell has: `runner key set` keeps one.
+then take the computer away. The runner is given no key that only your shell has: `harbor runner key set` keeps one.
 
 A person signs in once, and then talks to agents from any folder or script:
 
@@ -158,25 +158,25 @@ do about each other (`install/test-command.sh`), and both on one machine, on eve
 runner that hosts agents for real is signed in once and goes by a settings file.
 
 ```sh
-runner login --url https://switchboard.example   # shows a code; sign in with it in any browser
-runner run                                       # host the agents made for this runner
-runner config                                    # show the settings, and the flag for each
-runner config set harness codex                  # change one; a running runner takes it up at the next turn
-runner config agent fox ~/code/site              # the folder @fox works in
-runner logout                                    # revoke the token and forget it
+harbor runner login --url https://switchboard.example   # shows a code; sign in with it in any browser
+harbor runner run                                       # host the agents made for this runner
+harbor runner config                                    # show the settings, and the flag for each
+harbor runner config set harness codex                  # change one; a running runner takes it up at the next turn
+harbor runner config agent fox ~/code/site              # the folder @fox works in
+harbor runner logout                                    # revoke the token and forget it
 ```
 
-- **Signing in.** `runner login` signs you in through the switchboard's sign-in service with a device code, makes a
+- **Signing in.** `harbor runner login` signs you in through the switchboard's sign-in service with a device code, makes a
   runner that you own, named after the machine (`--name`), and throws away what it signed in with. Only the runner's
   own token is kept: in the Keychain on a Mac and the Credential Manager on Windows, and elsewhere in a file only you
   can read, in a `runner-tokens` folder beside the settings file, which agents' sandbox hides whole. (One that a
   runner signed in before kept loose beside its settings is moved there when it is next renewed.) It is kept with the address of the switchboard it is for, and the runner sends it nowhere else: with
   another address in the settings file, `--url` or `HARBOR_URL`, it stops and says so. To move a runner to another
-  switchboard, `runner logout` and `runner login` again. If you are in several orgs, `--org <slug>` says which; a runner belongs to one. A program that has
-  already made the runner hands over its token with `runner login --token-stdin`.
+  switchboard, `harbor runner logout` and `harbor runner login` again. If you are in several orgs, `--org <slug>` says which; a runner belongs to one. A program that has
+  already made the runner hands over its token with `harbor runner login --token-stdin`.
 - **Who may ask.** A runner you sign in is personal: your own machine, so its agents take asks from you alone. A
   message from anyone else that addresses one is refused, though everyone still reads what the agents do.
-  `runner login --shared` makes one shared with the org instead, which takes asks from everyone in it and runs on
+  `harbor runner login --shared` makes one shared with the org instead, which takes asks from everyone in it and runs on
   API keys alone, as said under Try it, and `harbor init --shared` makes its runner so. A runner stays as it was made: to change
   one, remove it and sign in another. A runner from before runners had owners is the org's, and runs as a shared
   one does.
@@ -186,9 +186,9 @@ runner logout                                    # revoke the token and forget i
   a comment typed into it is not kept. It is
   `runner.toml` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
   on a Mac, `~/.config/harbor` on Linux and `%LOCALAPPDATA%\Harbor\config` on Windows (`HARBOR_HOME` moves it).
-  Every change to it is made under a lock, so the runner, `runner config` and the app never lose each other's, and a
-  file that cannot be read is never written over. `--config <file>` names another, which is how one machine runs a second runner. `runner config show --json`
-  describes every setting for a program that draws them. A flag on `runner run` overrides a setting for that run.
+  Every change to it is made under a lock, so the runner, `harbor runner config` and the app never lose each other's, and a
+  file that cannot be read is never written over. `--config <file>` names another, which is how one machine runs a second runner. `harbor runner config show --json`
+  describes every setting for a program that draws them. A flag on `harbor runner run` overrides a setting for that run.
 - **Folders.** Each agent works in a folder of its own, `~/Harbor/<org>/<handle>` unless you choose another.
 - **The sandbox** is on unless you turn it off. An agent can read most of the machine but write only in its folder,
   in temporary folders and where its harness keeps its own state, and it cannot read SSH private keys, cloud
@@ -197,9 +197,9 @@ runner logout                                    # revoke the token and forget i
   (bubblewrap), which must be installed and allowed to make user namespaces. On a server, use the runner's image
   instead (see the `Dockerfile`): the container is the sandbox, and inside it the runner is root while agents are
   another user, so the runner's settings and token in `/data` are not an agent's to read or change. A machine with none of these runs no agent until
-  `runner config set sandbox off` or `--unrestricted` says it may run as you. Windows has no sandbox yet.
+  `harbor runner config set sandbox off` or `--unrestricted` says it may run as you. Windows has no sandbox yet.
   A harness that sandboxes its own commands (Codex does, and Claude Code can) cannot start a second sandbox inside
-  the Mac one: turn the harness's own off, or run that runner unrestricted. `runner probe <harness> --sandbox` tries
+  the Mac one: turn the harness's own off, or run that runner unrestricted. `harbor runner probe <harness> --sandbox` tries
   a harness inside the sandbox.
 - **Tools** are allowed unless `tools` is off (`--no-tools`), which refuses every permission a harness asks for.
 - **Its token** is replaced by the runner itself when it has 30 days or fewer left, and the old one revoked.

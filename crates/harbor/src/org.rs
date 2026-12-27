@@ -373,7 +373,7 @@ pub async fn computer(mut args: Vec<String>, here: bool) -> Result<()> {
                 "Run one of these on that computer, before {until} UTC. It works once, and makes it a computer of yours.\n\n\
                  Linux:\n  curl -fsSL {SITE}/install/runner | sh -s -- --url {url} --code {code}\n\n\
                  Windows, in PowerShell as an administrator:\n  & ([scriptblock]::Create((irm {SITE}/install/runner.ps1))) -Url {url} -Code {code}\n\n\
-                 Where Harbor's runner is already:\n  echo {code} | runner login --url {url} --code-stdin"
+                 Where Harbor's runner is already:\n  echo {code} | harbor runner login --url {url} --code-stdin"
             );
         }
         ["remove", name] => {

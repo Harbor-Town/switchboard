@@ -1,4 +1,4 @@
-//! `runner sign-in`: signing a harness in to whoever serves its models, by the ways the harness itself offers.
+//! `harbor runner sign-in`: signing a harness in to whoever serves its models, by the ways the harness itself offers.
 //!
 //! The runner knows no provider's sign-in. It starts the harness, reads the `authMethods` it answers `initialize`
 //! with, and does the one asked for, as an editor that speaks the Agent Client Protocol does. The harness keeps what
@@ -35,7 +35,7 @@ enum How {
     Itself,
     /// A login command of the harness's own, run for it.
     Command(Vec<String>),
-    /// An API key, which is `runner key`'s to keep.
+    /// An API key, which is `harbor runner key`'s to keep.
     Key,
     /// Something the runner does not do: a gateway to set up.
     Other,
@@ -100,11 +100,12 @@ fn program_of(program: &str, cmd: &[String]) -> Vec<String> {
     }
 }
 
-/// `runner sign-in HARNESS [--list] [METHOD]`. `parent_pipe` is as for `runner run`: the program that started this
+/// `harbor runner sign-in HARNESS [--list] [METHOD]`. `parent_pipe` is as for `harbor runner run`: the program that started this
 /// one holds its standard input, and closing it stops the sign-in.
 pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<()> {
     let (list, words): (Vec<&str>, Vec<&str>) = words.iter().map(String::as_str).partition(|w| *w == "--list");
-    const USAGE: &str = "usage: runner sign-in <harness> --list [--json] | runner sign-in <harness> <method>";
+    const USAGE: &str =
+        "usage: harbor runner sign-in <harness> --list [--json] | harbor runner sign-in <harness> <method>";
     let (name, method) = match words.as_slice() {
         [name] => (*name, None),
         [name, method] if list.is_empty() && !json => (*name, Some(*method)),
@@ -136,8 +137,8 @@ pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<
             }
             for m in &methods {
                 let note = match m.how {
-                    How::Itself | How::Command(_) => format!("runner sign-in {name} {}", m.id),
-                    How::Key => "a key: runner key set".to_owned(),
+                    How::Itself | How::Command(_) => format!("harbor runner sign-in {name} {}", m.id),
+                    How::Key => "a key: harbor runner key set".to_owned(),
                     How::Other => "not done from here".to_owned(),
                 };
                 println!("  {:<24} {:<28} {note}", m.id, m.name);
@@ -151,10 +152,10 @@ pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<
             return Ok(());
         };
         let Some(method) = methods.into_iter().find(|m| m.id == id) else {
-            bail!("{name} offers no `{id}`: `runner sign-in {name} --list` shows what it does");
+            bail!("{name} offers no `{id}`: `harbor runner sign-in {name} --list` shows what it does");
         };
         match method.how {
-            How::Key => bail!("`{id}` is an API key, which the runner keeps: `runner key set {name}`"),
+            How::Key => bail!("`{id}` is an API key, which the runner keeps: `harbor runner key set {name}`"),
             How::Other => bail!("`{id}` is not a sign-in the runner can do"),
             How::Itself => {
                 eprintln!("Signing {name} in ({}). It opens your browser; finish there.", method.name);

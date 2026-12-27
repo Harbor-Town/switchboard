@@ -348,7 +348,7 @@ pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf], plan: bool) -> Re
         }
         Kind::Bubblewrap => bubblewrap(folder, hidden),
         Kind::None => bail!(
-            "this machine has no sandbox the runner can use (on Linux, install bubblewrap or use the runner's Docker image). To let agents run without one, turn it off: `runner config set sandbox off`, or start the runner with --unrestricted"
+            "this machine has no sandbox the runner can use (on Linux, install bubblewrap or use the runner's Docker image). To let agents run without one, turn it off: `harbor runner config set sandbox off`, or start the runner with --unrestricted"
         ),
     };
     Ok(wrapped.into_iter().chain(cmd.iter().cloned()).collect())

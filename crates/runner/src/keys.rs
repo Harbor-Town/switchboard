@@ -1,7 +1,7 @@
-//! The API keys the harnesses run on, and `runner key`, which keeps them on this machine.
+//! The API keys the harnesses run on, and `harbor runner key`, which keeps them on this machine.
 //!
 //! A harness is started on an API key: one in the runner's environment under the harness's own name for it
-//! (`ANTHROPIC_API_KEY`), or one kept here with `runner key set`, which the Harbor app's Keys screen calls. A kept
+//! (`ANTHROPIC_API_KEY`), or one kept here with `harbor runner key set`, which the Harbor app's Keys screen calls. A kept
 //! key is where the runner's token is (`harbor_sdk::secret`): the keychain on a Mac and on Windows, elsewhere a file
 //! in Harbor's own folder that only its owner reads. An agent in the sandbox reads neither, and the harness is
 //! handed the key in its environment as it starts.
@@ -155,7 +155,7 @@ pub fn decide_shared(
         let kept: Vec<(String, String)> = keys.iter().filter_map(|k| Some(((*k).to_owned(), is_kept(k)?))).collect();
         if kept.is_empty() {
             return Err(format!(
-                "{SHARED}, and a shared runner starts {name} on an API key alone ({}), never on what is signed in on its machine. Its owner gives it one in the Harbor app's Keys, or on that machine with `runner key set {name}`",
+                "{SHARED}, and a shared runner starts {name} on an API key alone ({}), never on what is signed in on its machine. Its owner gives it one in the Harbor app's Keys, or on that machine with `harbor runner key set {name}`",
                 keys.join(", ")
             ));
         }
@@ -167,7 +167,7 @@ pub fn decide_shared(
     }
     let Some(stated) = stated.filter(|name| SHARED_KEYS.contains(name)) else {
         return Err(format!(
-            "{SHARED}, and my harness is a command line of its owner's own, which a shared runner starts only once the owner has said which API key it runs on: `runner config set harness_key <name>`, one of {}",
+            "{SHARED}, and my harness is a command line of its owner's own, which a shared runner starts only once the owner has said which API key it runs on: `harbor runner config set harness_key <name>`, one of {}",
             SHARED_KEYS.join(", ")
         ));
     };
@@ -195,7 +195,7 @@ pub struct Shared<'a> {
 pub fn not_signed_in(cmd: &[String]) -> String {
     match which(cmd) {
         Some(name) => format!(
-            "{name} is not signed in on my runner's machine, and my runner has no API key for it. Give it a key in the Harbor app's Keys, or on that machine with `runner key set {name}`; or sign {name} in there"
+            "{name} is not signed in on my runner's machine, and my runner has no API key for it. Give it a key in the Harbor app's Keys, or on that machine with `harbor runner key set {name}`; or sign {name} in there"
         ),
         None => "my harness is not signed in on my runner's machine. Sign it in there, or give it its key in the runner's environment".to_owned(),
     }
@@ -293,7 +293,7 @@ fn named(word: &str) -> Result<&'static str> {
 }
 
 /// Every harness that runs on a key, with where its key comes from, and every key that can be kept, and never a
-/// key itself: what `runner key list` and the app's Keys screen show. `from` is `environment`, `kept`, or null for
+/// key itself: what `harbor runner key list` and the app's Keys screen show. `from` is `environment`, `kept`, or null for
 /// none. `runs_on` is `key`, `free models` (opencode with no key), or `sign-in`: what the harness is signed in to itself.
 /// `shared` is what the harness would run on were this runner shared with the org (`decide_shared`): `key`, `no key`,
 /// which is a harness that is not started there, or `coming soon` for opencode.
@@ -387,7 +387,7 @@ fn unseen<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
-/// `runner key [list [--json] | set NAME | remove NAME]`
+/// `harbor runner key [list [--json] | set NAME | remove NAME]`
 pub fn command(words: &[String], json: bool) -> Result<()> {
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["list"] => {
@@ -424,7 +424,9 @@ pub fn command(words: &[String], json: bool) -> Result<()> {
             let name = named(word)?;
             let key = read_key()?;
             if key.is_empty() {
-                bail!("no key was given: it is read from standard input, as in `runner key set {word} < key.txt`");
+                bail!(
+                    "no key was given: it is read from standard input, as in `harbor runner key set {word} < key.txt`"
+                );
             }
             if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 bail!("that is not a key: a key is one word");
@@ -441,7 +443,7 @@ pub fn command(words: &[String], json: bool) -> Result<()> {
             mark();
             println!("{name} is no longer kept on this machine. Agents go without it from their next task.");
         }
-        _ => bail!("usage: runner key [list [--json] | set <harness or name> | remove <harness or name>]"),
+        _ => bail!("usage: harbor runner key [list [--json] | set <harness or name> | remove <harness or name>]"),
     }
     Ok(())
 }

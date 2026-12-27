@@ -1,14 +1,14 @@
 //! Signing a runner in to a switchboard, and out of it, and keeping its token from running out.
 //!
-//! `runner login` signs a person in from a terminal: it shows a short code and a page of the switchboard's sign-in
+//! `harbor runner login` signs a person in from a terminal: it shows a short code and a page of the switchboard's sign-in
 //! service to type it into, in any browser on any machine, and waits. What comes back says who the person is. It is
 //! used once, to make a runner that person owns, and is then thrown away along with the short-lived token it bought.
 //! Only the runner's own token is kept: in the keychain where there is one, else in a file only its owner can read.
 //!
-//! `runner login --token-stdin` is for a program, such as the app, that has already made the runner: it writes the
+//! `harbor runner login --token-stdin` is for a program, such as the app, that has already made the runner: it writes the
 //! runner's token to this command's standard input, where no other program can see it.
 //!
-//! `runner login --code-stdin` is for a machine someone is adding from where they are signed in already: the app
+//! `harbor runner login --code-stdin` is for a machine someone is adding from where they are signed in already: the app
 //! gives them a code that works once and for minutes, and this swaps it for a runner of theirs and its token.
 
 use std::path::{Path, PathBuf};
@@ -24,8 +24,8 @@ use crate::conf::{self, Conf};
 /// What a sign-in from a terminal says it is for.
 const FOR_RUNNER: harbor_sdk::signin::For = harbor_sdk::signin::For {
     what: "To sign this runner in",
-    again: "runner login",
-    otherwise: "Make the runner another way (the app, or `POST /v1/runners`) and give this one its token: `runner login --url <address> --token-stdin`",
+    again: "harbor runner login",
+    otherwise: "Make the runner another way (the app, or `POST /v1/runners`) and give this one its token: `harbor runner login --url <address> --token-stdin`",
 };
 
 /// A runner's token is replaced when it has this many days left, or fewer.
@@ -66,7 +66,7 @@ async fn person(
     }
 }
 
-/// Where `runner login` gets its runner from, when not from a person signing in at a terminal.
+/// Where `harbor runner login` gets its runner from, when not from a person signing in at a terminal.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Given {
     Nothing,
@@ -90,7 +90,7 @@ async fn enrol(url: &str, code: &str) -> Result<Value> {
     }
 }
 
-/// `runner login`: make this machine a runner of the person who signs in, or the runner whose token or whose code
+/// `harbor runner login`: make this machine a runner of the person who signs in, or the runner whose token or whose code
 /// is written to standard input. A runner made here is that one person's, and its agents take asks from them alone,
 /// unless it is made `shared`: then it takes the org's asks and runs on API keys alone.
 pub async fn login(
@@ -105,14 +105,14 @@ pub async fn login(
     let mut settings = conf::load_or_new(file)?;
     if let Some(id) = &settings.runner {
         bail!(
-            "{} is already signed in, as runner {} ({id}). Sign it out first with `runner logout`, or keep a second runner's settings in another file with --config",
+            "{} is already signed in, as runner {} ({id}). Sign it out first with `harbor runner logout`, or keep a second runner's settings in another file with --config",
             file.display(),
             settings.name.as_deref().unwrap_or("?")
         );
     }
     let url = url
         .or(Some(settings.url.clone()).filter(|u| !u.is_empty()))
-        .context("say which switchboard: runner login --url <address>")?;
+        .context("say which switchboard: harbor runner login --url <address>")?;
     let url = url.trim_end_matches('/').to_owned();
     let dir = file.parent().map(Path::to_owned).unwrap_or_default();
 
@@ -183,20 +183,20 @@ pub async fn login(
     Settings::change(file, true, signed_in)
         .with_context(|| format!("could not write {}{}", file.display(), left.as_deref().unwrap_or_default()))?;
     println!(
-        "Signed in as runner {} ({id}) of {}.\nIts token is kept in {kept}, and its settings in {}.\nStart it with `runner run`.",
+        "Signed in as runner {} ({id}) of {}.\nIts token is kept in {kept}, and its settings in {}.\nStart it with `harbor runner run`.",
         settings.name.as_deref().unwrap_or("?"),
         settings.org.as_deref().unwrap_or("?"),
         file.display()
     );
     if shared {
         println!(
-            "It is shared with the org: anyone in it may ask its agents, and they are started on API keys alone. Give it one with `runner key set <harness>`."
+            "It is shared with the org: anyone in it may ask its agents, and they are started on API keys alone. Give it one with `harbor runner key set <harness>`."
         );
     }
     Ok(())
 }
 
-/// `runner logout`: revoke this runner's token, forget it, and leave the rest of the settings as they are.
+/// `harbor runner logout`: revoke this runner's token, forget it, and leave the rest of the settings as they are.
 pub async fn logout(file: &Path) -> Result<()> {
     let mut settings = Settings::load(file).with_context(|| format!("there are no settings at {}", file.display()))?;
     let Some(id) = settings.runner.take() else { bail!("{} is not signed in", file.display()) };

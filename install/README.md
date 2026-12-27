@@ -65,12 +65,12 @@ Each file begins by saying what it does, step by step, and is short enough to re
 - `--dry-run` (`-DryRun`) prints the plan (each address, SHA-256 and folder) and changes nothing.
 - A second run changes only what is not yet as it should be, and says `changed      nothing` when that is nothing.
 - A machine that is signed in stays signed in as it is: a token handed to it is refused, not dropped. To move a
-  machine, sign it out first (`runner logout`).
+  machine, sign it out first (`harbor runner logout`).
 - It ends with the runner running, or with an error: a runner that stops as soon as it starts is not reported as started.
 - On Windows the settings folder is open to the system account and administrators alone, and a folder someone else
   made there first is refused.
 - It never prints or stores a token or a code itself. With `--token-stdin` (`-TokenStdin`), for a runner made
-  already, the token is read from standard input and handed to `runner login`. A code goes to `runner login` by
+  already, the token is read from standard input and handed to `harbor runner login`. A code goes to `harbor runner login` by
   standard input too. Given with `--code`, though, it is on the installer's own command line: other users of the
   machine can read it while that runs, and the shell's history and sudo's log keep it. It works once and for some
   minutes, so what they keep is a spent code. Where even that must not be, `--code-stdin` (`-CodeStdin`) takes it
@@ -87,7 +87,7 @@ Each file begins by saying what it does, step by step, and is short enough to re
 
 It does not give the machine a key for any model, and a new machine is signed in to nothing, so a harness there needs
 a key (or a sign-in of its own, made as the runner's user). On Linux give the runner its key with `sudo -H -u harbor
-runner key set claude`, which reads the key from standard input and keeps it in a file only `harbor` reads; the agents
+harbor runner key set claude`, which reads the key from standard input and keeps it in a file only `harbor` reads; the agents
 in the sandbox cannot. Or put it in `/etc/harbor/keys.env`, as a line such as `ANTHROPIC_API_KEY=...`, readable by
 root alone, and restart `harbor-runner`. On Windows `harbor runner ...`, as an administrator, is on this runner's
 settings, so `harbor runner key set claude` keeps it there. A kept key is taken up at an agent's next task, with no
