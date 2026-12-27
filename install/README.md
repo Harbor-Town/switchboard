@@ -119,11 +119,11 @@ harbor update                  # the newest release
 harbor update --to 0.4.3-rc.1  # one release, or a candidate for one
 ```
 
-It asks harbor.town for the newest version, downloads that release's installers for what is on this machine, and runs
-them, with sudo where they need root (on Windows, from a terminal opened as an administrator): the switchboard first,
-then the runner. A machine from before 0.4.3 is brought up by the line that installed it, run again. A switchboard that
-runs from a registry of your own needs the new image there, named with `--image`. A Mac takes releases of the app, and
-no candidates.
+It reads the newest version from latest.json at dl.harbor.town, which Harbor signs, downloads that release's installers
+for what is on this machine, and runs them, with sudo where they need root (on Windows, from a terminal opened as an
+administrator): the switchboard first, then the runner. A machine from before 0.4.3 is brought up by the line that
+installed it, run again. A switchboard that runs from a registry of your own needs the new image there, named with
+`--image`. A Mac takes releases of the app, and no candidates.
 
 - **Order across machines**: the switchboard first, then the runners and the apps. A switchboard answers the runners and
   apps of the releases before it, from 0.4.2 on; a runner is not promised an older switchboard.

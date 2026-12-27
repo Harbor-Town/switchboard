@@ -8,6 +8,7 @@
 //! A client acts on the status of an answer, never on its words. The words are kept only to show a person.
 
 pub mod commands;
+pub mod latest;
 pub mod secret;
 pub mod settings;
 pub mod signin;

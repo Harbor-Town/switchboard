@@ -5,14 +5,19 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use axum::Router;
 use axum::extract::State;
 use axum::http::Uri;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use pretty_assertions::assert_eq;
 
 struct Machine {
     dir: tempfile::TempDir,
     site: String,
+    /// The public half of the key its site signs with.
+    key: String,
 }
 
 fn program(at: &Path, text: &str) {
@@ -21,25 +26,36 @@ fn program(at: &Path, text: &str) {
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A site whose newest release is `newest`, and which has an installer of any name for any version.
-async fn site(newest: &'static str) -> String {
-    let answer = |State(newest): State<&'static str>, uri: Uri| async move {
+/// A site whose newest release for this system is `newest`, and which has an installer of any name for any version.
+async fn site(newest: &'static str) -> (String, String) {
+    let pair = Ed25519KeyPair::generate().unwrap();
+    let key = STANDARD.encode(pair.public_key().as_ref());
+    let release = |version: &str| format!(r#"{{"latest": "{version}", "oldest_supported": "0.4.2"}}"#);
+    // The other system's is one that no test here expects.
+    let (app, switchboard) = if cfg!(target_os = "macos") { (newest, "7.7.7") } else { ("7.7.7", newest) };
+    let latest = format!(r#"{{"releases": {{"app": {}, "switchboard": {}}}}}"#, release(app), release(switchboard));
+    let signature = STANDARD.encode(pair.sign(latest.as_bytes()).as_ref());
+    let answer = |State((latest, signature)): State<(String, String)>, uri: Uri| async move {
         match uri.path() {
-            "/install/latest" => format!(r#"{{"switchboard": "{newest}", "app": "{newest}"}}"#),
+            "/latest.json" => latest,
+            "/latest.json.sig" => signature,
             path => format!("echo \"{path} $*\" >>\"$HOME/ran\"\n[ ! -e \"$HOME/fails\" ]\n"),
         }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, Router::new().fallback(answer).with_state(newest)).await });
-    url
+    tokio::spawn(
+        async move { axum::serve(listener, Router::new().fallback(answer).with_state((latest, signature))).await },
+    );
+    (url, key)
 }
 
 impl Machine {
     async fn new(newest: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         program(&dir.path().join("bin/sudo"), "exec \"$@\"");
-        Self { dir, site: site(newest).await }
+        let (site, key) = site(newest).await;
+        Self { dir, site, key }
     }
 
     fn switchboard(self, version: &str) -> Self {
@@ -78,7 +94,7 @@ impl Machine {
             .env("HOME", at)
             .env("HARBOR_HOME", at.join("settings"))
             .env("HARBOR_TOKEN_STORE", "file")
-            .env("HARBOR_SITE", &self.site)
+            .env("HARBOR_RELEASE_KEY", &self.key)
             .env("HARBOR_DOWNLOADS", &self.site)
             .env("HARBOR_SWITCHBOARD_DIR", at.join("switchboard"))
             .env("HARBOR_RUNNER_DIR", at.join("runner"))
@@ -116,6 +132,16 @@ async fn a_check_changes_nothing() {
     let machine = Machine::new("0.5.0").await.server("0.4.3");
     let (ok, said, ran) = machine.update(&["--check"]).await;
     assert!(ok && said.contains("0.4.3") && said.contains("0.5.0"), "{said}");
+    assert_eq!(ran, Vec::<String>::new());
+}
+
+/// Whoever serves the files can name no release that was not signed.
+#[tokio::test]
+async fn a_newest_release_that_harbor_did_not_sign_is_not_installed() {
+    let mut machine = Machine::new("0.5.0").await.server("0.4.3");
+    machine.key = harbor_sdk::latest::KEY.into();
+    let (ok, said, ran) = machine.update(&[]).await;
+    assert!(!ok && said.contains("its signature is not Harbor's"), "{said}");
     assert_eq!(ran, Vec::<String>::new());
 }
 

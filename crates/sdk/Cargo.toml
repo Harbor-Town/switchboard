@@ -14,6 +14,9 @@ serde_json.workspace = true
 toml.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+# The signature on what names the newest releases (src/latest.rs).
+aws-lc-rs.workspace = true
+base64.workspace = true
 # The system's certificates, and Mozilla's where a system has none (see src/tls.rs).
 rustls-platform-verifier = "0.7"
 webpki-roots = "1"

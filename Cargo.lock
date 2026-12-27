@@ -1097,7 +1097,9 @@ name = "harbor"
 version = "0.4.3"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "futures-util",
  "harbor-sdk",
  "libc",
@@ -1129,6 +1131,8 @@ name = "harbor-sdk"
 version = "0.4.3"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "directories",
  "futures-util",
  "keyring",

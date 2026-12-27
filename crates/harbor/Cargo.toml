@@ -26,6 +26,9 @@ pretty_assertions.workspace = true
 rstest.workspace = true
 # Stands in for Harbor's site, where someone new makes an organization.
 axum.workspace = true
+# Signs the newest release as the ship workflow does.
+aws-lc-rs.workspace = true
+base64.workspace = true
 
 # A terminal of the tests' own, for what is asked only at one.
 [target.'cfg(unix)'.dev-dependencies]
