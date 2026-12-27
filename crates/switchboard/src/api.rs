@@ -1092,7 +1092,7 @@ async fn enrol(State(app): Ctx, From(from): From, Json(b): Json<Enrol>) -> Reply
                 // For the machine to keep beside the token, so it need ask nothing more to be signed in.
                 let (org_slug, _) = db::org_info(&app.pool, e.organization_id).await?;
                 Ok(Json(
-                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "open_to_org": e.open_to_org, "org_slug": org_slug, "token": token, "expires_at": t.expires_at}),
+                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "open_to_org": e.open_to_org, "org": e.organization_id, "org_slug": org_slug, "token": token, "expires_at": t.expires_at}),
                 ))
             }
             Ok(db::Enrolled::NoSuchCode) => {

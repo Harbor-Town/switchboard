@@ -89,8 +89,14 @@ async fn a_person_signs_a_runner_in_from_a_terminal_and_out_again() {
     let id = saved["runner"].as_str().unwrap();
     let token_file = dir.join("runner-tokens").join(format!("runner-{id}.token"));
     assert_eq!(
-        (&saved["name"], &saved["org"], &saved["url"], &saved["token"]),
-        (&json!("laptop"), &json!("acme"), &json!(org.url()), &json!({"in": "file", "path": token_file}))
+        (&saved["name"], &saved["org"], &saved["org_id"], &saved["url"], &saved["token"]),
+        (
+            &json!("laptop"),
+            &json!("acme"),
+            &json!(org.id),
+            &json!(org.url()),
+            &json!({"in": "file", "path": token_file})
+        )
     );
     let token = kept_for(&token_file, org.url());
     let me = Client::new(org.url(), &token).get("/v1/me").await.ok();
@@ -247,7 +253,7 @@ async fn a_code_on_stdin_makes_the_machine_a_runner_of_whoever_asked() {
     assert!(ok, "{said}");
     assert!(!said.contains(code), "the code is never shown");
     let saved = settings(&dir);
-    assert_eq!((&saved["name"], &saved["org"]), (&json!("the desk"), &json!("acme")));
+    assert_eq!((&saved["name"], &saved["org"], &saved["org_id"]), (&json!("the desk"), &json!("acme"), &json!(org.id)));
     let id = saved["runner"].as_str().unwrap();
     let token = kept_for(&dir.join("runner-tokens").join(format!("runner-{id}.token")), org.url());
     let me = Client::new(org.url(), &token).get("/v1/me").await.ok();

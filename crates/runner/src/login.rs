@@ -39,15 +39,14 @@ async fn person(
     id_token: &str,
     org: Option<&str>,
     invited_only: bool,
-) -> Result<(Client, String, String)> {
+) -> Result<(Client, String, Value)> {
     let asked = json!({"label": "runner login", "days": 1});
     match sign_in(http, url, Some(id_token), org, asked).await? {
         Answer::In(a) => {
-            let (Some(token), Some(id), Some(slug)) = (a["token"].as_str(), a["id"].as_str(), a["org_slug"].as_str())
-            else {
+            let (Some(token), Some(id)) = (a["token"].as_str(), a["id"].as_str()) else {
                 bail!("the switchboard's answer had no token in it")
             };
-            Ok((Client::new(url, token, None), id.to_owned(), slug.to_owned()))
+            Ok((Client::new(url, token, None), id.to_owned(), a.clone()))
         }
         Answer::WhichOrg(slugs) => {
             bail!("you are in more than one org; say which this runner is for with --org: {}", slugs.join(", "))
@@ -64,6 +63,12 @@ async fn person(
         ),
         Answer::Refused(status, why) => bail!("the switchboard would not sign you in: {status} {why}"),
     }
+}
+
+/// Keep which org the runner is in, from an answer of the switchboard's. One of 0.4.3 or before says no `org` to a code.
+fn of(settings: &mut Settings, said: &Value) {
+    let text = |key: &str| said[key].as_str().map(str::to_owned);
+    (settings.org, settings.org_id) = (text("org_slug"), text("org"));
 }
 
 /// Where `harbor runner login` gets its runner from, when not from a person signing in at a terminal.
@@ -134,7 +139,8 @@ pub async fn login(
             // The answer says all there is to keep, so nothing more is asked that could fail with the code spent.
             let made = enrol(&url, &read).await?;
             let text = |key: &str| made[key].as_str().map(str::to_owned);
-            (settings.name, settings.org) = (text("name"), text("org_slug"));
+            settings.name = text("name");
+            of(&mut settings, &made);
             enrolled = text("name");
             (text("id").unwrap_or_default(), text("token").unwrap_or_default())
         } else {
@@ -143,15 +149,15 @@ pub async fn login(
                 .await
                 .context("the switchboard did not take that token")?;
             let id = me["runner"].as_str().context("that token is a person's, not a runner's")?.to_owned();
-            (settings.name, settings.org) =
-                (me["name"].as_str().map(str::to_owned), me["org_slug"].as_str().map(str::to_owned));
+            settings.name = me["name"].as_str().map(str::to_owned);
+            of(&mut settings, &me);
             (id, read)
         }
     } else {
         let http = harbor_sdk::tls::client();
         let invited_only = by_invitation(&http, &url).await;
         let id_token = who(&http, &url, no_browser, &FOR_RUNNER, invited_only).await?;
-        let (me, person_token, slug) = person(&http, &url, &id_token, org.as_deref(), invited_only).await?;
+        let (me, person_token, signed_in) = person(&http, &url, &id_token, org.as_deref(), invited_only).await?;
         let name = name.unwrap_or_else(machine);
         let made = me.post("/v1/runners", &json!({"name": name, "open_to_org": shared})).await;
         // The person's token was for making the runner. Made or not, it is not kept.
@@ -160,7 +166,8 @@ pub async fn login(
         let (Some(id), Some(token)) = (made["id"].as_str(), made["token"].as_str()) else {
             bail!("the switchboard's answer had no runner in it")
         };
-        (settings.name, settings.org) = (Some(name), Some(slug));
+        settings.name = Some(name);
+        of(&mut settings, &signed_in);
         (id.to_owned(), token.to_owned())
     };
 
@@ -176,8 +183,8 @@ pub async fn login(
     // Only what signing in says is written, over the file as it is now: a setting changed while this waited for the
     // browser is kept.
     let signed_in = |s: &mut Settings| {
-        (s.url, s.runner, s.token, s.name, s.org) =
-            (url.clone(), Some(id.clone()), kept.clone(), settings.name.clone(), settings.org.clone());
+        (s.url, s.runner, s.token, s.name) = (url.clone(), Some(id.clone()), kept.clone(), settings.name.clone());
+        (s.org, s.org_id) = (settings.org.clone(), settings.org_id.clone());
         Ok(())
     };
     Settings::change(file, true, signed_in)
@@ -213,7 +220,7 @@ pub async fn logout(file: &Path) -> Result<()> {
     settings.token.forget().with_context(|| format!("could not remove the token from {}", settings.token))?;
     let name = settings.name.take().unwrap_or("?".into());
     Settings::change(file, false, |s| {
-        (s.runner, s.name, s.org, s.token) = (None, None, None, secret::Kept::Env);
+        (s.runner, s.name, s.org, s.org_id, s.token) = (None, None, None, None, secret::Kept::Env);
         Ok(())
     })
     .with_context(|| format!("could not write {}", file.display()))?;

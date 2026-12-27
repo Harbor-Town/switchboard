@@ -46,13 +46,17 @@ pub struct Settings {
     /// The switchboard.
     #[serde(default)]
     pub url: String,
-    /// The runner this file is for, as the switchboard knows it: its id and name, and its org's short name.
+    /// The runner this file is for, as the switchboard knows it: its id and name, and its org's id and short name. The
+    /// short name is for people and for naming folders: an org can be given another, and its old one can become
+    /// another org's. A file made by 0.4.3 or before has no `org_id`; its org is the one that has the runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
     /// Where the runner's token is kept. Never the token itself.
     #[serde(default = "in_env")]
     pub token: Kept,
@@ -103,6 +107,7 @@ impl Default for Settings {
             runner: None,
             name: None,
             org: None,
+            org_id: None,
             token: Kept::Env,
             harness: default_harness(),
             model: None,
@@ -381,7 +386,7 @@ impl Settings {
         let now = serde_json::to_value(self).expect("settings are JSON");
         let defaults = serde_json::to_value(Settings::default()).expect("settings are JSON");
         let options: Vec<Value> = OPTIONS.iter().map(|o| json!({"key": o.key, "flag": o.flag, "kind": o.kind, "choices": o.choices, "title": o.title, "help": o.help, "value": now[o.key], "default": defaults[o.key]})).collect();
-        let mut out = json!({"options": options, "agents": now["agents"], "url": self.url, "runner": self.runner, "name": self.name, "org": self.org, "token": now["token"]});
+        let mut out = json!({"options": options, "agents": now["agents"], "url": self.url, "runner": self.runner, "name": self.name, "org": self.org, "org_id": self.org_id, "token": now["token"]});
         out["options"][5]["default"] = json!(Settings { org: self.org.clone(), ..Settings::default() }.base());
         out
     }
