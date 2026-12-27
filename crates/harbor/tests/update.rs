@@ -26,12 +26,14 @@ fn program(at: &Path, text: &str) {
     std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A site whose newest release is `newest`, and which has an installer of any name for any version.
+/// A site whose newest release for this system is `newest`, and which has an installer of any name for any version.
 async fn site(newest: &'static str) -> (String, String) {
     let pair = Ed25519KeyPair::generate().unwrap();
     let key = STANDARD.encode(pair.public_key().as_ref());
-    let release = format!(r#"{{"latest": "{newest}", "oldest_supported": "0.4.2"}}"#);
-    let latest = format!(r#"{{"releases": {{"app": {release}, "switchboard": {release}}}}}"#);
+    let release = |version: &str| format!(r#"{{"latest": "{version}", "oldest_supported": "0.4.2"}}"#);
+    // The other system's is one that no test here expects.
+    let (app, switchboard) = if cfg!(target_os = "macos") { (newest, "7.7.7") } else { ("7.7.7", newest) };
+    let latest = format!(r#"{{"releases": {{"app": {}, "switchboard": {}}}}}"#, release(app), release(switchboard));
     let signature = STANDARD.encode(pair.sign(latest.as_bytes()).as_ref());
     let answer = |State((latest, signature)): State<(String, String)>, uri: Uri| async move {
         match uri.path() {
@@ -139,7 +141,7 @@ async fn a_newest_release_that_harbor_did_not_sign_is_not_installed() {
     let mut machine = Machine::new("0.5.0").await.server("0.4.3");
     machine.key = harbor_sdk::latest::KEY.into();
     let (ok, said, ran) = machine.update(&[]).await;
-    assert!(!ok && said.contains("not signed by Harbor"), "{said}");
+    assert!(!ok && said.contains("its signature is not Harbor's"), "{said}");
     assert_eq!(ran, Vec::<String>::new());
 }
 

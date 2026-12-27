@@ -15,7 +15,8 @@
 //! another meaning; a reader passes over those it does not know.
 //!
 //! It is believed only if the signature was made with Harbor's release key, whose public half is `KEY`: whoever serves the
-//! file, or stands between, can keep the news from arriving but cannot name a release that is not the newest we signed.
+//! file, or stands between, can keep the news from arriving, or give an older one that we signed, but cannot name a release
+//! that was never ours.
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -55,7 +56,10 @@ fn signed(body: &[u8], signature: &[u8], key: &str) -> Result<Latest> {
         .verify(body, &signature)
         .is_err()
     {
-        bail!("it is not signed by Harbor, so it is not believed");
+        // The two files are replaced one after the other, so for a moment they do not go together.
+        bail!(
+            "its signature is not Harbor's for it, so it is not believed; if a release is just coming out, try again in a minute"
+        );
     }
     Ok(serde_json::from_slice(body)?)
 }

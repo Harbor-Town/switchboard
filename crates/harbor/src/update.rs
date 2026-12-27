@@ -166,7 +166,7 @@ fn older(part: Part, to: &str, has: &str) -> bool {
 }
 
 /// The folder a version's files are in: a candidate's are with its code until it is released. A test names its own in
-/// `HARBOR_DOWNLOADS`.
+/// `HARBOR_DOWNLOADS`, with the `latest.json` it signed beside the versions.
 fn files(version: &str) -> String {
     match std::env::var("HARBOR_DOWNLOADS") {
         Ok(its) if !its.is_empty() => format!("{its}/{version}"),
