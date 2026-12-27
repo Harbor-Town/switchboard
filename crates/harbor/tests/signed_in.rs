@@ -489,6 +489,27 @@ async fn a_chat_asks_line_after_line() {
 
 /// A folder is anyone's, so what is typed in it goes where the person signed in, whatever a file there says. Not even
 /// to another organization at the same address, whose token anyone can put in a file.
+/// An editor starts it in whatever folder is open, before anyone signed in: the folder decides nothing, and the chat
+/// that failed works once they have signed in.
+#[tokio::test]
+async fn an_editor_talks_to_an_agent_as_whoever_is_signed_in() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let (home, away) = (dir.path().join("home"), dir.path().join("away"));
+    std::fs::write(dir.path().join(".harbor.json"), r#"{"url": "http://127.0.0.1:1", "person_token": "t"}"#).unwrap();
+    std::fs::rename(&home, &away).unwrap();
+    let mut child = harbor(dir.path(), &["acp", "--agent", &fox]).stdin(Stdio::piped()).spawn().unwrap();
+    let (mut stdin, mut lines) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()).lines());
+    let mut chat = async || {
+        stdin.write_all(b"{\"id\":1,\"method\":\"session/new\",\"params\":{}}\n").await.unwrap();
+        serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(chat().await["error"]["message"], "you are not signed in. Run `harbor login`");
+    std::fs::rename(&away, &home).unwrap();
+    assert_eq!(chat().await["result"]["configOptions"][0]["currentValue"], fox.as_str());
+}
+
 #[tokio::test]
 async fn a_folder_does_not_say_where_what_is_typed_goes() {
     let server = TestServer::start().await;
