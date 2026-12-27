@@ -17,13 +17,16 @@ use crate::person::{take, take_flag};
 use crate::{CONTAINER, RUNNER, SWITCHBOARD, folder, setup};
 
 const USAGE: &str = "\
-harbor update [--check] [--to <version>]
+harbor update [--check] [--to <version>] [--image <image>]
   bring what is Harbor's on this machine to the newest release: a switchboard, a runner, or your own computer's.
   Settings, sign-ins and agents stay. The turns a runner is in the middle of are ended
   --check         say what is here and what is newest, and change nothing
-  --to <version>  this release, or a candidate for one (0.4.3-rc.1), in place of the newest. Never one older than what
-                  is here: an older Harbor is not promised to read what a newer one wrote";
+  --to <version>  this release, or on Linux and Windows a candidate for one (0.4.3-rc.1), in place of the newest. Never
+                  one older than what is here: an older Harbor is not promised to read what a newer one wrote
+  --image <image> the switchboard's image, for one that runs from a registry of your own: put the release's there first";
 
+/// The switchboard's image, unless its installer was given another.
+const IMAGE: &str = "ghcr.io/harbor-town/switchboard";
 const DOWNLOADS: &str = "https://dl.harbor.town/harbor";
 /// Where a candidate's files are, until it is released.
 const CANDIDATES: &str = "https://github.com/Harbor-Town/switchboard/releases/download";
@@ -49,6 +52,7 @@ impl Part {
     fn installer(self, version: &str) -> String {
         match self {
             Part::Switchboard => format!("harbor-install-switchboard-{version}-linux.sh"),
+            Part::Server if cfg!(windows) => format!("harbor-install-{version}-windows.ps1"),
             Part::Server => format!("harbor-install-{version}-linux.sh"),
             Part::Computer if cfg!(target_os = "macos") => format!("harbor-install-computer-{version}-macos.sh"),
             Part::Computer => format!("harbor-install-computer-{version}-linux.sh"),
@@ -64,12 +68,18 @@ impl Part {
     fn version(self) -> Option<String> {
         let mut command = match self {
             Part::Switchboard => {
+                // Its image says, whether it runs or not. One named another way is asked itself.
+                if let Some((_, tag)) = image()?.rsplit_once(':')
+                    && number(tag).is_some()
+                {
+                    return Some(tag.to_owned());
+                }
                 let mut docker = root("docker");
                 docker.args(["exec", CONTAINER, "switchboard", "--version"]);
                 docker
             }
             Part::Server => {
-                let mut runner = Command::new(folder("HARBOR_RUNNER_DIR", RUNNER).join("runner"));
+                let mut runner = Command::new(server());
                 runner.arg("--version");
                 runner
             }
@@ -84,6 +94,19 @@ impl Part {
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         said.split_whitespace().nth(1).filter(|v| number(v).is_some()).map(str::to_owned)
     }
+}
+
+/// The runner a server's installer puts there.
+fn server() -> PathBuf {
+    folder("HARBOR_RUNNER_DIR", RUNNER).join(format!("runner{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// The image the switchboard's container was made from, if there is one.
+fn image() -> Option<String> {
+    let mut docker = root("docker");
+    docker.args(["inspect", "--type", "container", "--format", "{{.Config.Image}}", CONTAINER]);
+    let out = docker.stdin(Stdio::inherit()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|i| !i.is_empty())
 }
 
 /// Where the installer for a person's own computer puts what it installs.
@@ -111,7 +134,7 @@ fn parts() -> Vec<Part> {
     if folder("HARBOR_SWITCHBOARD_DIR", SWITCHBOARD).is_dir() {
         parts.push(Part::Switchboard);
     }
-    if folder("HARBOR_RUNNER_DIR", RUNNER).join("runner").is_file() {
+    if server().is_file() {
         parts.push(Part::Server);
     }
     if place().is_some_and(|p| p.join("bin/runner").is_file()) {
@@ -132,6 +155,16 @@ fn number(version: &str) -> Option<[u32; 3]> {
         .map(|p| p.bytes().all(|b| b.is_ascii_digit()).then(|| p.parse().ok()).flatten())
         .collect::<Option<_>>()?;
     parts.try_into().ok()
+}
+
+/// Whether `to` comes before what a part has. A candidate comes before its release and after the candidates before it, as
+/// far as a part says which it is: a switchboard's image does, and a runner says only the version it is a candidate for.
+fn older(part: Part, to: &str, has: &str) -> bool {
+    let candidate = |v: &str| v.rsplit_once("-rc.").map_or(u32::MAX, |(_, n)| n.parse().unwrap_or(u32::MAX));
+    match part {
+        Part::Switchboard => (number(to), candidate(to)) < (number(has), candidate(has)),
+        _ => number(to) < number(has),
+    }
 }
 
 /// The folder a version's files are in: a candidate's are with its code until it is released. A test names its own in
@@ -160,11 +193,6 @@ pub async fn update(mut args: Vec<String>) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    if cfg!(windows) {
-        bail!(
-            "on Windows it is the line that installed it, run again in PowerShell as an administrator. It keeps the sign-in and the settings:\n\n  irm https://harbor.town/install/runner.ps1 | iex"
-        );
-    }
     // The program the installer has just put here, asked by the one from before it: see `run`.
     if take_flag(&mut args, "--started") {
         return setup::start_again(crate::runner()).await;
@@ -172,6 +200,11 @@ pub async fn update(mut args: Vec<String>) -> Result<()> {
     let check = take_flag(&mut args, "--check");
     let named = args.iter().any(|a| a == "--to");
     let to = take(&mut args, "--to").map(|v| v.trim_start_matches('v').to_owned());
+    let image_named = args.iter().any(|a| a == "--image");
+    let to_image = take(&mut args, "--image");
+    if image_named && to_image.as_deref().is_none_or(|i| i.is_empty() || i.starts_with('-')) {
+        bail!("{USAGE}");
+    }
     if !args.is_empty() || named && to.as_deref().and_then(number).is_none() {
         bail!("{USAGE}");
     }
@@ -184,6 +217,9 @@ pub async fn update(mut args: Vec<String>) -> Result<()> {
     if parts.contains(&Part::Computer) && am_root() {
         bail!("run this as yourself, not as root: it asks for root where it needs it");
     }
+    if cfg!(target_os = "macos") && to.as_ref().is_some_and(|to| to.contains('-')) {
+        bail!("a candidate's files for a Mac are not public, so --to takes a release here");
+    }
     let to = match to {
         Some(to) => to,
         None => newest().await?,
@@ -192,10 +228,16 @@ pub async fn update(mut args: Vec<String>) -> Result<()> {
     for part in parts {
         let has = part.version();
         println!("{:<22} {}", part.name(), has.as_deref().map_or("does not say its version".into(), shown));
-        // One that does not say is broken or stopped, and its installer puts it right.
-        if has.as_deref().and_then(number) <= number(&to) {
+        // One that does not say is broken, and its installer puts it right. But a switchboard could be a later one, whose
+        // database this one cannot go back to.
+        if has.is_none() && part == Part::Switchboard && !check {
+            bail!(
+                "the switchboard here does not say which version it is, so it is not known whether {to} is newer. Start it (docker compose -p harbor-switchboard up -d), or see why it does not start in its logs"
+            );
+        }
+        if has.as_deref().is_none_or(|has| !older(part, &to, has)) {
             go.push(part);
-        } else if named {
+        } else if named && !check {
             bail!(
                 "{} is newer than {to} here, and an older one is not promised to read what it wrote. To go back, restore a backup from before",
                 part.name()
@@ -209,14 +251,23 @@ pub async fn update(mut args: Vec<String>) -> Result<()> {
     if go.is_empty() {
         println!("What is here is newer, and is left as it is");
     }
+    if go.contains(&Part::Switchboard)
+        && to_image.is_none()
+        && let Some(own) = image().filter(|i| i != IMAGE && !i.starts_with(&format!("{IMAGE}:")))
+    {
+        bail!(
+            "this switchboard runs {}, an image of your own. Put the release's there ({IMAGE}:{to}), and say it with --image",
+            shown(&own)
+        );
+    }
     for part in go {
-        run(part, &to).await?;
+        run(part, &to, to_image.as_deref()).await?;
     }
     Ok(())
 }
 
 /// Download a part's installer and run it, with nothing it was not told before.
-async fn run(part: Part, to: &str) -> Result<()> {
+async fn run(part: Part, to: &str, image: Option<&str>) -> Result<()> {
     let bare = to.split('-').next().unwrap_or(to);
     let from = files(to);
     let url = format!("{from}/{}", part.installer(bare));
@@ -224,10 +275,20 @@ async fn run(part: Part, to: &str) -> Result<()> {
     let text = async { harbor_sdk::tls::client().get(&url).send().await?.error_for_status()?.bytes().await };
     let text = text.await.with_context(|| format!("could not download {url}"))?;
     let dir = tempfile::tempdir()?;
-    let file = dir.path().join("install.sh");
+    let file = dir.path().join(if cfg!(windows) { "install.ps1" } else { "install.sh" });
     std::fs::write(&file, &text)?;
-    let mut command = if part.as_root() { root("sh") } else { Command::new("sh") };
-    command.args(arguments(part, &file, to, &from));
+    let mut command = if cfg!(windows) {
+        let mut powershell = Command::new("powershell");
+        // This program is one of those it replaces, and is not to be ended for it.
+        powershell.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
+        powershell.env("HARBOR_UPDATING", std::process::id().to_string());
+        powershell
+    } else if part.as_root() {
+        root("sh")
+    } else {
+        Command::new("sh")
+    };
+    command.args(arguments(part, &file, to, &from, image));
     let ended = command.status().with_context(|| format!("could not start the installer of {}", part.name()))?;
     if !ended.success() {
         bail!(
@@ -252,10 +313,13 @@ async fn run(part: Part, to: &str) -> Result<()> {
 /// What a part's installer is run with. A candidate's own files are not where a release's are, but for the
 /// switchboard's image, which its installer finds by itself. A person's computer is set up already, so only its
 /// programs are replaced.
-fn arguments(part: Part, file: &Path, to: &str, from: &str) -> Vec<String> {
+fn arguments(part: Part, file: &Path, to: &str, from: &str, image: Option<&str>) -> Vec<String> {
     let mut args = vec![file.to_string_lossy().into_owned()];
     if part != Part::Switchboard && to.contains('-') {
-        args.extend(["--from".to_owned(), from.to_owned()]);
+        args.extend([if cfg!(windows) { "-From" } else { "--from" }.to_owned(), from.to_owned()]);
+    }
+    if let Some(image) = image.filter(|_| part == Part::Switchboard) {
+        args.extend(["--image".to_owned(), image.to_owned()]);
     }
     if part == Part::Computer {
         args.push("--no-setup".to_owned());
@@ -285,12 +349,31 @@ mod tests {
         assert_eq!(number(said), is);
     }
 
+    #[rstest]
+    #[case(Part::Switchboard, "0.4.3-rc.1", "0.4.3-rc.2", true)]
+    #[case(Part::Switchboard, "0.4.3-rc.2", "0.4.3-rc.2", false)]
+    #[case(Part::Switchboard, "0.4.3-rc.10", "0.4.3-rc.9", false)]
+    #[case(Part::Switchboard, "0.4.3-rc.2", "0.4.3", true)]
+    #[case(Part::Switchboard, "0.4.3", "0.4.3-rc.2", false)]
+    #[case(Part::Server, "0.4.3-rc.1", "0.4.3", false)]
+    #[case(Part::Server, "0.4.2", "0.4.3", true)]
+    #[case(Part::Computer, "0.10.0", "0.9.0", false)]
+    fn a_candidate_comes_before_its_release(
+        #[case] part: Part,
+        #[case] to: &str,
+        #[case] has: &str,
+        #[case] is_older: bool,
+    ) {
+        assert_eq!(older(part, to, has), is_older);
+    }
+
     #[test]
+    #[cfg(unix)]
     fn an_installer_is_told_where_a_candidates_files_are_and_nothing_else() {
-        let given = |part, to: &str| arguments(part, Path::new("/i"), to, &files(to)).join(" ");
+        let given = |part, to: &str| arguments(part, Path::new("/i"), to, &files(to), Some("own:1")).join(" ");
         let candidate = "https://github.com/Harbor-Town/switchboard/releases/download/v0.4.3-rc.1";
-        assert_eq!(given(Part::Switchboard, "0.4.3"), "/i");
-        assert_eq!(given(Part::Switchboard, "0.4.3-rc.1"), "/i");
+        assert_eq!(given(Part::Switchboard, "0.4.3"), "/i --image own:1");
+        assert_eq!(given(Part::Switchboard, "0.4.3-rc.1"), "/i --image own:1");
         assert_eq!(given(Part::Server, "0.4.3"), "/i");
         assert_eq!(given(Part::Server, "0.4.3-rc.1"), format!("/i --from {candidate}"));
         assert_eq!(given(Part::Computer, "0.4.3"), "/i --no-setup");

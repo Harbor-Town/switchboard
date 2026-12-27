@@ -636,13 +636,14 @@ pub async fn start_again(runner: Option<PathBuf>) -> Result<()> {
         _ => None,
     };
     if let Some((api, id)) = &watched {
-        // The one that was stopped is not to be taken for the one about to start.
-        wait_until(api, id, false, Duration::from_secs(10)).await?;
+        // The one that was stopped is not to be taken for the one about to start. A switchboard that cannot say just now is
+        // no reason to leave it stopped.
+        let _ = wait_until(api, id, false, Duration::from_secs(10)).await;
     }
     start(&file)?;
     match &watched {
-        Some((api, id)) if !wait_until(api, id, true, Duration::from_secs(45)).await? => {
-            bail!("the runner was started and has not connected. It says why in: {}", log_line()?)
+        Some((api, id)) if !matches!(wait_until(api, id, true, Duration::from_secs(45)).await, Ok(true)) => {
+            bail!("the runner was started and has not been seen to connect. What it says is in: {}", log_line()?)
         }
         Some(_) => println!("The runner is started and connected"),
         None => println!("The runner is started. What it says is in: {}", log_line()?),

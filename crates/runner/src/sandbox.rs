@@ -247,27 +247,31 @@ const STATE: &[&str] = &[
 /// (`make_state`): inside the sandbox it could not make them itself, and would end without saying why. One whose
 /// folders are not all here does not start on a computer it was never used on.
 const KEEPS: &[(&str, &[&str])] = &[
-    ("claude", &[".claude", ".cache", ".npm"]),
-    ("codex", &[".codex", ".cache", ".npm"]),
-    ("gemini", &[".gemini", ".cache", ".npm"]),
-    ("opencode", &[".config/opencode", ".local/share/opencode", ".local/state", ".cache", ".npm"]),
+    ("claude", &[".claude"]),
+    ("codex", &[".codex"]),
+    ("gemini", &[".gemini"]),
+    ("opencode", &[".config/opencode", ".local/share/opencode", ".local/state"]),
     ("mock", &[]),
 ];
 
+/// What any harness is given: the caches of the package managers that start them.
+const CACHES: &[&str] = &[".cache", ".npm"];
+
 /// Make what the harness `cmd` starts keeps its state in, under `home`. Only that harness's: another's folder would be
-/// a sign that it is used here, which is what `harbor setup` goes by. A command line of the owner's own is theirs to
-/// make ready.
-fn make_state(cmd: &[String], home: &Path) -> Result<()> {
-    let name =
-        crate::acp::HARNESSES.iter().map(|(name, _)| *name).find(|n| crate::acp::known(n).as_deref() == Some(cmd));
-    let folders = name.and_then(|name| KEEPS.iter().find(|(n, _)| *n == name)).map_or(&[][..], |(_, folders)| folders);
-    for folder in folders {
+/// a sign that it is used here, which is what `harbor setup` goes by. One that cannot be made is said and no more: a
+/// harness set up to keep its state elsewhere starts without it.
+fn make_state(cmd: &[String], home: &Path) {
+    let its = crate::acp::HARNESSES
+        .iter()
+        .find(|(name, _)| crate::acp::known(name).as_deref() == Some(cmd))
+        .and_then(|(name, _)| KEEPS.iter().find(|(n, _)| n == name))
+        .map_or(&[][..], |(_, folders)| folders);
+    for folder in CACHES.iter().chain(its) {
         let folder = home.join(folder);
-        std::fs::create_dir_all(&folder).with_context(|| {
-            format!("could not make {}, which {} keeps its state in", folder.display(), name.unwrap_or_default())
-        })?;
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            say!("runner: could not make {}, which the harness may keep its state in: {e}", folder.display());
+        }
     }
-    Ok(())
 }
 
 /// Under the home folder: what a harness that runs on its owner's plan writes besides, to stay signed in. Only a
@@ -335,7 +339,7 @@ fn beside(file: &Path) -> (PathBuf, String) {
 /// and may keep that sign-in up to date. The folders the harness keeps its state in are made, if they are not there.
 pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf], plan: bool) -> Result<Vec<String>> {
     if matches!(kind(), Kind::Seatbelt | Kind::Bubblewrap) {
-        make_state(cmd, &home())?;
+        make_state(cmd, &home());
     }
     let wrapped = match kind() {
         Kind::Container => return Ok(cmd.to_vec()),
@@ -473,19 +477,21 @@ mod tests {
     /// others' is.
     #[test]
     fn each_harness_is_given_the_folders_it_keeps_its_state_in_and_no_others() {
-        for (name, _) in crate::acp::HARNESSES {
-            let (_, folders) =
-                KEEPS.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} is not in KEEPS"));
-            assert!(
-                folders.iter().all(|f| STATE.contains(f)),
-                "{name} is given a folder the sandbox does not let it write"
-            );
+        let own = vec!["npx".to_owned(), "one-of-my-own".to_owned()];
+        let known = crate::acp::HARNESSES.iter().map(|(name, _)| {
+            let (_, its) = KEEPS.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} is not in KEEPS"));
+            (*name, crate::acp::known(name).unwrap(), *its)
+        });
+        for (name, cmd, its) in known.chain([("own", own, &[][..])]) {
             let home = std::env::temp_dir().join(format!("harbor-state-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&home).unwrap();
-            make_state(&crate::acp::known(name).unwrap(), &home).unwrap();
-            let made: Vec<_> = STATE.iter().filter(|f| home.join(f).is_dir()).collect();
-            assert!(made.iter().all(|f| folders.contains(f)) && made.len() == folders.len(), "{name}: {made:?}");
+            make_state(&cmd, &home);
+            let made: Vec<_> = STATE.iter().filter(|f| home.join(f).is_dir()).copied().collect();
             std::fs::remove_dir_all(&home).unwrap();
+            // Each of them one the sandbox lets it write.
+            let mut want: Vec<_> = its.iter().chain(CACHES).copied().collect();
+            want.sort_by_key(|f| STATE.iter().position(|s| s == f));
+            assert_eq!(made, want, "{name}");
         }
     }
 

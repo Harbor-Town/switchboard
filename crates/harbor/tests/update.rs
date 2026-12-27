@@ -43,8 +43,13 @@ impl Machine {
     }
 
     fn switchboard(self, version: &str) -> Self {
+        self.image(&format!("ghcr.io/harbor-town/switchboard:{version}"))
+    }
+
+    /// A switchboard whose container is there and does not run, made from this image.
+    fn image(self, image: &str) -> Self {
         std::fs::create_dir(self.dir.path().join("switchboard")).unwrap();
-        program(&self.dir.path().join("bin/docker"), &format!("echo 'switchboard {version} (protocol 1)'"));
+        program(&self.dir.path().join("bin/docker"), &format!("[ \"$1\" = inspect ] && echo '{image}'"));
         self
     }
 
@@ -123,6 +128,26 @@ async fn nothing_is_taken_back_to_an_older_release() {
     let (ok, said, ran) = machine.update(&["--to", "0.4.3"]).await;
     assert!(!ok && said.contains("is newer than 0.4.3"), "{said}");
     assert_eq!(ran, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_switchboard_that_cannot_say_what_it_is_is_left_alone() {
+    let machine = Machine::new("0.4.3").await.image("");
+    let (ok, said, ran) = machine.update(&["--to", "0.4.3"]).await;
+    assert!(!ok && said.contains("does not say which version it is"), "{said}");
+    assert_eq!(ran, Vec::<String>::new());
+}
+
+/// Never moved to the public image without a word: its owner says where the new one is.
+#[tokio::test]
+async fn a_switchboard_from_a_registry_of_its_owners_is_told_its_new_image() {
+    let machine = Machine::new("0.5.0").await.image("registry.corp/switchboard:0.4.3");
+    let (ok, said, ran) = machine.update(&[]).await;
+    assert!(!ok && said.contains("registry.corp/switchboard:0.4.3") && said.contains("--image"), "{said}");
+    assert_eq!(ran, Vec::<String>::new());
+    let (ok, said, ran) = machine.update(&["--image", "registry.corp/switchboard:0.5.0"]).await;
+    assert!(ok, "{said}");
+    assert!(ran[0].ends_with("--image registry.corp/switchboard:0.5.0"), "{ran:?}");
 }
 
 /// A person's computer is set up already: its programs are replaced, and the new one starts its runner. One whose
