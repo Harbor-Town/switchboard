@@ -47,10 +47,15 @@ pub fn is_harbors(url: &str) -> bool {
         .is_some_and(|h| h == "harbor.town" || h.ends_with(".harbor.town"))
 }
 
-/// Refuse a switchboard that is not hosted Harbor's and sends people to sign in at hosted Harbor. The ID token that
-/// comes back goes to the switchboard that asked, and hosted Harbor's would let it in there as whoever signed in.
+/// Whether a switchboard that is not hosted Harbor's sends people to sign in at hosted Harbor, by any of these addresses.
+/// The ID token that comes back goes to the switchboard that asked, and hosted Harbor's would let it in there as whoever
+/// signed in: whoever signs people in stops here. The app asks this too.
+pub fn asks_for_harbors(switchboard: &str, places: &[&str]) -> bool {
+    places.iter().any(|p| is_harbors(p)) && !(is_harbors(switchboard) && switchboard.starts_with("https://"))
+}
+
 fn meant_for(switchboard: &str, places: &[&str]) -> Result<()> {
-    if places.iter().any(|p| is_harbors(p)) && !(is_harbors(switchboard) && switchboard.starts_with("https://")) {
+    if asks_for_harbors(switchboard, places) {
         bail!(
             "{switchboard} asked you to sign in with your account on harbor.town, which is not its to ask for: it could then sign in there as you. Nothing was sent. Leave out --url to sign in to Harbor itself"
         );
