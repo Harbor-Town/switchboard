@@ -4,6 +4,7 @@ use diesel::sql_types::{Int8, Text};
 use diesel_async::RunQueryDsl;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use switchboard::issuer::{AUDIENCE, Issuer};
 use switchboard::testing::{Client, Org, TestServer};
 
 const PAST: &str = "2020-01-01T00:00:00Z";
@@ -109,7 +110,7 @@ async fn a_name_that_is_taken_or_cannot_be_one_is_refused() {
     // Nobody in the org may, not even its admin.
     for who in [&acme.me, &acme.runner, &Client::new(server.url(), "")] {
         who.post(&to(&acme, "name"), json!({"slug": "mine", "name": "Mine"})).await.fails(401);
-        who.post(&to(&acme, "delete"), json!({"slug": "acme"})).await.fails(401);
+        who.post(&to(&acme, "delete"), json!({})).await.fails(401);
     }
     let nobody = format!("/v1/admin/orgs/{}/name", acme.me_id);
     admin.post(&nobody, json!({"slug": "mine", "name": "Mine"})).await.fails(404);
@@ -128,7 +129,7 @@ async fn a_deleted_org_leaves_nothing_but_its_audit_log() {
 
     close(&org).await;
     let admin = server.admin();
-    let gone = admin.post(&to(&org, "delete"), json!({"slug": "acme"})).await.ok();
+    let gone = admin.post(&to(&org, "delete"), json!({})).await.ok();
     assert_eq!(gone, json!({"id": org.id, "deleted": true}));
     for (table, n) in rows(&org).await {
         assert_eq!(n, 0, "{table}");
@@ -139,7 +140,7 @@ async fn a_deleted_org_leaves_nothing_but_its_audit_log() {
     // Its tokens are nobody's, and its name is free.
     org.me.get("/v1/me").await.fails(401);
     org.runner.get("/v1/me").await.fails(401);
-    admin.post(&to(&org, "delete"), json!({"slug": "acme"})).await.fails(404);
+    admin.post(&to(&org, "delete"), json!({})).await.fails(404);
     for log in ["/v1/admin/audit".to_owned(), to(&org, "audit")] {
         let log = admin.get(&format!("{log}?action=org.deleted")).await.ok();
         assert_eq!(log["entries"][0]["target"]["name"], "acme");
@@ -148,32 +149,67 @@ async fn a_deleted_org_leaves_nothing_but_its_audit_log() {
 }
 
 #[tokio::test]
-async fn an_open_org_or_a_wrong_name_deletes_nothing() {
+async fn an_open_org_is_not_deleted() {
     let org = Org::new().await;
     let admin = org.server.admin();
-    admin.post(&to(&org, "delete"), json!({"slug": "acme"})).await.fails(409);
+    admin.post(&to(&org, "delete"), json!({})).await.fails(409);
     // Closed later than now is open.
     admin.post(&to(&org, "limits"), json!({"ends_at": "2100-01-01T00:00:00Z"})).await.ok();
-    admin.post(&to(&org, "delete"), json!({"slug": "acme"})).await.fails(409);
-    close(&org).await;
-    admin.post(&to(&org, "delete"), json!({"slug": "bread"})).await.fails(409);
-    assert_eq!(admin.post(&to(&org, "delete"), json!({})).await.status, 422);
+    admin.post(&to(&org, "delete"), json!({})).await.fails(409);
+    admin.post(&format!("/v1/admin/orgs/{}/delete", org.me_id), json!({})).await.fails(404);
     admin.post(&to(&org, "limits"), json!({"ends_at": null})).await.ok();
     org.me.get("/v1/directory").await.ok();
 }
 
-/// Another instance has the tokens in memory, and must not go on taking them.
+/// The issuer lets everyone in to the org of one name, so that name is no other org's to have.
 #[tokio::test]
-async fn every_instance_forgets_a_deleted_org() {
-    let org = Org::new().await;
-    let there = Client::new(&org.server.another().await, &org.me.token);
-    there.get("/v1/directory").await.ok();
-    close(&org).await;
-    org.server.admin().post(&to(&org, "delete"), json!({"slug": "acme"})).await.ok();
-    let gone = tokio::time::timeout(switchboard::testing::PATIENCE, async {
-        while there.get("/v1/directory").await.status != 401 {
-            tokio::task::yield_now().await;
-        }
-    });
-    gone.await.expect("the other instance still answers for it");
+async fn the_org_everyone_joins_keeps_its_name() {
+    let issuer = Issuer::start();
+    let oidc = switchboard::OidcConfig {
+        issuer: issuer.url.clone(),
+        audience: AUDIENCE.into(),
+        amr: None,
+        email_assumed: false,
+        everyone_joins: Some("acme".into()),
+        sessions: None,
+    };
+    let server = TestServer::trusting(oidc, &[]).await;
+    let (acme, bread) = (server.org("acme").await, server.org("bread").await);
+    let admin = server.admin();
+    let why = admin.post(&to(&acme, "name"), json!({"slug": "cake", "name": "Cake"})).await.fails(409);
+    assert!(why.contains("SB_OIDC_JOIN"), "{why}");
+    admin.post(&to(&bread, "name"), json!({"slug": "acme", "name": "Bread"})).await.fails(409);
+    close(&acme).await;
+    admin.post(&to(&acme, "delete"), json!({})).await.fails(409);
+    // What it is shown as is not what it is found by.
+    admin.post(&to(&acme, "name"), json!({"slug": "acme", "name": "Everyone"})).await.ok();
+}
+
+/// When the issuer last vouched for someone goes with the last org they were in.
+#[tokio::test]
+async fn a_deleted_org_takes_what_was_known_of_its_people() {
+    let issuer = Issuer::start();
+    let server = TestServer::with_oidc(&issuer.url, AUDIENCE, None, &[]).await;
+    let (acme, bread) = (server.org("acme").await, server.org("bread").await);
+    let join = async |org: &Org, who: &str| {
+        let email = format!("{who}@example.test");
+        org.me.post("/v1/invites", json!({"email": email})).await.ok();
+        let asked = json!({"id_token": issuer.token(&email), "handle": who, "org": org.id});
+        Client::new(server.url(), "").post("/v1/sign-in", asked).await.ok();
+    };
+    join(&acme, "ann").await;
+    join(&acme, "bob").await;
+    join(&bread, "bob").await;
+    let proofs = async || {
+        let mut c = server.pool().get().await.unwrap();
+        let n: Count =
+            diesel::sql_query("SELECT '' AS called, count(*) AS n FROM proof").get_result(&mut c).await.unwrap();
+        n.n
+    };
+    assert_eq!(proofs().await, 2);
+    for (org, left) in [(&acme, 1), (&bread, 0)] {
+        close(org).await;
+        server.admin().post(&to(org, "delete"), json!({})).await.ok();
+        assert_eq!(proofs().await, left);
+    }
 }

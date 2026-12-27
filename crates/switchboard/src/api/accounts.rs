@@ -452,7 +452,7 @@ async fn allow_in(app: Arc<App>, org: Uuid, by: Option<Uuid>, b: Emails) -> Repl
 
 async fn allowed_in(app: &App, org: Uuid) -> Reply {
     let (slug, _) = db::org_info(&app.pool, org).await?;
-    let everyone = app.everyone_joins() == Some(slug.as_str());
+    let everyone = app.everyone_joins().is_some_and(|e| e.is(org, &slug));
     Ok(Json(json!({"allowed": db::allowed(&app.pool, org).await?, "everyone": everyone})))
 }
 

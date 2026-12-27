@@ -403,9 +403,9 @@ impl App {
         self.hub.poke(org);
     }
 
-    /// The slug of the org that everyone the issuer signs in may join, if there is one.
-    pub fn everyone_joins(&self) -> Option<&str> {
-        self.oidc.as_ref()?.cfg.everyone_joins.as_deref()
+    /// The org that everyone the issuer signs in may join, if there is one.
+    pub fn everyone_joins(&self) -> Option<db::Said<'_>> {
+        self.oidc.as_ref()?.cfg.everyone_joins.as_deref().map(db::Said::of)
     }
 
     /// The direct-message conversation between two actors. It never changes once made, so it is remembered for good.
@@ -551,11 +551,11 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         ),
         Err(e) => tracing::warn!("could not ask Postgres whether the connection is over TLS: {e}"),
     }
-    if let Some(slug) = cfg.oidc.as_ref().and_then(|o| o.everyone_joins.as_deref()) {
-        api::slug(slug).map_err(|e| anyhow::anyhow!("SB_OIDC_JOIN: {}", e.1))?;
+    if let Some(said) = cfg.oidc.as_ref().and_then(|o| o.everyone_joins.as_deref()) {
+        api::slug(said).map_err(|e| anyhow::anyhow!("SB_OIDC_JOIN: {}", e.1))?;
         // It may be made later, as an installer does, so this is no reason not to start.
-        if db::org_named(&pool, slug).await?.is_none() {
-            tracing::warn!("SB_OIDC_JOIN: there is no org {slug} yet, so nobody can join it");
+        if db::org_said(&pool, db::Said::of(said)).await?.is_none() {
+            tracing::warn!("SB_OIDC_JOIN: there is no org {said} yet, so nobody can join it");
         }
     }
     let about = telemetry::About::of(&cfg);
@@ -604,6 +604,10 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
                     Ok(None) => {}
                     Err(e) => tracing::warn!("could not read runner {id} to announce it: {e}"),
                 },
+                Heard::Gone(org) => {
+                    app.forget_directory(org);
+                    app.hub.forget(org);
+                }
                 Heard::Token(id) => app.forget_token(id),
                 // Anything may have been announced while the connection was down, so nothing kept is trusted.
                 Heard::Listening => {

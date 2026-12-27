@@ -1371,31 +1371,56 @@ async fn admin_set_limits(State(app): Ctx, _: Admin, Path(org): Path<String>, Js
         return Err(ApiError::new(422, "an org has room for 1 to 1000000 people, or `null` for no limit"));
     }
     let now = db::set_limits(&app.pool, org, b.most_people, b.ends_at).await.map_err(|e| in_org(org, e))?;
-    // Tokens refused because it had ended are read again when next shown.
+    // Tokens refused because it had ended are read again when next shown, and tokens taken until now are too: the other
+    // instances hear of it, and this one does not answer before it holds here.
     app.proved();
+    app.forget_token(Uuid::nil());
     Ok(limits_of(org, now))
+}
+
+/// Refuse to free or take the slug that `SB_OIDC_JOIN` names an org by. It is looked up at each sign-in, so another org
+/// that came to have the slug would let in everyone the issuer signs in. Set to the org's id, it holds whatever the
+/// org is called.
+fn not_everyones(app: &App, slug: &str) -> Result<(), ApiError> {
+    if app.everyone_joins() == Some(db::Said::Slug(slug)) {
+        return Err(ApiError::new(
+            409,
+            format!("SB_OIDC_JOIN names an org by the slug {slug}: set it to the org's id first"),
+        ));
+    }
+    Ok(())
 }
 
 /// Give an org another slug and name. Nothing in it changes, and whoever is signed in stays so.
 async fn admin_rename_org(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewOrg>) -> Reply {
     let org = id(&org)?;
     let (slug, name) = (slug(&b.slug)?, name("name", &b.name)?);
+    let (was, _) = db::org_info(&app.pool, org).await.map_err(|e| in_org(org, e))?;
+    if was != slug {
+        not_everyones(&app, &was)?;
+        not_everyones(&app, slug)?;
+    }
     db::rename_org(&app.pool, org, slug, name).await.map_err(|e| in_org(org, e))?;
     Ok(Json(json!({"id": org, "slug": slug, "name": name})))
 }
 
-#[derive(Deserialize)]
-struct Doomed {
-    /// What the org is called, so that a wrong id deletes nothing.
-    slug: String,
-}
-
 /// Delete an org and everything in it, for good. Only one that has closed.
-async fn admin_delete_org(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Doomed>) -> Reply {
+async fn admin_delete_org(State(app): Ctx, _: Admin, Path(org): Path<String>) -> Reply {
     let org = id(&org)?;
-    match db::delete_org(&app.pool, org, &b.slug).await.map_err(|e| in_org(org, e))? {
+    let (slug, _) = db::org_info(&app.pool, org).await.map_err(|e| in_org(org, e))?;
+    if app.everyone_joins().is_some_and(|e| e.is(org, &slug)) {
+        return Err(ApiError::new(409, "SB_OIDC_JOIN names that org: change that setting first"));
+    }
+    let deleted = db::delete_org(&app.pool, org).await.map_err(|e| match e {
+        diesel::result::Error::NotFound => ApiError::new(404, format!("no org has the id {org}")),
+        // Something refers to it that is not deleted with it. That is ours to mend, and it is all still there.
+        e => {
+            tracing::error!("org {org} could not be deleted: {e}");
+            ApiError::new(500, "the org could not be deleted, and nothing of it was")
+        }
+    })?;
+    match deleted {
         db::Deleted::Gone => Ok(Json(json!({"id": org, "deleted": true}))),
-        db::Deleted::OtherSlug => Err(ApiError::new(409, "that org has another slug")),
         db::Deleted::Open => {
             Err(ApiError::new(409, "that org is open: only one that has closed is deleted. Set its `ends_at` first"))
         }

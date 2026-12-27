@@ -7,6 +7,7 @@
 //! connections on every instance see the same order.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ pub struct Frame {
 pub struct OrgHub {
     pub tx: broadcast::Sender<Frame>,
     poke: Notify,
+    /// The org is gone, and the tail ends.
+    over: AtomicBool,
 }
 
 pub struct Hub {
@@ -54,7 +57,8 @@ impl Hub {
         if let Some(h) = orgs.get(&org) {
             return Ok(h.clone());
         }
-        let hub = Arc::new(OrgHub { tx: broadcast::channel(8192).0, poke: Notify::new() });
+        let hub =
+            Arc::new(OrgHub { tx: broadcast::channel(8192).0, poke: Notify::new(), over: AtomicBool::new(false) });
         orgs.insert(org, hub.clone());
         tokio::spawn(tail(self.pool.clone(), org, hub.clone(), cursor));
         // A post may have landed between reading the cursor and now.
@@ -65,6 +69,14 @@ impl Hub {
     /// Something was appended to this org. Nothing to do if no connection has ever asked for it.
     pub fn poke(&self, org: Uuid) {
         if let Some(h) = self.orgs.lock().unwrap().get(&org) {
+            h.poke.notify_one();
+        }
+    }
+
+    /// This org was deleted: its channel and its tail go.
+    pub fn forget(&self, org: Uuid) {
+        if let Some(h) = self.orgs.lock().unwrap().remove(&org) {
+            h.over.store(true, Ordering::SeqCst);
             h.poke.notify_one();
         }
     }
@@ -94,6 +106,9 @@ impl Hub {
 async fn tail(pool: Pool, org: Uuid, hub: Arc<OrgHub>, mut cursor: i64) {
     loop {
         hub.poke.notified().await;
+        if hub.over.load(Ordering::SeqCst) {
+            return;
+        }
         loop {
             match db::events_after(&pool, org, cursor, 500).await {
                 Ok(rows) => {

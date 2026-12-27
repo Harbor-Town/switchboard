@@ -65,6 +65,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0011_audit_sent", include_str!("../../../migrations/0011_audit_sent.sql")),
     ("0012_telemetry", include_str!("../../../migrations/0012_telemetry.sql")),
     ("0013_organization_limits", include_str!("../../../migrations/0013_organization_limits.sql")),
+    ("0014_deleting_an_organization", include_str!("../../../migrations/0014_deleting_an_organization.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -1031,7 +1032,7 @@ pub async fn invite_by_hash(pool: &Pool, code_hash: &[u8]) -> Result<Option<Invi
 }
 
 /// The orgs an email can sign in to: those where it is a person who was not removed, and those with an open invite
-/// to it, or that allow it. `everyone` is the slug of the org that anyone the issuer signs in may join, if the server
+/// to it, or that allow it. `everyone` is the org that anyone the issuer signs in may join, if the server
 /// is set to have one: it is there too, unless they were removed from it. Each with its slug and name, by slug.
 ///
 /// `subject` is who the issuer says they are, where an ID token proved the email: an org they are in as that
@@ -1040,7 +1041,7 @@ pub async fn orgs_of(
     pool: &Pool,
     email: &str,
     subject: Option<&str>,
-    everyone: Option<&str>,
+    everyone: Option<Said<'_>>,
 ) -> Result<Vec<(Uuid, String, String)>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     let known = diesel::dsl::sql::<st::Bool>("(EXISTS (SELECT 1 FROM actor a WHERE a.organization_id = organization.id AND a.removed_at IS NULL AND (a.email = ")
@@ -1051,8 +1052,11 @@ pub async fn orgs_of(
         .bind::<st::Text, _>(email)
         .sql(") OR EXISTS (SELECT 1 FROM allowed_email l WHERE l.organization_id = organization.id AND l.email = ")
         .bind::<st::Text, _>(email)
-        .sql(") OR (organization.slug = ")
-        .bind::<st::Nullable<st::Text>, _>(everyone)
+        .sql(") OR ((organization.slug = ")
+        .bind::<st::Nullable<st::Text>, _>(everyone.and_then(Said::slug))
+        .sql(" OR organization.id = ")
+        .bind::<st::Nullable<st::Uuid>, _>(everyone.and_then(Said::id))
+        .sql(")")
         .sql(" AND NOT EXISTS (SELECT 1 FROM actor r WHERE r.organization_id = organization.id AND r.removed_at IS NOT NULL AND r.email = ")
         .bind::<st::Text, _>(email)
         .sql(")))");
@@ -1211,6 +1215,43 @@ pub async fn disallow(pool: &Pool, org: Uuid, emails: &[String]) -> Result<Vec<S
         Ok(gone)
     })
     .await
+}
+
+/// An org as whoever runs the server says which: by its id, or by its slug. What reads as an id is one, and never a slug,
+/// so an org that was given another's id for its slug is not taken for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Said<'a> {
+    Id(Uuid),
+    Slug(&'a str),
+}
+
+impl<'a> Said<'a> {
+    pub fn of(said: &'a str) -> Self {
+        Uuid::parse_str(said).map_or(Self::Slug(said), Self::Id)
+    }
+
+    pub fn is(self, id: Uuid, slug: &str) -> bool {
+        match self {
+            Self::Id(said) => said == id,
+            Self::Slug(said) => said == slug,
+        }
+    }
+
+    fn id(self) -> Option<Uuid> {
+        if let Self::Id(id) = self { Some(id) } else { None }
+    }
+
+    fn slug(self) -> Option<&'a str> {
+        if let Self::Slug(slug) = self { Some(slug) } else { None }
+    }
+}
+
+/// The org that is meant, if there is one.
+pub async fn org_said(pool: &Pool, said: Said<'_>) -> Result<Option<(Uuid, String, String)>, diesel::result::Error> {
+    match said {
+        Said::Slug(slug) => org_named(pool, slug).await,
+        Said::Id(id) => Ok(org_info(pool, id).await.optional()?.map(|(slug, name)| (id, slug, name))),
+    }
 }
 
 /// The org with this slug, if there is one.
@@ -1388,7 +1429,7 @@ pub async fn sign_in(
     pool: &Pool,
     org: Uuid,
     proven: Proven<'_>,
-    everyone: Option<&str>,
+    everyone: Option<Said<'_>>,
     handle: Option<&str>,
     name: Option<&str>,
 ) -> Result<SignedIn, diesel::result::Error> {
@@ -1469,11 +1510,11 @@ pub async fn sign_in(
             let role = match (&known, role) {
                 (None, None) if by_invite.is_none() && everyone.is_some() && past.is_none() => organization::table
                     .find(org)
-                    .filter(organization::slug.nullable().eq(everyone))
-                    .select(organization::id)
-                    .first::<Uuid>(c)
+                    .select(organization::slug)
+                    .first::<String>(c)
                     .await
                     .optional()?
+                    .filter(|slug| everyone.is_some_and(|e| e.is(org, slug)))
                     .map(|_| "member".to_owned()),
                 (_, role) => role,
             };
@@ -2792,27 +2833,27 @@ pub async fn rename_org(pool: &Pool, org: Uuid, slug: &str, name: &str) -> Resul
 #[derive(Debug, PartialEq)]
 pub enum Deleted {
     Gone,
-    /// It is called something else than was said.
-    OtherSlug,
     /// It is open: only one whose time is up is deleted.
     Open,
 }
 
-/// Delete an org that has closed and everything in it, for good. `slug` is what the caller believes it is called.
-/// `NotFound` if there is no such org.
+/// Delete an org that has closed and everything in it, for good. `NotFound` if there is no such org.
 ///
 /// The audit log stays, as it is made to outlast what it is about: `SB_AUDIT_KEEP` says for how long.
-pub async fn delete_org(pool: &Pool, org: Uuid, slug: &str) -> Result<Deleted, diesel::result::Error> {
+pub async fn delete_org(pool: &Pool, org: Uuid) -> Result<Deleted, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
         // Whatever would add a row to the org waits on this lock, and then finds no org.
-        let named: String = organization::table.find(org).select(organization::slug).for_update().first(c).await?;
-        if named != slug {
-            return Ok(Deleted::OtherSlug);
-        }
+        let slug: String = organization::table.find(org).select(organization::slug).for_update().first(c).await?;
         if !has_ended(c, org).await? {
             return Ok(Deleted::Open);
         }
+        let subjects: Vec<String> = actor::table
+            .filter(actor::organization_id.eq(org))
+            .filter(actor::subject.is_not_null())
+            .select(actor::subject.assume_not_null())
+            .load(c)
+            .await?;
         diesel::sql_query("SELECT pg_notify('sb_token', id::text) FROM token WHERE organization_id = $1")
             .bind::<st::Uuid, _>(org)
             .execute(c)
@@ -2836,14 +2877,15 @@ pub async fn delete_org(pool: &Pool, org: Uuid, slug: &str) -> Result<Deleted, d
         .bind::<st::Uuid, _>(org)
         .execute(c)
         .await?;
+        // Whoever is in another org here too keeps theirs.
+        for subject in subjects {
+            forget_proof(c, &subject).await?;
+        }
         for log in [None, Some(org)] {
-            let target = Some(("org", Some(org), slug));
+            let target = Some(("org", Some(org), slug.as_str()));
             record(c, Entry { org: log, action: "org.deleted", target, detail: json!({}) }).await?;
         }
-        diesel::sql_query("SELECT pg_notify('sb_directory', $1)")
-            .bind::<st::Text, _>(org.to_string())
-            .execute(c)
-            .await?;
+        diesel::sql_query("SELECT pg_notify('sb_gone', $1)").bind::<st::Text, _>(org.to_string()).execute(c).await?;
         Ok(Deleted::Gone)
     })
     .await
@@ -3222,6 +3264,8 @@ pub enum Heard {
     Runner(Uuid),
     /// The token with this id was revoked.
     Token(Uuid),
+    /// This org was deleted.
+    Gone(Uuid),
 }
 
 /// One connection that only listens for what every instance announces, and reports each announcement.
@@ -3239,7 +3283,10 @@ pub async fn listen(
 
     use futures_util::StreamExt;
     let mut c = postgres::connect(&url, &tls).await?;
-    c.batch_execute("LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner; LISTEN sb_probe").await?;
+    c.batch_execute(
+        "LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner; LISTEN sb_gone; LISTEN sb_probe",
+    )
+    .await?;
     up.send_replace(true);
     (probe.heard)();
     let _ = heard.send(Heard::Listening);
@@ -3261,6 +3308,7 @@ pub async fn listen(
                     "sb_directory" => Heard::Directory(id),
                     "sb_token" => Heard::Token(id),
                     "sb_runner" => Heard::Runner(id),
+                    "sb_gone" => Heard::Gone(id),
                     _ => Heard::Event(id),
                 });
             }
@@ -3325,6 +3373,19 @@ pub async fn over_tls(pool: &Pool) -> QueryResult<bool> {
 
 pub(crate) fn pool_error(e: diesel_async::pooled_connection::deadpool::PoolError) -> diesel::result::Error {
     diesel::result::Error::QueryBuilderError(format!("no database connection: {e}").into())
+}
+
+#[cfg(test)]
+mod said {
+    use super::{Said, Uuid};
+
+    #[test]
+    fn what_reads_as_an_id_is_never_a_slug() {
+        let (one, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let id = one.to_string();
+        assert!(Said::of(&id).is(one, "acme") && !Said::of(&id).is(other, &id));
+        assert!(Said::of("acme").is(one, "acme") && !Said::of("acme").is(one, "bread"));
+    }
 }
 
 #[cfg(test)]
