@@ -238,7 +238,12 @@ async fn this_computer(api: &Client, runner: &Path, who: &Value, name: Option<St
         let here = settings.url.trim_end_matches('/') == api.url();
         // It is found by its id: the org may have another name since this was kept.
         let it = all.iter().find(|r| here && r["id"] == id.as_str());
-        if it.is_none() && (!here || org != text(&who["org_slug"])) {
+        // One set up by 0.4.3 or before knows its org by name alone.
+        let same_org = match &settings.org_id {
+            Some(id) => who["org"] == id.as_str(),
+            None => org == text(&who["org_slug"]),
+        };
+        if it.is_none() && !(here && same_org) {
             bail!(
                 "this computer hosts agents for {org}, at {}, and it is not one of the computers where you are signed in. `harbor runner logout` first, to have it host yours here",
                 settings.url
