@@ -251,6 +251,11 @@ async fn a_person_is_given_another_handle_and_found_by_their_account() {
     assert_eq!(stream.until(|e| e["kind"] == "actor.changed").await["body"]["handle"], "ann");
     let me = ann.get("/v1/me").await.ok();
     assert_eq!(me["person"]["handle"], "ann");
+    // Asked again, nothing more is written.
+    let last = async || acme.me.get("/v1/events?limit=1000").await.ok()["events"].as_array().unwrap().len();
+    let before = last().await;
+    admin.post(&at(&acme), json!({"handle": "ann", "name": "Ann Lee"})).await.ok();
+    assert_eq!(last().await, before);
     admin.post(&at(&acme), json!({"handle": "fox", "name": "Ann"})).await.fails(409);
     admin.post(&at(&bread), json!({"handle": "ann", "name": "Ann"})).await.fails(404);
     acme.me.post(&at(&acme), json!({"handle": "mine", "name": "Ann"})).await.fails(401);
@@ -261,5 +266,17 @@ async fn a_person_is_given_another_handle_and_found_by_their_account() {
     };
     let subject = me["subject"].as_str().unwrap();
     assert_eq!((known("").await, known(&format!("&subject={subject}")).await), (0, 1));
-    assert!(acme.me.get("/v1/me").await.ok()["subject"].is_null());
+    assert_eq!(known("&subject=another").await, 0);
+    // Someone else's account that has Ann's email now is not in what is hers.
+    let path = "/v1/admin/organizations?email=ann@example.test&subject=another";
+    assert_eq!(admin.get(path).await.ok()["organizations"], json!([]));
+
+    // Who made them gave an email, and they sign in later: the directory was read before it was known who they are.
+    let people = to(&acme, "people");
+    let made = json!({"handle": "bob", "name": "Bob", "email": "bob@example.test"});
+    let bob = Client::new(server.url(), admin.post(&people, made).await.ok()["token"].as_str().unwrap());
+    assert!(bob.get("/v1/me").await.ok()["subject"].is_null());
+    let proof = json!({"id_token": issuer.token("bob@example.test")});
+    Client::new(server.url(), "").post("/v1/sign-in/proof", proof).await.ok();
+    assert!(bob.get("/v1/me").await.ok()["subject"].is_string());
 }

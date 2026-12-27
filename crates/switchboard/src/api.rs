@@ -823,7 +823,8 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
                 "org": p.org,
                 "person": person,
                 "email": person.and_then(|a| a.email.as_deref()),
-                "subject": person.and_then(|a| a.subject.as_deref()),
+                // Read anew: signing in sets it, which is no change to the directory that is kept.
+                "subject": db::subject_of(&app.pool, id).await?,
             })
         }
         Who::Runner(id) => {
@@ -1473,7 +1474,7 @@ async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) 
     let subject = q.subject.as_deref();
     match (accounts::given(q.email.as_deref())?, q.slug.as_deref()) {
         (Some(email), None) => {
-            let organizations = found(db::orgs_of(&app.pool, &email, subject, app.everyone_joins()).await?);
+            let organizations = found(db::orgs_of(&app.pool, &email, subject, true, app.everyone_joins()).await?);
             Ok(Json(json!({"email": email, "organizations": organizations})))
         }
         (None, Some(named)) if subject.is_none() => {
