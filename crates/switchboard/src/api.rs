@@ -1085,6 +1085,7 @@ async fn enrol(State(app): Ctx, From(from): From, Json(b): Json<Enrol>) -> Reply
                 409,
                 format!("whoever is adding this machine already has {RUNNERS_EACH} runners: they remove one, then this code works"),
             )),
+            Ok(db::Enrolled::Ended) => Err(ApiError::new(403, crate::ENDED)),
             Ok(db::Enrolled::Not(_)) => Err(ApiError::new(403, "whoever was adding this machine was removed from the org")),
             Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
                 Err(ApiError::new(409, "a runner in that org already has this machine's name: ask for a code with another name"))

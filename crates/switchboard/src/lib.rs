@@ -135,6 +135,11 @@ const NO_OWNERS_PROOF: &str =
 /// again if the org is given more.
 const ENDED: &str = "this org's time is up, and it is closed";
 
+/// The same, for a runner, whose token is refused as one that waits on the issuer's word is. A runner then keeps what
+/// it was doing and asks again until it is let in, which those of 0.4.2 do for that answer and no other: a 403 has
+/// them throw a finished reply away.
+const ENDED_FOR_RUNNERS: &str = "this org's time is up, and it is closed: its runners wait until it opens again";
+
 /// Why a good token does not work just now, as its holder is told.
 fn not_now(why: &'static str) -> ApiError {
     if why == ENDED { ApiError::new(403, why) } else { ApiError::needing(401, why, "proof") }
@@ -287,7 +292,12 @@ impl App {
         };
         let mut good_until = t.expires_at;
         match db::ends_at(&self.pool, t.organization_id).await? {
-            Some(at) if at <= Utc::now() => return lapse(ENDED),
+            Some(at) if at <= Utc::now() => {
+                return lapse(match who {
+                    Who::Person(_) => ENDED,
+                    Who::Runner(_) => ENDED_FOR_RUNNERS,
+                });
+            }
             Some(at) => good_until = good_until.min(at),
             None => {}
         }

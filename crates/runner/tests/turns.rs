@@ -10,8 +10,13 @@ use tokio::process::{Child, Command};
 /// The runner for `org`'s runner `local`, with these flags and these settings for the mock harness. It is killed
 /// when dropped.
 fn runner(org: &Org, flags: &[&str], env: &[(&str, &str)]) -> Child {
+    runner_at(org.url(), org, flags, env)
+}
+
+/// The same, that reaches the switchboard at this address.
+fn runner_at(url: &str, org: &Org, flags: &[&str], env: &[(&str, &str)]) -> Child {
     Command::new(exe())
-        .args(["run", "--url", org.url()])
+        .args(["run", "--url", url])
         .args(flags)
         .args(NO_SANDBOX)
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
@@ -762,6 +767,68 @@ async fn a_runner_waits_out_its_owners_word_running_out() {
     let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
     assert!(said["text"].as_str().unwrap().ends_with("You said: @me says: two"), "{said}");
     assert!(runner.try_wait().unwrap().is_none(), "the runner is still running");
+}
+
+/// Passes connections on to the server at `url`. Gives the address to use instead, and how many times a reply was
+/// posted through it.
+async fn watched(url: &str) -> (String, tokio::sync::watch::Receiver<usize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = url.strip_prefix("http://").unwrap().to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = format!("http://{}", listener.local_addr().unwrap());
+    let (count, posts) = tokio::sync::watch::channel(0);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (server, count) = (server.clone(), count.clone());
+            tokio::spawn(async move {
+                let (mut from, mut to) = client.into_split();
+                let (mut back, mut on) = tokio::net::TcpStream::connect(server).await.unwrap().into_split();
+                let answers = tokio::spawn(async move { tokio::io::copy(&mut back, &mut to).await });
+                let mut some = vec![0; 65536];
+                while let Ok(n @ 1..) = from.read(&mut some).await {
+                    if some[..n].starts_with(b"POST /v1/messages ") {
+                        count.send_modify(|c| *c += 1);
+                    }
+                    if on.write_all(&some[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                answers.abort();
+            });
+        }
+    });
+    (here, posts)
+}
+
+/// An org closed while a turn was under way, with another ask behind it, and was opened again. Nothing asked of the
+/// runner is lost: the reply that was ready goes then, and the next turn is begun.
+#[tokio::test]
+async fn a_turn_under_way_when_its_org_closes_is_answered_once_it_opens_again() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let hold = Hold::new();
+    let [held] = held(&hold);
+    let (url, mut posts) = watched(org.url()).await;
+    let _runner = runner_at(&url, &org, &[], &[held, ("HARBOR_PROOF_WAIT_MS", "100")]);
+    let mut stream = org.me.stream(None).await;
+    let first = org.ask(&fox, "one").await;
+    stream.until(|e| e["kind"] == "delta" && e["task"] == first).await;
+    let second = org.ask(&fox, "two").await;
+
+    let limits = format!("/v1/admin/orgs/{}/limits", org.id);
+    let admin = org.server.admin();
+    admin.post(&limits, json!({"ends_at": "2020-01-01T00:00:00Z"})).await.ok();
+    assert_eq!(org.runner.get("/v1/me").await.status, 401);
+    hold.release();
+    // Turned away with its reply, the runner comes again with it.
+    tokio::time::timeout(PATIENCE, posts.wait_for(|n| *n >= 2)).await.expect("the reply is tried again").unwrap();
+    admin.post(&limits, json!({"ends_at": null})).await.ok();
+
+    let mut stream = org.me.stream(Some(0)).await;
+    let replies = [stream.reply_to(&first).await, stream.reply_to(&second).await];
+    let text = |r: &Value| r["body"]["text"].as_str().unwrap().to_owned();
+    assert!(text(&replies[0]).ends_with("You said: @me says: one"), "{}", replies[0]);
+    assert!(text(&replies[1]).ends_with("You said: @me says: two"), "{}", replies[1]);
 }
 
 /// A turn was under way when the runner's token was revoked. Its reply is refused, and is posted once the file holds a

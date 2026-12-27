@@ -882,7 +882,9 @@ pub async fn create_actor(pool: &Pool, n: NewActor<'_>) -> Result<Actor, diesel:
     c.transaction(async |c| {
         let seq = next_seq(c, n.org).await?;
         if n.kind == "person" {
+            // A place held for them is theirs, but not one more than there is room for.
             room(c, n.org, n.email, false).await?;
+            room(c, n.org, n.email, true).await?;
         }
         let made: Actor = diesel::insert_into(actor::table)
             .values((
@@ -1396,9 +1398,7 @@ pub async fn sign_in(
         .transaction(async |c| {
             // The org's row is locked first, as a post locks it, and so two sign-ins with one invite take turns.
             let seq = next_seq(c, org).await?;
-            let ends_at: Option<DateTime<Utc>> =
-                organization::table.find(org).select(organization::ends_at).first(c).await?;
-            if ends_at.is_some_and(|at| at <= Utc::now()) {
+            if has_ended(c, org).await? {
                 return Err(Stop::With(SignedIn::Ended));
             }
             let here = actor::table.filter(actor::organization_id.eq(org));
@@ -2326,6 +2326,8 @@ pub enum Enrolled {
     NoSuchCode,
     /// The runner could not be made. The code was not used, so it works once what is in the way is gone.
     Not(RunnerMade),
+    /// The org has closed: see `set_limits`. The code was not used.
+    Ended,
 }
 
 /// Swap an enrolment's code for a runner of its owner's, with a token whose hash is `token_hash`. All of it happens
@@ -2354,6 +2356,9 @@ pub async fn enrol(
                 .optional()?;
             let Some(e) = found else { return Err(Stop::With(Enrolled::NoSuchCode)) };
             let org = e.organization_id;
+            if has_ended(c, org).await? {
+                return Err(Stop::With(Enrolled::Ended));
+            }
             // Whether it is still waiting is asked only with the owner's row held: of two requests with one code,
             // the second waits for the first here and then finds the code used.
             hold(c, org, Who::Person(e.owner_id)).await?;
@@ -2752,6 +2757,12 @@ pub async fn set_limits(
         Ok(now)
     })
     .await
+}
+
+/// Whether the org's time is up.
+async fn has_ended(c: &mut AsyncPgConnection, org: Uuid) -> Result<bool, diesel::result::Error> {
+    let ends_at: Option<DateTime<Utc>> = organization::table.find(org).select(organization::ends_at).first(c).await?;
+    Ok(ends_at.is_some_and(|at| at <= Utc::now()))
 }
 
 /// Refuse with `Refusal::OrgFull` if the org has no room for one more: see `sb_room` in the migration.

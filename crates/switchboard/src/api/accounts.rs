@@ -233,7 +233,11 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         };
         if let Some(why) = why {
             let by = if by_invite.is_some() { "invite" } else { "id_token" };
-            turned_away(&app2, Some(org), address, json!({"why": why, "by": by})).await;
+            let mut detail = json!({"why": why, "by": by});
+            if let Some(invite) = by_invite {
+                detail["invite"] = json!(invite);
+            }
+            turned_away(&app2, Some(org), address, detail).await;
         }
         done
     });

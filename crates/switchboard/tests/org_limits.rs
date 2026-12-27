@@ -89,7 +89,11 @@ async fn an_org_over_a_new_limit_keeps_everyone_and_takes_nobody_new() {
     ann.get("/v1/directory").await.ok();
     join(&org, &cat, "cat").await.fails(403);
     let audit = org.me.get("/v1/audit?action=sign_in.refused").await.ok();
-    assert_eq!(audit["entries"][0]["detail"]["why"], "org_full");
+    let detail = json!({"why": "org_full", "by": "invite", "invite": cat["id"]});
+    assert_eq!(audit["entries"][0]["detail"], detail);
+    // Nor does the server's admin get them in by the place their invite held.
+    let person = json!({"handle": "cat", "name": "Cat", "email": "cat@example.test"});
+    org.server.admin().post(&format!("/v1/admin/orgs/{}/people", org.id), person).await.fails(403);
 
     // One leaves and it is full; another does and there is room, for the same invite.
     org.me.post(&format!("/v1/people/{bob}/remove"), json!({})).await.ok();
@@ -103,6 +107,7 @@ async fn an_org_closes_at_its_time_and_opens_again_with_the_same_tokens() {
     let org = Org::new().await;
     let (runner, _) = org.new_runner("mac").await;
     let ann = invite(&org, "ann@example.test").await.ok();
+    let machine = org.me.post("/v1/enrolments", json!({"name": "laptop"})).await.ok();
     let mut stream = org.me.stream(None).await;
     let mut hosting = runner.stream(None).await;
 
@@ -112,17 +117,23 @@ async fn an_org_closes_at_its_time_and_opens_again_with_the_same_tokens() {
     assert!(org.me.get("/v1/me").await.ok()["org_ends_at"].is_string());
     let (code, why) = stream.closed().await;
     assert_eq!((code, why.as_str()), (1013, "this org's time is up, and it is closed"));
-    assert_eq!(hosting.closed().await.0, 1013);
+    // As it is told to wait on the issuer, which is what has a runner keep its work.
+    assert_eq!(hosting.closed().await.0, 4002);
     assert!(Utc::now() >= at, "it was open until then");
 
     org.me.get("/v1/directory").await.fails(403);
-    runner.get("/v1/me").await.fails(403);
+    let waits = runner.get("/v1/me").await;
+    assert_eq!((waits.status, &waits.body["needs"]), (401, &json!("proof")));
+    // No machine is added meanwhile, and the code is not used up by trying.
+    let add = json!({"code": machine["code"]});
+    Client::new(org.url(), "").post("/v1/enrol", add.clone()).await.fails(403);
     join(&org, &ann, "ann").await.fails(403);
 
     // Nothing was lost by it: more time, and everything works as it did.
     limit(&org, json!({"ends_at": null})).await;
     org.me.get("/v1/directory").await.ok();
     runner.get("/v1/me").await.ok();
+    Client::new(org.url(), "").post("/v1/enrol", add).await.ok();
     join(&org, &ann, "ann").await.ok();
 }
 

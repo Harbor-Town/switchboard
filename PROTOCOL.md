@@ -450,8 +450,8 @@ Two other closes are about the token and are not `4001`:
 | Code | Means | A client |
 | --- | --- | --- |
 | `4001` | the token was revoked or has expired | signs in again with another token |
-| `4002` | the token is good, and the issuer's word for whoever holds it has run out (see Sessions); the same as a 401 with `"needs": "proof"` | keeps the token, shows a fresh ID token if it is the person's app, and otherwise opens the stream again every few seconds until it is let in |
-| `1013` | the server could not look the token up just now | opens the stream again shortly |
+| `4002` | the token is good, and the issuer's word for whoever holds it has run out (see Sessions), or it is a runner's and its org has closed (see Limits on an org); the same as a 401 with `"needs": "proof"` | keeps the token, shows a fresh ID token if it is the person's app, and otherwise opens the stream again every few seconds until it is let in |
+| `1013` | the server could not look the token up just now, or it is a person's and their org has closed | opens the stream again shortly |
 
 ### Admin
 
@@ -484,10 +484,12 @@ person, is a 403 that says how many the org has room for. An email that has a pl
 that has more people than a new, lower limit keeps them all, and nobody new gets in until there is room: signing in with
 an invite made before is a 403 then, and the invite stays open. Agents and runners are not counted.
 
-**`ends_at`.** From that moment nobody signs in to the org and every token of it is refused with 403, a person's or a
-runner's; open streams close with `1013`. Nothing is revoked or deleted. If the time is moved or taken away, the same
-tokens work again, so a client keeps its token and tries again later, as it does for a server it cannot reach. `GET
-/v1/me` has it as `org_ends_at`, null if there is none.
+**`ends_at`.** From that moment nobody signs in to the org, no code adds a machine to it, and no token of it works.
+Nothing is revoked or deleted: if the time is moved or taken away, the same tokens work again, so a client keeps its
+token and tries again later. A person's is refused with 403, and their streams close with `1013`. A runner's is refused
+as one that waits on the issuer's word is, with a 401 that has `"needs": "proof"` and `4002`: a runner keeps its asks and
+its finished replies through that, and sends them once it is let in. `GET /v1/me` has the time as `org_ends_at`, null if
+there is none.
 
 ## Accounts
 
