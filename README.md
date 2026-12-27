@@ -384,8 +384,8 @@ It acts as whoever `harbor login` signed in, so no token goes in the editor's se
 ```
 
 An editor that does not find `harbor` is given its whole path, which `which harbor` prints. `HARBOR_URL` and
-`HARBOR_TOKEN` (a person's token) stand in for a sign-in, `HARBOR_AGENT` for `--agent`, and `--config <path>` reads a
-`.harbor.json` instead.
+`HARBOR_TOKEN` (a person's token) stand in for a sign-in, `HARBOR_AGENT` for `--agent`, and `--config <path>` takes the
+address and the token from a `.harbor.json` instead of either.
 
 `harbor-acp`, a download of its own, is the same thing for an editor already set up with it. It knows nothing of
 `harbor login`: it reads `--url` and `--agent`, or those variables, or `.harbor.json` in its working directory or where

@@ -62,6 +62,8 @@ pub struct Settings {
     pub saved: Option<PathBuf>,
     /// What to do about a refused token, said after the switchboard's reason for refusing it.
     pub renew: String,
+    /// The same, for when the switchboard waits on the issuer's word for whoever holds the token. Empty to say nothing.
+    pub prove: String,
 }
 
 /// The settings of `harbor-acp`, from flags, then the environment, then the file `harbor init` saves, `.harbor.json` in
@@ -110,7 +112,14 @@ fn settings_from(
         ),
         None => "Give harbor-acp a new one and start it again.".to_owned(),
     };
-    Ok(Settings { url, token, agent: pick("--agent", "HARBOR_AGENT", "agent"), saved: saved_in, renew })
+    Ok(Settings {
+        url,
+        token,
+        agent: pick("--agent", "HARBOR_AGENT", "agent"),
+        saved: saved_in,
+        renew,
+        prove: String::new(),
+    })
 }
 
 /// The connection to the switchboard: the API, and the org's stream arriving on `events`. An `Err` there is the
@@ -473,7 +482,7 @@ pub async fn serve(settings: impl Fn() -> Result<Settings>) -> Result<()> {
 
     let mut harbor: Option<Harbor> = None;
     // The agent every chat is with, if there is one, and what to do about a refused token.
-    let (mut fixed, mut renew) = (None, String::new());
+    let (mut fixed, mut renew, mut prove) = (None, String::new(), String::new());
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut waiting = VecDeque::new();
     loop {
@@ -507,6 +516,7 @@ pub async fn serve(settings: impl Fn() -> Result<Settings>) -> Result<()> {
                     if harbor.is_none() {
                         let settings = settings()?;
                         renew.clone_from(&settings.renew);
+                        prove.clone_from(&settings.prove);
                         harbor = Some(Harbor::connect(&settings).await?);
                         fixed = settings.agent;
                     }
@@ -547,11 +557,12 @@ pub async fn serve(settings: impl Fn() -> Result<Settings>) -> Result<()> {
         match result {
             Ok(r) => say(json!({"jsonrpc": "2.0", "id": id, "result": r})),
             Err(e) => {
-                let advice = if matches!(e.downcast_ref(), Some(Error::Refused(_))) {
-                    format!(". {renew}")
-                } else {
-                    String::new()
+                let advice = match e.downcast_ref() {
+                    Some(Error::Refused(_)) => &renew,
+                    Some(Error::Waiting(_)) => &prove,
+                    _ => "",
                 };
+                let advice = if advice.is_empty() { String::new() } else { format!(". {advice}") };
                 say(
                     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": format!("{e:#}{advice}")}}),
                 );
@@ -585,6 +596,7 @@ mod tests {
             agent: agent.map(str::to_owned),
             saved: saved.then(|| ".harbor.json".into()),
             renew: String::new(),
+            prove: String::new(),
         }
     }
 
