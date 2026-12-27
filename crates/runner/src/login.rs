@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use harbor_sdk::settings::Settings;
-use harbor_sdk::signin::{Answer, answer, machine, sign_in, who};
+use harbor_sdk::signin::{Answer, answer, by_invitation, machine, not_invited, sign_in, who, who_invites};
 use harbor_sdk::{Client, secret};
 use serde_json::{Value, json};
 
@@ -38,6 +38,7 @@ async fn person(
     url: &str,
     id_token: &str,
     org: Option<&str>,
+    invited_only: bool,
 ) -> Result<(Client, String, String)> {
     let asked = json!({"label": "runner login", "days": 1});
     match sign_in(http, url, Some(id_token), org, asked).await? {
@@ -54,6 +55,9 @@ async fn person(
         Answer::Handle { .. } => bail!(
             "you have not joined an org on this switchboard yet. Accept your invite in the Harbor app or with `harbor login` first, then run this again"
         ),
+        Answer::Refused(403, why) if invited_only && not_invited(&why) => {
+            bail!("the switchboard would not sign you in: {why}. {}", who_invites())
+        }
         // Signed up at the sign-in service on the way, perhaps, and in no organization yet: only `harbor login` makes one.
         Answer::Refused(403, why) => bail!(
             "the switchboard would not sign you in: {why}. If you are new here, run `harbor login` first, then this again"
@@ -145,8 +149,9 @@ pub async fn login(
         }
     } else {
         let http = harbor_sdk::tls::client();
-        let id_token = who(&http, &url, no_browser, &FOR_RUNNER).await?;
-        let (me, person_token, slug) = person(&http, &url, &id_token, org.as_deref()).await?;
+        let invited_only = by_invitation(&http, &url).await;
+        let id_token = who(&http, &url, no_browser, &FOR_RUNNER, invited_only).await?;
+        let (me, person_token, slug) = person(&http, &url, &id_token, org.as_deref(), invited_only).await?;
         let name = name.unwrap_or_else(machine);
         let made = me.post("/v1/runners", &json!({"name": name, "open_to_org": shared})).await;
         // The person's token was for making the runner. Made or not, it is not kept.

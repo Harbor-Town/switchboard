@@ -9,3 +9,8 @@ test-threads = 32
 [[profile.default.overrides]]
 filter = 'test(a_quiet_stream_that_answers_its_pings_stays_open)'
 threads-required = 'num-test-threads'
+
+# It reads a terminal and a named pipe, which wait for good if the command never writes to them: stopped, not waited for.
+[[profile.default.overrides]]
+filter = 'test(a_terminal_waits_for_enter_before_the_browser_opens)'
+slow-timeout = { period = "30s", terminate-after = 2 }

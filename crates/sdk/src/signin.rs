@@ -4,13 +4,32 @@
 //! It shows a short code and a page of the switchboard's sign-in service to type it into, in any browser on any machine,
 //! and waits (OAuth's device grant). The ID token that comes back is shown to the switchboard for a token of its own.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::Client;
+
+/// The site hosted Harbor's sign-in and sign-up go through.
+pub const SITE: &str = "https://harbor.town";
+
+/// Where to ask for an invite to hosted Harbor. It says nothing of a switchboard of someone's own.
+pub const ASK_US: &str = "hello@harbor.town";
+
+/// Who can let someone in to hosted Harbor while it is by invitation, for someone who is in no organization there.
+pub fn who_invites() -> String {
+    format!(
+        "An admin of your organization can invite that email. If you are not in one yet, ask us for an invite at {ASK_US}"
+    )
+}
+
+/// Whether a switchboard turned someone away because nobody there has invited their email, and not for another reason
+/// that has advice of its own (they were removed, say).
+pub fn not_invited(why: &str) -> bool {
+    why.contains("no invite is open")
+}
 
 /// What a sign-in is for, in the words shown to whoever is signing in.
 pub struct For {
@@ -45,6 +64,21 @@ pub fn is_harbors(url: &str) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_owned()))
         .is_some_and(|h| h == "harbor.town" || h.ends_with(".harbor.town"))
+}
+
+/// Whether this switchboard is hosted Harbor's while that is by invitation. Where its site does not say, it is taken
+/// not to be, and the sign-in goes on with nothing said of invites.
+pub async fn by_invitation(http: &reqwest::Client, url: &str) -> bool {
+    if !is_harbors(url) {
+        return false;
+    }
+    let asked = http.get(format!("{SITE}/api/config")).timeout(Duration::from_secs(5));
+    answer(asked, "Harbor").await.is_ok_and(|(_, config)| closed(&config))
+}
+
+/// Whether the site says, in its `/api/config`, that nobody signs up there.
+fn closed(config: &Value) -> bool {
+    config["sign_up"] == false
 }
 
 /// Whether a switchboard that is not hosted Harbor's sends people to sign in at hosted Harbor, by any of these addresses.
@@ -91,7 +125,16 @@ fn open_in_browser(url: &str) {
 
 /// Sign a person in through the switchboard's sign-in service, from a terminal. Gives the ID token that says who
 /// they are.
-pub async fn who(http: &reqwest::Client, url: &str, no_browser: bool, purpose: &For) -> Result<String> {
+///
+/// `invited_only`: this is hosted Harbor while it is by invitation. Its page answers any email alike, so someone who was
+/// not invited learns it here: before the page opens, and again if no one signs in.
+pub async fn who(
+    http: &reqwest::Client,
+    url: &str,
+    no_browser: bool,
+    purpose: &For,
+    invited_only: bool,
+) -> Result<String> {
     let (status, how) = answer(http.get(format!("{url}/v1/sign-in")), "the switchboard").await?;
     if status != 200 {
         bail!("{url} did not say how it signs people in ({status}); is that a switchboard's address?");
@@ -115,6 +158,22 @@ pub async fn who(http: &reqwest::Client, url: &str, no_browser: bool, purpose: &
         );
     };
     meant_for(url, &[issuer, device, token])?;
+    let opens = !no_browser && std::io::stdout().is_terminal();
+    if invited_only {
+        println!(
+            "Harbor is invite-only for now. To sign in, use the email that was invited.\nNo invite yet? Ask for one at {ASK_US}\n"
+        );
+        // Asked before there is a code, which lasts only minutes.
+        if opens && std::io::stdin().is_terminal() {
+            print!("Press Enter to sign in in your browser, or Ctrl-C to stop: ");
+            std::io::stdout().flush()?;
+            if std::io::stdin().read_line(&mut String::new())? == 0 {
+                println!();
+                bail!("the sign-in was stopped");
+            }
+            println!();
+        }
+    }
     let (status, asked) = answer(
         http.post(device).form(&[("client_id", client_id), ("scope", "openid email profile")]),
         "the sign-in service",
@@ -134,7 +193,7 @@ pub async fn who(http: &reqwest::Client, url: &str, no_browser: bool, purpose: &
         "{}, open\n\n  {whole}\n\nin a browser, on this machine or any other, and check that it shows the code\n\n  {user_code}\n",
         purpose.what
     );
-    if !no_browser && std::io::stdout().is_terminal() {
+    if opens {
         open_in_browser(whole);
     }
     println!("Waiting for you to sign in there...");
@@ -155,6 +214,11 @@ pub async fn who(http: &reqwest::Client, url: &str, no_browser: bool, purpose: &
             "authorization_pending" if Instant::now() < until => {}
             "slow_down" if Instant::now() < until => pause += Duration::from_secs(5),
             "access_denied" => bail!("the sign-in was refused in the browser"),
+            "authorization_pending" | "slow_down" | "expired_token" if invited_only => bail!(
+                "nobody signed in before the code ran out. If no mail came, that email has probably not been invited to Harbor. {}. If it came, run `{}` again",
+                who_invites(),
+                purpose.again
+            ),
             "authorization_pending" | "slow_down" | "expired_token" => {
                 bail!("nobody signed in before the code ran out; run `{}` again", purpose.again)
             }
@@ -259,6 +323,15 @@ mod tests {
         #[case] good: bool,
     ) {
         assert_eq!(meant_for(switchboard, &["https://other.example", place]).is_ok(), good);
+    }
+
+    #[rstest]
+    #[case::closed(json!({"sign_up": false}), true)]
+    #[case::open(json!({"sign_up": true}), false)]
+    #[case::not_said(json!({}), false)]
+    #[case::not_an_answer(Value::Null, false)]
+    fn sign_up_is_closed_only_where_the_site_says_so(#[case] config: Value, #[case] is: bool) {
+        assert_eq!(closed(&config), is);
     }
 
     #[test]
