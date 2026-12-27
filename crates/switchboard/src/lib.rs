@@ -131,6 +131,20 @@ const NO_PROOF: &str = "the issuer has not vouched for you lately: send a fresh 
 const NO_OWNERS_PROOF: &str =
     "the issuer has not vouched for this runner's owner lately: it works again when their app renews it";
 
+/// What the holder of a token is told when the time of their org is up. Nothing is wrong with the token: it works
+/// again if the org is given more.
+const ENDED: &str = "this org's time is up, and it is closed";
+
+/// The same, for a runner, whose token is refused as one that waits on the issuer's word is. A runner then keeps what
+/// it was doing and asks again until it is let in, which those of 0.4.2 do for that answer and no other: a 403 has
+/// them throw a finished reply away.
+const ENDED_FOR_RUNNERS: &str = "this org's time is up, and it is closed: its runners wait until it opens again";
+
+/// Why a good token does not work just now, as its holder is told.
+fn not_now(why: &'static str) -> ApiError {
+    if why == ENDED { ApiError::new(403, why) } else { ApiError::needing(401, why, "proof") }
+}
+
 /// The most dead tokens remembered. Only tokens that were once issued get in, so this is far more than there are.
 const DEAD_MAX: usize = 100_000;
 
@@ -236,7 +250,7 @@ impl App {
         if let Some((why, at)) = self.lapsed.lock().unwrap().get(hash)
             && at.elapsed() < LAPSED
         {
-            return Err(ApiError::needing(401, *why, "proof"));
+            return Err(not_now(why));
         }
         // Only a token this instance has never seen good takes a lookup. One it has is read again at once.
         let _lookup = match kept {
@@ -263,7 +277,30 @@ impl App {
             return Err(ApiError::new(401, why));
         }
         let who = t.holder().ok_or(ApiError::new(401, "unknown token"))?;
+        // Not remembered as dead: it works again as soon as what is missing is there. It is remembered for a moment,
+        // so that a client that keeps asking meanwhile reads the database once in that time.
+        let lapse = |why: &'static str| {
+            self.tokens.lock().unwrap().remove(hash);
+            let mut lapsed = self.lapsed.lock().unwrap();
+            if lapsed.len() >= DEAD_MAX {
+                lapsed.clear();
+            }
+            if self.proofs.load(Ordering::SeqCst) == proofs {
+                lapsed.insert(*hash, (why, Instant::now()));
+            }
+            Err(not_now(why))
+        };
         let mut good_until = t.expires_at;
+        match db::ends_at(&self.pool, t.organization_id).await? {
+            Some(at) if at <= Utc::now() => {
+                return lapse(match who {
+                    Who::Person(_) => ENDED,
+                    Who::Runner(_) => ENDED_FOR_RUNNERS,
+                });
+            }
+            Some(at) => good_until = good_until.min(at),
+            None => {}
+        }
         if let Some(sessions) = self.oidc.as_ref().and_then(|o| o.cfg.sessions) {
             let length = match who {
                 Who::Person(_) => sessions.people,
@@ -271,22 +308,11 @@ impl App {
             };
             match db::proved_at(&self.pool, who).await?.map(|at| at + length) {
                 Some(until) if until > Utc::now() => good_until = good_until.min(until),
-                // Not remembered as dead: it works again as soon as the issuer vouches again. It is remembered
-                // for a moment, so that a client that keeps asking meanwhile reads the database once in that time.
                 _ => {
-                    self.tokens.lock().unwrap().remove(hash);
-                    let why = match who {
+                    return lapse(match who {
                         Who::Person(_) => NO_PROOF,
                         Who::Runner(_) => NO_OWNERS_PROOF,
-                    };
-                    let mut lapsed = self.lapsed.lock().unwrap();
-                    if lapsed.len() >= DEAD_MAX {
-                        lapsed.clear();
-                    }
-                    if self.proofs.load(Ordering::SeqCst) == proofs {
-                        lapsed.insert(*hash, (why, Instant::now()));
-                    }
-                    return Err(ApiError::needing(401, why, "proof"));
+                    });
                 }
             }
         }
@@ -454,6 +480,10 @@ impl From<diesel::result::Error> for ApiError {
                 Some(more) if r == db::Refusal::AsksPaused => {
                     Self::new(status, format!("asking agents is paused in this org: {more}"))
                 }
+                Some(most) if r == db::Refusal::OrgFull => Self::new(
+                    status,
+                    format!("this org is full: it has room for {most} people, and an open invite takes a place"),
+                ),
                 _ => Self::new(status, why),
             };
         }

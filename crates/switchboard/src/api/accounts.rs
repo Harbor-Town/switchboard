@@ -227,11 +227,17 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
             Ok(db::SignedIn::NotInvited) => Some("not_invited"),
             Ok(db::SignedIn::Removed) => Some("removed"),
             Ok(db::SignedIn::OtherAccount) => Some("other_account"),
+            Ok(db::SignedIn::Ended) => Some("org_ended"),
+            Err(e) if db::Refusal::of(e) == Some(db::Refusal::OrgFull) => Some("org_full"),
             _ => None,
         };
         if let Some(why) = why {
             let by = if by_invite.is_some() { "invite" } else { "id_token" };
-            turned_away(&app2, Some(org), address, json!({"why": why, "by": by})).await;
+            let mut detail = json!({"why": why, "by": by});
+            if let Some(invite) = by_invite {
+                detail["invite"] = json!(invite);
+            }
+            turned_away(&app2, Some(org), address, detail).await;
         }
         done
     });
@@ -264,6 +270,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                 "that email is someone's in this org, and the issuer says you are a different account from theirs; an admin can invite you, and you join as someone new",
             ));
         }
+        Ok(db::SignedIn::Ended) => return Err(ApiError::new(403, crate::ENDED)),
         Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, info))
             if !matches!(info.constraint_name(), Some("actor_subject" | "actor_email")) =>
         {
@@ -331,12 +338,15 @@ fn person(a: &db::Actor, with_email: bool) -> Value {
 /// anyone else sees their own.
 pub(super) async fn people(State(app): Ctx, p: Principal) -> Reply {
     let dir = app.directory(p.org).await?;
+    let limits = db::limits(&app.pool, p.org).await?;
     let all = matches!(p.who, Who::Person(me) if dir.by_id.get(&me).is_some_and(|a| a.is_admin()));
     let mut people: Vec<_> = dir.by_id.values().filter(|a| a.kind == "person").collect();
     people.sort_by(|a, b| a.handle.cmp(&b.handle));
-    Ok(Json(
-        json!({"people": people.into_iter().map(|a| person(a, all || p.who == Who::Person(a.id))).collect::<Vec<_>>()}),
-    ))
+    Ok(Json(json!({
+        "people": people.into_iter().map(|a| person(a, all || p.who == Who::Person(a.id))).collect::<Vec<_>>(),
+        "most_people": limits.most_people,
+        "places_held": limits.places_held,
+    })))
 }
 
 #[derive(Deserialize)]

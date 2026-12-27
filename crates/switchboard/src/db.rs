@@ -64,6 +64,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0010_proof", include_str!("../../../migrations/0010_proof.sql")),
     ("0011_audit_sent", include_str!("../../../migrations/0011_audit_sent.sql")),
     ("0012_telemetry", include_str!("../../../migrations/0012_telemetry.sql")),
+    ("0013_organization_limits", include_str!("../../../migrations/0013_organization_limits.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -230,6 +231,7 @@ pub enum Refusal {
     StopAsked,
     StopWhichTask,
     AsksPaused,
+    OrgFull,
     SenderNotInConversation,
     AddresseeNotInConversation,
     UnknownMove,
@@ -275,6 +277,7 @@ impl Refusal {
             Refusal::AsksPaused => {
                 (423, "asking agents is paused in this org, so no agent can be asked anything until it resumes")
             }
+            Refusal::OrgFull => (403, "this org has no room for more people"),
             Refusal::SenderNotInConversation => (403, "the sender is not in that conversation"),
             Refusal::AddresseeNotInConversation => {
                 (422, "everyone a message is addressed to must be in the conversation")
@@ -878,6 +881,11 @@ pub async fn create_actor(pool: &Pool, n: NewActor<'_>) -> Result<Actor, diesel:
     let id = Uuid::now_v7();
     c.transaction(async |c| {
         let seq = next_seq(c, n.org).await?;
+        if n.kind == "person" {
+            // A place held for them is theirs, but not one more than there is room for.
+            room(c, n.org, n.email, false).await?;
+            room(c, n.org, n.email, true).await?;
+        }
         let made: Actor = diesel::insert_into(actor::table)
             .values((
                 actor::id.eq(id),
@@ -951,6 +959,7 @@ pub async fn create_invite(
 ) -> Result<Invite, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
+        room(c, org, Some(email), false).await?;
         let waiting = invite::table
             .filter(invite::organization_id.eq(org))
             .filter(invite::email.eq(email))
@@ -1125,6 +1134,7 @@ pub async fn allow(
                 }
                 Some(_) => AllowedAs::AlreadyIn,
                 None => {
+                    room(c, org, Some(email), false).await?;
                     let row = (
                         allowed_email::organization_id.eq(org),
                         allowed_email::email.eq(email),
@@ -1227,6 +1237,8 @@ pub enum SignedIn {
     /// Someone in the org has the email, as another account at the issuer, and nothing lets this one in as a person
     /// of its own.
     OtherAccount,
+    /// The org's time is up: see `set_limits`.
+    Ended,
 }
 
 /// Why a change that takes several steps stopped: the database refused, or there was nothing to do and this is the
@@ -1386,6 +1398,9 @@ pub async fn sign_in(
         .transaction(async |c| {
             // The org's row is locked first, as a post locks it, and so two sign-ins with one invite take turns.
             let seq = next_seq(c, org).await?;
+            if has_ended(c, org).await? {
+                return Err(Stop::With(SignedIn::Ended));
+            }
             let here = actor::table.filter(actor::organization_id.eq(org));
             let as_account: Option<Actor> = match subject {
                 Some(s) => here.filter(actor::subject.eq(s)).select(Actor::as_select()).first(c).await.optional()?,
@@ -1449,6 +1464,7 @@ pub async fn sign_in(
                 .execute(c)
                 .await
             };
+            let place_held = role.is_some();
             // Someone new may join the org that is everyone's. Someone removed from it may not.
             let role = match (&known, role) {
                 (None, None) if by_invite.is_none() && everyone.is_some() && past.is_none() => organization::table
@@ -1528,6 +1544,7 @@ pub async fn sign_in(
                 }
                 (Some(_), None) => Err(Stop::With(SignedIn::Removed)),
                 (Some(a), Some(role)) => {
+                    room(c, org, Some(email), place_held).await?;
                     let back: Actor = diesel::update(actor::table.find(a.id))
                         .set((
                             actor::removed_at.eq(None::<DateTime<Utc>>),
@@ -1563,6 +1580,7 @@ pub async fn sign_in(
                     None => SignedIn::NotInvited,
                 })),
                 (None, Some(role)) => {
+                    room(c, org, Some(email), place_held).await?;
                     let Some(handle) = handle else { return Err(Stop::With(SignedIn::NeedsHandle)) };
                     // The issuer says the email is this account's now, so it goes from whoever had it. They keep
                     // everything else that was theirs, and none of it passes to the newcomer.
@@ -2308,6 +2326,8 @@ pub enum Enrolled {
     NoSuchCode,
     /// The runner could not be made. The code was not used, so it works once what is in the way is gone.
     Not(RunnerMade),
+    /// The org has closed: see `set_limits`. The code was not used.
+    Ended,
 }
 
 /// Swap an enrolment's code for a runner of its owner's, with a token whose hash is `token_hash`. All of it happens
@@ -2336,6 +2356,9 @@ pub async fn enrol(
                 .optional()?;
             let Some(e) = found else { return Err(Stop::With(Enrolled::NoSuchCode)) };
             let org = e.organization_id;
+            if has_ended(c, org).await? {
+                return Err(Stop::With(Enrolled::Ended));
+            }
             // Whether it is still waiting is asked only with the owner's row held: of two requests with one code,
             // the second waits for the first here and then finds the code used.
             hold(c, org, Who::Person(e.owner_id)).await?;
@@ -2669,6 +2692,95 @@ pub async fn set_asks_paused(
     .await
 }
 
+/// What an org is limited to (migrations/0013_organization_limits.sql), and how many places in it are taken.
+#[derive(QueryableByName, Serialize, Clone, Debug)]
+pub struct Limits {
+    #[diesel(sql_type = st::Nullable<st::Int4>)]
+    pub most_people: Option<i32>,
+    #[diesel(sql_type = st::Nullable<st::Timestamptz>)]
+    pub ends_at: Option<DateTime<Utc>>,
+    /// Its people, not counting removed ones.
+    #[diesel(sql_type = st::Int8)]
+    pub people: i64,
+    /// Emails that are invited or may join, and have not.
+    #[diesel(sql_type = st::Int8)]
+    pub places_held: i64,
+}
+
+/// `NotFound` if there is no such org.
+pub async fn limits(pool: &Pool, org: Uuid) -> Result<Limits, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    limits_in(&mut c, org).await
+}
+
+async fn limits_in(c: &mut AsyncPgConnection, org: Uuid) -> Result<Limits, diesel::result::Error> {
+    diesel::sql_query(
+        "SELECT o.most_people, o.ends_at, p.o_people AS people, p.o_held AS places_held \
+         FROM organization o, sb_places(o.id) p WHERE o.id = $1",
+    )
+    .bind::<st::Uuid, _>(org)
+    .get_result(c)
+    .await
+}
+
+/// Set an org's limits. Of each, `None` leaves it as it is and `Some(None)` takes it away. Every instance is told to
+/// read the org's tokens again if when it ends changed, so that open streams keep to the new time. `NotFound` if
+/// there is no such org.
+pub async fn set_limits(
+    pool: &Pool,
+    org: Uuid,
+    most_people: Option<Option<i32>>,
+    ends_at: Option<Option<DateTime<Utc>>>,
+) -> Result<Limits, diesel::result::Error> {
+    use organization::{ends_at as ends, most_people as most};
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let was: (Option<i32>, Option<DateTime<Utc>>) =
+            organization::table.find(org).select((most, ends)).for_no_key_update().first(c).await?;
+        let (most_now, ends_now) = (most_people.unwrap_or(was.0), ends_at.unwrap_or(was.1));
+        diesel::update(organization::table.find(org)).set((most.eq(most_now), ends.eq(ends_now))).execute(c).await?;
+        let now = limits_in(c, org).await?;
+        if was.1 != now.ends_at {
+            diesel::sql_query(
+                "SELECT pg_notify('sb_token', id::text) FROM token \
+                 WHERE organization_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+            )
+            .bind::<st::Uuid, _>(org)
+            .execute(c)
+            .await?;
+        }
+        if was != (now.most_people, now.ends_at) {
+            let detail = json!({"most_people": now.most_people, "ends_at": now.ends_at});
+            let target = Some(("org", Some(org), ""));
+            record(c, Entry { org: Some(org), action: "org.limits_changed", target, detail }).await?;
+        }
+        Ok(now)
+    })
+    .await
+}
+
+/// Whether the org's time is up.
+async fn has_ended(c: &mut AsyncPgConnection, org: Uuid) -> Result<bool, diesel::result::Error> {
+    let ends_at: Option<DateTime<Utc>> = organization::table.find(org).select(organization::ends_at).first(c).await?;
+    Ok(ends_at.is_some_and(|at| at <= Utc::now()))
+}
+
+/// Refuse with `Refusal::OrgFull` if the org has no room for one more: see `sb_room` in the migration.
+async fn room(
+    c: &mut AsyncPgConnection,
+    org: Uuid,
+    email: Option<&str>,
+    joins: bool,
+) -> Result<(), diesel::result::Error> {
+    diesel::sql_query("SELECT sb_room($1, $2, $3)")
+        .bind::<st::Uuid, _>(org)
+        .bind::<st::Nullable<st::Text>, _>(email)
+        .bind::<st::Bool, _>(joins)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
 /// Who holds a token, and so who is calling: a person or a runner, of the token's org.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Who {
@@ -2941,6 +3053,12 @@ async fn forget_proof(c: &mut AsyncPgConnection, subject: &str) -> Result<(), di
 pub async fn token_by_hash(pool: &Pool, hash: &[u8]) -> Result<Option<Token>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     token::table.filter(token::hash.eq(hash)).select(Token::as_select()).first(&mut c).await.optional()
+}
+
+/// When an org closes, if it was given a time: see `set_limits`.
+pub async fn ends_at(pool: &Pool, org: Uuid) -> Result<Option<DateTime<Utc>>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    organization::table.find(org).select(organization::ends_at).first(&mut c).await
 }
 
 /// The org's tokens, newest first: all of them, or one holder's.
