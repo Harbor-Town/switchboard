@@ -1037,17 +1037,21 @@ pub async fn invite_by_hash(pool: &Pool, code_hash: &[u8]) -> Result<Option<Invi
 /// is set to have one: it is there too, unless they were removed from it. Each with its slug and name, by slug.
 ///
 /// `subject` is who the issuer says they are, where an ID token proved the email: an org they are in as that
-/// account is theirs to sign in to even if their email has changed since.
+/// account is theirs to sign in to even if their email has changed since. An org where someone else has the email, as
+/// another account, is there too, so that signing in to it can say why not. With `only_theirs` it is not.
 pub async fn orgs_of(
     pool: &Pool,
     email: &str,
     subject: Option<&str>,
+    only_theirs: bool,
     everyone: Option<Said<'_>>,
 ) -> Result<Vec<(Uuid, String, String)>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let known = diesel::dsl::sql::<st::Bool>("(EXISTS (SELECT 1 FROM actor a WHERE a.organization_id = organization.id AND a.removed_at IS NULL AND (a.email = ")
+    let known = diesel::dsl::sql::<st::Bool>("(EXISTS (SELECT 1 FROM actor a WHERE a.organization_id = organization.id AND a.removed_at IS NULL AND ((a.email = ")
         .bind::<st::Text, _>(email)
-        .sql(" OR a.subject = ")
+        .sql(" AND COALESCE(a.subject = ")
+        .bind::<st::Nullable<st::Text>, _>(subject.filter(|_| only_theirs))
+        .sql(", true)) OR a.subject = ")
         .bind::<st::Nullable<st::Text>, _>(subject)
         .sql(")) OR EXISTS (SELECT 1 FROM invite i WHERE i.organization_id = organization.id AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > now() AND i.email = ")
         .bind::<st::Text, _>(email)
@@ -1067,6 +1071,12 @@ pub async fn orgs_of(
         .select((organization::id, organization::slug, organization::name))
         .load(&mut c)
         .await
+}
+
+/// Who the issuer says this person is, by its `sub`, or none if they never signed in through it.
+pub async fn subject_of(pool: &Pool, person: Uuid) -> Result<Option<String>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    actor::table.find(person).select(actor::subject).first(&mut c).await
 }
 
 /// An email that may join an org by signing in at the issuer (migrations/0008_allowed_email.sql).
@@ -2847,7 +2857,8 @@ pub async fn name_person(
 ) -> Result<Actor, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
-        let seq = next_seq(c, org).await?;
+        // The org first, as everything that writes to its log does.
+        organization::table.find(org).select(organization::id).for_update().first::<Uuid>(c).await?;
         let was: Actor = actor::table
             .filter(actor::organization_id.eq(org))
             .filter(actor::id.eq(id))
@@ -2856,6 +2867,11 @@ pub async fn name_person(
             .select(Actor::as_select())
             .first(c)
             .await?;
+        // Asked again by someone who did not hear the answer.
+        if was.handle == handle && was.name == name {
+            return Ok(was);
+        }
+        let seq = next_seq(c, org).await?;
         let now: Actor = diesel::update(actor::table.find(id))
             .set((actor::handle.eq(handle), actor::name.eq(name)))
             .returning(Actor::as_returning())
