@@ -122,6 +122,16 @@ install </dev/null >"$out/newer" 2>&1 || fail "another version cannot be put in 
 "$link" ask --no-input scout "and now" >"$out/answer" 2>&1 || fail "the agent does not answer after an update" "$out/answer"
 ok "another version is the one that then runs"
 
+# What `harbor update` does once the installer has replaced the programs. The download before it is the lab's to test.
+before=$(running)
+: >"$place/restart"
+"$link" update --started >"$out/started" 2>&1 || fail "an update does not start the new runner" "$out/started"
+grep -q 'started and connected' "$out/started" && [ ! -e "$place/restart" ] || fail "an update does not see the runner back" "$out/started"
+[ -n "$(running)" ] && [ "$(running)" != "$before" ] || fail "an update left the runner from before" "$out/started"
+[ "$(cat "$place/version")" = "$version" ] || fail "the version is not written down for harbor update"
+"$link" ask --no-input scout "after it" >"$out/answer" 2>&1 || fail "the agent does not answer after harbor update" "$out/answer"
+ok "harbor update starts the new runner, and its agent answers"
+
 "$link" setup --remove >"$out/remove" 2>&1 || fail "it cannot be taken off" "$out/remove"
 for _ in $(seq 20); do [ -z "$(running)" ] && break || sleep 0.5; done
 [ ! -e "$service" ] && [ -z "$(running)" ] || fail "the runner still runs" "$out/remove"

@@ -98,7 +98,7 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
             }
             let emails = emails.iter().map(|e| api::email(e)).collect::<Result<Vec<_>, _>>().map_err(said)?;
             let Some((org, _, _)) = db::org_named(&pool, &slug).await? else {
-                bail!("there is no org {slug}: make it with `switchboard org add {slug}`");
+                bail!("there is no org {slug}: make it with `harbor org add {slug}`");
             };
             let done = db::allow(&pool, org, None, &emails, role, bring_back)
                 .await?

@@ -322,10 +322,6 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
     let mut why = Vec::new();
     for name in candidates {
         let known = HARNESSES.iter().find(|(known, ..)| *known == name);
-        // The sandbox lets a harness write its state only in folders that are there already.
-        for folder in [Some(".npm"), Some(".cache"), known.map(|(_, folder, _)| *folder)].into_iter().flatten() {
-            let _ = std::fs::create_dir_all(home.join(folder));
-        }
         println!("Asking {name} for one word, to see that it answers. The first time it is downloaded...");
         let folder = tempfile::tempdir().context("a folder to try it in")?;
         let tried = as_service(runner)
@@ -335,6 +331,8 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
             // The model chosen for it is part of what is to answer. One chosen for another harness is not its.
             .args(settings.model.iter().filter(|_| name == before).flat_map(|m| ["--model", m]))
             .current_dir(folder.path())
+            // What the harness itself says, for when it ends without an answer.
+            .env("RUNNER_HARNESS_STDERR", "1")
             .stdin(Stdio::null())
             .output()
             .context("could not start the runner")?;
@@ -352,6 +350,12 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
         let said = String::from_utf8_lossy(&tried.stdout).into_owned();
         let failed = said.lines().find_map(|l| l.trim().strip_prefix("FAILED")).unwrap_or("it gave no reason").trim();
         let mut line = format!("{name}: {}", shown(failed));
+        // The first line that speaks of an error, else the last: what follows an error is where in its program it was.
+        let own = String::from_utf8_lossy(&tried.stderr).into_owned();
+        let mut own = own.lines().map(str::trim).filter(|l| !l.is_empty());
+        if let Some(own) = own.clone().find(|l| l.to_lowercase().contains("error")).or_else(|| own.next_back()) {
+            line += &format!("\n  It said: {}", shown(&own.chars().take(300).collect::<String>()));
+        }
         if let Some((_, _, key)) = known
             && !key.is_empty()
             && std::env::var_os(key).is_some_and(|v| !v.is_empty())
@@ -604,6 +608,46 @@ fn start(file: &Path) -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// Have the runner this command keeps running here start anew, after an update put another in its place. Where the
+/// Harbor app or the person starts it, that is left to them.
+pub async fn start_again(runner: Option<PathBuf>) -> Result<()> {
+    let runner = runner.context("there is no runner beside this command")?;
+    // The installer's note to itself that a new program waits to be started.
+    let waits = runner.parent().and_then(Path::parent).map(|place| place.join("restart"));
+    let done = || waits.iter().for_each(|note| drop(std::fs::remove_file(note)));
+    if !ours() {
+        println!("`harbor setup` keeps no runner running here. If you start it yourself, stop it and start it again");
+        done();
+        return Ok(());
+    }
+    // The service from before is kept while it still does: what it was given of its shell may not be in this one.
+    let file = if keeps_on(&runner) { service_file()? } else { write_service(&runner)? };
+    stop()?;
+    // Whoever is signed in here can be told when it is back. A computer whose person signed out runs on all the same.
+    let id = Settings::load(&settings::default_file()).ok().and_then(|s| s.runner);
+    let api = seat::signed_in()
+        .unwrap_or_default()
+        .and_then(|me| Some(Client::new(me["url"].as_str()?, me["person_token"].as_str()?, None)));
+    let watched = match (api, id) {
+        (Some(api), Some(id)) if here(&api, &id).await.is_ok() => Some((api, id)),
+        _ => None,
+    };
+    if let Some((api, id)) = &watched {
+        // The one that was stopped is not to be taken for the one about to start.
+        wait_until(api, id, false, Duration::from_secs(10)).await?;
+    }
+    start(&file)?;
+    match &watched {
+        Some((api, id)) if !wait_until(api, id, true, Duration::from_secs(45)).await? => {
+            bail!("the runner was started and has not connected. It says why in: {}", log_line()?)
+        }
+        Some(_) => println!("The runner is started and connected"),
+        None => println!("The runner is started. What it says is in: {}", log_line()?),
+    }
+    done();
     Ok(())
 }
 

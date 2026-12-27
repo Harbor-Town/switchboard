@@ -176,6 +176,9 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     if cmd == "setup" {
         return crate::setup::setup(args, crate::runner()).await;
     }
+    if cmd == "update" {
+        return crate::update::update(args).await;
+    }
     if cmd == "login" {
         return crate::seat::login(args).await;
     }
