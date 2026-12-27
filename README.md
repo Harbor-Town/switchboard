@@ -415,6 +415,15 @@ just test     # cargo nextest run --workspace, after starting `just test-db`: Po
               # in which each test makes a database of its own
 ```
 
+They are few and fast, and stay so:
+
+- A test is there for something that matters and that no other test covers. Before adding one, look for one that is
+  nearly it, and add a line to that instead. When two show the same thing, one goes.
+- Check a thing once, at the lowest level that shows it. What a unit test shows is not shown again through a server.
+- Nothing waits on a clock when it could wait on what it is waiting for, and what is measured once is measured by hand
+  and written in the pull request, not run by CI for ever.
+- What a change adds to the time `just test` takes is part of the change.
+
 On Linux those of `harbor setup` run an agent in the sandbox, so bubblewrap must be installed and allowed to start.
 
 The protocol's own tests are in `crates/conformance`, and talk to a server only over HTTP and the stream. `just test`
