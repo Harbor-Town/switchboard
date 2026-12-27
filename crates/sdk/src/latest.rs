@@ -10,7 +10,8 @@
 //!   }
 //!
 //! There is one entry in `releases` for each thing that is released by itself. The Mac's programs come with the app, and
-//! those for Linux and Windows with the switchboard. An app older than `oldest_supported` goes no further until it is
+//! those for Linux and Windows with the switchboard. `app` is the app for computers; the one for phones comes out when
+//! Apple has let it, so it has an entry of its own, `ios`, once it is in the App Store. An app older than `oldest_supported` goes no further until it is
 //! updated. What is out there reads this file for good, so a field may be added, and none is ever taken away or given
 //! another meaning; a reader passes over those it does not know.
 //!
@@ -38,6 +39,8 @@ pub struct Latest {
 pub struct Releases {
     pub app: Release,
     pub switchboard: Release,
+    /// The app in the App Store, once it is there.
+    pub ios: Option<Release>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -81,6 +84,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_key_built_in_is_a_key() {
+        assert_eq!(STANDARD.decode(KEY).unwrap().len(), 32);
+    }
+
+    #[test]
     fn only_what_harbors_key_signed_is_believed() {
         let pair = Ed25519KeyPair::generate().unwrap();
         let key = STANDARD.encode(pair.public_key().as_ref());
@@ -90,6 +98,7 @@ mod tests {
         let signature = STANDARD.encode(pair.sign(body).as_ref()) + "\n";
         let said = signed(body, signature.as_bytes(), &key).unwrap();
         assert_eq!((&*said.releases.app.latest, &*said.releases.switchboard.latest), ("0.4.2", "0.4.3"));
+        assert_eq!(said.releases.ios, None);
 
         let changed = String::from_utf8_lossy(body).replace("0.4.3", "0.4.9");
         assert!(signed(changed.as_bytes(), signature.as_bytes(), &key).is_err(), "another file under the signature");
