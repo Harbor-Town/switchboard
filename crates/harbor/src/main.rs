@@ -5,6 +5,7 @@
 //! container; each is run in this program's place, so its output, its questions and its exit code are its own.
 //! Where the one a word is for is not installed, it says so and how to have it.
 
+mod acp;
 mod org;
 mod person;
 mod seat;
@@ -41,6 +42,7 @@ You:
   harbor say <person or group> <text...>     send a message; in a group, those named with an @ are asked
   harbor log <agent, person or group>        what was said
   harbor stop <agent or task>                stop what you asked an agent for; --all, others' too
+  harbor acp [--agent <agent>]               Harbor in an editor that speaks ACP: the command to give the editor
   A script or a build server sets HARBOR_URL and HARBOR_TOKEN instead of signing in (`harbor token new`).
 
 Your organization:

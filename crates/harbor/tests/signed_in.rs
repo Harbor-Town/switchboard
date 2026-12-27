@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::routing::{get, post};
@@ -13,8 +14,8 @@ use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 
 fn harbor(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_harbor"));
@@ -497,6 +498,39 @@ async fn a_chat_asks_line_after_line() {
     }
     drop(stdin);
     assert!(child.wait().await.unwrap().success());
+}
+
+/// An editor starts it in whatever folder is open, before anyone signed in: the folder decides nothing, and the chat
+/// that failed works once they have signed in.
+#[tokio::test]
+async fn an_editor_talks_to_an_agent_as_whoever_is_signed_in() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let (home, away) = (dir.path().join("home"), dir.path().join("away"));
+    std::fs::write(dir.path().join(".harbor.json"), r#"{"url": "http://127.0.0.1:1", "person_token": "t"}"#).unwrap();
+    std::fs::rename(&home, &away).unwrap();
+    let editor = |command: &mut Command| {
+        let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+        let (stdin, lines) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()).lines());
+        (child, stdin, lines)
+    };
+    let chat = async |stdin: &mut ChildStdin, lines: &mut Lines<BufReader<ChildStdout>>| {
+        stdin.write_all(b"{\"id\":1,\"method\":\"session/new\",\"params\":{}}\n").await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await.expect("it went quiet");
+        serde_json::from_str::<Value>(&line.unwrap().unwrap()).unwrap()
+    };
+    let (_open, mut stdin, mut lines) = editor(&mut harbor(dir.path(), &["acp", "--agent", &fox]));
+    assert_eq!(chat(&mut stdin, &mut lines).await["error"]["message"], "you are not signed in. Run `harbor login`");
+    std::fs::rename(&away, &home).unwrap();
+    let with = |answer: Value| answer["result"]["configOptions"][0]["currentValue"].clone();
+    assert_eq!(with(chat(&mut stdin, &mut lines).await), fox.as_str());
+
+    // Told to use the folder's, it uses all of it: a token in the variable is never sent to an address from a file.
+    let theirs = json!({"url": org.url(), "person_token": org.me.token, "agent": "fox"});
+    std::fs::write(dir.path().join(".harbor.json"), theirs.to_string()).unwrap();
+    let (_open, mut stdin, mut lines) = editor(harbor(dir.path(), &["acp", "--here"]).env("HARBOR_TOKEN", "another"));
+    assert_eq!(with(chat(&mut stdin, &mut lines).await), fox.as_str());
 }
 
 /// A folder is anyone's, so what is typed in it goes where the person signed in, whatever a file there says. Not even

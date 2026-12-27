@@ -15,7 +15,7 @@ use crate::person::{take, take_flag};
 
 /// The site hosted Harbor's sign-in and sign-up go through. A test names its own in `HARBOR_SITE`.
 pub use harbor_sdk::signin::SITE;
-const LOCAL: &str = ".harbor.json";
+pub const LOCAL: &str = ".harbor.json";
 
 const FOR_PERSON: For = For { what: "To sign in", again: "harbor login", otherwise: "" };
 
@@ -62,6 +62,11 @@ fn handed() -> Result<Option<Value>> {
     Ok(Some(json!({"url": url, "person_token": token, "site": site_of(&url)})))
 }
 
+/// The person at this computer: whoever `HARBOR_TOKEN` is, else whoever is signed in.
+pub fn person() -> Result<Option<Value>> {
+    handed()?.map_or_else(signed_in, |h| Ok(Some(h)))
+}
+
 /// Who to act as: `HARBOR_TOKEN`, else whoever is signed in, else this folder's `.harbor.json`. With `here`, the
 /// folder's. True if it is the folder's.
 ///
@@ -69,7 +74,7 @@ fn handed() -> Result<Option<Value>> {
 /// decides where what they type goes unless they say so, with `--here`.
 pub fn seat(here: bool) -> Result<(Value, bool)> {
     let local = std::path::Path::new(LOCAL);
-    if !here && let Some(person) = handed()?.map_or_else(signed_in, |h| Ok(Some(h)))? {
+    if !here && let Some(person) = person()? {
         if local.exists() {
             eprintln!("(this folder's {LOCAL} is not used; `harbor <command> --here` uses it)");
         }
