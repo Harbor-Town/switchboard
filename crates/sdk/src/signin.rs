@@ -51,7 +51,8 @@ pub fn is_harbors(url: &str) -> bool {
 /// The ID token that comes back goes to the switchboard that asked, and hosted Harbor's would let it in there as whoever
 /// signed in: whoever signs people in stops here. The app asks this too.
 pub fn asks_for_harbors(switchboard: &str, places: &[&str]) -> bool {
-    places.iter().any(|p| is_harbors(p)) && !(is_harbors(switchboard) && switchboard.starts_with("https://"))
+    let theirs = is_harbors(switchboard) && reqwest::Url::parse(switchboard).is_ok_and(|u| u.scheme() == "https");
+    !theirs && places.iter().any(|p| is_harbors(p))
 }
 
 fn meant_for(switchboard: &str, places: &[&str]) -> Result<()> {
@@ -246,6 +247,7 @@ mod tests {
 
     #[rstest]
     #[case::hosted("https://switchboard.harbor.town", "https://id.harbor.town", true)]
+    #[case::hosted_however_it_is_typed("Https://Switchboard.Harbor.Town", "https://id.harbor.town", true)]
     #[case::ones_own("https://sb.example", "https://id.example", true)]
     #[case::someone_elses_asking_for_harbors("https://sb.example", "https://id.harbor.town", false)]
     #[case::however_it_is_written("https://sb.example", "https://ID.Harbor.Town./device", false)]
