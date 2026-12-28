@@ -2775,18 +2775,6 @@ async fn limits_in(c: &mut AsyncPgConnection, org: Uuid) -> Result<Limits, diese
     .await
 }
 
-/// Tell every instance to read this org's tokens again: those that still work, as the others are refused already.
-async fn tokens_changed(c: &mut AsyncPgConnection, org: Uuid) -> Result<(), diesel::result::Error> {
-    diesel::sql_query(
-        "SELECT pg_notify('sb_token', id::text) FROM token \
-         WHERE organization_id = $1 AND revoked_at IS NULL AND expires_at > now()",
-    )
-    .bind::<st::Uuid, _>(org)
-    .execute(c)
-    .await?;
-    Ok(())
-}
-
 /// Set an org's limits. Of each, `None` leaves it as it is and `Some(None)` takes it away. Every instance is told to
 /// read the org's tokens again if when it ends changed, so that open streams keep to the new time. `NotFound` if
 /// there is no such org.
@@ -2805,7 +2793,13 @@ pub async fn set_limits(
         diesel::update(organization::table.find(org)).set((most.eq(most_now), ends.eq(ends_now))).execute(c).await?;
         let now = limits_in(c, org).await?;
         if was.1 != now.ends_at {
-            tokens_changed(c, org).await?;
+            diesel::sql_query(
+                "SELECT pg_notify('sb_token', id::text) FROM token \
+                 WHERE organization_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+            )
+            .bind::<st::Uuid, _>(org)
+            .execute(c)
+            .await?;
         }
         if was != (now.most_people, now.ends_at) {
             let detail = json!({"most_people": now.most_people, "ends_at": now.ends_at});
@@ -2905,13 +2899,6 @@ pub async fn delete_org(pool: &Pool, org: Uuid) -> Result<Deleted, diesel::resul
         if !has_ended(c, org).await? {
             return Ok(Deleted::Open);
         }
-        let subjects: Vec<String> = actor::table
-            .filter(actor::organization_id.eq(org))
-            .filter(actor::subject.is_not_null())
-            .select(actor::subject.assume_not_null())
-            .load(c)
-            .await?;
-        tokens_changed(c, org).await?;
         // One statement, as people, runners and agents refer to each other: what refers to what is checked at its end.
         // A table that is added with an org's rows in it is added here; until it is, this fails and deletes nothing.
         diesel::sql_query(
@@ -2931,12 +2918,13 @@ pub async fn delete_org(pool: &Pool, org: Uuid) -> Result<Deleted, diesel::resul
         .bind::<st::Uuid, _>(org)
         .execute(c)
         .await?;
-        // Whoever is in another org here too keeps theirs.
-        // One delete at a time looks: of two at once each would see the other's org, and neither would forget them.
-        diesel::sql_query("SELECT pg_advisory_xact_lock(7306005)").execute(c).await?;
-        for subject in subjects {
-            forget_proof(c, &subject).await?;
-        }
+        // Whoever is in no org here any more is forgotten, as `forget_proof` has it.
+        diesel::sql_query(
+            "DELETE FROM proof p WHERE NOT EXISTS \
+             (SELECT 1 FROM actor a WHERE a.subject = p.subject AND a.removed_at IS NULL)",
+        )
+        .execute(c)
+        .await?;
         for log in [None, Some(org)] {
             let target = Some(("org", Some(org), slug.as_str()));
             record(c, Entry { org: log, action: "org.deleted", target, detail: json!({}) }).await?;

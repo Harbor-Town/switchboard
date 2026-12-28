@@ -289,8 +289,7 @@ pub async fn sign_in(
             (409, Some("org")) if !chosen => {
                 let Some(meant) = org else { return Ok(Answer::WhichOrg(slugs())) };
                 // By its id, or by the name someone typed.
-                let found = crate::meant(orgs().collect::<Vec<_>>(), "slug", meant);
-                let found = found.and_then(|o| o["id"].as_str());
+                let found = crate::meant(orgs(), "slug", meant).and_then(|o| o["id"].as_str());
                 asked["org"] = json!(found.with_context(|| {
                     format!("you are not in an org called {meant}; you are in: {}", slugs().join(", "))
                 })?);
