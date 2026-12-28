@@ -26,11 +26,11 @@ const FOR_TRIAL: For = For {
 const TRIES: Duration = Duration::from_secs(45);
 
 /// When to ask the site again. However it answers, it is not asked without a pause, nor forgotten.
-fn pause(said: &Value) -> Duration {
+fn pause(again: Option<u64>) -> Duration {
     if cfg!(debug_assertions) {
         return Duration::from_millis(200);
     }
-    Duration::from_secs(said["again"].as_u64().unwrap_or(10).clamp(1, 60))
+    Duration::from_secs(again.unwrap_or(10).clamp(1, 60))
 }
 
 /// What the site has to say, for a terminal.
@@ -66,7 +66,7 @@ async fn begun(http: &reqwest::Client, site: &str, token: &str, running: bool) -
     let mut fails = None;
     let mut told = String::new();
     let mut tell = |what: String| {
-        if what != told {
+        if !what.is_empty() && what != told {
             println!("{what}");
             told = what;
         }
@@ -75,13 +75,17 @@ async fn begun(http: &reqwest::Client, site: &str, token: &str, running: bool) -
         let now = Instant::now();
         let trouble = match asked(http, site, token, true).await {
             Ok((200..=299, said)) if said["next"].is_string() => {
-                if !running || said["next"] != "wait" {
-                    return Ok(Begun::Yes(said));
+                match said["next"].as_str() {
+                    Some("wait") if running => {
+                        fails = None;
+                        tell(words(&said));
+                        tokio::time::sleep(pause(said["again"].as_u64())).await;
+                        continue;
+                    }
+                    Some("wait" | "talk" | "over") => return Ok(Begun::Yes(said)),
+                    // What a later one may be told.
+                    _ => bail!("{}\nThis `harbor` is too old to go on. Run `harbor update`", words(&said)),
                 }
-                fails = None;
-                tell(words(&said));
-                tokio::time::sleep(pause(&said)).await;
-                continue;
             }
             Ok((401, _)) => return Ok(Begun::SignedOut),
             Ok((404, _)) => return Ok(Begun::None),
@@ -94,17 +98,17 @@ async fn begun(http: &reqwest::Client, site: &str, token: &str, running: bool) -
             bail!("{}. Run `harbor try` again in a while: it goes on from here", trouble.trim_end_matches('.'));
         }
         tell("Harbor does not answer yet. Trying again...".to_owned());
-        tokio::time::sleep(pause(&json!({"again": 3}))).await;
+        tokio::time::sleep(pause(Some(3))).await;
     }
 }
 
 /// The agent on the trial's computer, made if there is none. Its id.
 async fn agent(api: &Client, trial: &Value) -> Result<String> {
-    let runner = &trial["runner"];
+    let runner = trial["runner"].as_str().context("Harbor did not say which computer it lends you")?;
     let dir = api.get("/v1/directory").await.map_err(seat::explained)?;
     let id = |a: &Value| a["id"].as_str().map(str::to_owned).context("the switchboard did not say which agent that is");
     let mut all = dir["actors"].as_array().into_iter().flatten();
-    if let Some(had) = all.find(|a| a["kind"] == "agent" && a["runner"] == *runner) {
+    if let Some(had) = all.find(|a| a["kind"] == "agent" && a["runner"] == runner) {
         return id(had);
     }
     let its = &trial["agent"];
@@ -155,7 +159,9 @@ pub async fn try_it(mut args: Vec<String>) -> Result<()> {
     let (seat, trial) = match (before, going) {
         (Some(seat), Some(trial)) => (seat, trial),
         (before, _) => {
-            begin(&http, no_browser, before).await?;
+            if !begin(&http, no_browser, before).await? {
+                return Ok(());
+            }
             let seat = seat::signed_in()?.context("the sign-in was not kept")?;
             let text = |key: &str| seat[key].as_str().unwrap_or_default();
             let Begun::Yes(trial) = begun(&http, text("site"), text("person_token"), true).await? else {
@@ -177,6 +183,7 @@ pub async fn try_it(mut args: Vec<String>) -> Result<()> {
         http,
         site: text("site").to_owned(),
         token: text("person_token").to_owned(),
+        ask_at: tokio::time::Instant::now() + pause(trial["again"].as_u64()),
         heard: trial,
         told: String::new(),
     };
@@ -184,8 +191,8 @@ pub async fn try_it(mut args: Vec<String>) -> Result<()> {
 }
 
 /// Sign them in, have their organization made, and keep the sign-in as `harbor login` does, in place of `before`. That
-/// comes first: a computer can be waited for longer than an ID token is good.
-async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) -> Result<()> {
+/// comes first: a computer can be waited for longer than an ID token is good. False if it is over already, and that was said.
+async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) -> Result<bool> {
     let (site, config, at) = seat::hosted(http).await?;
     let offer = &config["trial"];
     if offer["open"] != true {
@@ -199,6 +206,10 @@ async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) 
         Begun::SignedOut => bail!("Harbor did not take your sign-in. Run `harbor try` again"),
         Begun::None => bail!("there is no free trial for this account. Run `harbor login` if you have Harbor already"),
     };
+    if trial["next"] == "over" {
+        println!("\n{}", words(&trial));
+        return Ok(false);
+    }
     let org = trial["organization"]["id"].as_str().context("Harbor did not say which organization it made")?;
     let label = json!({"label": format!("harbor on {}", machine())});
     let got = match sign_in(http, &at, Some(&id_token), Some(org), label).await? {
@@ -208,7 +219,8 @@ async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) 
             bail!("the switchboard does not know your new organization yet. Run `harbor try` again")
         }
     };
-    seat::keep(&at, &got, Some(&site), before).await
+    seat::keep(&at, &got, Some(&site), before).await?;
+    Ok(true)
 }
 
 /// Something the site has to say while they talk.
@@ -223,6 +235,8 @@ pub struct Notices {
     http: reqwest::Client,
     site: String,
     token: String,
+    /// When it is asked next. Kept here, as `next` is given up and called again with every line they type.
+    ask_at: tokio::time::Instant,
     /// Its last answer.
     heard: Value,
     /// What was said last: the same is not said twice.
@@ -248,13 +262,15 @@ impl Notices {
             if let Some(note) = self.note() {
                 return note;
             }
-            tokio::time::sleep(pause(&self.heard)).await;
+            tokio::time::sleep_until(self.ask_at).await;
             // One that is not answered is asked again: the trial goes on whether or not the site can say so.
-            if let Ok((200, said)) = asked(&self.http, &self.site, &self.token, false).await
-                && said["next"].is_string()
+            let got = asked(&self.http, &self.site, &self.token, false).await;
+            if let Ok((200, said)) = got
+                && matches!(said["next"].as_str(), Some("talk" | "over"))
             {
                 self.heard = said;
             }
+            self.ask_at = tokio::time::Instant::now() + pause(self.heard["again"].as_u64());
         }
     }
 }

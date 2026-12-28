@@ -948,6 +948,16 @@ async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
     }
     assert!(rest.contains("That was it."), "{rest}");
     assert!(child.wait().await.unwrap().success());
+
+    // Once their organization is deleted their sign-in is no good. They hear how it stands, and do not sign in to it.
+    let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
+    me.post("/v1/tokens/revoke-all", &json!({})).await.unwrap();
+    let (code, said, err) = login(&server, tries(), "new@example.test", "").await;
+    assert!(code == Some(0) && said.ends_with("That was it.\n"), "{said}{err}");
+    // A later site may tell it to do what it does not know.
+    says("dance", "There is more now.");
+    let (code, _, err) = login(&server, tries(), "new@example.test", "").await;
+    assert!(code == Some(1) && err.contains("There is more now.") && err.contains("harbor update"), "{err}");
 }
 
 #[tokio::test]
