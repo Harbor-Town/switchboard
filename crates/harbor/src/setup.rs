@@ -135,6 +135,16 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
         );
     }
     can_run_agents(&runner)?;
+    // Harbor's installer leaves this where harbor was only for trying it. From here on the computer hosts agents, and an
+    // update is to look after its runner too.
+    if let Some(place) = runner.parent().and_then(Path::parent) {
+        match std::fs::remove_file(place.join("only-harbor")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).context("could not write down that this computer hosts agents");
+            }
+            _ => {}
+        }
+    }
 
     step("Signing in");
     // It says so where they are signed in already, and signs them in anew, in the same place, where that has ended.

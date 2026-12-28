@@ -17,7 +17,8 @@ Run again it leaves alone what is well; a later release's puts its own version i
 To take it off: `harbor setup --remove`, `harbor runner logout`, then delete those two.
 
 `--try` puts only the command there and runs `harbor try`: no Node, no sandbox, no sudo, and nothing keeps running. This is
-what `curl -fsSL https://harbor.town/try | sh` does. `harbor update` keeps it that way.
+what `curl -fsSL https://harbor.town/try | sh` does. `harbor update` keeps it that way, until
+`harbor setup` makes it a home for agents. A computer that has Harbor already is left as it is.
 
 Windows has no sandbox, so there is none of this for it yet: its Linux (WSL) can be used, or the next part.
 

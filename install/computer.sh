@@ -117,7 +117,8 @@ place=$HOME/.local/share/harbor
 link=$HOME/.local/bin/harbor
 # Where harbor is only for trying it, this says so, and a later version put in its place is as little.
 only=$place/only-harbor
-if [ "$try" = 1 ] && [ ! -e "$place/harbor.sha256" ]; then first_try=1; else first_try=0; fi
+[ "$try" = 0 ] || [ -e "$only" ] || [ ! -e "$place/bin/runner" ] ||
+  die "this computer has Harbor already, so nothing was changed. Run \`harbor update\`, and then \`harbor try\`"
 if [ "$try" = 1 ] || { [ "$setup" = 0 ] && [ -e "$only" ]; }; then hosts=0; else hosts=1; fi
 
 # The Node there is does if it is new enough and has npx, which starts the harnesses.
@@ -208,7 +209,7 @@ fetch() {
 # What is installed is remembered by its SHA-256, so a second run downloads nothing.
 installed() { [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }
 mkdir -p "$place"
-[ "$first_try" = 0 ] || : >"$only"
+[ "$try" = 0 ] || : >"$only"
 
 step "2. Node"
 if [ "$hosts" = 0 ]; then
@@ -314,7 +315,6 @@ if [ "$try" = 1 ]; then
   "$harbor" try "$@"
 else
   step "5. harbor setup"
-  rm -f "$only"
   [ ! -e "$place/restart" ] || set -- --restart "$@"
   "$harbor" setup "$@"
   rm -f "$place/restart"

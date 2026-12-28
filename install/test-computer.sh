@@ -93,6 +93,8 @@ install --no-setup >"$out/second" 2>&1 || fail "a second run fails" "$out/second
 [ "$(grep -c 'already installed' "$out/second")" = 2 ] || fail "a second run installs again" "$out/second"
 [ "$(grep -c 'Added by Harbor' "$shell")" = 1 ] || fail "the line for the shell is not there once" "$shell"
 [ "$os" = linux ] || [ ! -e "$HOME/.bash_profile" ] || fail "a new .bash_profile hides the .profile there was"
+if install --try >"$out/try" 2>&1; then fail "harbor try took the place of a computer that hosts agents"; fi
+grep -q 'has Harbor already' "$out/try" || fail "it does not say that Harbor is there" "$out/try"
 (cd "$files/.." && install --no-setup --from "${files##*/}") >"$out/relative" 2>&1 || fail "a folder named from here is not found" "$out/relative"
 ok "it installs harbor, the runner and Node, without root, and once"
 
@@ -113,10 +115,12 @@ printf '%s %s' "$(said person_token "$out/dev/flat")" "$url" >"$HARBOR_HOME/pers
 cp "$built/mock-harness" "$place/bin/"
 
 running() { pgrep -f "$place/bin/runner run" || :; }
+: >"$place/only-harbor"
 install --harness mock --computer mine --agent scout </dev/null >"$out/setup" 2>&1 || fail "it does not end with an agent" "$out/setup"
 [ -f "$service" ] && [ -n "$(running)" ] || fail "no service keeps the runner" "$out/setup"
 "$link" ask --no-input scout "hello there" >"$out/answer" 2>&1 || fail "the agent does not answer" "$out/answer"
 grep -q 'hello there' "$out/answer" || fail "the agent answers something else" "$out/answer"
+[ ! -e "$place/only-harbor" ] || fail "setting it up leaves it marked as only for trying"
 ok "it ends with an agent that answers, on a runner the computer keeps running"
 
 first=$(running)
