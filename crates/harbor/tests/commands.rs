@@ -109,11 +109,12 @@ fn what_is_not_installed_is_said() {
 }
 
 #[test]
-fn help_names_every_command() {
+fn help_names_every_command_but_the_hosted_trial() {
     let help = String::from_utf8(Machine::with(false, false).harbor(&[]).stdout).unwrap();
     let words: Vec<&str> = help.split(|c: char| !c.is_ascii_alphanumeric()).collect();
     for (word, _) in COMMANDS {
-        assert!(words.contains(word), "`harbor help` does not name {word}");
+        // Most who read this have a switchboard of their own. Who can have a trial hears of it on Harbor's site.
+        assert_eq!(words.contains(word), *word != "try", "{word}");
     }
 }
 

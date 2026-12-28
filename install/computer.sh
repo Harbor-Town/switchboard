@@ -21,8 +21,8 @@
 # To take it off: `harbor setup --remove`, `harbor runner logout`, then delete ~/.local/share/harbor and
 # ~/.local/bin/harbor.
 #
-#   --try          only the command harbor, which step 5 then runs as `harbor try`: half an hour with an agent on a computer
-#                  of Harbor's. No Node, no sandbox and no sudo, and nothing is left running here. Run again without it,
+#   --try          only the command harbor, which step 5 then runs as `harbor try`: an agent on a computer of Harbor's.
+#                  No Node, no sandbox and no sudo, and nothing is left running here. Run again without it,
 #                  this does the rest
 #   --no-setup     stop after step 4
 #   --no-path      change no settings of your shell

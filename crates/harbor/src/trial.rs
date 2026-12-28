@@ -1,14 +1,14 @@
-//! `harbor try`: half an hour with an agent on a computer of its own, for someone new to Harbor. They confirm their email
-//! in the browser, Harbor's site lends them the computer, and they talk to the agent here. What was made is a real
-//! organization, which stays theirs if they keep it.
+//! `harbor try`: an agent on a computer of Harbor's, for someone new to it. They confirm their email in the browser,
+//! Harbor's site lends them the computer, and they talk to the agent here.
 //!
-//! The site says how the trial stands and what its agent runs on. Here it is only asked for and shown.
+//! What a trial is, and every word about it, is the site's. It answers with what to do `next` (`wait`, `talk` or `over`),
+//! what to `say`, and in how many seconds to ask `again`. A switchboard has no part in it.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use harbor_sdk::signin::{Answer, For, answer, machine, sign_in, who};
-use harbor_sdk::{Client, Error, secret};
+use harbor_sdk::{Client, Error, secret, shown};
 use serde_json::{Value, json};
 
 use crate::person::take_flag;
@@ -22,14 +22,21 @@ const FOR_TRIAL: For = For {
     refused: "there is no free trial to have right now. The page in your browser says more",
 };
 
-/// How often the site is asked how the trial stands.
-const PAUSE: Duration = if cfg!(debug_assertions) { Duration::from_millis(200) } else { Duration::from_secs(10) };
-/// How long a computer is waited for. It takes about a minute, and one that fails is followed by another.
-const PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// How long the site is tried when it does not answer, or only with trouble. An answer that hangs can make it longer.
 const TRIES: Duration = Duration::from_secs(45);
-/// With so many minutes left, that is said.
-const SAID_AT: [u64; 5] = [20, 10, 5, 2, 1];
+
+/// When to ask the site again. However it answers, it is not asked without a pause, nor forgotten.
+fn pause(again: Option<u64>) -> Duration {
+    if cfg!(debug_assertions) {
+        return Duration::from_millis(200);
+    }
+    Duration::from_secs(again.unwrap_or(10).clamp(1, 60))
+}
+
+/// What the site has to say, for a terminal.
+fn words(said: &Value) -> String {
+    shown(said["say"].as_str().unwrap_or_default())
+}
 
 /// Ask the site about the trial of whoever holds this token: how it stands, or with `begin` to begin it.
 async fn asked(http: &reqwest::Client, site: &str, token: &str, begin: bool) -> Result<(u16, Value)> {
@@ -52,86 +59,68 @@ enum Begun {
     None,
 }
 
-/// Whether what was saved is on its way back, as they paid after their time was up.
-fn comes_back(trial: &Value) -> bool {
-    matches!(trial["state"].as_str(), Some("saving" | "saved")) && trial["paid"] == true
-}
-
-/// Have the site begin the trial, or go on with it: asked until there is an organization, and with `running`, until its
-/// computer runs.
+/// Have the site begin the trial, or go on with it: asked until there is an organization, and with `running`, until there
+/// is no more to wait for.
 async fn begun(http: &reqwest::Client, site: &str, token: &str, running: bool) -> Result<Begun> {
-    // Since when it starts, and since when nothing sensible is answered.
-    let (mut starts, mut fails) = (None, None);
-    let mut told = "";
-    let mut tell = |what: &'static str| {
-        if std::mem::replace(&mut told, what) != what {
+    // Since when nothing sensible is answered.
+    let mut fails = None;
+    let mut told = String::new();
+    let mut tell = |what: String| {
+        if !what.is_empty() && what != told {
             println!("{what}");
+            told = what;
         }
     };
     loop {
         let now = Instant::now();
-        let got = asked(http, site, token, true).await;
-        let mut pause = PAUSE.min(Duration::from_secs(3));
-        let trouble = match got {
-            Ok((200..=299, said)) if said["state"].is_string() => {
-                fails = None;
-                match said["state"].as_str() {
-                    _ if running && comes_back(&said) => {
-                        tell("You paid, and your computer is being brought back. This goes on by itself once it is.");
-                        (pause, starts) = (PAUSE, None);
+        let trouble = match asked(http, site, token, true).await {
+            Ok((200..=299, said)) if said["next"].is_string() => {
+                match said["next"].as_str() {
+                    Some("wait") if running => {
+                        fails = None;
+                        tell(words(&said));
+                        tokio::time::sleep(pause(said["again"].as_u64())).await;
+                        continue;
                     }
-                    Some("waiting") if running => {
-                        tell("No computer is free just now. This goes on by itself once one is; Ctrl-C stops waiting.");
-                        (pause, starts) = (PAUSE, None);
-                    }
-                    Some("starting" | "restoring") if running => {
-                        tell("Starting your computer...");
-                        if starts.get_or_insert_with(Instant::now).elapsed() > PATIENCE {
-                            bail!(
-                                "your computer is not there yet. Run `harbor try` again in a while: it goes on from here"
-                            );
-                        }
-                    }
-                    _ => return Ok(Begun::Yes(said)),
+                    Some("wait" | "talk" | "over") => return Ok(Begun::Yes(said)),
+                    // What a later one may be told.
+                    _ => bail!("{}\nThis `harbor` is too old to go on. Run `harbor update`", words(&said)),
                 }
-                None
             }
             Ok((401, _)) => return Ok(Begun::SignedOut),
             Ok((404, _)) => return Ok(Begun::None),
             // Being begun by another, or a hiccup: asked again.
-            Ok((200..=299 | 409 | 429 | 500..=599, said)) => Some(why(&said).to_owned()),
+            Ok((200..=299 | 409 | 429 | 500..=599, said)) => why(&said).to_owned(),
             Ok((_, said)) => bail!("{}", why(&said)),
-            Err(e) => Some(format!("{e:#}")),
+            Err(e) => format!("{e:#}"),
         };
-        if let Some(trouble) = trouble {
-            if fails.get_or_insert(now).elapsed() > TRIES {
-                bail!("{}. Run `harbor try` again in a while: it goes on from here", trouble.trim_end_matches('.'));
-            }
-            tell("Harbor does not answer yet. Trying again...");
+        if fails.get_or_insert(now).elapsed() > TRIES {
+            bail!("{}. Run `harbor try` again in a while: it goes on from here", trouble.trim_end_matches('.'));
         }
-        tokio::time::sleep(pause).await;
+        tell("Harbor does not answer yet. Trying again...".to_owned());
+        tokio::time::sleep(pause(Some(3))).await;
     }
 }
 
 /// The agent on the trial's computer, made if there is none. Its id.
 async fn agent(api: &Client, trial: &Value) -> Result<String> {
-    let runner = &trial["runner"];
+    let runner = trial["runner"].as_str().context("Harbor did not say which computer it lends you")?;
     let dir = api.get("/v1/directory").await.map_err(seat::explained)?;
     let id = |a: &Value| a["id"].as_str().map(str::to_owned).context("the switchboard did not say which agent that is");
     let mut all = dir["actors"].as_array().into_iter().flatten();
-    if let Some(had) = all.find(|a| a["kind"] == "agent" && a["runner"] == *runner) {
+    if let Some(had) = all.find(|a| a["kind"] == "agent" && a["runner"] == runner) {
         return id(had);
     }
     let its = &trial["agent"];
     // One they made elsewhere may be called so already.
-    for handle in ["harbor", "harbor-cloud", "harbor-trial"] {
-        let new = json!({"handle": handle, "name": "Harbor", "runner": runner, "harness": its["harness"], "model": its["model"]});
+    for handle in its["handles"].as_array().into_iter().flatten() {
+        let new = json!({"handle": handle, "name": its["name"], "runner": runner, "harness": its["harness"], "model": its["model"]});
         match api.post("/v1/agents", &new).await {
             Err(Error::Status(409, _)) => {}
             made => return id(&made.map_err(seat::explained)?),
         }
     }
-    bail!("there are agents called harbor already. Rename one, and run this again")
+    bail!("every name for its agent is another agent's already. Rename one, and run this again")
 }
 
 /// `harbor try`.
@@ -170,7 +159,9 @@ pub async fn try_it(mut args: Vec<String>) -> Result<()> {
     let (seat, trial) = match (before, going) {
         (Some(seat), Some(trial)) => (seat, trial),
         (before, _) => {
-            begin(&http, no_browser, before).await?;
+            if !begin(&http, no_browser, before).await? {
+                return Ok(());
+            }
             let seat = seat::signed_in()?.context("the sign-in was not kept")?;
             let text = |key: &str| seat[key].as_str().unwrap_or_default();
             let Begun::Yes(trial) = begun(&http, text("site"), text("person_token"), true).await? else {
@@ -182,29 +173,32 @@ pub async fn try_it(mut args: Vec<String>) -> Result<()> {
     // Each where it was kept to be, whatever is said since.
     let text = |key: &str| seat[key].as_str().unwrap_or_default();
     let api = Client::new(text("url"), text("person_token"), None);
-    let mut clock = Clock::new(http, text("site").to_owned(), text("person_token").to_owned(), trial.clone());
-    if let Some(over) = clock.over() {
-        println!("{over}");
+    if trial["next"] == "over" {
+        println!("\n{}", words(&trial));
         return Ok(());
     }
     let id = agent(&api, &trial).await?;
-    println!(
-        "\nReady. Your agent has a computer of its own: it can write and run code, install tools and use the web.\nTry: make a small web page about tide pools, and tell me how you did it"
-    );
-    crate::talk::talk(&api, &id, Some(&mut clock)).await
+    println!("\n{}", shown(trial["opening"].as_str().unwrap_or("Ready.")));
+    let mut notices = Notices {
+        http,
+        site: text("site").to_owned(),
+        token: text("person_token").to_owned(),
+        ask_at: tokio::time::Instant::now() + pause(trial["again"].as_u64()),
+        heard: trial,
+        told: String::new(),
+    };
+    crate::talk::talk(&api, &id, Some(&mut notices)).await
 }
 
 /// Sign them in, have their organization made, and keep the sign-in as `harbor login` does, in place of `before`. That
-/// comes first: a computer can be waited for longer than an ID token is good.
-async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) -> Result<()> {
+/// comes first: a computer can be waited for longer than an ID token is good. False if it is over already, and that was said.
+async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) -> Result<bool> {
     let (site, config, at) = seat::hosted(http).await?;
-    if config["trial"] != true {
-        if before.is_some() {
-            bail!("no new free trials begin right now. To go on with yours, run `harbor login`, and then `harbor try`");
-        }
-        bail!("free trials of Harbor are not open right now");
+    let offer = &config["trial"];
+    if offer["open"] != true {
+        bail!("{}", offer["say"].as_str().unwrap_or("free trials of Harbor are not open right now"));
     }
-    println!("Half an hour with an agent on a computer of its own. It is free, and nothing here needs a card.\n");
+    println!("{}\n", words(offer));
     let id_token = who(http, &at, no_browser, &FOR_TRIAL, false).await?;
     println!("Setting up...");
     let trial = match begun(http, &site, &id_token, false).await? {
@@ -212,6 +206,10 @@ async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) 
         Begun::SignedOut => bail!("Harbor did not take your sign-in. Run `harbor try` again"),
         Begun::None => bail!("there is no free trial for this account. Run `harbor login` if you have Harbor already"),
     };
+    if trial["next"] == "over" {
+        println!("\n{}", words(&trial));
+        return Ok(false);
+    }
     let org = trial["organization"]["id"].as_str().context("Harbor did not say which organization it made")?;
     let label = json!({"label": format!("harbor on {}", machine())});
     let got = match sign_in(http, &at, Some(&id_token), Some(org), label).await? {
@@ -221,94 +219,41 @@ async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) 
             bail!("the switchboard does not know your new organization yet. Run `harbor try` again")
         }
     };
-    seat::keep(&at, &got, Some(&site), before).await
+    seat::keep(&at, &got, Some(&site), before).await?;
+    Ok(true)
 }
 
-/// What there is to say of the time while they talk.
+/// Something the site has to say while they talk.
 pub enum Note {
     Say(String),
     /// It is over, and nothing answers any more.
     Over(String),
 }
 
-/// How the trial stands, asked of the site now and then. Between, this computer counts down by itself: what the site
-/// says is how long is left, so neither clock need be right.
-pub struct Clock {
+/// What the site has to say while they talk, asked for now and then.
+pub struct Notices {
     http: reqwest::Client,
     site: String,
     token: String,
-    /// As the site said it last.
-    trial: Value,
-    ends: Option<Instant>,
-    /// The fewest minutes that were said to be left.
-    said: u64,
-    /// Whether they know that it is theirs.
-    kept: bool,
+    /// When it is asked next. Kept here, as `next` is given up and called again with every line they type.
+    ask_at: tokio::time::Instant,
+    /// Its last answer.
+    heard: Value,
+    /// What was said last: the same is not said twice.
+    told: String,
 }
 
-impl Clock {
-    fn new(http: reqwest::Client, site: String, token: String, trial: Value) -> Self {
-        let mut it =
-            Self { http, site, token, kept: trial["state"] == "kept", trial: Value::Null, ends: None, said: u64::MAX };
-        it.heard(trial);
-        it
-    }
-
-    fn heard(&mut self, trial: Value) {
-        if trial["state"].is_string() {
-            self.ends = trial["seconds_left"].as_u64().map(|s| Instant::now() + Duration::from_secs(s));
-            self.trial = trial;
-        }
-    }
-
-    fn over(&self) -> Option<String> {
-        let it = &self.trial;
-        if comes_back(it) {
-            return Some(
-                "\nThank you. Your computer is being brought back. Run `harbor try` again to go on.".to_owned(),
-            );
-        }
-        match it["state"].as_str()? {
-            "saving" | "saved" => Some(format!(
-                "\nYour half hour is over. Everything on the computer is saved{}.\nTo get it back and keep it: {}/keep",
-                match it["saved_seconds"].as_u64().map(|s| s.div_ceil(86_400)) {
-                    Some(1) => " for one more day".to_owned(),
-                    Some(days) => format!(" for {days} days"),
-                    None => String::new(),
-                },
-                self.site
-            )),
-            "deleted" if it["computer_deleted"] == true => Some(
-                "\nYour computer is deleted, as it was not paid for. Your organization is still yours: `harbor agents` lists its agents."
-                    .to_owned(),
-            ),
-            "deleted" if it["paid_for_nothing"] == true => Some(
-                "\nYou paid just as your trial was deleted. We are sorry. Write to hello@harbor.town, and we send your money back."
-                    .to_owned(),
-            ),
-            "deleted" => Some("\nYour free trial is over, and what was made in it is deleted.".to_owned()),
-            _ => None,
-        }
-    }
-
+impl Notices {
     fn note(&mut self) -> Option<Note> {
-        if let Some(over) = self.over() {
-            return Some(Note::Over(over));
+        let words = words(&self.heard);
+        if self.heard["next"] == "over" {
+            return Some(Note::Over(format!("\n{words}")));
         }
-        if self.trial["state"] == "kept" {
-            return (!std::mem::replace(&mut self.kept, true))
-                .then(|| Note::Say("Thank you. This computer and everything on it is yours to keep.".to_owned()));
-        }
-        let left = self.ends?.saturating_duration_since(Instant::now());
-        let minutes = left.as_secs().div_ceil(60);
-        // The first time however many there are, and then as each of these is passed.
-        let next = SAID_AT.iter().copied().filter(|m| *m < self.said).max().unwrap_or(0);
-        if minutes == 0 || (self.said != u64::MAX && minutes > next) {
+        if words.is_empty() || words == self.told {
             return None;
         }
-        self.said = minutes;
-        let s = if minutes == 1 { "" } else { "s" };
-        Some(Note::Say(format!("({minutes} minute{s} left. To keep this computer: {}/keep)", self.site)))
+        self.told.clone_from(&words);
+        Some(Note::Say(words))
     }
 
     /// Waits until there is something to say.
@@ -317,44 +262,15 @@ impl Clock {
             if let Some(note) = self.note() {
                 return note;
             }
-            tokio::time::sleep(PAUSE).await;
+            tokio::time::sleep_until(self.ask_at).await;
             // One that is not answered is asked again: the trial goes on whether or not the site can say so.
-            if let Ok((200, said)) = asked(&self.http, &self.site, &self.token, false).await {
-                self.heard(said);
+            let got = asked(&self.http, &self.site, &self.token, false).await;
+            if let Ok((200, said)) = got
+                && matches!(said["next"].as_str(), Some("talk" | "over"))
+            {
+                self.heard = said;
             }
+            self.ask_at = tokio::time::Instant::now() + pause(self.heard["again"].as_u64());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use pretty_assertions::assert_eq;
-
-    use super::*;
-
-    #[test]
-    fn the_time_left_is_said_at_first_and_as_it_runs_out() {
-        let trial = |state: &str, left: u64| json!({"state": state, "seconds_left": left});
-        let mut clock =
-            Clock::new(reqwest::Client::new(), "https://harbor.town".into(), String::new(), trial("running", 1800));
-        let mut said = Vec::new();
-        for left in [1800, 1500, 1199, 1100, 599, 40, 30, 0] {
-            clock.heard(trial("running", left));
-            if let Some(Note::Say(it)) = clock.note() {
-                said.push(it.split(" left").next().unwrap().to_owned());
-            }
-        }
-        assert_eq!(said, ["(30 minutes", "(20 minutes", "(10 minutes", "(1 minute"]);
-        clock.heard(trial("kept", 0));
-        assert!(matches!(clock.note(), Some(Note::Say(it)) if it.contains("yours to keep")));
-        assert!(clock.note().is_none(), "it is said once");
-        for (paid, left, says) in
-            [(false, 500_000, "for 6 days"), (false, 9, "for one more day"), (true, 9, "Thank you")]
-        {
-            clock.heard(json!({"state": "saved", "paid": paid, "saved_seconds": left}));
-            assert!(matches!(clock.note(), Some(Note::Over(it)) if it.contains(says) && it.contains("/keep") != paid));
-        }
-        clock.heard(json!({"state": "deleted", "paid": true, "computer_deleted": true}));
-        assert!(matches!(clock.note(), Some(Note::Over(it)) if it.contains("still yours")));
     }
 }

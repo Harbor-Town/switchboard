@@ -844,12 +844,13 @@ async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<Strin
     let person = admin.post(&at("people"), guest).await.ok();
     let runner = admin.post(&at("runners"), json!({"name": "cloud", "owner": person["id"]})).await.ok();
     let stands = json!({
-        "state": "running", "seconds_left": 1800, "runner": runner["id"],
+        "next": "talk", "opening": "Here it is.", "say": "Lots of time left.\u{1b}[2J", "runner": runner["id"],
         "organization": {"id": org["id"], "url": server.url()},
-        "agent": {"harness": "opencode", "model": "anthropic/claude-haiku-5-5"},
+        "agent": {"handles": ["harbor", "harbor-2"], "name": "Harbor", "harness": "opencode", "model": "anthropic/claude-haiku-5-5"},
     });
     let it: Trial = Arc::new(Mutex::new((stands, Vec::new())));
-    let config = json!({"switchboard_url": server.url(), "sign_up": false, "trial": true});
+    let config =
+        json!({"switchboard_url": server.url(), "sign_up": false, "trial": {"open": true, "say": "Have a go."}});
     let switchboard = server.url().to_owned();
     let bearer = |h: &axum::http::HeaderMap| h["authorization"].to_str().unwrap().to_owned();
     let app = Router::new()
@@ -868,7 +869,7 @@ async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<Strin
                     s.1.push(bearer(&h));
                     if s.1.len() <= 2 {
                         let mut waits = s.0.clone();
-                        (waits["state"], waits["seconds_left"]) = (json!("waiting"), Value::Null);
+                        (waits["next"], waits["say"]) = (json!("wait"), json!("One moment."));
                         return (axum::http::StatusCode::OK, Json(waits));
                     }
                     (axum::http::StatusCode::OK, Json(s.0.clone()))
@@ -897,7 +898,10 @@ async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
     assert_eq!(code, Some(0), "{said}{err}");
     // Their page is the trial's, and not the one for who was invited.
     assert!(said.contains("&trial") && !said.contains("invite"), "{said}");
-    assert!(said.contains("No computer is free just now.") && said.contains("30 minutes left"), "{said}");
+    // The words are the site's, without what would do something to a terminal.
+    for words in ["Have a go.", "One moment.", "Here it is.", "Lots of time left.[2J"] {
+        assert_eq!(said.matches(words).count(), 1, "{words}: {said}");
+    }
     assert_eq!(kept(dir)["person"], "guest-1");
     let agents = async || {
         let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
@@ -912,7 +916,7 @@ async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
 
     // Again: nobody signs in, and there is no second agent.
     let (code, said, err) = run(tries(), "").await;
-    assert!(code == Some(0) && said.contains("Ready.") && !said.contains("TEST-"), "{said}{err}");
+    assert!(code == Some(0) && said.contains("Here it is.") && !said.contains("TEST-"), "{said}{err}");
     assert_eq!(agents().await, one);
 
     // It waits for the computer with the sign-in it kept, which outlasts the ID token.
@@ -924,20 +928,36 @@ async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
     let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
     me.post("/v1/tokens/revoke-all", &json!({})).await.unwrap();
     let (code, said, err) = login(&server, tries(), "new@example.test", "").await;
-    assert!(code == Some(0) && said.contains("Your sign-in has ended") && said.contains("Ready."), "{said}{err}");
+    assert!(code == Some(0) && said.contains("Your sign-in has ended") && said.contains("Here it is."), "{said}{err}");
     assert_eq!(agents().await, one);
 
     // While they sit at the prompt their time runs out, and that ends it.
     let mut child = tries().stdin(Stdio::piped()).spawn().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    while !lines.next_line().await.unwrap().expect("it goes on").contains("minutes left") {}
-    site.lock().unwrap().0["state"] = json!("saving");
+    while !lines.next_line().await.unwrap().expect("it goes on").contains("time left") {}
+    let says = |next: &str, say: &str| {
+        let mut s = site.lock().unwrap();
+        (s.0["next"], s.0["say"]) = (json!(next), json!(say));
+    };
+    says("talk", "Little time left.");
+    while !lines.next_line().await.unwrap().expect("it goes on").contains("Little time left.") {}
+    says("over", "That was it.");
     let mut rest = String::new();
     while let Some(line) = lines.next_line().await.unwrap() {
         rest.push_str(&line);
     }
-    assert!(rest.contains("Your half hour is over") && rest.contains("/keep"), "{rest}");
+    assert!(rest.contains("That was it."), "{rest}");
     assert!(child.wait().await.unwrap().success());
+
+    // Once their organization is deleted their sign-in is no good. They hear how it stands, and do not sign in to it.
+    let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
+    me.post("/v1/tokens/revoke-all", &json!({})).await.unwrap();
+    let (code, said, err) = login(&server, tries(), "new@example.test", "").await;
+    assert!(code == Some(0) && said.ends_with("That was it.\n"), "{said}{err}");
+    // A later site may tell it to do what it does not know.
+    says("dance", "There is more now.");
+    let (code, _, err) = login(&server, tries(), "new@example.test", "").await;
+    assert!(code == Some(1) && err.contains("There is more now.") && err.contains("harbor update"), "{err}");
 }
 
 #[tokio::test]
