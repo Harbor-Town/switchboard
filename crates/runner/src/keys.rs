@@ -9,10 +9,11 @@
 //! opencode is the one harness that is started without a key, on its free models. It runs models of many
 //! providers, so it is handed every kept key it has a name for (`OPENCODE`), and uses the one its model is of.
 //!
-//! Any other harness with no key is started all the same, and runs on what it is signed in to itself on the machine:
-//! a Claude or ChatGPT plan, which is how a person's own computer mostly runs. Gemini is to be given a key: Google
-//! takes its sign-in from business accounts alone since June 18, 2026. Whose sign-in a machine holds is its owner's business, and a key always comes before it. A harness with neither says so when it is asked for a
-//! session, and `not_signed_in` is what the agent then answers.
+//! Any other harness with no key is started all the same, and runs on what it is signed in to itself on the machine: a
+//! Claude or ChatGPT plan, which is how a person's own computer mostly runs. Gemini is to be given a key: Google takes
+//! its sign-in from business accounts alone since June 18, 2026. Whose sign-in a machine holds is its owner's
+//! business, and a key always comes before it. A harness with neither says so when it is asked for a session, and
+//! `not_signed_in` is what the agent then answers.
 //!
 //! That is a runner of one person's, which takes asks from them alone. A runner shared with the org (`open_to_org`
 //! in PROTOCOL.md) works for everyone in it, and a plan is one person's: there a harness is started on an API key

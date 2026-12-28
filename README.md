@@ -58,14 +58,14 @@ where each harness's key comes from, never the key, and `harbor runner key remov
 Keys screen does the same. opencode runs models of many providers, so it is handed every kept key it has a name
 for: `harbor runner key set openrouter_api_key` keeps one by its name, and `harbor runner key list --json` names them all.
 
-A harness with no key runs on what it is signed in to itself on the machine: a Claude or ChatGPT plan, which
-is how a person's own computer mostly runs, with nothing to set up. Give Gemini a key: Google ended its sign-in for
-personal accounts, Google AI Pro and Ultra included, on June 18, 2026, and [names an API key](https://geminicli.com/docs/resources/faq/)
-as the way to use Gemini from another program. A business account with Gemini Code Assist Standard or Enterprise can
-still be signed in to. The order is the same on every machine: a
-key in the environment, then a kept key, then the harness's own sign-in. Whose sign-in a machine holds is its
-owner's business, and a personal runner takes asks from its owner alone. A harness with neither a key nor a sign-in
-says so when it is asked for a session, and its agent answers with how to give it one.
+A harness with no key runs on what it is signed in to itself on the machine: a Claude or ChatGPT plan, which is how a
+person's own computer mostly runs, with nothing to set up. Give Gemini a key: Google ended its sign-in for personal
+accounts, Google AI Pro and Ultra included, on June 18, 2026, and [names an API
+key](https://geminicli.com/docs/resources/faq/) as the way to use Gemini from another program. A business account with
+Gemini Code Assist Standard or Enterprise can still be signed in to. The order is the same on every machine: a key in
+the environment, then a kept key, then the harness's own sign-in. Whose sign-in a machine holds is its owner's
+business, and a personal runner takes asks from its owner alone. A harness with neither a key nor a sign-in says so
+when it is asked for a session, and its agent answers with how to give it one.
 
 A runner shared with the org (`harbor runner login --shared`) never uses a sign-in: a plan is one person's, not for an org
 to spend. It starts a harness on an API key alone, from the environment or kept with `harbor runner key set`:
@@ -95,10 +95,10 @@ Three things the runner does not check:
 - **A harness given as a command line of your own** (`--harness "npx -y my-agent"`) is yours to set up. The runner
   hands it no key. A known harness at another version is still that harness.
 - **A key replaces that harness's own sign-in on the machine.** `codex` and `gemini` are signed in with the key in
-  their own folders (`~/.codex`, `~/.gemini`), which the same programs use outside Harbor. Someone signed in to
-  Gemini with a business account who then gives the runner a Gemini key will find the Gemini CLI on that key too, and may need to
-  sign in again after removing the key. And `harbor runner key remove` takes the key from the runner, not from the harness:
-  `codex` goes on with the key it saved until `codex logout`.
+  their own folders (`~/.codex`, `~/.gemini`), which the same programs use outside Harbor. Someone signed in to Gemini
+  with a business account who then gives the runner a Gemini key will find the Gemini CLI on that key too, and may need
+  to sign in again after removing the key. And `harbor runner key remove` takes the key from the runner, not from the
+  harness: `codex` goes on with the key it saved until `codex logout`.
 
 A key kept or removed is taken up at an agent's next task: its harness starts again with the keys kept then.
 
@@ -119,12 +119,13 @@ one owner, in one list (`crates/sdk/src/commands.rs`):
   container.
 - Everything else a person does themself, through the switchboard's API.
 
-`harbor setup`, which `install/computer.sh` ends in, makes a computer a home for an agent, on a Mac or Linux, in one go. It signs you in, makes the computer a
-runner of yours, tries the harnesses it finds (Claude Code, Codex, Gemini with a key, opencode) in the sandbox until one answers,
-has the computer start the runner at login (a launch agent on a Mac, a systemd unit of yours on Linux), and makes an
-agent. Run again it finishes what stopped, and changes nothing where all is well. `--no-service` leaves the starting to
-you. `--remove` stops the runner and keeps it from starting; `harbor runner logout` and `harbor computer remove <name>`
-then take the computer away. The runner is given no key that only your shell has: `harbor runner key set` keeps one.
+`harbor setup`, which `install/computer.sh` ends in, makes a computer a home for an agent, on a Mac or Linux, in one
+go. It signs you in, makes the computer a runner of yours, tries the harnesses it finds (Claude Code, Codex, Gemini
+with a key, opencode) in the sandbox until one answers, has the computer start the runner at login (a launch agent on a
+Mac, a systemd unit of yours on Linux), and makes an agent. Run again it finishes what stopped, and changes nothing
+where all is well. `--no-service` leaves the starting to you. `--remove` stops the runner and keeps it from starting;
+`harbor runner logout` and `harbor computer remove <name>` then take the computer away. The runner is given no key that
+only your shell has: `harbor runner key set` keeps one.
 
 A person signs in once, and then talks to agents from any folder or script:
 
