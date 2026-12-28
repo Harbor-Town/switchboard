@@ -819,12 +819,13 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
         Who::Person(id) => {
             let dir = app.directory(p.org).await?;
             let person = dir.by_id.get(&id);
+            // Read anew: signing in sets it, which is no change to the directory that is kept.
+            let subject = db::subject_of(&app.pool, id).await?;
             json!({
                 "org": p.org,
                 "person": person,
                 "email": person.and_then(|a| a.email.as_deref()),
-                // Read anew: signing in sets it, which is no change to the directory that is kept.
-                "subject": db::subject_of(&app.pool, id).await?,
+                "subject": app.oidc.as_ref().zip(subject.as_deref()).and_then(|(oidc, s)| oidc.sub(s)),
             })
         }
         Who::Runner(id) => {
@@ -1471,7 +1472,12 @@ async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) 
     let found = |organizations: Vec<(Uuid, String, String)>| -> Vec<Value> {
         organizations.into_iter().map(accounts::organization).collect()
     };
-    let subject = q.subject.as_deref();
+    let subject = match (q.subject.as_deref(), &app.oidc) {
+        (Some(sub), Some(oidc)) => Some(oidc.subject(sub)),
+        (Some(_), None) => return Err(ApiError::new(422, "this server has no issuer, so nobody has a `subject` here")),
+        (None, _) => None,
+    };
+    let subject = subject.as_deref();
     match (accounts::given(q.email.as_deref())?, q.slug.as_deref()) {
         (Some(email), None) => {
             let organizations = found(db::orgs_of(&app.pool, &email, subject, true, app.everyone_joins()).await?);
