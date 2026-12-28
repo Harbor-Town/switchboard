@@ -48,7 +48,7 @@ pub struct Settings {
     pub url: String,
     /// The runner this file is for, as the switchboard knows it: its id and name, and its org's id and short name. The
     /// short name is for people and for naming folders: an org can be given another, and its old one can become
-    /// another org's. A file made by 0.4.3 or before has no `org_id`; its org is the one that has the runner.
+    /// another org's. A file made by 0.4.2 or before has no `org_id`; its org is the one that has the runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
