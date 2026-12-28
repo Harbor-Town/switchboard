@@ -48,7 +48,7 @@ async fn person(
             let (Some(token), Some(id)) = (a["token"].as_str(), a["id"].as_str()) else {
                 bail!("the switchboard's answer had no token in it")
             };
-            Ok((Client::new(url, token, None), id.to_owned(), a.clone()))
+            Ok((Client::new(url, token, None), id.to_owned(), a))
         }
         Answer::WhichOrg(slugs) => {
             bail!("you are in more than one org; say which this runner is for with --org: {}", slugs.join(", "))
@@ -67,7 +67,7 @@ async fn person(
     }
 }
 
-/// Keep which org the runner is in, from an answer of the switchboard's. One of 0.4.3 or before says no `org` to a code.
+/// Keep which org the runner is in, from an answer of the switchboard's. One of 0.4.2 or before says no `org` to a code.
 fn of(settings: &mut Settings, said: &Value) {
     let text = |key: &str| said[key].as_str().map(str::to_owned);
     (settings.org, settings.org_id) = (text("org_slug"), text("org"));

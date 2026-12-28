@@ -37,7 +37,7 @@ async fn agent(api: &Client, handle: &str) -> Result<Agent> {
     let handle = handle.trim_start_matches('@');
     let dir = api.get("/v1/directory").await.map_err(explained)?;
     let agents = || dir["actors"].as_array().into_iter().flatten().filter(|a| a["kind"] == "agent");
-    let Some(found) = harbor_sdk::meant(agents().collect::<Vec<_>>(), "handle", handle) else {
+    let Some(found) = harbor_sdk::meant(agents(), "handle", handle) else {
         let all: Vec<_> = agents().filter_map(|a| a["handle"].as_str()).map(|h| format!("@{h}")).collect();
         if all.is_empty() {
             bail!("there is no agent @{handle}: your organization has no agents yet");
@@ -400,7 +400,7 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
             continue;
         }
         let said = Said { text: &text, group: None };
-        let mut notes = Vec::new();
+        let mut note_due = None;
         let done = {
             let mut turn = std::pin::pin!(turn(api, &to, &said, &show, &mut ctrl_c));
             loop {
@@ -410,7 +410,7 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
                     done = &mut turn => break Ok(done),
                     // Not in the middle of an answer.
                     note = noted(&mut clock) => match note {
-                        Note::Say(it) => notes.push(it),
+                        Note::Say(it) => note_due = Some(it),
                         Note::Over(it) => break Err(it),
                     },
                 }
@@ -421,7 +421,7 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
             // What was asked is not answered, which a script has to know.
             Err(it) => over(&it, 1, terminal, &mut lines, &mut ctrl_c).await,
         };
-        if let Some(it) = notes.last() {
+        if let Some(it) = note_due {
             println!("\n{it}");
         }
         match done {

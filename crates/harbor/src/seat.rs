@@ -37,6 +37,19 @@ fn site_of(url: &str) -> Value {
     if harbor_sdk::signin::is_harbors(url) && url.starts_with("https://") { SITE.into() } else { Value::Null }
 }
 
+/// Harbor's site, what it says of itself, and where its switchboard is.
+pub async fn hosted(http: &reqwest::Client) -> Result<(String, Value, String)> {
+    let site = std::env::var("HARBOR_SITE").unwrap_or_else(|_| SITE.into()).trim_end_matches('/').to_owned();
+    let (status, config) = answer(http.get(format!("{site}/api/config")), "Harbor").await?;
+    let at = config["switchboard_url"]
+        .as_str()
+        .with_context(|| format!("{site} did not say where its switchboard is ({status})"))?
+        .trim_end_matches('/')
+        .to_owned();
+    site_may_ask(&site, &at)?;
+    Ok((site, config, at))
+}
+
 /// Where the token of this sign-in is: the place written down with it, since `HARBOR_TOKEN_STORE` may have been set for
 /// the sign-in and not be now.
 fn kept(saved: &Value) -> Kept {
@@ -297,15 +310,8 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             proof = Some(who(&http, &at, no_browser, &FOR_PERSON, invited_only).await?);
         }
     } else {
-        let site = std::env::var("HARBOR_SITE").unwrap_or_else(|_| SITE.into());
-        let site = site.trim_end_matches('/').to_owned();
-        let (status, config) = answer(http.get(format!("{site}/api/config")), "Harbor").await?;
-        at = config["switchboard_url"]
-            .as_str()
-            .with_context(|| format!("{site} did not say where its switchboard is ({status})"))?
-            .trim_end_matches('/')
-            .to_owned();
-        site_may_ask(&site, &at)?;
+        let (site, config, its) = hosted(&http).await?;
+        at = its;
         invited_only = config["sign_up"] != true;
         if !invited_only {
             println!("New to Harbor? Sign in with your email all the same, and you are signed up.\n");
