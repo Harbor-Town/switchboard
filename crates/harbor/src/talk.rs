@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Error as WsError;
 
 use crate::seat::{client, explained};
-use crate::trial::{Clock, Note};
+use crate::trial::{Note, Notices};
 
 /// A stream says something at least this often, so one silent for longer is gone without having said so.
 const SILENCE: Duration = Duration::from_secs(75);
@@ -342,8 +342,9 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
     talk(&client(here)?, handle, None).await
 }
 
-/// Talk to an agent, by its handle or id, until they leave. In a free trial `clock` says how long is left.
-pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> Result<()> {
+/// Talk to an agent, by its handle or id, until they leave. What Harbor's site has to say
+/// meanwhile comes from `notices`: on a switchboard of one's own, nothing.
+pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>) -> Result<()> {
     let to = agent(api, handle).await?;
     let terminal = std::io::stdin().is_terminal();
     if terminal {
@@ -367,10 +368,10 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
         }
         let first = loop {
             tokio::select! {
-                // How long is left is said before what is typed is taken, also where all of that is there already.
+                // A notice is shown before what is typed is taken, also where all of that is there already.
                 biased;
                 _ = ctrl_c.recv() => break None,
-                note = noted(&mut clock) => match note {
+                note = noted(&mut notices) => match note {
                     Note::Say(it) => {
                         // On a line of its own: what they were typing is still there, and still theirs to send.
                         println!("{}{it}", if terminal { "\n" } else { "" });
@@ -409,7 +410,7 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
                     biased;
                     done = &mut turn => break Ok(done),
                     // Not in the middle of an answer.
-                    note = noted(&mut clock) => match note {
+                    note = noted(&mut notices) => match note {
                         Note::Say(it) => note_due = Some(it),
                         Note::Over(it) => break Err(it),
                     },
@@ -437,15 +438,15 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
     }
 }
 
-/// What a trial's clock has to say next. Nothing, ever, where there is none.
-async fn noted(clock: &mut Option<&mut Clock>) -> Note {
-    match clock {
-        Some(clock) => clock.next().await,
+/// The next notice. None, ever, where nobody gives any.
+async fn noted(notices: &mut Option<&mut Notices>) -> Note {
+    match notices {
+        Some(notices) => notices.next().await,
         None => std::future::pending().await,
     }
 }
 
-/// The trial is over, so there is nobody to talk to. At a terminal it waits for Enter: what they were typing would
+/// It is over, so there is nobody to talk to. At a terminal it waits for Enter: what they were typing would
 /// otherwise be the shell's next command. Not a return: the keyboard's thread may be in the middle of a read.
 async fn over(
     said: &str,
