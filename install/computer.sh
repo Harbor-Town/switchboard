@@ -124,7 +124,7 @@ if [ "$try" = 1 ] || { [ "$setup" = 0 ] && [ -e "$only" ]; }; then hosts=0; else
 # The Node there is does if it is new enough and has npx, which starts the harnesses.
 own_node=$(command -v node 2>/dev/null || :)
 major=$(node --version 2>/dev/null | sed -n 's/^v\([0-9]*\)\..*/\1/p' || :)
-if [ "$hosts" = 0 ] || { [ -n "$own_node" ] && [ "${major:-0}" -ge 20 ] && command -v npx >/dev/null 2>&1; }; then need_node=0; else need_node=1; fi
+if [ -n "$own_node" ] && [ "${major:-0}" -ge 20 ] && command -v npx >/dev/null 2>&1; then need_node=0; else need_node=1; fi
 sandbox_starts() { [ "$hosts" = 0 ] || [ "$os" = Darwin ] || bwrap --ro-bind / / --dev /dev --proc /proc true 2>/dev/null; }
 
 step "The plan"
@@ -133,19 +133,19 @@ say "  sha256     $sha"
 say "  into       $place/bin, with a link to it at $link"
 if [ "$hosts" = 0 ]; then
   say "nothing else: no agent runs on this computer"
-elif [ "$need_node" = 0 ]; then
-  say "node         yours: $own_node"
 else
-  say "node         $node_url"
-  say "  sha256     $node_sha"
-  say "  into       $place/node"
-fi
-if [ "$hosts" = 0 ]; then
-  :
-elif sandbox_starts; then
-  say "sandbox      ready"
-else
-  say "sandbox      bubblewrap, to be set up with sudo"
+  if [ "$need_node" = 0 ]; then
+    say "node         yours: $own_node"
+  else
+    say "node         $node_url"
+    say "  sha256     $node_sha"
+    say "  into       $place/node"
+  fi
+  if sandbox_starts; then
+    say "sandbox      ready"
+  else
+    say "sandbox      bubblewrap, to be set up with sudo"
+  fi
 fi
 say "runs as      you, $(id -un)"
 if [ "$dry_run" = 1 ]; then
@@ -312,6 +312,8 @@ fi
 
 if [ "$try" = 1 ]; then
   step "5. harbor try"
+  # Said first, as it can end with an error that says to run it again.
+  [ "$use" = harbor ] || say "To go on later in this terminal, type: $use try"
   "$harbor" try "$@"
 else
   step "5. harbor setup"

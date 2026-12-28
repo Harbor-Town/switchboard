@@ -137,13 +137,9 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
     can_run_agents(&runner)?;
     // Harbor's installer leaves this where harbor was only for trying it. From here on the computer hosts agents, and an
     // update is to look after its runner too.
-    if let Some(place) = runner.parent().and_then(Path::parent) {
-        match std::fs::remove_file(place.join("only-harbor")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).context("could not write down that this computer hosts agents");
-            }
-            _ => {}
-        }
+    let only = runner.parent().and_then(Path::parent).map(|place| place.join("only-harbor"));
+    if let Some(only) = only.filter(|file| file.exists()) {
+        std::fs::remove_file(only).context("could not write down that this computer hosts agents")?;
     }
 
     step("Signing in");
@@ -327,7 +323,9 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
         );
     }
     if !on_path("npx") && candidates.iter().any(|c| HARNESSES.iter().any(|(name, ..)| name == c)) {
-        bail!("agents need Node, and npx is not here. Install Node (https://nodejs.org) and run this again");
+        bail!(
+            "agents need Node, and npx is not here. Install Node (https://nodejs.org) and run this again, or have Harbor's installer bring it: curl -fsSL https://harbor.town/install/runner | sh"
+        );
     }
     let mut why = Vec::new();
     for name in candidates {
