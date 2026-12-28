@@ -236,21 +236,12 @@ async fn this_computer(api: &Client, runner: &Path, who: &Value, name: Option<St
     if let Some(id) = settings.runner {
         let org = settings.org.unwrap_or_default();
         let here = settings.url.trim_end_matches('/') == api.url();
-        // It is found by its id: the org may have another name since this was kept.
-        let it = all.iter().find(|r| here && r["id"] == id.as_str());
-        // One set up by 0.4.3 or before knows its org by name alone.
-        let same_org = match &settings.org_id {
-            Some(id) => who["org"] == id.as_str(),
-            None => org == text(&who["org_slug"]),
-        };
-        if it.is_none() && !(here && same_org) {
+        // Found by its id: the org may have another name since this was kept.
+        let Some(it) = all.iter().find(|r| here && r["id"] == id.as_str()) else {
             bail!(
-                "this computer hosts agents for {org}, at {}, and it is not one of the computers where you are signed in. `harbor runner logout` first, to have it host yours here",
+                "this computer hosts agents for {org}, at {}, and is not one of the computers where you are signed in, or was removed there. `harbor runner logout`, then run this again to have it host yours here",
                 settings.url
             );
-        }
-        let Some(it) = it else {
-            bail!("this computer was removed from {org}. `harbor runner logout`, then run this again to add it anew");
         };
         if !it["owner"].is_null() && it["owner"] != who["person"]["id"] {
             bail!("this computer is someone else's in {org}. `harbor runner logout` first, to make it yours");

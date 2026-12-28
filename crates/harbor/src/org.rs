@@ -69,8 +69,7 @@ impl Org {
     pub async fn group(&self, title: &str) -> Result<Value> {
         let title = title.strip_prefix("group:").unwrap_or(title);
         let groups = self.conversations().await?;
-        let groups: Vec<Value> = groups.into_iter().filter(|c| c["kind"] == "group").collect();
-        harbor_sdk::meant(&groups, "title", title)
+        harbor_sdk::meant(groups.iter().filter(|c| c["kind"] == "group"), "title", title)
             .cloned()
             .with_context(|| format!("you are in no group called {title}. `harbor groups` lists yours"))
     }
@@ -102,7 +101,7 @@ fn asked<'a>(said: &str, members: &[&'a Value]) -> Vec<&'a str> {
     for word in said.split_whitespace() {
         let Some(handle) = word.strip_prefix('@') else { continue };
         let handle = handle.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
-        if let Some(a) = harbor_sdk::meant(members.to_vec(), "handle", handle)
+        if let Some(a) = harbor_sdk::meant(members.iter().copied(), "handle", handle)
             && !to.contains(&text(a, "id"))
         {
             to.push(text(a, "id"));
@@ -275,15 +274,12 @@ pub async fn stop(mut args: Vec<String>, here: bool) -> Result<()> {
     let all = take_flag(&mut args, "--all");
     let [what] = args.as_slice() else { bail!("harbor stop <agent, or a task's id> [--all]") };
     let org = Org::read(here).await?;
-    let agent = match org.named(what) {
-        Some(agent) => agent,
-        None if harbor_sdk::reads_as_id(what) => {
-            let e = org.api.post(&format!("/v1/tasks/{what}/stop"), &json!({})).await.map_err(explained)?;
-            println!("asked as #{}; the task closes when its agent has stopped", e["seq"]);
-            return Ok(());
-        }
-        None => org.actor(what)?,
-    };
+    if harbor_sdk::reads_as_id(what) && org.named(what).is_none() {
+        let e = org.api.post(&format!("/v1/tasks/{what}/stop"), &json!({})).await.map_err(explained)?;
+        println!("asked as #{}; the task closes when its agent has stopped", e["seq"]);
+        return Ok(());
+    }
+    let agent = org.actor(what)?;
     let handle = text(agent, "handle");
     let path = format!("/v1/tasks?assignee={}", text(agent, "id"));
     let tasks = list(&org.api.get(&path).await.map_err(explained)?, "tasks");
