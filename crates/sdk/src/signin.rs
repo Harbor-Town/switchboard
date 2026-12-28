@@ -74,6 +74,15 @@ pub fn is_harbors(url: &str) -> bool {
         .is_some_and(|h| h == "harbor.town" || h.ends_with(".harbor.town"))
 }
 
+/// Whether this site may be shown who signs in at this switchboard: hosted Harbor's sign-ins are for Harbor's site alone.
+/// The site is Harbor's unless whoever types the command has set another.
+pub fn site_may_ask(site: &str, switchboard: &str) -> Result<()> {
+    if is_harbors(switchboard) && !(is_harbors(site) && site.starts_with("https://")) {
+        bail!("{site} sends people to {switchboard}, which is not its to do. Nothing was sent. Check HARBOR_SITE");
+    }
+    Ok(())
+}
+
 /// Whether this switchboard is hosted Harbor's while that is by invitation. Where its site does not say, it is taken
 /// not to be, and the sign-in goes on with nothing said of invites.
 pub async fn by_invitation(http: &reqwest::Client, url: &str) -> bool {
@@ -111,14 +120,15 @@ fn open_in_browser(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || url
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || (cfg!(target_os = "windows") && "\"&|<>^%".contains(c)))
+            .any(|c| c.is_whitespace() || c.is_control() || (cfg!(target_os = "windows") && "\"|<>^%".contains(c)))
     {
         return;
     }
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(target_os = "windows") {
-        ("cmd", &["/c", "start", ""])
+        // No shell, to which the `&` between two parts of an address would end the command.
+        ("rundll32", &["url.dll,FileProtocolHandler"])
     } else {
         ("xdg-open", &[])
     };
@@ -322,6 +332,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("https://harbor.town", "https://switchboard.harbor.town", true)]
+    #[case("http://127.0.0.1:3000", "http://127.0.0.1:4600", true)]
+    #[case("https://harbor.town.evil.test", "https://switchboard.harbor.town", false)]
+    #[case("http://harbor.town", "https://switchboard.harbor.town", false)]
+    fn only_harbors_site_hears_who_signs_in_to_harbor(#[case] site: &str, #[case] at: &str, #[case] may: bool) {
+        assert_eq!(site_may_ask(site, at).is_ok(), may);
+    }
 
     #[rstest]
     #[case::hosted("https://switchboard.harbor.town", "https://id.harbor.town", true)]

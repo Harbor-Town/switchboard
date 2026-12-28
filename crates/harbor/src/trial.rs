@@ -7,8 +7,8 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use harbor_sdk::signin::{Answer, For, SITE, answer, machine, sign_in, who};
-use harbor_sdk::{Client, secret};
+use harbor_sdk::signin::{Answer, For, SITE, answer, machine, sign_in, site_may_ask, who};
+use harbor_sdk::{Client, Error, secret};
 use serde_json::{Value, json};
 
 use crate::person::take_flag;
@@ -34,8 +34,8 @@ fn site() -> String {
 }
 
 /// Ask the site about the trial of whoever holds this token: how it stands, or with `begin` to begin it.
-async fn asked(http: &reqwest::Client, token: &str, begin: bool) -> Result<(u16, Value)> {
-    let at = format!("{}/api/trial", site());
+async fn asked(http: &reqwest::Client, site: &str, token: &str, begin: bool) -> Result<(u16, Value)> {
+    let at = format!("{site}/api/trial");
     // What is made for it takes the site a while.
     let r = if begin {
         http.post(at).timeout(Duration::from_secs(90))
@@ -50,25 +50,27 @@ fn why(said: &Value) -> &str {
 }
 
 /// Have the site begin the trial, or go on with it: asked until there is an organization, and with `running`, until its
-/// computer runs.
-async fn begun(http: &reqwest::Client, token: &str, running: bool) -> Result<Value> {
+/// computer runs. None if the site does not know this sign-in any more.
+async fn begun(http: &reqwest::Client, site: &str, token: &str, running: bool) -> Result<Option<Value>> {
     let since = Instant::now();
     let mut told = false;
     loop {
-        let (status, said) = asked(http, token, true).await.unwrap_or((502, Value::Null));
+        let (status, said) = asked(http, site, token, true).await.unwrap_or((502, Value::Null));
         match (status, said["state"].as_str()) {
-            (200..=299, Some("starting" | "restoring")) if running => {}
-            (200..=299, Some(_)) => return Ok(said),
-            // Being begun by another, no computer ready yet, or a hiccup: asked again.
-            (409 | 429 | 500..=599, _) => {
-                if status == 503 && !std::mem::replace(&mut told, true) {
-                    println!("{} This goes on by itself; Ctrl-C stops waiting.", why(&said));
+            (200..=299, Some("waiting")) if running => {
+                if !std::mem::replace(&mut told, true) {
+                    println!("No computer is free just now. This goes on by itself once one is; Ctrl-C stops waiting.");
                 }
             }
+            (200..=299, Some("starting" | "restoring")) if running => {}
+            (200..=299, Some(_)) => return Ok(Some(said)),
+            (401, _) => return Ok(None),
+            // Being begun by another, or a hiccup: asked again.
+            (409 | 429 | 500..=599, _) => {}
             _ => bail!("{}", why(&said)),
         }
         if since.elapsed() > PATIENCE {
-            bail!("your computer did not start. Nothing of your trial is used up: run `harbor try` again in a while");
+            bail!("your computer is not there yet. Run `harbor try` again in a while: it goes on from here");
         }
         tokio::time::sleep(PAUSE.min(Duration::from_secs(3))).await;
     }
@@ -83,8 +85,17 @@ async fn agent(api: &Client, trial: &Value) -> Result<String> {
         Some(a) => a.clone(),
         None => {
             let its = &trial["agent"];
-            let new = json!({"handle": "harbor", "name": "Harbor", "runner": runner, "harness": its["harness"], "model": its["model"]});
-            api.post("/v1/agents", &new).await.map_err(seat::explained)?
+            // One they made elsewhere may be called so already.
+            let mut handles = ["harbor", "harbor-cloud", "harbor-trial"].into_iter();
+            loop {
+                let handle =
+                    handles.next().context("there are agents called harbor already. Rename one, and run this again")?;
+                let new = json!({"handle": handle, "name": "Harbor", "runner": runner, "harness": its["harness"], "model": its["model"]});
+                match api.post("/v1/agents", &new).await {
+                    Err(Error::Status(409, _)) => {}
+                    made => break made.map_err(seat::explained)?,
+                }
+            }
         }
     };
     Ok(made["id"].as_str().context("the switchboard did not say which agent that is")?.to_owned())
@@ -100,29 +111,50 @@ pub async fn try_it(mut args: Vec<String>) -> Result<()> {
         bail!("this was started inside the agents' sandbox, where nobody signs in");
     }
     let http = harbor_sdk::tls::client();
-    let before = seat::signed_in().unwrap_or_default();
+    let mut before = seat::signed_in().unwrap_or_default();
     if let Some(p) = &before
         && p["trial"] != true
     {
-        bail!(
-            "you are signed in to Harbor already, as @{} in {}. The free trial is for someone new to it. `harbor agents` lists your agents",
-            p["person"].as_str().unwrap_or_default(),
-            p["org"].as_str().unwrap_or_default()
-        );
+        let text = |key: &str| p[key].as_str().unwrap_or_default();
+        // One that no longer works is signed in over, as `harbor login` does.
+        let me = Client::new(text("url"), text("person_token"), None).get("/v1/me").await;
+        if !matches!(me, Err(Error::Refused(_) | Error::Waiting(_))) {
+            bail!(
+                "you are signed in to Harbor already, as @{} in {}. The free trial is for someone new to it. `harbor agents` lists your agents",
+                text("person"),
+                text("org")
+            );
+        }
     }
-    let token = match before {
-        Some(p) => p["person_token"].as_str().unwrap_or_default().to_owned(),
-        None => begin(&http, no_browser).await?,
+    let kept = match before.take_if(|p| p["trial"] == true) {
+        Some(p) => match begun(&http, &site_of(&p), p["person_token"].as_str().unwrap_or_default(), true).await? {
+            Some(trial) => Some((p, trial)),
+            None => {
+                println!("Your sign-in has ended, so sign in once more.\n");
+                before = Some(p);
+                None
+            }
+        },
+        None => None,
     };
-    println!("Starting your computer...");
-    let trial = begun(&http, &token, true).await?;
-    let mut clock = Clock::new(http, token.clone(), &trial);
+    let (seat, trial) = match kept {
+        Some(kept) => kept,
+        None => {
+            begin(&http, no_browser, before).await?;
+            let seat = seat::signed_in()?.context("the sign-in was not kept")?;
+            println!("Starting your computer...");
+            let trial = begun(&http, &site_of(&seat), seat["person_token"].as_str().unwrap_or_default(), true).await?;
+            (seat, trial.context("Harbor does not know your sign-in yet. Run `harbor try` again")?)
+        }
+    };
+    // Each where it was kept to be, whatever is said since.
+    let token = seat["person_token"].as_str().unwrap_or_default().to_owned();
+    let api = Client::new(seat["url"].as_str().unwrap_or_default(), &token, None);
+    let mut clock = Clock::new(http, site_of(&seat), token, &trial);
     if let Some(over) = clock.over() {
         println!("{over}");
         return Ok(());
     }
-    let url = trial["organization"]["url"].as_str().context("Harbor did not say where its switchboard is")?;
-    let api = Client::new(url, &token, None);
     let id = agent(&api, &trial).await?;
     println!(
         "\nReady. Your agent has a computer of its own: it can write and run code, install tools and use the web.\nTry: make a small web page about tide pools, and tell me how you did it"
@@ -130,8 +162,14 @@ pub async fn try_it(mut args: Vec<String>) -> Result<()> {
     crate::talk::talk(&api, &id, Some(&mut clock)).await
 }
 
-/// Sign them in, have the trial begun, and keep the sign-in as `harbor login` does. Gives the token.
-async fn begin(http: &reqwest::Client, no_browser: bool) -> Result<String> {
+/// The site a trial's sign-in went through.
+fn site_of(seat: &Value) -> String {
+    seat["site"].as_str().map_or_else(site, str::to_owned)
+}
+
+/// Sign them in, have their organization made, and keep the sign-in as `harbor login` does, in place of `before`. That
+/// comes first: a computer can be waited for longer than an ID token is good.
+async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) -> Result<()> {
     let site = site();
     let (status, config) = answer(http.get(format!("{site}/api/config")), "Harbor").await?;
     if config["trial"] != true {
@@ -142,10 +180,13 @@ async fn begin(http: &reqwest::Client, no_browser: bool) -> Result<String> {
         .with_context(|| format!("{site} did not say where its switchboard is ({status})"))?
         .trim_end_matches('/')
         .to_owned();
+    site_may_ask(&site, &at)?;
     println!("Half an hour with an agent on a computer of its own. It is free, and nothing here needs a card.\n");
     let id_token = who(http, &at, no_browser, &FOR_TRIAL, false).await?;
     println!("Setting up...");
-    let trial = begun(http, &id_token, false).await?;
+    let trial = begun(http, &site, &id_token, false)
+        .await?
+        .context("Harbor did not take your sign-in. Run `harbor try` again")?;
     let org = trial["organization"]["id"].as_str().context("Harbor did not say which organization it made")?;
     let label = json!({"label": format!("harbor on {}", machine())});
     let got = match sign_in(http, &at, Some(&id_token), Some(org), label).await? {
@@ -155,8 +196,7 @@ async fn begin(http: &reqwest::Client, no_browser: bool) -> Result<String> {
             bail!("the switchboard does not know your new organization yet. Run `harbor try` again")
         }
     };
-    seat::keep(&at, &got, Some(&site), true, None).await?;
-    Ok(got["token"].as_str().unwrap_or_default().to_owned())
+    seat::keep(&at, &got, Some(&site), true, before).await
 }
 
 /// What there is to say of the time while they talk.
@@ -170,6 +210,7 @@ pub enum Note {
 /// says is how long is left, so neither clock need be right.
 pub struct Clock {
     http: reqwest::Client,
+    site: String,
     token: String,
     state: String,
     ends: Option<Instant>,
@@ -179,9 +220,16 @@ pub struct Clock {
 }
 
 impl Clock {
-    fn new(http: reqwest::Client, token: String, trial: &Value) -> Self {
-        let mut it =
-            Self { http, token, state: String::new(), ends: None, said: u64::MAX, kept: trial["state"] == "kept" };
+    fn new(http: reqwest::Client, site: String, token: String, trial: &Value) -> Self {
+        let mut it = Self {
+            http,
+            site,
+            token,
+            state: String::new(),
+            ends: None,
+            said: u64::MAX,
+            kept: trial["state"] == "kept",
+        };
         it.heard(trial);
         it
     }
@@ -197,7 +245,7 @@ impl Clock {
         match self.state.as_str() {
             "saving" | "saved" => Some(format!(
                 "\nYour half hour is over. Everything on the computer is saved for 7 days.\nTo get it back and keep it: {}/keep",
-                site()
+                self.site
             )),
             "deleted" => Some("\nYour free trial is over, and what was made in it is deleted.".to_owned()),
             _ => None,
@@ -221,7 +269,7 @@ impl Clock {
         }
         self.said = minutes;
         let s = if minutes == 1 { "" } else { "s" };
-        Some(Note::Say(format!("({minutes} minute{s} left. To keep this computer: {}/keep)", site())))
+        Some(Note::Say(format!("({minutes} minute{s} left. To keep this computer: {}/keep)", self.site)))
     }
 
     /// Waits until there is something to say.
@@ -232,7 +280,7 @@ impl Clock {
             }
             tokio::time::sleep(PAUSE).await;
             // One that is not answered is asked again: the trial goes on whether or not the site can say so.
-            if let Ok((200, said)) = asked(&self.http, &self.token, false).await {
+            if let Ok((200, said)) = asked(&self.http, &self.site, &self.token, false).await {
                 self.heard(&said);
             }
         }
@@ -248,7 +296,8 @@ mod tests {
     #[test]
     fn the_time_left_is_said_at_first_and_as_it_runs_out() {
         let trial = |state: &str, left: u64| json!({"state": state, "seconds_left": left});
-        let mut clock = Clock::new(reqwest::Client::new(), String::new(), &trial("running", 1800));
+        let mut clock =
+            Clock::new(reqwest::Client::new(), "https://harbor.town".into(), String::new(), &trial("running", 1800));
         let mut said = Vec::new();
         for left in [1800, 1500, 1199, 1100, 599, 40, 30, 0] {
             clock.heard(&trial("running", left));

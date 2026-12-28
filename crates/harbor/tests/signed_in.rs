@@ -850,6 +850,7 @@ async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<Strin
     });
     let it: Trial = Arc::new(Mutex::new((stands, Vec::new())));
     let config = json!({"switchboard_url": server.url(), "sign_up": false, "trial": true});
+    let switchboard = server.url().to_owned();
     let bearer = |h: &axum::http::HeaderMap| h["authorization"].to_str().unwrap().to_owned();
     let app = Router::new()
         .route("/api/config", get(async || Json(config)))
@@ -857,11 +858,18 @@ async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<Strin
             "/api/trial",
             get(|State(s): State<Trial>| async move { Json(s.lock().unwrap().0.clone()) }).post(
                 move |State(s): State<Trial>, h: axum::http::HeaderMap| async move {
+                    if let Some(token) = bearer(&h).strip_prefix("Bearer harbor_p_") {
+                        let me = harbor_sdk::Client::new(&switchboard, &format!("harbor_p_{token}"), None);
+                        if me.get("/v1/me").await.is_err() {
+                            return (axum::http::StatusCode::UNAUTHORIZED, Json(Value::Null));
+                        }
+                    }
                     let mut s = s.lock().unwrap();
                     s.1.push(bearer(&h));
-                    if s.1.len() == 1 {
-                        let why = json!({"message": "No computer is ready yet."});
-                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(why));
+                    if s.1.len() <= 2 {
+                        let mut waits = s.0.clone();
+                        (waits["state"], waits["seconds_left"]) = (json!("waiting"), Value::Null);
+                        return (axum::http::StatusCode::OK, Json(waits));
                     }
                     (axum::http::StatusCode::OK, Json(s.0.clone()))
                 },
@@ -889,7 +897,7 @@ async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
     assert_eq!(code, Some(0), "{said}{err}");
     // Their page is the trial's, and not the one for who was invited.
     assert!(said.contains("&trial") && !said.contains("invite"), "{said}");
-    assert!(said.contains("No computer is ready yet.") && said.contains("30 minutes left"), "{said}");
+    assert!(said.contains("No computer is free just now.") && said.contains("30 minutes left"), "{said}");
     assert_eq!((&kept(dir)["trial"], &kept(dir)["person"]), (&json!(true), &json!("guest-1")));
     let agents = async || {
         let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
@@ -905,6 +913,18 @@ async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
     // Again: nobody signs in, and there is no second agent.
     let (code, said, err) = run(tries(), "").await;
     assert!(code == Some(0) && said.contains("Ready.") && !said.contains("TEST-"), "{said}{err}");
+    assert_eq!(agents().await, one);
+
+    // It waits for the computer with the sign-in it kept, which outlasts the ID token.
+    let bearers = site.lock().unwrap().1.clone();
+    assert!(!bearers[0].contains("harbor_p_"), "{bearers:?}");
+    assert!(bearers.len() >= 3 && bearers[1..].iter().all(|b| b.starts_with("Bearer harbor_p_")), "{bearers:?}");
+
+    // A sign-in that has ended is made again, and leads to the same agent.
+    let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
+    me.post("/v1/tokens/revoke-all", &json!({})).await.unwrap();
+    let (code, said, err) = login(&server, tries(), "new@example.test", "").await;
+    assert!(code == Some(0) && said.contains("Your sign-in has ended") && said.contains("Ready."), "{said}{err}");
     assert_eq!(agents().await, one);
 
     // While they sit at the prompt their time runs out, and that ends it.

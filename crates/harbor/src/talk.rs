@@ -371,13 +371,14 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
                 _ = ctrl_c.recv() => break None,
                 note = noted(&mut clock) => match note {
                     Note::Say(it) => {
-                        println!("{}{it}", if terminal { "\r" } else { "" });
+                        // On a line of its own: what they were typing is still there, and still theirs to send.
+                        println!("{}{it}", if terminal { "\n" } else { "" });
                         if terminal {
                             print!("\n> ");
                             std::io::stdout().flush()?;
                         }
                     }
-                    Note::Over(it) => over(&it),
+                    Note::Over(it) => over(&it, terminal, &mut lines, &mut ctrl_c).await,
                 },
             }
         };
@@ -402,14 +403,20 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
             let mut turn = std::pin::pin!(turn(api, &to, &said, &show, &mut ctrl_c));
             loop {
                 tokio::select! {
-                    done = &mut turn => break done,
+                    // An answer that is there is shown, whatever else is.
+                    biased;
+                    done = &mut turn => break Ok(done),
                     // Not in the middle of an answer.
                     note = noted(&mut clock) => match note {
                         Note::Say(it) => notes.push(it),
-                        Note::Over(it) => over(&it),
+                        Note::Over(it) => break Err(it),
                     },
                 }
             }
+        };
+        let done = match done {
+            Ok(done) => done,
+            Err(it) => over(&it, terminal, &mut lines, &mut ctrl_c).await,
         };
         if let Some(it) = notes.last() {
             println!("\n{it}");
@@ -435,9 +442,19 @@ async fn noted(clock: &mut Option<&mut Clock>) -> Note {
     }
 }
 
-/// The trial is over, so there is nobody to talk to. Not a return: the keyboard's thread may be in the middle of a read.
-fn over(said: &str) -> ! {
+/// The trial is over, so there is nobody to talk to. At a terminal it waits for Enter: what they were typing would
+/// otherwise be the shell's next command. Not a return: the keyboard's thread may be in the middle of a read.
+async fn over(said: &str, terminal: bool, lines: &mut mpsc::UnboundedReceiver<String>, ctrl_c: &mut Interrupts) -> ! {
     println!("{said}");
+    if terminal {
+        println!("\nPress Enter to leave.");
+        // What was sent before this is not that Enter.
+        while lines.try_recv().is_ok() {}
+        tokio::select! {
+            _ = lines.recv() => {}
+            _ = ctrl_c.recv() => {}
+        }
+    }
     std::process::exit(0);
 }
 

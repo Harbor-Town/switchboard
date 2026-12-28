@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use harbor_sdk::secret::{self, Kept};
-use harbor_sdk::signin::{Answer, For, answer, by_invitation, machine, not_invited, sign_in, who, who_invites};
+use harbor_sdk::signin::{
+    Answer, For, answer, by_invitation, machine, not_invited, sign_in, site_may_ask, who, who_invites,
+};
 use harbor_sdk::{Client, Error, settings, shown};
 use serde_json::{Value, json};
 
@@ -302,6 +304,7 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             .with_context(|| format!("{site} did not say where its switchboard is ({status})"))?
             .trim_end_matches('/')
             .to_owned();
+        site_may_ask(&site, &at)?;
         invited_only = config["sign_up"] != true;
         if !invited_only {
             println!("New to Harbor? Sign in with your email all the same, and you are signed up.\n");
