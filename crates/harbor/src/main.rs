@@ -11,6 +11,7 @@ mod person;
 mod seat;
 mod setup;
 mod talk;
+mod trial;
 mod update;
 
 use std::path::PathBuf;
@@ -32,6 +33,7 @@ const USAGE: &str = "\
 harbor <command>
 
 Start here:
+  harbor try                                 free for half an hour: an agent on a computer of its own
   harbor setup                               make this computer a home for an agent of yours: sign in, and talk to it
 
 You:

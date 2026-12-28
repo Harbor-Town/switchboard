@@ -833,3 +833,105 @@ async fn an_account_is_deleted_only_once_its_name_is_typed() {
     assert_eq!(bob.get("/v1/me").await.status, 401);
     assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
 }
+
+/// Harbor's site as a trial finds it: the first time no computer is ready, then it runs, and it ends when it is told to.
+async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<String>)>>) {
+    type Trial = Arc<Mutex<(Value, Vec<String>)>>;
+    let admin = server.admin();
+    let org = admin.post("/v1/admin/orgs", json!({"slug": "trial-1", "name": "Harbor trial"})).await.ok();
+    let at = |what: &str| format!("/v1/admin/orgs/{}/{what}", org["id"].as_str().unwrap());
+    let guest = json!({"handle": "guest-1", "name": "Guest", "email": "new@example.test"});
+    let person = admin.post(&at("people"), guest).await.ok();
+    let runner = admin.post(&at("runners"), json!({"name": "cloud", "owner": person["id"]})).await.ok();
+    let stands = json!({
+        "state": "running", "seconds_left": 1800, "runner": runner["id"],
+        "organization": {"id": org["id"], "url": server.url()},
+        "agent": {"harness": "opencode", "model": "anthropic/claude-haiku-5-5"},
+    });
+    let it: Trial = Arc::new(Mutex::new((stands, Vec::new())));
+    let config = json!({"switchboard_url": server.url(), "sign_up": false, "trial": true});
+    let bearer = |h: &axum::http::HeaderMap| h["authorization"].to_str().unwrap().to_owned();
+    let app = Router::new()
+        .route("/api/config", get(async || Json(config)))
+        .route(
+            "/api/trial",
+            get(|State(s): State<Trial>| async move { Json(s.lock().unwrap().0.clone()) }).post(
+                move |State(s): State<Trial>, h: axum::http::HeaderMap| async move {
+                    let mut s = s.lock().unwrap();
+                    s.1.push(bearer(&h));
+                    if s.1.len() == 1 {
+                        let why = json!({"message": "No computer is ready yet."});
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(why));
+                    }
+                    (axum::http::StatusCode::OK, Json(s.0.clone()))
+                },
+            ),
+        )
+        .with_state(it.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, it)
+}
+
+#[tokio::test]
+async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
+    let server = TestServer::with_oidc().await;
+    let (url, site) = trial_site(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let tries = || {
+        let mut c = harbor(dir, &["try", "--no-browser"]);
+        c.env("HARBOR_SITE", &url);
+        c
+    };
+    let (code, said, err) = login(&server, tries(), "new@example.test", "").await;
+    assert_eq!(code, Some(0), "{said}{err}");
+    // Their page is the trial's, and not the one for who was invited.
+    assert!(said.contains("&trial") && !said.contains("invite"), "{said}");
+    assert!(said.contains("No computer is ready yet.") && said.contains("30 minutes left"), "{said}");
+    assert_eq!((&kept(dir)["trial"], &kept(dir)["person"]), (&json!(true), &json!("guest-1")));
+    let agents = async || {
+        let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
+        let all = me.get("/v1/directory").await.unwrap()["actors"].as_array().unwrap().clone();
+        all.into_iter().filter(|a| a["kind"] == "agent").collect::<Vec<_>>()
+    };
+    let one = agents().await;
+    assert_eq!(
+        (one.len(), &one[0]["harness"], &one[0]["runner"]),
+        (1, &json!("opencode"), &site.lock().unwrap().0["runner"])
+    );
+
+    // Again: nobody signs in, and there is no second agent.
+    let (code, said, err) = run(tries(), "").await;
+    assert!(code == Some(0) && said.contains("Ready.") && !said.contains("TEST-"), "{said}{err}");
+    assert_eq!(agents().await, one);
+
+    // While they sit at the prompt their time runs out, and that ends it.
+    let mut child = tries().stdin(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while !lines.next_line().await.unwrap().expect("it goes on").contains("minutes left") {}
+    site.lock().unwrap().0["state"] = json!("saving");
+    let mut rest = String::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        rest.push_str(&line);
+    }
+    assert!(rest.contains("Your half hour is over") && rest.contains("/keep"), "{rest}");
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn a_trial_is_for_someone_new_and_only_where_it_is_open() {
+    let server = TestServer::with_oidc().await;
+    let (url, _) = site(&server, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = harbor(dir.path(), &["try"]);
+    c.env("HARBOR_SITE", &url);
+    let (code, said, err) = run(c, "").await;
+    assert!(code == Some(1) && err.contains("not open right now") && !said.contains("TEST-"), "{said}{err}");
+
+    let org = server.org("acme").await;
+    let dir = signed_in(&org);
+    let (code, _, err) = run(harbor(dir.path(), &["try"]), "").await;
+    assert!(code == Some(1) && err.contains("already, as @me in acme"), "{err}");
+}

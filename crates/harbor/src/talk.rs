@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Error as WsError;
 
 use crate::seat::{client, explained};
+use crate::trial::{Clock, Note};
 
 /// A stream says something at least this often, so one silent for longer is gone without having said so.
 const SILENCE: Duration = Duration::from_secs(75);
@@ -338,8 +339,12 @@ pub async fn ask(args: Vec<String>, here: bool) -> Result<()> {
 /// `harbor chat`: ask an agent one thing after another. The agent has what was said before, here or in the app.
 pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
     let [handle] = args.as_slice() else { bail!("harbor chat <agent>") };
-    let api = client(here)?;
-    let to = agent(&api, handle).await?;
+    talk(&client(here)?, handle, None).await
+}
+
+/// Talk to an agent, by its handle or id, until they leave. In a free trial `clock` says how long is left.
+pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> Result<()> {
+    let to = agent(api, handle).await?;
     let terminal = std::io::stdin().is_terminal();
     if terminal {
         println!("Talking to @{}. Ctrl-C stops it while it works; Ctrl-D leaves.", to.handle);
@@ -360,9 +365,21 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
             print!("\n> ");
             std::io::stdout().flush()?;
         }
-        let first = tokio::select! {
-            line = lines.recv() => line,
-            _ = ctrl_c.recv() => None,
+        let first = loop {
+            tokio::select! {
+                line = lines.recv() => break line,
+                _ = ctrl_c.recv() => break None,
+                note = noted(&mut clock) => match note {
+                    Note::Say(it) => {
+                        println!("{}{it}", if terminal { "\r" } else { "" });
+                        if terminal {
+                            print!("\n> ");
+                            std::io::stdout().flush()?;
+                        }
+                    }
+                    Note::Over(it) => over(&it),
+                },
+            }
         };
         let Some(mut text) = first else {
             if terminal {
@@ -379,7 +396,25 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
         if text.trim().is_empty() {
             continue;
         }
-        match turn(&api, &to, &Said { text: &text, group: None }, &show, &mut ctrl_c).await {
+        let said = Said { text: &text, group: None };
+        let mut notes = Vec::new();
+        let done = {
+            let mut turn = std::pin::pin!(turn(api, &to, &said, &show, &mut ctrl_c));
+            loop {
+                tokio::select! {
+                    done = &mut turn => break done,
+                    // Not in the middle of an answer.
+                    note = noted(&mut clock) => match note {
+                        Note::Say(it) => notes.push(it),
+                        Note::Over(it) => over(&it),
+                    },
+                }
+            }
+        };
+        if let Some(it) = notes.last() {
+            println!("\n{it}");
+        }
+        match done {
             Ok(reply) if reply["body"]["failed"] == true => {
                 eprintln!("It could not answer: {}", shown(reply["body"]["text"].as_str().unwrap_or_default()));
             }
@@ -390,6 +425,20 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// What a trial's clock has to say next. Nothing, ever, where there is none.
+async fn noted(clock: &mut Option<&mut Clock>) -> Note {
+    match clock {
+        Some(clock) => clock.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The trial is over, so there is nobody to talk to. Not a return: the keyboard's thread may be in the middle of a read.
+fn over(said: &str) -> ! {
+    println!("{said}");
+    std::process::exit(0);
 }
 
 /// `harbor agents`: who can be asked, and what each is doing.

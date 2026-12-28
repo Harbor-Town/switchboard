@@ -17,7 +17,8 @@ use crate::person::{take, take_flag};
 pub use harbor_sdk::signin::SITE;
 pub const LOCAL: &str = ".harbor.json";
 
-const FOR_PERSON: For = For { what: "To sign in", again: "harbor login", otherwise: "" };
+const FOR_PERSON: For =
+    For { what: "To sign in", again: "harbor login", otherwise: "", page: "", refused: harbor_sdk::signin::REFUSED };
 
 fn file() -> PathBuf {
     settings::dir().join("person.json")
@@ -367,6 +368,17 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         }
     };
 
+    keep(&at, &got, through.as_deref(), false, before).await?;
+    let person = got["person"]["handle"].as_str().unwrap_or_default();
+    let slug = got["org_slug"].as_str().unwrap_or_default();
+    println!("\nSigned in as @{person} in {}.", got["org_name"].as_str().unwrap_or(slug));
+    println!("`harbor agents` lists the agents here, and `harbor ask <agent> <text>` asks one.");
+    Ok(())
+}
+
+/// Keep a sign-in: what the switchboard at `at` answered. `through` is the site it went through, if one, and `trial`
+/// whether it is of a free trial. In place of `before`, whose token is then revoked.
+pub async fn keep(at: &str, got: &Value, through: Option<&str>, trial: bool, before: Option<Value>) -> Result<()> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let (token, id) = (text(&got["token"]), text(&got["id"]));
     if token.is_empty() {
@@ -374,10 +386,13 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     }
     let (slug, person) = (text(&got["org_slug"]), text(&got["person"]["handle"]));
     let at_rest = place();
-    let person_file = json!({"url": at, "org": slug, "org_id": got["org"], "person": person, "token_id": id, "token": at_rest, "site": through});
-    let api = Client::new(&at, &token, None);
+    let mut person_file = json!({"url": at, "org": slug, "org_id": got["org"], "person": person, "token_id": id, "token": at_rest, "site": through});
+    if trial {
+        person_file["trial"] = true.into();
+    }
+    let api = Client::new(at, &token, None);
     let saved = at_rest
-        .save_for(&token, &at)
+        .save_for(&token, at)
         .and_then(|()| secret::write_private(&file(), &serde_json::to_string_pretty(&person_file)?));
     if let Err(e) = saved {
         let _ = at_rest.forget();
@@ -400,8 +415,6 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         let old_api = Client::new(text("url"), text("person_token"), None);
         let _ = old_api.post(&format!("/v1/tokens/{old}/revoke"), &json!({})).await;
     }
-    println!("\nSigned in as @{person} in {}.", got["org_name"].as_str().unwrap_or(&slug));
-    println!("`harbor agents` lists the agents here, and `harbor ask <agent> <text>` asks one.");
     Ok(())
 }
 

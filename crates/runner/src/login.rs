@@ -26,6 +26,8 @@ const FOR_RUNNER: harbor_sdk::signin::For = harbor_sdk::signin::For {
     what: "To sign this runner in",
     again: "harbor runner login",
     otherwise: "Make the runner another way (the app, or `POST /v1/runners`) and give this one its token: `harbor runner login --url <address> --token-stdin`",
+    page: "",
+    refused: harbor_sdk::signin::REFUSED,
 };
 
 /// A runner's token is replaced when it has this many days left, or fewer.
