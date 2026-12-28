@@ -16,6 +16,9 @@ Run again it leaves alone what is well; a later release's puts its own version i
 `harbor update` does that by itself (see Bringing a machine up to date).
 To take it off: `harbor setup --remove`, `harbor runner logout`, then delete those two.
 
+`--try` puts only the command there and runs `harbor try`: no Node, no sandbox, no sudo, and nothing keeps running. This is
+what `curl -fsSL https://harbor.town/try | sh` does. `harbor update` keeps it that way.
+
 Windows has no sandbox, so there is none of this for it yet: its Linux (WSL) can be used, or the next part.
 
 A release has it as `harbor-install-computer-<version>-linux.sh`. The Mac's programs are signed with the Harbor app's

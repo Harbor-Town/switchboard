@@ -73,6 +73,17 @@ grep -q 'is not the file this installer pins' "$out/other" || fail "it does not 
 [ ! -e "$place/bin" ] || fail "a file with another SHA-256 was installed"
 ok "a file with another SHA-256 is refused"
 
+# Only to try Harbor: `harbor try` says no to an option it does not know, which shows that it was reached.
+if install --try --not-an-option >"$out/try" 2>&1; then fail "harbor try took what it was given" "$out/try"; fi
+grep -q 'harbor try \[--no-browser\]' "$out/try" || fail "it does not end in harbor try" "$out/try"
+"$link" --version | grep -q '^harbor [0-9]' || fail "harbor is not there to be tried"
+[ ! -e "$place/node" ] && [ ! -e "$service" ] || fail "more than harbor was installed to try it" "$out/try"
+echo older >"$place/harbor.sha256"
+install --no-setup >"$out/update" 2>&1 || fail "what was tried is not updated" "$out/update"
+[ ! -e "$place/node" ] && [ ! -e "$place/restart" ] || fail "an update made it more than it was" "$out/update"
+rm -rf "$place" "$link"
+ok "to try Harbor it installs the command and nothing else, and an update leaves it so"
+
 [ "$os" = macos ] && shell=$HOME/.profile || shell=$HOME/.bashrc
 install --no-setup >"$out/first" 2>&1 || fail "it does not install" "$out/first"
 "$link" --version | grep -q '^harbor [0-9]' || fail "harbor does not start from its link"
