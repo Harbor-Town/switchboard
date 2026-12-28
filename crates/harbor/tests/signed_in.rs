@@ -898,7 +898,7 @@ async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
     // Their page is the trial's, and not the one for who was invited.
     assert!(said.contains("&trial") && !said.contains("invite"), "{said}");
     assert!(said.contains("No computer is free just now.") && said.contains("30 minutes left"), "{said}");
-    assert_eq!((&kept(dir)["trial"], &kept(dir)["person"]), (&json!(true), &json!("guest-1")));
+    assert_eq!(kept(dir)["person"], "guest-1");
     let agents = async || {
         let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
         let all = me.get("/v1/directory").await.unwrap()["actors"].as_array().unwrap().clone();
@@ -952,6 +952,15 @@ async fn a_trial_is_for_someone_new_and_only_where_it_is_open() {
 
     let org = server.org("acme").await;
     let dir = signed_in(&org);
-    let (code, _, err) = run(harbor(dir.path(), &["try"]), "").await;
-    assert!(code == Some(1) && err.contains("already, as @me in acme"), "{err}");
+    let already = async || {
+        let (code, _, err) = run(harbor(dir.path(), &["try"]), "").await;
+        assert!(code == Some(1) && err.contains("already, as @me in acme"), "{err}");
+    };
+    already().await;
+    // Also where it is their site that says they have none.
+    let file = dir.path().join("home/person.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["site"] = url.into();
+    std::fs::write(&file, saved.to_string()).unwrap();
+    already().await;
 }

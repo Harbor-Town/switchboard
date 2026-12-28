@@ -49,7 +49,8 @@ pub fn signed_in() -> Result<Option<Value>> {
     let mut saved = harbor_sdk::read_saved(&file());
     let Some(url) = saved["url"].as_str() else { return Ok(None) };
     let Some(token) = kept(&saved).load_for(url).context("could not read who is signed in")? else { return Ok(None) };
-    if saved["site"].is_null() {
+    // A site that somebody else wrote there would be shown the token.
+    if saved["site"].as_str().is_none_or(|site| site_may_ask(site, url).is_err()) {
         saved["site"] = site_of(url);
     }
     saved["person_token"] = token.into();
@@ -371,7 +372,7 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         }
     };
 
-    keep(&at, &got, through.as_deref(), false, before).await?;
+    keep(&at, &got, through.as_deref(), before).await?;
     let person = got["person"]["handle"].as_str().unwrap_or_default();
     let slug = got["org_slug"].as_str().unwrap_or_default();
     println!("\nSigned in as @{person} in {}.", got["org_name"].as_str().unwrap_or(slug));
@@ -379,9 +380,9 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Keep a sign-in: what the switchboard at `at` answered. `through` is the site it went through, if one, and `trial`
-/// whether it is of a free trial. In place of `before`, whose token is then revoked.
-pub async fn keep(at: &str, got: &Value, through: Option<&str>, trial: bool, before: Option<Value>) -> Result<()> {
+/// Keep a sign-in: what the switchboard at `at` answered. `through` is the site it went through, if one. In place of
+/// `before`, whose token is then revoked.
+pub async fn keep(at: &str, got: &Value, through: Option<&str>, before: Option<Value>) -> Result<()> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let (token, id) = (text(&got["token"]), text(&got["id"]));
     if token.is_empty() {
@@ -389,10 +390,7 @@ pub async fn keep(at: &str, got: &Value, through: Option<&str>, trial: bool, bef
     }
     let (slug, person) = (text(&got["org_slug"]), text(&got["person"]["handle"]));
     let at_rest = place();
-    let mut person_file = json!({"url": at, "org": slug, "org_id": got["org"], "person": person, "token_id": id, "token": at_rest, "site": through});
-    if trial {
-        person_file["trial"] = true.into();
-    }
+    let person_file = json!({"url": at, "org": slug, "org_id": got["org"], "person": person, "token_id": id, "token": at_rest, "site": through});
     let api = Client::new(at, &token, None);
     let saved = at_rest
         .save_for(&token, at)

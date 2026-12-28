@@ -367,7 +367,8 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
         }
         let first = loop {
             tokio::select! {
-                line = lines.recv() => break line,
+                // How long is left is said before what is typed is taken, also where all of that is there already.
+                biased;
                 _ = ctrl_c.recv() => break None,
                 note = noted(&mut clock) => match note {
                     Note::Say(it) => {
@@ -378,8 +379,9 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
                             std::io::stdout().flush()?;
                         }
                     }
-                    Note::Over(it) => over(&it, terminal, &mut lines, &mut ctrl_c).await,
+                    Note::Over(it) => over(&it, 0, terminal, &mut lines, &mut ctrl_c).await,
                 },
+                line = lines.recv() => break line,
             }
         };
         let Some(mut text) = first else {
@@ -416,7 +418,8 @@ pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> 
         };
         let done = match done {
             Ok(done) => done,
-            Err(it) => over(&it, terminal, &mut lines, &mut ctrl_c).await,
+            // What was asked is not answered, which a script has to know.
+            Err(it) => over(&it, 1, terminal, &mut lines, &mut ctrl_c).await,
         };
         if let Some(it) = notes.last() {
             println!("\n{it}");
@@ -444,7 +447,13 @@ async fn noted(clock: &mut Option<&mut Clock>) -> Note {
 
 /// The trial is over, so there is nobody to talk to. At a terminal it waits for Enter: what they were typing would
 /// otherwise be the shell's next command. Not a return: the keyboard's thread may be in the middle of a read.
-async fn over(said: &str, terminal: bool, lines: &mut mpsc::UnboundedReceiver<String>, ctrl_c: &mut Interrupts) -> ! {
+async fn over(
+    said: &str,
+    code: i32,
+    terminal: bool,
+    lines: &mut mpsc::UnboundedReceiver<String>,
+    ctrl_c: &mut Interrupts,
+) -> ! {
     println!("{said}");
     if terminal {
         println!("\nPress Enter to leave.");
@@ -454,8 +463,14 @@ async fn over(said: &str, terminal: bool, lines: &mut mpsc::UnboundedReceiver<St
             _ = lines.recv() => {}
             _ = ctrl_c.recv() => {}
         }
+        // The rest of a text that was pasted comes line by line after it, and then what has no end of a line yet.
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(40), lines.recv()).await {}
+        #[cfg(unix)]
+        unsafe {
+            libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+        }
     }
-    std::process::exit(0);
+    std::process::exit(code);
 }
 
 /// `harbor agents`: who can be asked, and what each is doing.
