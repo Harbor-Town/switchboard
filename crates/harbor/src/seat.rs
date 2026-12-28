@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use harbor_sdk::secret::{self, Kept};
-use harbor_sdk::signin::{Answer, For, answer, by_invitation, machine, not_invited, sign_in, who, who_invites};
+use harbor_sdk::signin::{
+    Answer, For, answer, by_invitation, machine, not_invited, sign_in, site_may_ask, who, who_invites,
+};
 use harbor_sdk::{Client, Error, settings, shown};
 use serde_json::{Value, json};
 
@@ -17,7 +19,8 @@ use crate::person::{take, take_flag};
 pub use harbor_sdk::signin::SITE;
 pub const LOCAL: &str = ".harbor.json";
 
-const FOR_PERSON: For = For { what: "To sign in", again: "harbor login", otherwise: "" };
+const FOR_PERSON: For =
+    For { what: "To sign in", again: "harbor login", otherwise: "", page: "", refused: harbor_sdk::signin::REFUSED };
 
 fn file() -> PathBuf {
     settings::dir().join("person.json")
@@ -34,6 +37,19 @@ fn site_of(url: &str) -> Value {
     if harbor_sdk::signin::is_harbors(url) && url.starts_with("https://") { SITE.into() } else { Value::Null }
 }
 
+/// Harbor's site, what it says of itself, and where its switchboard is.
+pub async fn hosted(http: &reqwest::Client) -> Result<(String, Value, String)> {
+    let site = std::env::var("HARBOR_SITE").unwrap_or_else(|_| SITE.into()).trim_end_matches('/').to_owned();
+    let (status, config) = answer(http.get(format!("{site}/api/config")), "Harbor").await?;
+    let at = config["switchboard_url"]
+        .as_str()
+        .with_context(|| format!("{site} did not say where its switchboard is ({status})"))?
+        .trim_end_matches('/')
+        .to_owned();
+    site_may_ask(&site, &at)?;
+    Ok((site, config, at))
+}
+
 /// Where the token of this sign-in is: the place written down with it, since `HARBOR_TOKEN_STORE` may have been set for
 /// the sign-in and not be now.
 fn kept(saved: &Value) -> Kept {
@@ -46,7 +62,8 @@ pub fn signed_in() -> Result<Option<Value>> {
     let mut saved = harbor_sdk::read_saved(&file());
     let Some(url) = saved["url"].as_str() else { return Ok(None) };
     let Some(token) = kept(&saved).load_for(url).context("could not read who is signed in")? else { return Ok(None) };
-    if saved["site"].is_null() {
+    // A site that somebody else wrote there would be shown the token.
+    if saved["site"].as_str().is_none_or(|site| site_may_ask(site, url).is_err()) {
         saved["site"] = site_of(url);
     }
     saved["person_token"] = token.into();
@@ -199,6 +216,19 @@ async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, n
     }
 }
 
+/// Keep what the organization and the person are called now, and the organization's id, from what the switchboard says of whoever is signed in.
+fn keep_name(me: &Value) -> Result<()> {
+    let Ok(kept) = std::fs::read_to_string(file()) else { return Ok(()) };
+    let mut kept: Value = serde_json::from_str(&kept)?;
+    let before = kept.clone();
+    (kept["org"], kept["org_id"]) = (me["org_slug"].clone(), me["org"].clone());
+    kept["person"] = me["person"]["handle"].clone();
+    if kept == before {
+        return Ok(());
+    }
+    Ok(secret::write_private(&file(), &serde_json::to_string_pretty(&kept)?)?)
+}
+
 /// `harbor login`: sign in, joining an organization or making one on the way if there is none, and keep it.
 pub async fn login(mut args: Vec<String>) -> Result<()> {
     let url = take(&mut args, "--url").map(|u| address(&u));
@@ -225,12 +255,21 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         let text = |key: &str| p[key].as_str().unwrap_or_default();
         let api = Client::new(text("url"), text("person_token"), None);
         match api.get("/v1/me").await {
-            Ok(_) => {
-                let who = format!("signed in as @{} in {}, at {}", text("person"), text("org"), text("url"));
-                if url.as_deref().is_some_and(|u| u != text("url")) || org.as_deref().is_some_and(|o| o != text("org"))
+            Ok(me) => {
+                let named = me["org_slug"].as_str().unwrap_or(text("org"));
+                let handle = me["person"]["handle"].as_str().unwrap_or(text("person"));
+                let who = format!("signed in as @{handle} in {named}, at {}", text("url"));
+                if url.as_deref().is_some_and(|u| u != text("url"))
+                    || org.as_deref().is_some_and(|o| {
+                        // The name kept may be one it had before, which `setup` asks by where 0.4.2 kept no id.
+                        let kept = p["org_id"].is_null() && o == text("org");
+                        !kept && !harbor_sdk::means(o, &me["org"], &me["org_slug"])
+                    })
                 {
                     bail!("you are already {who}. `harbor logout` first, to sign in somewhere else");
                 }
+                // They are signed in all the same if it cannot be written.
+                let _ = keep_name(&me);
                 println!("You are already {who}.");
                 return Ok(());
             }
@@ -271,14 +310,8 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             proof = Some(who(&http, &at, no_browser, &FOR_PERSON, invited_only).await?);
         }
     } else {
-        let site = std::env::var("HARBOR_SITE").unwrap_or_else(|_| SITE.into());
-        let site = site.trim_end_matches('/').to_owned();
-        let (status, config) = answer(http.get(format!("{site}/api/config")), "Harbor").await?;
-        at = config["switchboard_url"]
-            .as_str()
-            .with_context(|| format!("{site} did not say where its switchboard is ({status})"))?
-            .trim_end_matches('/')
-            .to_owned();
+        let (site, config, its) = hosted(&http).await?;
+        at = its;
         invited_only = config["sign_up"] != true;
         if !invited_only {
             println!("New to Harbor? Sign in with your email all the same, and you are signed up.\n");
@@ -302,13 +335,15 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
                 None if slugs.len() == 1 => slugs[0].clone(),
                 None => choose(&slugs)?,
             };
-            let its = orgs.iter().find(|o| o["slug"] == slug.as_str()).with_context(|| {
+            // By its id, as this computer keeps it, or by the name someone typed.
+            let its = harbor_sdk::meant(orgs, "slug", &slug).with_context(|| {
                 format!("you are not in an organization called {slug}; you are in: {}", slugs.join(", "))
             })?;
+            let id = its["id"].as_str().unwrap_or(&slug).to_owned();
             if let Some(url) = its["url"].as_str() {
                 at = url.to_owned();
             }
-            org = Some(slug);
+            org = Some(id);
         }
         at = at.trim_end_matches('/').to_owned();
         through = Some(site);
@@ -343,6 +378,17 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         }
     };
 
+    keep(&at, &got, through.as_deref(), before).await?;
+    let person = got["person"]["handle"].as_str().unwrap_or_default();
+    let slug = got["org_slug"].as_str().unwrap_or_default();
+    println!("\nSigned in as @{person} in {}.", got["org_name"].as_str().unwrap_or(slug));
+    println!("`harbor agents` lists the agents here, and `harbor ask <agent> <text>` asks one.");
+    Ok(())
+}
+
+/// Keep a sign-in: what the switchboard at `at` answered. `through` is the site it went through, if one. In place of
+/// `before`, whose token is then revoked.
+pub async fn keep(at: &str, got: &Value, through: Option<&str>, before: Option<Value>) -> Result<()> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let (token, id) = (text(&got["token"]), text(&got["id"]));
     if token.is_empty() {
@@ -350,11 +396,10 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
     }
     let (slug, person) = (text(&got["org_slug"]), text(&got["person"]["handle"]));
     let at_rest = place();
-    let person_file =
-        json!({"url": at, "org": slug, "person": person, "token_id": id, "token": at_rest, "site": through});
-    let api = Client::new(&at, &token, None);
+    let person_file = json!({"url": at, "org": slug, "org_id": got["org"], "person": person, "token_id": id, "token": at_rest, "site": through});
+    let api = Client::new(at, &token, None);
     let saved = at_rest
-        .save_for(&token, &at)
+        .save_for(&token, at)
         .and_then(|()| secret::write_private(&file(), &serde_json::to_string_pretty(&person_file)?));
     if let Err(e) = saved {
         let _ = at_rest.forget();
@@ -377,8 +422,6 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         let old_api = Client::new(text("url"), text("person_token"), None);
         let _ = old_api.post(&format!("/v1/tokens/{old}/revoke"), &json!({})).await;
     }
-    println!("\nSigned in as @{person} in {}.", got["org_name"].as_str().unwrap_or(&slug));
-    println!("`harbor agents` lists the agents here, and `harbor ask <agent> <text>` asks one.");
     Ok(())
 }
 

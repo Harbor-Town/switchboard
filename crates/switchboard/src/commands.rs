@@ -12,8 +12,8 @@ use crate::{ApiError, Config, api, db};
 pub const USAGE: &str = "\
 switchboard                                    run the server
 switchboard org add <slug> [--name <name>]     make an org, if it is not there
-switchboard admin add <email>... --org <slug>  let them sign in to the org as an admin; whoever is in it is made one
-switchboard member add <email>... --org <slug> let them sign in to the org as a member
+switchboard admin add <email>... --org <slug or id>  let them sign in to the org as an admin; whoever is in it is made one
+switchboard member add <email>... --org <slug or id> let them sign in to the org as a member
     --bring-back                               and those among them who were removed from it, too
 switchboard audit export [--day <yyyy-mm-dd>]  print the audit log, one JSON object a line: all of it, or one day's (UTC)
 switchboard telemetry show                     print the usage report this server sends its makers, or would if it were on
@@ -84,7 +84,7 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
             })
         }
         (["org", "add", slug], None) if !bring_back => {
-            let slug = api::slug(slug).map_err(said)?;
+            let slug = api::new_slug(slug).map_err(said)?;
             if db::org_named(&pool, slug).await?.is_some() {
                 return Ok(format!("{slug} is there already"));
             }
@@ -97,7 +97,7 @@ pub async fn run(mut args: Vec<String>, cfg: &Config) -> Result<String> {
                 bail!("this server trusts no issuer to say whose an email is, so people join by an invite's link");
             }
             let emails = emails.iter().map(|e| api::email(e)).collect::<Result<Vec<_>, _>>().map_err(said)?;
-            let Some((org, _, _)) = db::org_named(&pool, &slug).await? else {
+            let Some((org, _, _)) = db::org_said(&pool, db::Said::of(&slug)).await? else {
                 bail!("there is no org {slug}: make it with `harbor org add {slug}`");
             };
             let done = db::allow(&pool, org, None, &emails, role, bring_back)

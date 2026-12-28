@@ -108,11 +108,12 @@ pub(super) async fn sign_in_organizations(State(app): Ctx, Json(b): Json<Proof>)
         return Err(ApiError::new(422, "send an `id_token`"));
     };
     let proved = oidc.prove(id_token).await?;
-    let organizations: Vec<Value> = db::orgs_of(&app.pool, &proved.email, Some(&proved.subject), app.everyone_joins())
-        .await?
-        .into_iter()
-        .map(organization)
-        .collect();
+    let organizations: Vec<Value> =
+        db::orgs_of(&app.pool, &proved.email, Some(&proved.subject), false, app.everyone_joins())
+            .await?
+            .into_iter()
+            .map(organization)
+            .collect();
     Ok(Json(json!({"email": proved.email, "organizations": organizations})))
 }
 
@@ -173,7 +174,8 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                 Some(org) => id(org)?,
                 None => {
                     let mut orgs =
-                        db::orgs_of(&app.pool, &proved.email, Some(&proved.subject), app.everyone_joins()).await?;
+                        db::orgs_of(&app.pool, &proved.email, Some(&proved.subject), false, app.everyone_joins())
+                            .await?;
                     match orgs.len() {
                         0 => {
                             // In no org, so it is the server's own log that says who was turned away.
@@ -452,7 +454,7 @@ async fn allow_in(app: Arc<App>, org: Uuid, by: Option<Uuid>, b: Emails) -> Repl
 
 async fn allowed_in(app: &App, org: Uuid) -> Reply {
     let (slug, _) = db::org_info(&app.pool, org).await?;
-    let everyone = app.everyone_joins() == Some(slug.as_str());
+    let everyone = app.everyone_joins().is_some_and(|e| e.is(org, &slug));
     Ok(Json(json!({"allowed": db::allowed(&app.pool, org).await?, "everyone": everyone})))
 }
 

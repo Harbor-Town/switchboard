@@ -21,6 +21,9 @@
 # To take it off: `harbor setup --remove`, `harbor runner logout`, then delete ~/.local/share/harbor and
 # ~/.local/bin/harbor.
 #
+#   --try          only the command harbor, which step 5 then runs as `harbor try`: half an hour with an agent on a computer
+#                  of Harbor's. No Node, no sandbox and no sudo, and nothing is left running here. Run again without it,
+#                  this does the rest
 #   --no-setup     stop after step 4
 #   --no-path      change no settings of your shell
 #   --from FOLDER  take Harbor's files from a folder here or an https address, such as a release candidate's. They are
@@ -55,7 +58,7 @@ die() {
   exit 1
 }
 
-from='' dry_run=0 setup=1 path=1
+from='' dry_run=0 setup=1 path=1 try=0
 # What is for `harbor setup` goes round to the end of the list, in its order.
 left=$#
 while [ "$left" -gt 0 ]; do
@@ -63,6 +66,7 @@ while [ "$left" -gt 0 ]; do
   case $1 in
     --dry-run) dry_run=1 ;;
     --no-setup) setup=0 ;;
+    --try) try=1 ;;
     --no-path) path=0 ;;
     --from)
       [ "$left" -gt 0 ] || die "--from needs a folder or an address"
@@ -111,25 +115,38 @@ node_file=node-v$NODE_VERSION-$node_os-$node_arch
 node_url=$NODE_FROM/v$NODE_VERSION/$node_file.tar.gz
 place=$HOME/.local/share/harbor
 link=$HOME/.local/bin/harbor
+# Where harbor is only for trying it, this says so, and a later version put in its place is as little.
+only=$place/only-harbor
+[ "$try" = 0 ] || [ -e "$only" ] || [ ! -e "$place/bin/runner" ] ||
+  die "this computer has Harbor already, so nothing was changed. Run \`harbor update\`, and then \`harbor try\`"
+if [ "$try" = 1 ] || { [ "$setup" = 0 ] && [ -e "$only" ]; }; then hosts=0; else hosts=1; fi
 
 # The Node there is does if it is new enough and has npx, which starts the harnesses.
 own_node=$(command -v node 2>/dev/null || :)
 major=$(node --version 2>/dev/null | sed -n 's/^v\([0-9]*\)\..*/\1/p' || :)
 if [ -n "$own_node" ] && [ "${major:-0}" -ge 20 ] && command -v npx >/dev/null 2>&1; then need_node=0; else need_node=1; fi
-sandbox_starts() { [ "$os" = Darwin ] || bwrap --ro-bind / / --dev /dev --proc /proc true 2>/dev/null; }
+sandbox_starts() { [ "$hosts" = 0 ] || [ "$os" = Darwin ] || bwrap --ro-bind / / --dev /dev --proc /proc true 2>/dev/null; }
 
 step "The plan"
 say "harbor       $url"
 say "  sha256     $sha"
 say "  into       $place/bin, with a link to it at $link"
-if [ "$need_node" = 0 ]; then
-  say "node         yours: $own_node"
+if [ "$hosts" = 0 ]; then
+  say "nothing else: no agent runs on this computer"
 else
-  say "node         $node_url"
-  say "  sha256     $node_sha"
-  say "  into       $place/node"
+  if [ "$need_node" = 0 ]; then
+    say "node         yours: $own_node"
+  else
+    say "node         $node_url"
+    say "  sha256     $node_sha"
+    say "  into       $place/node"
+  fi
+  if sandbox_starts; then
+    say "sandbox      ready"
+  else
+    say "sandbox      bubblewrap, to be set up with sudo"
+  fi
 fi
-if sandbox_starts; then say "sandbox      ready"; else say "sandbox      bubblewrap, to be set up with sudo"; fi
 say "runs as      you, $(id -un)"
 if [ "$dry_run" = 1 ]; then
   say
@@ -192,9 +209,12 @@ fetch() {
 # What is installed is remembered by its SHA-256, so a second run downloads nothing.
 installed() { [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }
 mkdir -p "$place"
+[ "$try" = 0 ] || : >"$only"
 
 step "2. Node"
-if [ "$need_node" = 0 ]; then
+if [ "$hosts" = 0 ]; then
+  say "not needed"
+elif [ "$need_node" = 0 ]; then
   say "yours does: $(node --version)"
   # One put here when there was none would go on being used, and never be updated.
   if [ -e "$place/node" ]; then
@@ -224,7 +244,7 @@ else
     "$work/$file/$program" --version >/dev/null || die "$program does not start on this computer"
   done
   # Kept until setup has started the new one, however often this has to be run for that.
-  [ ! -e "$place/bin/runner" ] || : >"$place/restart"
+  [ ! -e "$place/bin/runner" ] || [ -e "$only" ] || : >"$place/restart"
   mkdir -p "$place/bin"
   rm -f "$place/harbor.sha256" "$place/version"
   for program in runner harbor; do
@@ -290,10 +310,17 @@ if [ "$setup" = 0 ]; then
   exit 0
 fi
 
-step "5. harbor setup"
-[ ! -e "$place/restart" ] || set -- --restart "$@"
-"$harbor" setup "$@"
-rm -f "$place/restart"
+if [ "$try" = 1 ]; then
+  step "5. harbor try"
+  # Said first, as it can end with an error that says to run it again.
+  [ "$use" = harbor ] || say "To go on later in this terminal, type: $use try"
+  "$harbor" try "$@"
+else
+  step "5. harbor setup"
+  [ ! -e "$place/restart" ] || set -- --restart "$@"
+  "$harbor" setup "$@"
+  rm -f "$place/restart"
+fi
 if [ "$new" = 1 ]; then
   say
   say "In this terminal harbor is not found by its name yet. Open a new one, or type $use for it"

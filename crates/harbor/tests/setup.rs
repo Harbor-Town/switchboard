@@ -72,6 +72,20 @@ async fn a_new_computer_gets_an_agent_that_answers_and_asking_again_makes_no_sec
         assert_eq!(on_it(&org, "laptop").await, (1, vec!["scout".to_owned()]));
     }
 
+    // The org is called something else now, and this is the same computer in it.
+    let name = format!("/v1/admin/orgs/{}/name", org.id);
+    server.admin().post(&name, json!({"slug": "bread", "name": "Bread"})).await.ok();
+    let person = format!("/v1/admin/orgs/{}/people/{}/name", org.id, org.me_id);
+    server.admin().post(&person, json!({"handle": "baker", "name": "Me"})).await.ok();
+    let (ok, said) = harbor(dir.path(), &["setup", "--no-service"]).await;
+    assert!(ok, "{said}");
+    assert_eq!(on_it(&org, "laptop").await, (1, vec!["scout".to_owned()]));
+    // What it is called now is kept, so that signing in again later asks for the org by a name it has.
+    let kept: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("harbor").join("person.json")).unwrap()).unwrap();
+    assert_eq!((&kept["org"], &kept["org_id"]), (&json!("bread"), &json!(org.id)));
+    assert_eq!(kept["person"], "baker");
+
     let _runner = at(&runner_program(), dir.path(), &["run"]).stderr(Stdio::null()).spawn().unwrap();
     let (ok, said) = harbor(dir.path(), &["ask", "scout", "hello there"]).await;
     assert!(ok && said.contains("hello there"), "{said}");

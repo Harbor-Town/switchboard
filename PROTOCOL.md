@@ -30,14 +30,14 @@ handle. `(org, seq)` is the only order there is. A client that remembers the las
 
 Every actor, runner, conversation and task has an `id`, a UUID that never changes. **A request names things by id.** A handle
 is a label for people to read and type. A client turns a handle into an id with `GET /v1/directory` before it posts,
-and a handle where an id belongs gets a 422. That holds for the org too: its `slug` is given once, when it is made,
-and the admin routes take its id after that.
+and a handle where an id belongs gets a 422. That holds for the org too: its `slug` is given when it is made, only
+the server's admin can change it, and the admin routes take its id after that.
 
 A handle is 1 to 32 of `a-z`, `0-9`, `_` and `-`, starting with a letter or a digit. It can change; the id cannot.
 
 An org's slug is one DNS label, so a host can use it as the org's name in an address (`acme` in `acme.example.com`):
-1 to 63 of `a-z`, `0-9` and `-`, with a letter or a digit at each end. The server never reads the address a request
-came to. The token alone says which org a request is for.
+1 to 63 of `a-z`, `0-9` and `-`, with a letter or a digit at each end, and never one that reads as an id. The server never
+reads the address a request came to. The token alone says which org a request is for.
 
 ## Transport
 
@@ -101,8 +101,8 @@ happened, not the agent's answer. A client shows the first as a partial answer a
 
 ## The directory
 
-Who is in an org is part of its log. Making a person or an agent, changing an agent, and changing a person's role
-or removing them, writes an `actor.changed`
+Who is in an org is part of its log. Making a person or an agent, changing an agent, and changing a person's role,
+handle or name or removing them, writes an `actor.changed`
 event in the same transaction as the change. It has no conversation, its `actor` is whoever made the change, and its body is
 the actor as `GET /v1/directory` returns it:
 
@@ -292,7 +292,7 @@ conversation listing again, as is an event in a conversation it does not know.
 
 | Route | Body | Returns |
 | --- | --- | --- |
-| `GET /v1/me` | | A person: `{"org", "person", "token"}`. A runner: `{"org", "runner", "name", "owner", "open_to_org", "keys_only", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
+| `GET /v1/me` | | A person: `{"org", "person", "email", "subject", "token"}`, where `subject` is the `sub` the issuer knows them by, or null for one who never signed in through it. A runner: `{"org", "runner", "name", "owner", "open_to_org", "keys_only", "agents", "token"}`. Both carry `org_slug` and `org_name`, for showing which org this is. `token` is `{"id", "expires_at", "expires_in_days"}` for the token the request came with. The days are rounded up, so a token with any time left has at least 1. |
 | `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
 | `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. 403 unless the caller may put agents on that runner, see Runners and their owners. |
 | `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model`, `runner` | The agent, changed. For its owner. The id stays. `runner` moves it to another runner the caller may put agents on. |
@@ -307,7 +307,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `POST /v1/enrolments` | `name`, optionally `open_to_org`, `minutes` | `{"id", "name", "owner", "open_to_org", "created_at", "expires_at", "code"}`: a code for adding a machine as a runner of the caller's, a person, shown this once. See Adding a machine. `open_to_org` is false unless asked for, and the runner the code makes is as the code says. 409 when the org has a runner of that name, or the caller has as many codes waiting as the server allows. A code of the caller's still waiting for that name is withdrawn, and not counted: the new one takes its place. |
 | `GET /v1/enrolments` | | `{"enrolments": [...]}`, newest first: the caller's codes that are still waiting, without the codes. |
 | `POST /v1/enrolments/{id}/withdraw` | `{}` | `{"id", "withdrawn": true}`. The code makes nothing from then on. 404 unless it is the caller's and still waiting. |
-| `POST /v1/enrol` | `code` | `{"id", "name", "owner", "open_to_org", "org_slug", "token", "expires_at"}`, as `POST /v1/runners` answers, with the org's slug. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
+| `POST /v1/enrol` | `code` | `{"id", "name", "owner", "open_to_org", "org", "org_slug", "token", "expires_at"}`, as `POST /v1/runners` answers, with the org's id and slug. No token comes with this: the code is the proof. 404 for a code that is not waiting; 409 when its owner has as many runners as the server allows or the name was taken since, and the code still works once that is put right. |
 | `POST /v1/runners/{id}` | `open_to_org` | The runner, as the listing shows it, when `open_to_org` is what it already is. 422 when it is not: a runner is personal or shared from when it is made, and its owner removes it and adds another to change that. For its owner alone, not an admin of the org: 403 for anyone else. 422 for a runner with no owner, which is looked at first. 404 for one that was removed. |
 | `POST /v1/runners/{id}/remove` | `{}` | The runner, with `deleted_at`. For its owner or an admin of the org. Removing it again keeps the first time. Its name is free for a new runner. |
 
@@ -460,10 +460,11 @@ These take the server's admin token.
 | Route | Body | Returns |
 | --- | --- | --- |
 | `POST /v1/admin/orgs` | `slug`, `name` | `{"id", "slug"}` |
-| `GET /v1/admin/organizations?email=` | | `{"email", "organizations": [{"id", "slug", "name"}]}`: the organizations the email is known to, as `POST /v1/sign-in/organizations` answers its owner. Percent-encode the email: a bare `+` reads as a space. |
+| `GET /v1/admin/organizations?email=` | | `{"email", "organizations": [{"id", "slug", "name"}]}`: the organizations the email is known to, as `POST /v1/sign-in/organizations` answers its owner. With `&subject=` as well, the `sub` the issuer knows them by, those that account is in under an earlier email are there too, and those where the email is another account's are not, except the organization everyone may join (`SB_OIDC_JOIN`). Percent-encode the email: a bare `+` reads as a space. |
 | `GET /v1/admin/organizations?slug=` | | `{"slug", "organizations": [{"id", "slug", "name"}]}`: the organization of that name, or none. For whoever made one and did not hear its id. |
 | `GET /v1/admin/orgs/{id}/people?handle=` | | `{"handle", "people": [...]}`: the person of the org with that handle, as the directory shows them, or none. Never an agent. |
 | `POST /v1/admin/orgs/{id}/people` | `handle`, `name`, optionally `email`, `days` | `{"id", "handle", "token", "expires_at"}`. The person is an admin of the org, as its first person must be. |
+| `POST /v1/admin/orgs/{id}/people/{person}/name` | `handle`, `name` | The person, as the directory shows them. Their id, tokens and everything they said stay. 409 if someone in the org, an agent among them, has the handle. |
 | `GET /v1/admin/orgs/{id}/allowed`, `POST`, `POST …/allowed/remove` | as `/v1/allowed` | The same for the server's admin: how an org gets its first admin, or another, by email alone. Whoever runs the server can do it there with `switchboard admin add <email> --org <slug>`. |
 | `POST /v1/admin/orgs/{id}/runners` | `name`, `owner` (a person's id), optionally `open_to_org`, `days` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`: a runner that person owns, shared with the org if `open_to_org` is true. 422 without `owner`. 404 if the org has no such person. The cap on a person's runners does not count against the admin. |
 | `GET /v1/admin/orgs/{id}/tokens` | | Every token in the org. |
@@ -472,6 +473,8 @@ These take the server's admin token.
 | `POST /v1/admin/orgs/{id}/tokens/revoke-all` | `person` or `runner` (an id) | Revokes every working token of that holder. |
 | `POST /v1/admin/orgs/{id}/asks` | `paused` (true or false), optionally `reason` (1 to 500 characters, only when pausing) | `{"id", "asks_paused_since", "asks_paused_reason"}`, both null once resumed. Pausing again keeps when it began and takes the new reason. |
 | `GET /v1/admin/orgs/{id}/limits`, `POST` | for the post, `most_people` (1 to 1000000, or null for no limit), `ends_at` (a time, or null for never); what is left out stays as it is | `{"id", "most_people", "ends_at", "people", "places_held"}`: see Limits on an org. |
+| `POST /v1/admin/orgs/{id}/name` | `slug`, `name` | `{"id", "slug", "name"}`. The org's id and everything in it stay, and every token goes on working. The old slug is free for another org from then on. 409 if another org has the new one, or if `SB_OIDC_JOIN` names an org by the old or the new one: set to the org's id, it holds whatever the org is called. **Rename an org before anyone in it hosts agents on a computer of theirs:** programs up to `harbor` 0.4.2 and the app 0.4.1 keep the slug to know the org by, so the app stops hosting that org's agents when it is next started, and `harbor setup` says the computer is in another org. |
+| `POST /v1/admin/orgs/{id}/delete` | `{}` | `{"id", "deleted": true}`: the org and everything in it is deleted, for good. 409 if the org is open: set its `ends_at` first, which stops everyone who is signed in. 409 too if `SB_OIDC_JOIN` names it. Its audit log stays, under its id, for as long as the server keeps entries. It holds the names and emails of who did what, and nothing that was said. |
 
 ### Limits on an org
 
@@ -678,7 +681,7 @@ until they are allowed again.
 | `POST /v1/allowed/remove` | an admin | `emails` | Takes them off. `{"removed": [...]}`: those that were on it. Someone who has joined is not touched. |
 
 `everyone` is true for the one org, if any, that the server is set to let everyone join whom the issuer signs in
-(`SB_OIDC_JOIN`). They join as members, whether or not the org has an admin yet. Someone an admin removed stays out, until they are
+(`SB_OIDC_JOIN`, by its id or its slug). They join as members, whether or not the org has an admin yet. Someone an admin removed stays out, until they are
 invited or allowed again. They are known by the account they were and the email they had when they were removed:
 someone who has a second account at the issuer under another email can come in as someone new by it, so take them out
 at the issuer as well.
@@ -780,8 +783,11 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `org.made` | an org is made (in the server's log and the org's) | `name` |
 | `org.asks_paused`, `org.asks_resumed` | asks to agents are paused or resumed | `reason` |
 | `org.limits_changed` | how many people an org has room for, or when it closes, is changed | `most_people`, `ends_at` |
+| `org.renamed` | an org is given another slug or name (in the server's log and the org's) | `slug_before`, `slug`, `name_before`, `name` |
+| `org.deleted` | an org is deleted with everything in it (in the server's log and the org's) | |
 | `person.added` | the server's admin adds a person | `role`, `email` |
 | `person.joined`, `person.came_back` | someone signs in for the first time, or again after being removed | `role`, `invite` |
+| `person.renamed` | the server's admin gives a person another handle or name | `handle_before`, `handle`, `name_before`, `name` |
 | `person.role_changed` | a role changes | `from`, `to`; or `role`, `by: "allowed"` for an email allowed as an admin's |
 | `person.email_changed` | a person's email is set, changed or cleared; the issuer gives their account another; or it goes to a new person who joined with it as another account | `from`, `to`, and `by` for the last two (`issuer`, `another_account`) |
 | `person.account_reset` | an admin has the account at the issuer that a person is forgotten; their tokens and their runners' are revoked | `had_account`, `tokens_revoked`, `enrolments_withdrawn` |

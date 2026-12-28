@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Error as WsError;
 
 use crate::seat::{client, explained};
+use crate::trial::{Clock, Note};
 
 /// A stream says something at least this often, so one silent for longer is gone without having said so.
 const SILENCE: Duration = Duration::from_secs(75);
@@ -36,7 +37,7 @@ async fn agent(api: &Client, handle: &str) -> Result<Agent> {
     let handle = handle.trim_start_matches('@');
     let dir = api.get("/v1/directory").await.map_err(explained)?;
     let agents = || dir["actors"].as_array().into_iter().flatten().filter(|a| a["kind"] == "agent");
-    let Some(found) = agents().find(|a| a["handle"] == handle) else {
+    let Some(found) = harbor_sdk::meant(agents(), "handle", handle) else {
         let all: Vec<_> = agents().filter_map(|a| a["handle"].as_str()).map(|h| format!("@{h}")).collect();
         if all.is_empty() {
             bail!("there is no agent @{handle}: your organization has no agents yet");
@@ -338,8 +339,12 @@ pub async fn ask(args: Vec<String>, here: bool) -> Result<()> {
 /// `harbor chat`: ask an agent one thing after another. The agent has what was said before, here or in the app.
 pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
     let [handle] = args.as_slice() else { bail!("harbor chat <agent>") };
-    let api = client(here)?;
-    let to = agent(&api, handle).await?;
+    talk(&client(here)?, handle, None).await
+}
+
+/// Talk to an agent, by its handle or id, until they leave. In a free trial `clock` says how long is left.
+pub async fn talk(api: &Client, handle: &str, mut clock: Option<&mut Clock>) -> Result<()> {
+    let to = agent(api, handle).await?;
     let terminal = std::io::stdin().is_terminal();
     if terminal {
         println!("Talking to @{}. Ctrl-C stops it while it works; Ctrl-D leaves.", to.handle);
@@ -360,9 +365,24 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
             print!("\n> ");
             std::io::stdout().flush()?;
         }
-        let first = tokio::select! {
-            line = lines.recv() => line,
-            _ = ctrl_c.recv() => None,
+        let first = loop {
+            tokio::select! {
+                // How long is left is said before what is typed is taken, also where all of that is there already.
+                biased;
+                _ = ctrl_c.recv() => break None,
+                note = noted(&mut clock) => match note {
+                    Note::Say(it) => {
+                        // On a line of its own: what they were typing is still there, and still theirs to send.
+                        println!("{}{it}", if terminal { "\n" } else { "" });
+                        if terminal {
+                            print!("\n> ");
+                            std::io::stdout().flush()?;
+                        }
+                    }
+                    Note::Over(it) => over(&it, 0, terminal, &mut lines, &mut ctrl_c).await,
+                },
+                line = lines.recv() => break line,
+            }
         };
         let Some(mut text) = first else {
             if terminal {
@@ -379,7 +399,32 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
         if text.trim().is_empty() {
             continue;
         }
-        match turn(&api, &to, &Said { text: &text, group: None }, &show, &mut ctrl_c).await {
+        let said = Said { text: &text, group: None };
+        let mut note_due = None;
+        let done = {
+            let mut turn = std::pin::pin!(turn(api, &to, &said, &show, &mut ctrl_c));
+            loop {
+                tokio::select! {
+                    // An answer that is there is shown, whatever else is.
+                    biased;
+                    done = &mut turn => break Ok(done),
+                    // Not in the middle of an answer.
+                    note = noted(&mut clock) => match note {
+                        Note::Say(it) => note_due = Some(it),
+                        Note::Over(it) => break Err(it),
+                    },
+                }
+            }
+        };
+        let done = match done {
+            Ok(done) => done,
+            // What was asked is not answered, which a script has to know.
+            Err(it) => over(&it, 1, terminal, &mut lines, &mut ctrl_c).await,
+        };
+        if let Some(it) = note_due {
+            println!("\n{it}");
+        }
+        match done {
             Ok(reply) if reply["body"]["failed"] == true => {
                 eprintln!("It could not answer: {}", shown(reply["body"]["text"].as_str().unwrap_or_default()));
             }
@@ -390,6 +435,42 @@ pub async fn chat(args: Vec<String>, here: bool) -> Result<()> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// What a trial's clock has to say next. Nothing, ever, where there is none.
+async fn noted(clock: &mut Option<&mut Clock>) -> Note {
+    match clock {
+        Some(clock) => clock.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The trial is over, so there is nobody to talk to. At a terminal it waits for Enter: what they were typing would
+/// otherwise be the shell's next command. Not a return: the keyboard's thread may be in the middle of a read.
+async fn over(
+    said: &str,
+    code: i32,
+    terminal: bool,
+    lines: &mut mpsc::UnboundedReceiver<String>,
+    ctrl_c: &mut Interrupts,
+) -> ! {
+    println!("{said}");
+    if terminal {
+        println!("\nPress Enter to leave.");
+        // What was sent before this is not that Enter.
+        while lines.try_recv().is_ok() {}
+        tokio::select! {
+            _ = lines.recv() => {}
+            _ = ctrl_c.recv() => {}
+        }
+        // The rest of a text that was pasted comes line by line after it, and then what has no end of a line yet.
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(40), lines.recv()).await {}
+        #[cfg(unix)]
+        unsafe {
+            libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+        }
+    }
+    std::process::exit(code);
 }
 
 /// `harbor agents`: who can be asked, and what each is doing.

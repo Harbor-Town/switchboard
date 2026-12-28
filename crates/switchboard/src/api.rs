@@ -38,6 +38,7 @@
 //!
 //!   POST /v1/admin/...             make an org, a person, a runner; list, make and revoke anyone's tokens (admin token)
 //!   GET, POST /v1/admin/orgs/{id}/limits   how many people an org has room for, and when it closes (admin token)
+//!   POST /v1/admin/orgs/{id}/name, /v1/admin/orgs/{id}/delete   rename an org; delete one that has closed (admin token)
 //!   GET  /v1/admin/audit, /v1/admin/orgs/{id}/audit   the server's own audit log, and an org's (admin token)
 //!
 //! A request names an org, an actor or a runner by its id, never by its slug, handle or name. Those are labels to
@@ -114,8 +115,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs", post(admin_org))
         .route("/v1/admin/organizations", get(admin_organizations))
         .route("/v1/admin/orgs/{id}/asks", post(admin_asks))
+        .route("/v1/admin/orgs/{id}/name", post(admin_rename_org))
+        .route("/v1/admin/orgs/{id}/delete", post(admin_delete_org))
         .route("/v1/admin/orgs/{id}/limits", get(admin_limits).post(admin_set_limits))
         .route("/v1/admin/orgs/{id}/people", get(admin_people).post(admin_person))
+        .route("/v1/admin/orgs/{id}/people/{person}/name", post(admin_name_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
         .route("/v1/tokens", get(my_tokens).post(new_my_token))
         .route("/v1/tokens/{id}/revoke", post(revoke_my_token))
@@ -322,6 +326,15 @@ fn group_title(s: &str) -> Result<&str, ApiError> {
             ),
         ))
     }
+}
+
+/// A slug for an org to have from now on. Never one that reads as an id: wherever an org is said by its id or its slug,
+/// that one could only mean the id.
+pub(crate) fn new_slug(s: &str) -> Result<&str, ApiError> {
+    if Uuid::parse_str(s).is_ok() {
+        return Err(ApiError::new(422, format!("`{s}` cannot be a slug: it reads as an id")));
+    }
+    slug(s)
 }
 
 /// An org's slug is one DNS label, so it can be the org's name in an address: 1 to 63 of a-z, 0-9 and `-`, with a
@@ -806,7 +819,14 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
         Who::Person(id) => {
             let dir = app.directory(p.org).await?;
             let person = dir.by_id.get(&id);
-            json!({"org": p.org, "person": person, "email": person.and_then(|a| a.email.as_deref())})
+            // Read anew: signing in sets it, which is no change to the directory that is kept.
+            let subject = db::subject_of(&app.pool, id).await?;
+            json!({
+                "org": p.org,
+                "person": person,
+                "email": person.and_then(|a| a.email.as_deref()),
+                "subject": app.oidc.as_ref().zip(subject.as_deref()).and_then(|(oidc, s)| oidc.sub(s)),
+            })
         }
         Who::Runner(id) => {
             let dir = app.directory(p.org).await?;
@@ -1074,7 +1094,7 @@ async fn enrol(State(app): Ctx, From(from): From, Json(b): Json<Enrol>) -> Reply
                 // For the machine to keep beside the token, so it need ask nothing more to be signed in.
                 let (org_slug, _) = db::org_info(&app.pool, e.organization_id).await?;
                 Ok(Json(
-                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "open_to_org": e.open_to_org, "org_slug": org_slug, "token": token, "expires_at": t.expires_at}),
+                    json!({"id": t.runner_id, "name": e.name, "owner": e.owner_id, "open_to_org": e.open_to_org, "org": e.organization_id, "org_slug": org_slug, "token": token, "expires_at": t.expires_at}),
                 ))
             }
             Ok(db::Enrolled::NoSuchCode) => {
@@ -1368,18 +1388,79 @@ async fn admin_set_limits(State(app): Ctx, _: Admin, Path(org): Path<String>, Js
         return Err(ApiError::new(422, "an org has room for 1 to 1000000 people, or `null` for no limit"));
     }
     let now = db::set_limits(&app.pool, org, b.most_people, b.ends_at).await.map_err(|e| in_org(org, e))?;
-    // Tokens refused because it had ended are read again when next shown.
+    // Tokens refused because it had ended are read again when next shown, and tokens taken until now are too: the other
+    // instances hear of it, and this one does not answer before it holds here.
     app.proved();
+    if b.ends_at.is_some() {
+        app.forget_tokens_of(org);
+    }
     Ok(limits_of(org, now))
 }
 
+/// Refuse to free or take the slug that `SB_OIDC_JOIN` names an org by. It is looked up at each sign-in, so another org
+/// that came to have the slug would let in everyone the issuer signs in. Set to the org's id, it holds whatever the
+/// org is called.
+fn not_everyones(app: &App, slug: &str) -> Result<(), ApiError> {
+    if app.everyone_joins() == Some(db::Said::Slug(slug)) {
+        return Err(ApiError::new(
+            409,
+            format!("SB_OIDC_JOIN names an org by the slug {slug}: set it to the org's id first"),
+        ));
+    }
+    Ok(())
+}
+
+/// Give an org another slug and name. Nothing in it changes, and whoever is signed in stays so.
+async fn admin_rename_org(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewOrg>) -> Reply {
+    let org = id(&org)?;
+    let (slug, name) = (new_slug(&b.slug)?, name("name", &b.name)?);
+    let (was, _) = db::org_info(&app.pool, org).await.map_err(|e| in_org(org, e))?;
+    if was != slug {
+        not_everyones(&app, &was)?;
+        not_everyones(&app, slug)?;
+    }
+    db::rename_org(&app.pool, org, slug, name).await.map_err(|e| in_org(org, e))?;
+    Ok(Json(json!({"id": org, "slug": slug, "name": name})))
+}
+
+/// Delete an org and everything in it, for good. Only one that has closed.
+async fn admin_delete_org(State(app): Ctx, _: Admin, Path(org): Path<String>) -> Reply {
+    let org = id(&org)?;
+    let (slug, _) = db::org_info(&app.pool, org).await.map_err(|e| in_org(org, e))?;
+    if app.everyone_joins().is_some_and(|e| e.is(org, &slug)) {
+        return Err(ApiError::new(409, "SB_OIDC_JOIN names that org: change that setting first"));
+    }
+    // Gone on with if whoever asked hangs up, or one too large for their patience would never be deleted.
+    let pool = app.pool.clone();
+    let deleting = audit::spawn(async move { db::delete_org(&pool, org).await });
+    let deleted =
+        deleting.await.map_err(|_| ApiError::new(500, "the org could not be deleted"))?.map_err(|e| match e {
+            diesel::result::Error::NotFound => ApiError::new(404, format!("no org has the id {org}")),
+            // Something refers to it that is not deleted with it. That is ours to mend, and it is all still there.
+            e => {
+                tracing::error!("org {org} could not be deleted: {e}");
+                ApiError::new(500, "the org could not be deleted, and nothing of it was")
+            }
+        })?;
+    match deleted {
+        db::Deleted::Gone => Ok(Json(json!({"id": org, "deleted": true}))),
+        db::Deleted::Open => {
+            Err(ApiError::new(409, "that org is open: only one that has closed is deleted. Set its `ends_at` first"))
+        }
+    }
+}
+
 async fn admin_org(State(app): Ctx, _: Admin, Json(b): Json<NewOrg>) -> Reply {
-    Ok(Json(json!({"id": db::create_org(&app.pool, slug(&b.slug)?, name("name", &b.name)?).await?, "slug": b.slug})))
+    Ok(Json(
+        json!({"id": db::create_org(&app.pool, new_slug(&b.slug)?, name("name", &b.name)?).await?, "slug": b.slug}),
+    ))
 }
 
 #[derive(Deserialize)]
 struct Known {
     email: Option<String>,
+    /// Who the issuer says has that email, by its `sub`.
+    subject: Option<String>,
     slug: Option<String>,
 }
 
@@ -1391,12 +1472,18 @@ async fn admin_organizations(State(app): Ctx, _: Admin, Query(q): Query<Known>) 
     let found = |organizations: Vec<(Uuid, String, String)>| -> Vec<Value> {
         organizations.into_iter().map(accounts::organization).collect()
     };
+    let subject = match (q.subject.as_deref(), &app.oidc) {
+        (Some(sub), Some(oidc)) => Some(oidc.subject(sub)),
+        (Some(_), None) => return Err(ApiError::new(422, "this server has no issuer, so nobody has a `subject` here")),
+        (None, _) => None,
+    };
+    let subject = subject.as_deref();
     match (accounts::given(q.email.as_deref())?, q.slug.as_deref()) {
         (Some(email), None) => {
-            let organizations = found(db::orgs_of(&app.pool, &email, None, app.everyone_joins()).await?);
+            let organizations = found(db::orgs_of(&app.pool, &email, subject, true, app.everyone_joins()).await?);
             Ok(Json(json!({"email": email, "organizations": organizations})))
         }
-        (None, Some(named)) => {
+        (None, Some(named)) if subject.is_none() => {
             let organizations = found(db::org_named(&app.pool, slug(named)?).await?.into_iter().collect());
             Ok(Json(json!({"slug": named, "organizations": organizations})))
         }
@@ -1452,6 +1539,29 @@ fn in_org(org: Uuid, e: diesel::result::Error) -> ApiError {
         }
         e => e.into(),
     }
+}
+
+#[derive(Deserialize)]
+struct Naming {
+    handle: String,
+    name: String,
+}
+
+/// Give a person of an org another handle and name: for a service that made them before they had said either.
+async fn admin_name_person(
+    State(app): Ctx,
+    _: Admin,
+    Path((org, them)): Path<(String, String)>,
+    Json(b): Json<Naming>,
+) -> Reply {
+    let (org, them) = (id(&org)?, id(&them)?);
+    let (handle, name) = (handle(&b.handle)?, name("name", &b.name)?);
+    let now = db::name_person(&app.pool, org, them, handle, name).await.map_err(|e| match e {
+        diesel::result::Error::NotFound => ApiError::new(404, format!("no person in that org has the id {them}")),
+        e => e.into(),
+    })?;
+    app.directory_changed(org);
+    Ok(Json(json!(now)))
 }
 
 async fn admin_person(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewPerson>) -> Reply {

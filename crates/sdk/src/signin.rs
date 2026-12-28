@@ -31,6 +31,9 @@ pub fn not_invited(why: &str) -> bool {
     why.contains("no invite is open")
 }
 
+/// What it means where a sign-in has nothing of its own to say.
+pub const REFUSED: &str = "the sign-in was refused in the browser";
+
 /// What a sign-in is for, in the words shown to whoever is signing in.
 pub struct For {
     /// How the line that shows the page begins: "To sign this runner in".
@@ -39,6 +42,11 @@ pub struct For {
     pub again: &'static str,
     /// What to do where the switchboard has no sign-in service.
     pub otherwise: &'static str,
+    /// Which of the sign-in pages is meant, where the site has more than one: a word it finds in the address. '' for the
+    /// usual one.
+    pub page: &'static str,
+    /// What it means that the page turned them away.
+    pub refused: &'static str,
 }
 
 /// Send a request, and give the status and the JSON that came back whatever the status was.
@@ -64,6 +72,15 @@ pub fn is_harbors(url: &str) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_owned()))
         .is_some_and(|h| h == "harbor.town" || h.ends_with(".harbor.town"))
+}
+
+/// Whether this site may be shown who signs in at this switchboard: hosted Harbor's sign-ins are for Harbor's site alone.
+/// The site is Harbor's unless whoever types the command has set another.
+pub fn site_may_ask(site: &str, switchboard: &str) -> Result<()> {
+    if is_harbors(switchboard) && !(is_harbors(site) && site.starts_with("https://")) {
+        bail!("{site} sends people to {switchboard}, which is not its to do. Nothing was sent. Check HARBOR_SITE");
+    }
+    Ok(())
 }
 
 /// Whether this switchboard is hosted Harbor's while that is by invitation. Where its site does not say, it is taken
@@ -103,14 +120,15 @@ fn open_in_browser(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || url
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || (cfg!(target_os = "windows") && "\"&|<>^%".contains(c)))
+            .any(|c| c.is_whitespace() || c.is_control() || (cfg!(target_os = "windows") && "\"|<>^%".contains(c)))
     {
         return;
     }
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(target_os = "windows") {
-        ("cmd", &["/c", "start", ""])
+        // No shell, to which the `&` between two parts of an address would end the command.
+        ("rundll32", &["url.dll,FileProtocolHandler"])
     } else {
         ("xdg-open", &[])
     };
@@ -187,7 +205,11 @@ pub async fn who(
             asked["error_description"].as_str().or(asked["error"].as_str()).unwrap_or_default()
         );
     };
-    let whole = asked["verification_uri_complete"].as_str().unwrap_or(page);
+    let mut whole = asked["verification_uri_complete"].as_str().unwrap_or(page).to_owned();
+    if !purpose.page.is_empty() {
+        whole = format!("{whole}{}{}", if whole.contains('?') { '&' } else { '?' }, purpose.page);
+    }
+    let whole = whole.as_str();
     meant_for(url, &[page, whole])?;
     println!(
         "{}, open\n\n  {whole}\n\nin a browser, on this machine or any other, and check that it shows the code\n\n  {user_code}\n",
@@ -213,7 +235,7 @@ pub async fn who(
         match got["error"].as_str().unwrap_or_default() {
             "authorization_pending" if Instant::now() < until => {}
             "slow_down" if Instant::now() < until => pause += Duration::from_secs(5),
-            "access_denied" => bail!("the sign-in was refused in the browser"),
+            "access_denied" => bail!("{}", purpose.refused),
             "authorization_pending" | "slow_down" | "expired_token" if invited_only => bail!(
                 "nobody signed in before the code ran out. If no mail came, that email has probably not been invited to Harbor. {}. If it came, run `{}` again",
                 who_invites(),
@@ -279,7 +301,7 @@ pub async fn sign_in(
         match (status, a["needs"].as_str()) {
             (200..=299, _) => {
                 let slug = a["org_slug"].as_str().unwrap_or_default();
-                if let Some(meant) = org.filter(|meant| *meant != slug) {
+                if let Some(meant) = org.filter(|meant| !crate::means(meant, &a["org"], &a["org_slug"])) {
                     let (token, id) = (a["token"].as_str().unwrap_or_default(), a["id"].as_str().unwrap_or_default());
                     let _ = Client::new(url, token, None).post(&format!("/v1/tokens/{id}/revoke"), &json!({})).await;
                     bail!("you are in {slug}, not {meant}");
@@ -288,7 +310,8 @@ pub async fn sign_in(
             }
             (409, Some("org")) if !chosen => {
                 let Some(meant) = org else { return Ok(Answer::WhichOrg(slugs())) };
-                let found = orgs().find(|o| o["slug"] == meant).and_then(|o| o["id"].as_str());
+                // By its id, or by the name someone typed.
+                let found = crate::meant(orgs(), "slug", meant).and_then(|o| o["id"].as_str());
                 asked["org"] = json!(found.with_context(|| {
                     format!("you are not in an org called {meant}; you are in: {}", slugs().join(", "))
                 })?);
@@ -308,6 +331,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case("https://harbor.town", "https://switchboard.harbor.town", true)]
+    #[case("http://127.0.0.1:3000", "http://127.0.0.1:4600", true)]
+    #[case("https://harbor.town.evil.test", "https://switchboard.harbor.town", false)]
+    #[case("http://harbor.town", "https://switchboard.harbor.town", false)]
+    fn only_harbors_site_hears_who_signs_in_to_harbor(#[case] site: &str, #[case] at: &str, #[case] may: bool) {
+        assert_eq!(site_may_ask(site, at).is_ok(), may);
+    }
 
     #[rstest]
     #[case::hosted("https://switchboard.harbor.town", "https://id.harbor.town", true)]

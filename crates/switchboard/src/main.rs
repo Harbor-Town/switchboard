@@ -29,7 +29,7 @@
 //!                     use can show a fresh ID token; one that cannot is signed out each time.
 //!   SB_OIDC_RUNNER_SESSION  the same for a person's runners, which work while they are away (default: 24h, or
 //!                     SB_OIDC_SESSION if that is longer)
-//!   SB_OIDC_JOIN      the slug of an org that everyone the issuer signs in may join, as a member and with no invite
+//!   SB_OIDC_JOIN      the id or the slug of an org that everyone the issuer signs in may join, as a member and with no invite
 //!                     (default: none). For an issuer that is a company's own and signs in only those it chose for
 //!                     Harbor: at one where anyone can have an account, anyone could join
 //!   SB_METRICS        an address to serve `GET /metrics` on, for whoever runs this server to watch it, such as

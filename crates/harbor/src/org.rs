@@ -40,7 +40,7 @@ impl Org {
 
     fn named(&self, handle: &str) -> Option<&Value> {
         let handle = handle.trim_start_matches('@');
-        self.actors.iter().find(|a| a["handle"] == handle)
+        harbor_sdk::meant(&self.actors, "handle", handle)
     }
 
     fn actor(&self, handle: &str) -> Result<&Value> {
@@ -69,9 +69,8 @@ impl Org {
     pub async fn group(&self, title: &str) -> Result<Value> {
         let title = title.strip_prefix("group:").unwrap_or(title);
         let groups = self.conversations().await?;
-        groups
-            .into_iter()
-            .find(|c| c["kind"] == "group" && c["title"] == title)
+        harbor_sdk::meant(groups.iter().filter(|c| c["kind"] == "group"), "title", title)
+            .cloned()
             .with_context(|| format!("you are in no group called {title}. `harbor groups` lists yours"))
     }
 
@@ -102,7 +101,7 @@ fn asked<'a>(said: &str, members: &[&'a Value]) -> Vec<&'a str> {
     for word in said.split_whitespace() {
         let Some(handle) = word.strip_prefix('@') else { continue };
         let handle = handle.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
-        if let Some(a) = members.iter().find(|a| a["handle"] == handle)
+        if let Some(a) = harbor_sdk::meant(members.iter().copied(), "handle", handle)
             && !to.contains(&text(a, "id"))
         {
             to.push(text(a, "id"));
@@ -274,12 +273,12 @@ pub async fn group(args: Vec<String>, here: bool) -> Result<()> {
 pub async fn stop(mut args: Vec<String>, here: bool) -> Result<()> {
     let all = take_flag(&mut args, "--all");
     let [what] = args.as_slice() else { bail!("harbor stop <agent, or a task's id> [--all]") };
-    if what.len() == 36 && what.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) {
-        let e = client(here)?.post(&format!("/v1/tasks/{what}/stop"), &json!({})).await.map_err(explained)?;
+    let org = Org::read(here).await?;
+    if harbor_sdk::reads_as_id(what) && org.named(what).is_none() {
+        let e = org.api.post(&format!("/v1/tasks/{what}/stop"), &json!({})).await.map_err(explained)?;
         println!("asked as #{}; the task closes when its agent has stopped", e["seq"]);
         return Ok(());
     }
-    let org = Org::read(here).await?;
     let agent = org.actor(what)?;
     let handle = text(agent, "handle");
     let path = format!("/v1/tasks?assignee={}", text(agent, "id"));
@@ -380,9 +379,9 @@ pub async fn computer(mut args: Vec<String>, here: bool) -> Result<()> {
             let org = Org::read(here).await?;
             let runners = list(&org.api.get("/v1/runners").await.map_err(explained)?, "runners");
             let coming = list(&org.api.get("/v1/enrolments").await.map_err(explained)?, "enrolments");
-            let path = if let Some(r) = runners.iter().find(|r| r["name"] == *name) {
+            let path = if let Some(r) = harbor_sdk::meant(&runners, "name", name) {
                 format!("/v1/runners/{}/remove", text(r, "id"))
-            } else if let Some(e) = coming.iter().find(|e| e["name"] == *name) {
+            } else if let Some(e) = harbor_sdk::meant(&coming, "name", name) {
                 format!("/v1/enrolments/{}/withdraw", text(e, "id"))
             } else {
                 bail!("there is no computer called {name}. `harbor computers` lists them");
@@ -412,14 +411,16 @@ pub async fn account(args: Vec<String>) -> Result<()> {
     }
     // Only as whoever signed in here: a token in a variable or a folder may be anyone's.
     let me = seat::signed_in()?.context("you are not signed in. Run `harbor login`")?;
-    let (org, handle) = (text(&me, "org"), text(&me, "person"));
+    let api = Client::new(text(&me, "url"), text(&me, "person_token"), None);
+    // What it is called now: it may have been renamed since they signed in.
+    let now = api.get("/v1/me").await.map_err(explained)?;
+    let (org, handle) = (text(&now, "org_slug"), text(&now["person"], "handle"));
     println!(
         "This deletes @{handle} in {org} for good: you are signed out everywhere and your computers stop working for you. What you said stays."
     );
     if seat::ask(&format!("Type {handle} to delete it"), "")?.trim_start_matches('@') != handle {
         bail!("nothing was deleted");
     }
-    let api = Client::new(text(&me, "url"), text(&me, "person_token"), None);
     if let Some(site) = me["site"].as_str() {
         // The site forgets the sign-in too, once no organization has the email. Sent once: a second asking would find
         // the token gone. It asks others in turn, so it is given longer than all of them.

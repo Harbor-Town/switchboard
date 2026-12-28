@@ -262,6 +262,17 @@ async fn someone_new_to_harbor_makes_their_organization() {
     run(to_site(&["logout"]), "").await;
     let (code, said, err) = login(&server, to_site(&["login", "--no-browser"]), "new@example.test", "").await;
     assert!(code == Some(0) && said.contains("Signed in as @new"), "{said}{err}");
+
+    // An organization is asked for by its id, whatever it is called by then.
+    let id = kept(dir)["org_id"].as_str().unwrap().to_owned();
+    let bread = json!({"slug": "bread", "name": "Bread"});
+    server.admin().post(&format!("/v1/admin/orgs/{id}/name"), bread).await.ok();
+    site.made.lock().unwrap()[0]["slug"] = json!("bread");
+    run(to_site(&["logout"]), "").await;
+    let (code, said, err) =
+        login(&server, to_site(&["login", "--no-browser", "--org", &id]), "new@example.test", "").await;
+    assert!(code == Some(0) && said.contains("Signed in as @new"), "{said}{err}");
+    assert_eq!((&kept(dir)["org"], &kept(dir)["org_id"]), (&json!("bread"), &json!(id)));
 }
 
 #[tokio::test]
@@ -435,9 +446,10 @@ async fn an_ask_with_no_answer_fails_and_prints_none() {
 #[tokio::test]
 async fn an_ask_can_be_left_to_the_agent() {
     let org = Org::new().await;
-    org.agent("fox").await;
+    let fox = org.agent("fox").await;
     let dir = signed_in(&org);
-    let (code, out, err) = run(harbor(dir.path(), &["ask", "--no-wait", "fox", "later"]), "").await;
+    // By its id, which is as good as its handle anywhere.
+    let (code, out, err) = run(harbor(dir.path(), &["ask", "--no-wait", &fox, "later"]), "").await;
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(org.task(out.trim()).await["state"], "open");
     let (_, out, _) = run(harbor(dir.path(), &["agents"]), "").await;
@@ -736,7 +748,9 @@ async fn an_agent_is_stopped_by_its_name() {
     );
     assert!(!org.task(&tasks[1]).await["stop_seq"].is_null());
     assert!(org.task(&theirs).await["stop_seq"].is_null(), "it is not mine to stop unasked");
-    assert_eq!(stop(&["stop", "fox", "--all"]).await.1, "asked @fox to stop\n");
+    // By its id, which is not taken for a task's.
+    let by_id = run(harbor(dir.path(), &["stop", &fox, "--all"]), "").await;
+    assert_eq!(by_id.1, "asked @fox to stop\n");
     assert!(!org.task(&theirs).await["stop_seq"].is_null());
     assert_eq!(stop(&["stop", "fox", "--all"]).await.1, "@fox was asked to stop already\n");
 }
@@ -818,4 +832,135 @@ async fn an_account_is_deleted_only_once_its_name_is_typed() {
     assert!(code == Some(0) && said.ends_with("Deleted.\n"), "{said}{err}");
     assert_eq!(bob.get("/v1/me").await.status, 401);
     assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
+}
+
+/// Harbor's site as a trial finds it: the first time no computer is ready, then it runs, and it ends when it is told to.
+async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<String>)>>) {
+    type Trial = Arc<Mutex<(Value, Vec<String>)>>;
+    let admin = server.admin();
+    let org = admin.post("/v1/admin/orgs", json!({"slug": "trial-1", "name": "Harbor trial"})).await.ok();
+    let at = |what: &str| format!("/v1/admin/orgs/{}/{what}", org["id"].as_str().unwrap());
+    let guest = json!({"handle": "guest-1", "name": "Guest", "email": "new@example.test"});
+    let person = admin.post(&at("people"), guest).await.ok();
+    let runner = admin.post(&at("runners"), json!({"name": "cloud", "owner": person["id"]})).await.ok();
+    let stands = json!({
+        "state": "running", "seconds_left": 1800, "runner": runner["id"],
+        "organization": {"id": org["id"], "url": server.url()},
+        "agent": {"harness": "opencode", "model": "anthropic/claude-haiku-5-5"},
+    });
+    let it: Trial = Arc::new(Mutex::new((stands, Vec::new())));
+    let config = json!({"switchboard_url": server.url(), "sign_up": false, "trial": true});
+    let switchboard = server.url().to_owned();
+    let bearer = |h: &axum::http::HeaderMap| h["authorization"].to_str().unwrap().to_owned();
+    let app = Router::new()
+        .route("/api/config", get(async || Json(config)))
+        .route(
+            "/api/trial",
+            get(|State(s): State<Trial>| async move { Json(s.lock().unwrap().0.clone()) }).post(
+                move |State(s): State<Trial>, h: axum::http::HeaderMap| async move {
+                    if let Some(token) = bearer(&h).strip_prefix("Bearer harbor_p_") {
+                        let me = harbor_sdk::Client::new(&switchboard, &format!("harbor_p_{token}"), None);
+                        if me.get("/v1/me").await.is_err() {
+                            return (axum::http::StatusCode::UNAUTHORIZED, Json(Value::Null));
+                        }
+                    }
+                    let mut s = s.lock().unwrap();
+                    s.1.push(bearer(&h));
+                    if s.1.len() <= 2 {
+                        let mut waits = s.0.clone();
+                        (waits["state"], waits["seconds_left"]) = (json!("waiting"), Value::Null);
+                        return (axum::http::StatusCode::OK, Json(waits));
+                    }
+                    (axum::http::StatusCode::OK, Json(s.0.clone()))
+                },
+            ),
+        )
+        .with_state(it.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, it)
+}
+
+#[tokio::test]
+async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
+    let server = TestServer::with_oidc().await;
+    let (url, site) = trial_site(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let tries = || {
+        let mut c = harbor(dir, &["try", "--no-browser"]);
+        c.env("HARBOR_SITE", &url);
+        c
+    };
+    let (code, said, err) = login(&server, tries(), "new@example.test", "").await;
+    assert_eq!(code, Some(0), "{said}{err}");
+    // Their page is the trial's, and not the one for who was invited.
+    assert!(said.contains("&trial") && !said.contains("invite"), "{said}");
+    assert!(said.contains("No computer is free just now.") && said.contains("30 minutes left"), "{said}");
+    assert_eq!(kept(dir)["person"], "guest-1");
+    let agents = async || {
+        let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
+        let all = me.get("/v1/directory").await.unwrap()["actors"].as_array().unwrap().clone();
+        all.into_iter().filter(|a| a["kind"] == "agent").collect::<Vec<_>>()
+    };
+    let one = agents().await;
+    assert_eq!(
+        (one.len(), &one[0]["harness"], &one[0]["runner"]),
+        (1, &json!("opencode"), &site.lock().unwrap().0["runner"])
+    );
+
+    // Again: nobody signs in, and there is no second agent.
+    let (code, said, err) = run(tries(), "").await;
+    assert!(code == Some(0) && said.contains("Ready.") && !said.contains("TEST-"), "{said}{err}");
+    assert_eq!(agents().await, one);
+
+    // It waits for the computer with the sign-in it kept, which outlasts the ID token.
+    let bearers = site.lock().unwrap().1.clone();
+    assert!(!bearers[0].contains("harbor_p_"), "{bearers:?}");
+    assert!(bearers.len() >= 3 && bearers[1..].iter().all(|b| b.starts_with("Bearer harbor_p_")), "{bearers:?}");
+
+    // A sign-in that has ended is made again, and leads to the same agent.
+    let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
+    me.post("/v1/tokens/revoke-all", &json!({})).await.unwrap();
+    let (code, said, err) = login(&server, tries(), "new@example.test", "").await;
+    assert!(code == Some(0) && said.contains("Your sign-in has ended") && said.contains("Ready."), "{said}{err}");
+    assert_eq!(agents().await, one);
+
+    // While they sit at the prompt their time runs out, and that ends it.
+    let mut child = tries().stdin(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    while !lines.next_line().await.unwrap().expect("it goes on").contains("minutes left") {}
+    site.lock().unwrap().0["state"] = json!("saving");
+    let mut rest = String::new();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        rest.push_str(&line);
+    }
+    assert!(rest.contains("Your half hour is over") && rest.contains("/keep"), "{rest}");
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn a_trial_is_for_someone_new_and_only_where_it_is_open() {
+    let server = TestServer::with_oidc().await;
+    let (url, _) = site(&server, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = harbor(dir.path(), &["try"]);
+    c.env("HARBOR_SITE", &url);
+    let (code, said, err) = run(c, "").await;
+    assert!(code == Some(1) && err.contains("not open right now") && !said.contains("TEST-"), "{said}{err}");
+
+    let org = server.org("acme").await;
+    let dir = signed_in(&org);
+    let already = async || {
+        let (code, _, err) = run(harbor(dir.path(), &["try"]), "").await;
+        assert!(code == Some(1) && err.contains("already, as @me in acme"), "{err}");
+    };
+    already().await;
+    // Also where it is their site that says they have none.
+    let file = dir.path().join("home/person.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    saved["site"] = url.into();
+    std::fs::write(&file, saved.to_string()).unwrap();
+    already().await;
 }

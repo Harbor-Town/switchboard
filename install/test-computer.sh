@@ -73,6 +73,17 @@ grep -q 'is not the file this installer pins' "$out/other" || fail "it does not 
 [ ! -e "$place/bin" ] || fail "a file with another SHA-256 was installed"
 ok "a file with another SHA-256 is refused"
 
+# Only to try Harbor: `harbor try` says no to an option it does not know, which shows that it was reached.
+if install --try --not-an-option >"$out/try" 2>&1; then fail "harbor try took what it was given" "$out/try"; fi
+grep -q 'harbor try \[--no-browser\]' "$out/try" || fail "it does not end in harbor try" "$out/try"
+"$link" --version | grep -q '^harbor [0-9]' || fail "harbor is not there to be tried"
+[ ! -e "$place/node" ] && [ ! -e "$service" ] || fail "more than harbor was installed to try it" "$out/try"
+echo older >"$place/harbor.sha256"
+install --no-setup >"$out/update" 2>&1 || fail "what was tried is not updated" "$out/update"
+[ ! -e "$place/node" ] && [ ! -e "$place/restart" ] || fail "an update made it more than it was" "$out/update"
+rm -rf "$place" "$link"
+ok "to try Harbor it installs the command and nothing else, and an update leaves it so"
+
 [ "$os" = macos ] && shell=$HOME/.profile || shell=$HOME/.bashrc
 install --no-setup >"$out/first" 2>&1 || fail "it does not install" "$out/first"
 "$link" --version | grep -q '^harbor [0-9]' || fail "harbor does not start from its link"
@@ -82,6 +93,8 @@ install --no-setup >"$out/second" 2>&1 || fail "a second run fails" "$out/second
 [ "$(grep -c 'already installed' "$out/second")" = 2 ] || fail "a second run installs again" "$out/second"
 [ "$(grep -c 'Added by Harbor' "$shell")" = 1 ] || fail "the line for the shell is not there once" "$shell"
 [ "$os" = linux ] || [ ! -e "$HOME/.bash_profile" ] || fail "a new .bash_profile hides the .profile there was"
+if install --try >"$out/try" 2>&1; then fail "harbor try took the place of a computer that hosts agents"; fi
+grep -q 'has Harbor already' "$out/try" || fail "it does not say that Harbor is there" "$out/try"
 (cd "$files/.." && install --no-setup --from "${files##*/}") >"$out/relative" 2>&1 || fail "a folder named from here is not found" "$out/relative"
 ok "it installs harbor, the runner and Node, without root, and once"
 
@@ -102,10 +115,12 @@ printf '%s %s' "$(said person_token "$out/dev/flat")" "$url" >"$HARBOR_HOME/pers
 cp "$built/mock-harness" "$place/bin/"
 
 running() { pgrep -f "$place/bin/runner run" || :; }
+: >"$place/only-harbor"
 install --harness mock --computer mine --agent scout </dev/null >"$out/setup" 2>&1 || fail "it does not end with an agent" "$out/setup"
 [ -f "$service" ] && [ -n "$(running)" ] || fail "no service keeps the runner" "$out/setup"
 "$link" ask --no-input scout "hello there" >"$out/answer" 2>&1 || fail "the agent does not answer" "$out/answer"
 grep -q 'hello there' "$out/answer" || fail "the agent answers something else" "$out/answer"
+[ ! -e "$place/only-harbor" ] || fail "setting it up leaves it marked as only for trying"
 ok "it ends with an agent that answers, on a runner the computer keeps running"
 
 first=$(running)

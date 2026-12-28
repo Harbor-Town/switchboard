@@ -135,6 +135,12 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
         );
     }
     can_run_agents(&runner)?;
+    // Harbor's installer leaves this where harbor was only for trying it. From here on the computer hosts agents, and an
+    // update is to look after its runner too.
+    let only = runner.parent().and_then(Path::parent).map(|place| place.join("only-harbor"));
+    if let Some(only) = only.filter(|file| file.exists()) {
+        std::fs::remove_file(only).context("could not write down that this computer hosts agents")?;
+    }
 
     step("Signing in");
     // It says so where they are signed in already, and signs them in anew, in the same place, where that has ended.
@@ -146,7 +152,8 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
                 args.extend([flag.to_owned(), value.to_owned()]);
             }
         };
-        again("--org", &before["org"]);
+        // What 0.4.2 and before kept has only its name.
+        again("--org", if before["org_id"].is_string() { &before["org_id"] } else { &before["org"] });
         if !before["url"].as_str().is_some_and(harbor_sdk::signin::is_harbors) {
             again("--url", &before["url"]);
         }
@@ -234,14 +241,13 @@ async fn this_computer(api: &Client, runner: &Path, who: &Value, name: Option<St
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     if let Some(id) = settings.runner {
         let org = settings.org.unwrap_or_default();
-        if settings.url.trim_end_matches('/') != api.url() || org != text(&who["org_slug"]) {
+        let here = settings.url.trim_end_matches('/') == api.url();
+        // Found by its id: the org may have another name since this was kept.
+        let Some(it) = all.iter().find(|r| here && r["id"] == id.as_str()) else {
             bail!(
-                "this computer hosts agents for {org}, at {}, and you are signed in somewhere else. `harbor runner logout` first, to have it host yours here",
+                "this computer hosts agents for {org}, at {}, and is not one of the computers where you are signed in, or was removed there. `harbor runner logout`, then run this again to have it host yours here",
                 settings.url
             );
-        }
-        let Some(it) = all.iter().find(|r| r["id"] == id.as_str()) else {
-            bail!("this computer was removed from {org}. `harbor runner logout`, then run this again to add it anew");
         };
         if !it["owner"].is_null() && it["owner"] != who["person"]["id"] {
             bail!("this computer is someone else's in {org}. `harbor runner logout` first, to make it yours");
@@ -317,7 +323,9 @@ fn answering(runner: &Path, named: Option<String>, shared: bool) -> Result<Strin
         );
     }
     if !on_path("npx") && candidates.iter().any(|c| HARNESSES.iter().any(|(name, ..)| name == c)) {
-        bail!("agents need Node, and npx is not here. Install Node (https://nodejs.org) and run this again");
+        bail!(
+            "agents need Node, and npx is not here. Install Node (https://nodejs.org) and run this again, or have Harbor's installer bring it: curl -fsSL https://harbor.town/install/runner | sh"
+        );
     }
     let mut why = Vec::new();
     for name in candidates {
@@ -391,7 +399,7 @@ async fn first_agent(api: &Client, runner: &str, named: Option<String>) -> Resul
     let handle = |a: &Value| a["handle"].as_str().unwrap_or_default().to_owned();
     let mut living =
         actors.iter().filter(|a| a["kind"] == "agent" && a["runner"] == runner && a["removed_at"].is_null());
-    if let Some(it) = living.find(|a| named.as_ref().is_none_or(|n| handle(a) == *n)) {
+    if let Some(it) = living.find(|a| named.as_ref().is_none_or(|n| harbor_sdk::means(n, &a["id"], &a["handle"]))) {
         return Ok((handle(it), it["harness"].as_str().map(shown)));
     }
     let taken = |h: &str| actors.iter().any(|a| a["handle"] == h);

@@ -131,6 +131,23 @@ pub fn shown(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
+/// Whether this is written as the switchboard writes an id.
+pub fn reads_as_id(said: &str) -> bool {
+    let dash = |i| matches!(i, 8 | 13 | 18 | 23);
+    said.len() == 36 && said.bytes().enumerate().all(|(i, b)| if dash(i) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+/// Whether someone means this one by what they typed: `id`, or what it is called. What reads as an id is one and
+/// nothing else, so nothing can be given a name that is another's id and be taken for it.
+pub fn means(said: &str, id: &Value, called: &Value) -> bool {
+    if reads_as_id(said) { id.as_str().is_some_and(|id| id.eq_ignore_ascii_case(said)) } else { *called == *said }
+}
+
+/// The one of these that someone means by what they typed: its id, or what it is called, which is under `alias`.
+pub fn meant<'a>(all: impl IntoIterator<Item = &'a Value>, alias: &str, said: &str) -> Option<&'a Value> {
+    all.into_iter().find(|it| means(said, &it["id"], &it[alias]))
+}
+
 /// The saved file, or nothing if it is missing or not JSON.
 pub fn read_saved(file: &Path) -> Value {
     std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
@@ -279,9 +296,26 @@ pub fn refused(frame: &Message) -> Option<Error> {
 mod tests {
     use pretty_assertions::assert_eq;
     use rstest::rstest;
+    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    const ONE: &str = "0199f0aa-0000-7000-8000-00000000000a";
+
+    #[rstest]
+    #[case::its_name("fox", Some(1))]
+    #[case::its_id(ONE, Some(1))]
+    #[case::its_id_in_capitals(&ONE.to_uppercase(), Some(1))]
+    #[case::an_id_that_is_only_anothers_name("0199f0aa-0000-7000-8000-00000000000b", None)]
+    fn an_id_is_never_taken_for_a_name(#[case] said: &str, #[case] want: Option<usize>) {
+        let all = [
+            json!({"id": "0", "handle": ONE}),
+            json!({"id": ONE, "handle": "fox"}),
+            json!({"id": "2", "handle": "0199f0aa-0000-7000-8000-00000000000b"}),
+        ];
+        assert_eq!(meant(&all, "handle", said), want.map(|i| &all[i]));
+    }
 
     #[rstest]
     #[case::what_it_says(Some("3"), 3000)]
