@@ -264,7 +264,9 @@ async fn a_person_is_given_another_handle_and_found_by_their_account() {
         let path = format!("/v1/admin/organizations?email=ann@new.test{more}");
         admin.get(&path).await.ok()["organizations"].as_array().unwrap().len()
     };
-    let subject = me["subject"].as_str().unwrap();
+    // What the issuer calls them in its tokens, and nothing more: a service has it from there too.
+    let subject = issuer.claims("ann@example.test")["sub"].as_str().unwrap().to_owned();
+    assert_eq!(me["subject"], json!(subject));
     assert_eq!((known("").await, known(&format!("&subject={subject}")).await), (0, 1));
     assert_eq!(known("&subject=another").await, 0);
     // Someone else's account that has Ann's email now is not in what is hers.

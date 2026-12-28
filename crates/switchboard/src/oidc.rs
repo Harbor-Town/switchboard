@@ -162,6 +162,16 @@ impl Oidc {
         Self { cfg, http, keys: Default::default() }
     }
 
+    /// Who an account is, as it is kept: a `sub` is one account's at its issuer alone, so the two go together.
+    pub fn subject(&self, sub: &str) -> String {
+        format!("{} {sub}", self.cfg.issuer)
+    }
+
+    /// The `sub` of who is kept so, or none if another issuer said it.
+    pub fn sub<'a>(&self, subject: &'a str) -> Option<&'a str> {
+        subject.strip_prefix(&self.cfg.issuer)?.strip_prefix(' ')
+    }
+
     async fn read_keys(&self) -> anyhow::Result<Vec<Jwk>> {
         let found: Value = self
             .http
@@ -251,7 +261,7 @@ impl Oidc {
         if sub.chars().count() > 255 || sub.chars().any(char::is_control) {
             return Err(refused("its `sub` is longer than 255 characters, or has a character that is not text"));
         }
-        let subject = format!("{} {sub}", self.cfg.issuer);
+        let subject = self.subject(&sub);
         if subject.len() > SUBJECT_MOST {
             return Err(refused("its `sub` and this server's issuer are too long together to keep"));
         }
