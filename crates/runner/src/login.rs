@@ -30,8 +30,9 @@ const FOR_RUNNER: harbor_sdk::signin::For = harbor_sdk::signin::For {
     refused: harbor_sdk::signin::REFUSED,
 };
 
-/// A runner's token is replaced when it has this many days left, or fewer.
-const RENEW_WITHIN_DAYS: i64 = 30;
+/// A runner's token is replaced when it has this many days left, or fewer. A computer can be off for more than a month and
+/// be turned on again, and a token that ran out meanwhile cannot replace itself.
+const RENEW_WITHIN_DAYS: i64 = 45;
 
 /// Swap an ID token for a person's token at the switchboard, good for a day. Gives a client that is that person,
 /// the token's id, and the org's slug.
