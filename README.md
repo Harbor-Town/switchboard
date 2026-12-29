@@ -208,7 +208,7 @@ harbor runner logout                                    # revoke the token and f
   the Mac one: turn the harness's own off, or run that runner unrestricted. `harbor runner probe <harness> --sandbox` tries
   a harness inside the sandbox.
 - **Tools** are allowed unless `tools` is off (`--no-tools`), which refuses every permission a harness asks for.
-- **Its token** is replaced by the runner itself when it has 30 days or fewer left, and the old one revoked.
+- **Its token** is replaced by the runner itself when it has 45 days or fewer left, and the old one revoked.
 - **Stopping.** A stopped runner (Ctrl-C, SIGTERM, a closed terminal) closes the tasks it was working as failed and
   takes every harness, and whatever those started, with it. Started with `--parent-pipe` it also ends when its
   standard input closes, which is how an app that starts it makes sure it never outlives the app. One copy of a
