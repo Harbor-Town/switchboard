@@ -295,7 +295,7 @@ async fn a_runner_replaces_a_token_close_to_running_out_if_it_keeps_its_own(
         },
         &org,
     );
-    let made = org.me.post("/v1/runners", json!({"name": "short", "days": 5})).await.ok();
+    let made = org.me.post("/v1/runners", json!({"name": "short", "days": 40})).await.ok();
     let (id, old) = (made["id"].as_str().unwrap(), made["token"].as_str().unwrap());
     let (ok, said) = ran(runner(&dir, &["login", "--url", org.url(), "--token-stdin"]), Some(old)).await;
     assert!(ok, "{said}");
