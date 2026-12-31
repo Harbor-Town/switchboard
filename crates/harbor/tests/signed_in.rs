@@ -314,6 +314,15 @@ async fn someone_new_is_given_a_space_and_asked_nothing_where_the_site_makes_the
         assert_eq!(kept(dir.path())["org_id"], site.made.lock().unwrap()[0]["id"]);
         assert_eq!(kept(dir.path())["org"], called);
     }
+
+    // Someone who says which one they mean is not put in a new one instead.
+    let (url, site) = site_that(&server, true, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = harbor(dir.path(), &["login", "--no-browser", "--org", "acme"]);
+    c.env("HARBOR_SITE", &url);
+    let (code, _, err) = login(&server, c, "new@example.test", "").await;
+    assert!(code == Some(1) && err.contains("is not in an organization called acme"), "{err}");
+    assert!(site.made.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

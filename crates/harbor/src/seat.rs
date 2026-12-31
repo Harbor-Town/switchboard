@@ -341,6 +341,10 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             if invited_only {
                 bail!("{email} is not in an organization on Harbor yet. {}", who_invites());
             }
+            // Whoever says which one they mean is not put in another.
+            if let Some(org) = &org {
+                bail!("{email} is not in an organization called {org}, or in any other");
+            }
             // One is made as it is asked for in the command. Without that the site makes one by itself, if it is one
             // that does: an older one does not say so, and what to call it is asked here.
             let named = new.organization.is_some() || new.name.is_some() || new.handle.is_some();
