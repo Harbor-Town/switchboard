@@ -111,8 +111,7 @@ async fn write(c: &mut AsyncPgConnection, e: Entry<'_>, outcome: &str) -> Result
         By::Operator => ("operator", None, None),
         By::Nobody => ("nobody", None, None),
         By::ServerAdmin => ("server_admin", None, None),
-        By::Holder(Who::Person(id), token) => ("person", Some(id), Some(token)),
-        By::Holder(Who::Runner(id), token) => ("runner", Some(id), Some(token)),
+        By::Holder(who, token) => (who.kind().0, Some(who.kind().1), Some(token)),
     };
     let (target_kind, target_id, target_name) = match e.target {
         Some((kind, id, name)) => (Some(kind), id, name),

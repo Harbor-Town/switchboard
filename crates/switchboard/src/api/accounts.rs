@@ -52,7 +52,7 @@ fn role(s: &str) -> Result<&str, ApiError> {
 async fn org_admin(app: &App, p: Principal) -> Result<Arc<db::Actor>, ApiError> {
     match p.who {
         Who::Person(_) => Some(sender(app, p, None).await?).filter(|a| a.is_admin()),
-        Who::Runner(_) => None,
+        Who::Runner(_) | Who::Service(_) => None,
     }
     .ok_or(ApiError::new(403, "only an admin of the space can do that"))
 }

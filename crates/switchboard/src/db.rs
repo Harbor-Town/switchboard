@@ -69,6 +69,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0015_tasks_by_parent", include_str!("../../../migrations/0015_tasks_by_parent.sql")),
     ("0016_only_own_computers", include_str!("../../../migrations/0016_only_own_computers.sql")),
     ("0017_only_own_gaps", include_str!("../../../migrations/0017_only_own_gaps.sql")),
+    ("0018_extensions", include_str!("../../../migrations/0018_extensions.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -564,6 +565,230 @@ pub async fn hosted(pool: &Pool, org: Uuid, runner: Uuid) -> Result<Vec<Uuid>, d
         .select(actor::id)
         .load(&mut c)
         .await
+}
+
+/// An outside service an org's admin named. The server keeps its name, its tokens and which agents it is on for, and
+/// knows nothing of what it does.
+#[derive(Queryable, Selectable, Serialize, Clone, Debug)]
+#[diesel(table_name = extension)]
+pub struct Extension {
+    pub id: Uuid,
+    #[serde(skip)]
+    pub organization_id: Uuid,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<DateTime<Utc>>,
+}
+
+/// Name an extension in an org. None if one that is not removed already has the name.
+pub async fn create_extension(pool: &Pool, org: Uuid, name: &str) -> Result<Option<Extension>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let made: Option<Extension> = diesel::insert_into(extension::table)
+            .values((extension::id.eq(Uuid::now_v7()), extension::organization_id.eq(org), extension::name.eq(name)))
+            .on_conflict_do_nothing()
+            .returning(Extension::as_returning())
+            .get_result(c)
+            .await
+            .optional()?;
+        if let Some(x) = &made {
+            let target = Some(("extension", Some(x.id), x.name.as_str()));
+            record(c, Entry { org: Some(org), action: "extension.made", target, detail: json!({}) }).await?;
+        }
+        Ok(made)
+    })
+    .await
+}
+
+/// An org's extensions that are not removed, by name.
+pub async fn extensions(pool: &Pool, org: Uuid) -> Result<Vec<Extension>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    extension::table
+        .filter(extension::organization_id.eq(org))
+        .filter(extension::removed_at.is_null())
+        .order(extension::name)
+        .select(Extension::as_select())
+        .load(&mut c)
+        .await
+}
+
+pub async fn extension_by_id(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Extension>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    extension::table
+        .filter(extension::organization_id.eq(org))
+        .filter(extension::id.eq(id))
+        .select(Extension::as_select())
+        .first(&mut c)
+        .await
+        .optional()
+}
+
+/// Remove an extension: every token of its is revoked, and it reads nothing more. Gives it and the tokens revoked,
+/// or None if the org has no such extension that is not already removed.
+///
+/// Its row is held first, as `store_token` holds it, so no token is made beside the removal and left working.
+pub async fn remove_extension(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+) -> Result<Option<(Extension, Vec<Uuid>)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        if hold(c, org, Who::Service(id)).await? != Some(None) {
+            return Ok(None);
+        }
+        let gone: Extension = diesel::update(extension::table.filter(extension::id.eq(id)))
+            .set(extension::removed_at.eq(diesel::dsl::now))
+            .returning(Extension::as_returning())
+            .get_result(c)
+            .await?;
+        let revoked = revoke_tokens_of(c, org, Who::Service(id)).await?;
+        let target = Some(("extension", Some(id), gone.name.as_str()));
+        let detail = json!({"tokens_revoked": revoked.len()});
+        record(c, Entry { org: Some(org), action: "extension.removed", target, detail }).await?;
+        Ok(Some((gone, revoked)))
+    })
+    .await
+}
+
+/// The agents an extension is on for: whose eyes it reads with. None once it is removed, and never an agent that was.
+pub async fn served(pool: &Pool, org: Uuid, id: Uuid) -> Result<Vec<Uuid>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    agent_extension::table
+        .inner_join(extension::table.on(extension::id.eq(agent_extension::extension_id)))
+        .inner_join(actor::table.on(actor::id.eq(agent_extension::actor_id)))
+        .filter(agent_extension::organization_id.eq(org))
+        .filter(agent_extension::extension_id.eq(id))
+        .filter(agent_extension::enabled.eq(true))
+        .filter(extension::removed_at.is_null())
+        .filter(actor::removed_at.is_null())
+        .select(agent_extension::actor_id)
+        .order(agent_extension::actor_id)
+        .load(&mut c)
+        .await
+}
+
+/// One agent's switch for one extension, as its owner and the extension see it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Switch {
+    pub agent: Uuid,
+    pub extension: String,
+    pub on: bool,
+    pub settings: Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+type SwitchRow = (Uuid, String, bool, Value, DateTime<Utc>);
+
+fn switch((agent, extension, on, settings, updated_at): SwitchRow) -> Switch {
+    Switch { agent, extension, on, settings, updated_at }
+}
+
+/// The switches of one agent, or with `of` those of one extension that are on: the agents it works for.
+pub async fn switches(
+    pool: &Pool,
+    org: Uuid,
+    agent: Option<Uuid>,
+    of: Option<Uuid>,
+) -> Result<Vec<Switch>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let mut q = agent_extension::table
+        .inner_join(extension::table.on(extension::id.eq(agent_extension::extension_id)))
+        .inner_join(actor::table.on(actor::id.eq(agent_extension::actor_id)))
+        .filter(agent_extension::organization_id.eq(org))
+        .filter(extension::removed_at.is_null())
+        .filter(actor::removed_at.is_null())
+        .select((
+            agent_extension::actor_id,
+            extension::name,
+            agent_extension::enabled,
+            agent_extension::settings,
+            agent_extension::updated_at,
+        ))
+        .order((extension::name, agent_extension::actor_id))
+        .into_boxed();
+    if let Some(agent) = agent {
+        q = q.filter(agent_extension::actor_id.eq(agent));
+    }
+    if let Some(of) = of {
+        q = q.filter(agent_extension::extension_id.eq(of)).filter(agent_extension::enabled.eq(true));
+    }
+    Ok(q.load::<SwitchRow>(&mut c).await?.into_iter().map(switch).collect())
+}
+
+/// What became of a switch that was to be set.
+pub enum Switched {
+    Set(Switch),
+    /// The org has no agent with that id that this person owns.
+    NotTheirs,
+    /// The org has no extension of that name.
+    NoExtension,
+}
+
+/// Switch an extension on or off for an agent, by its owner. Without `settings` they stay as they were. The agent is
+/// logged as changed, so its runner starts its next turn in a new session and the extension's stream reads its
+/// stays again.
+pub async fn set_switch(
+    pool: &Pool,
+    org: Uuid,
+    agent: Uuid,
+    owner: Uuid,
+    name: &str,
+    on: bool,
+    settings: Option<&Value>,
+) -> Result<Switched, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let seq = next_seq(c, org).await?;
+        let theirs: Option<Actor> = actor::table
+            .filter(actor::organization_id.eq(org))
+            .filter(actor::id.eq(agent))
+            .filter(actor::kind.eq("agent"))
+            .filter(actor::owner_id.eq(owner))
+            .filter(actor::removed_at.is_null())
+            .select(Actor::as_select())
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional()?;
+        let Some(theirs) = theirs else { return Ok(Switched::NotTheirs) };
+        let found: Option<Uuid> = extension::table
+            .filter(extension::organization_id.eq(org))
+            .filter(extension::name.eq(name))
+            .filter(extension::removed_at.is_null())
+            .select(extension::id)
+            .for_key_share()
+            .first(c)
+            .await
+            .optional()?;
+        let Some(found) = found else { return Ok(Switched::NoExtension) };
+        let (enabled, kept, updated_at): (bool, Value, DateTime<Utc>) = diesel::insert_into(agent_extension::table)
+            .values((
+                agent_extension::id.eq(Uuid::now_v7()),
+                agent_extension::organization_id.eq(org),
+                agent_extension::extension_id.eq(found),
+                agent_extension::actor_id.eq(agent),
+                agent_extension::enabled.eq(on),
+                agent_extension::settings.eq(settings.cloned().unwrap_or_else(|| json!({}))),
+            ))
+            .on_conflict((agent_extension::extension_id, agent_extension::actor_id))
+            .do_update()
+            .set((
+                agent_extension::enabled.eq(on),
+                settings.map(|s| agent_extension::settings.eq(s.clone())),
+                agent_extension::updated_at.eq(diesel::dsl::now),
+            ))
+            .returning((agent_extension::enabled, agent_extension::settings, agent_extension::updated_at))
+            .get_result(c)
+            .await?;
+        logged(c, seq, owner, &theirs).await?;
+        let target = Some(("agent", Some(agent), theirs.handle.as_str()));
+        let detail = json!({"extension": name, "on": on});
+        record(c, Entry { org: Some(org), action: "agent.extension_set", target, detail }).await?;
+        Ok(Switched::Set(Switch { agent, extension: name.to_owned(), on: enabled, settings: kept, updated_at }))
+    })
+    .await
 }
 
 /// Tasks that are not closed, oldest first, that `actors` may know of: those one of them owns, and those in a
@@ -2624,6 +2849,7 @@ async fn revoke_tokens_of(c: &mut AsyncPgConnection, org: Uuid, who: Who) -> Res
     match who {
         Who::Person(a) => its = its.filter(token::person_id.eq(a)),
         Who::Runner(r) => its = its.filter(token::runner_id.eq(r)),
+        Who::Service(x) => its = its.filter(token::extension_id.eq(x)),
     }
     let revoked: Vec<Uuid> =
         its.set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
@@ -2667,10 +2893,7 @@ pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<U
                 .filter(enrolment::used_at.is_null());
             withdrawn = diesel::delete(waiting).execute(c).await?;
         }
-        let (kind, id) = match who {
-            Who::Person(a) => ("person", a),
-            Who::Runner(r) => ("runner", r),
-        };
+        let (kind, id) = who.kind();
         let detail = json!({"tokens_revoked": revoked.len(), "enrolments_withdrawn": withdrawn});
         record(c, Entry { org: Some(org), action: "tokens.revoked_all", target: Some((kind, Some(id), "")), detail })
             .await?;
@@ -2996,6 +3219,8 @@ pub async fn delete_org(pool: &Pool, org: Uuid) -> Result<Deleted, diesel::resul
                   c AS (DELETE FROM conversation_member WHERE organization_id = $1), \
                   d AS (DELETE FROM conversation WHERE organization_id = $1), \
                   e AS (DELETE FROM token WHERE organization_id = $1), \
+                  x AS (DELETE FROM agent_extension WHERE organization_id = $1), \
+                  y AS (DELETE FROM extension WHERE organization_id = $1), \
                   f AS (DELETE FROM enrolment WHERE organization_id = $1), \
                   g AS (DELETE FROM invite WHERE organization_id = $1), \
                   h AS (DELETE FROM allowed_email WHERE organization_id = $1), \
@@ -3046,18 +3271,30 @@ async fn room(
     Ok(())
 }
 
-/// Who holds a token, and so who is calling: a person or a runner, of the token's org.
+/// Who holds a token, and so who is calling: a person, a runner or an extension, of the token's org.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Who {
     Person(Uuid),
     Runner(Uuid),
+    /// An outside service an org's admin named (see `Extension`). It reads as the agents it is on for.
+    Service(Uuid),
 }
 
 impl Who {
-    fn columns(self) -> (Option<Uuid>, Option<Uuid>) {
+    fn columns(self) -> (Option<Uuid>, Option<Uuid>, Option<Uuid>) {
         match self {
-            Who::Person(a) => (Some(a), None),
-            Who::Runner(r) => (None, Some(r)),
+            Who::Person(a) => (Some(a), None, None),
+            Who::Runner(r) => (None, Some(r), None),
+            Who::Service(x) => (None, None, Some(x)),
+        }
+    }
+
+    /// What the audit log calls this kind of holder.
+    pub fn kind(self) -> (&'static str, Uuid) {
+        match self {
+            Who::Person(a) => ("person", a),
+            Who::Runner(r) => ("runner", r),
+            Who::Service(x) => ("extension", x),
         }
     }
 }
@@ -3073,6 +3310,8 @@ pub struct Token {
     pub person_id: Option<Uuid>,
     #[serde(rename = "runner", skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<Uuid>,
+    #[serde(rename = "extension", skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<Uuid>,
     pub label: String,
     /// How the secret ends, to tell tokens apart. None for one made before this was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3084,9 +3323,10 @@ pub struct Token {
 
 impl Token {
     pub fn holder(&self) -> Option<Who> {
-        match (self.person_id, self.runner_id) {
-            (Some(a), None) => Some(Who::Person(a)),
-            (None, Some(r)) => Some(Who::Runner(r)),
+        match (self.person_id, self.runner_id, self.extension_id) {
+            (Some(a), None, None) => Some(Who::Person(a)),
+            (None, Some(r), None) => Some(Who::Runner(r)),
+            (None, None, Some(x)) => Some(Who::Service(x)),
             _ => None,
         }
     }
@@ -3127,6 +3367,14 @@ async fn hold(
             .first(c)
             .await
             .optional(),
+        Who::Service(id) => extension::table
+            .filter(extension::organization_id.eq(org))
+            .filter(extension::id.eq(id))
+            .select(extension::removed_at)
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional(),
     }
 }
 
@@ -3149,7 +3397,7 @@ pub async fn store_token(
     by: Option<(Who, Uuid)>,
 ) -> Result<Stored, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let (person, runner) = who.columns();
+    let (person, runner, service) = who.columns();
     c.transaction(async |c| {
         // The caller's row first, then whether the token they came with still works. `revoke_all_tokens` holds the
         // same row while it revokes, so a token asked for beside it is either made before, and revoked with the
@@ -3181,6 +3429,7 @@ pub async fn store_token(
             match who {
                 Who::Person(a) => working = working.filter(token::person_id.eq(a)),
                 Who::Runner(r) => working = working.filter(token::runner_id.eq(r)),
+                Who::Service(x) => working = working.filter(token::extension_id.eq(x)),
             }
             if working.count().get_result::<i64>(c).await? >= at_most {
                 return Ok(Stored::Full);
@@ -3193,6 +3442,7 @@ pub async fn store_token(
                 token::organization_id.eq(org),
                 token::person_id.eq(person),
                 token::runner_id.eq(runner),
+                token::extension_id.eq(service),
                 token::label.eq(label),
                 token::last_six.eq(last_six),
                 token::expires_at.eq(expires_at),
@@ -3219,6 +3469,7 @@ fn token_for(t: &Token) -> Value {
     match t.holder() {
         Some(Who::Person(a)) => json!({"kind": "person", "id": a}),
         Some(Who::Runner(r)) => json!({"kind": "runner", "id": r}),
+        Some(Who::Service(x)) => json!({"kind": "extension", "id": x}),
         None => Value::Null,
     }
 }
@@ -3290,6 +3541,8 @@ pub async fn proved_at(pool: &Pool, who: Who) -> Result<Option<DateTime<Utc>>, d
     let (whose, id) = match who {
         Who::Person(id) => ("$1", id),
         Who::Runner(id) => ("(SELECT owner_id FROM runner WHERE id = $1 AND deleted_at IS NULL)", id),
+        // No person answers for an extension: its token is not held to the issuer's word (see `App::check`).
+        Who::Service(_) => return Ok(None),
     };
     let found: Option<ProvedAt> = diesel::sql_query(format!(
         "SELECT p.at FROM actor a JOIN proof p ON p.subject = a.subject \
@@ -3333,6 +3586,7 @@ pub async fn tokens(pool: &Pool, org: Uuid, who: Option<Who>) -> Result<Vec<Toke
     match who {
         Some(Who::Person(a)) => q = q.filter(token::person_id.eq(a)),
         Some(Who::Runner(r)) => q = q.filter(token::runner_id.eq(r)),
+        Some(Who::Service(x)) => q = q.filter(token::extension_id.eq(x)),
         None => {}
     }
     q.order(token::id.desc()).select(Token::as_select()).load(&mut c).await
@@ -3362,6 +3616,7 @@ pub async fn revoke_token(
         match who {
             Some(Who::Person(a)) => q = q.filter(token::person_id.eq(a)),
             Some(Who::Runner(r)) => q = q.filter(token::runner_id.eq(r)),
+            Some(Who::Service(x)) => q = q.filter(token::extension_id.eq(x)),
             None => {}
         }
         let Some(t) = q

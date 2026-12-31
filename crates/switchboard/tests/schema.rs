@@ -32,6 +32,7 @@ async fn every_table_has_a_uuid_id_as_its_primary_key() {
         [
             "_migration",
             "actor",
+            "agent_extension",
             "allowed_email",
             "audit",
             "audit_head",
@@ -40,6 +41,7 @@ async fn every_table_has_a_uuid_id_as_its_primary_key() {
             "conversation_member",
             "enrolment",
             "event",
+            "extension",
             "invite",
             "organization",
             "proof",
@@ -68,6 +70,7 @@ async fn every_row_carries_its_org() {
         with_org,
         [
             "actor",
+            "agent_extension",
             "allowed_email",
             "audit",
             "audit_sent",
@@ -75,6 +78,7 @@ async fn every_row_carries_its_org() {
             "conversation_member",
             "enrolment",
             "event",
+            "extension",
             "invite",
             "runner",
             "spent_sign_in",

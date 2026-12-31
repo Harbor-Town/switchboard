@@ -156,13 +156,14 @@ pub fn hash_token(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-/// A new token for this holder: 256 random bits after a prefix that says whose it is, `harbor_p_` for a person and
-/// `harbor_r_` for a runner. The prefix is for whoever finds one, a person or a secret scanner, to know what it is.
+/// A new token for this holder: 256 random bits after a prefix that says whose it is, `harbor_p_` for a person,
+/// `harbor_r_` for a runner and `harbor_s_` for an extension, which is a service. The prefix is for whoever finds one, a person or a secret scanner, to know what it is.
 /// The server never reads it: who a token is for is what was stored with its hash.
 pub fn new_token(who: Who) -> String {
     let prefix = match who {
         Who::Person(_) => "harbor_p_",
         Who::Runner(_) => "harbor_r_",
+        Who::Service(_) => "harbor_s_",
     };
     format!("{prefix}{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -172,7 +173,8 @@ pub fn new_token(who: Who) -> String {
 /// else is looked up.
 fn token_shaped(token: &str) -> bool {
     let Some(rest) = token.strip_prefix("harbor_") else { return false };
-    let hex = rest.strip_prefix("p_").or_else(|| rest.strip_prefix("r_")).unwrap_or(rest);
+    let hex =
+        rest.strip_prefix("p_").or_else(|| rest.strip_prefix("r_")).or_else(|| rest.strip_prefix("s_")).unwrap_or(rest);
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -191,7 +193,8 @@ impl App {
         let now = Instant::now();
         let allowed = match p.who {
             Who::Person(id) => self.people.take(id, now),
-            Who::Runner(id) => self.runners.take(id, now),
+            // A service is a program, as a runner is, and is given a runner's allowance.
+            Who::Runner(id) | Who::Service(id) => self.runners.take(id, now),
         };
         if !allowed {
             return Err(too_many("too many requests"));
@@ -294,24 +297,28 @@ impl App {
         match db::ends_at(&self.pool, t.organization_id).await? {
             Some(at) if at <= Utc::now() => {
                 return lapse(match who {
-                    Who::Person(_) => ENDED,
+                    Who::Person(_) | Who::Service(_) => ENDED,
                     Who::Runner(_) => ENDED_FOR_RUNNERS,
                 });
             }
             Some(at) => good_until = good_until.min(at),
             None => {}
         }
-        if let Some(sessions) = self.oidc.as_ref().and_then(|o| o.cfg.sessions) {
+        // An extension's token is not held to the issuer's word: no person answers for it. An org's admin made it,
+        // and can revoke it or remove the extension.
+        if let Some(sessions) = self.oidc.as_ref().and_then(|o| o.cfg.sessions)
+            && !matches!(who, Who::Service(_))
+        {
             let length = match who {
                 Who::Person(_) => sessions.people,
-                Who::Runner(_) => sessions.runners,
+                Who::Runner(_) | Who::Service(_) => sessions.runners,
             };
             match db::proved_at(&self.pool, who).await?.map(|at| at + length) {
                 Some(until) if until > Utc::now() => good_until = good_until.min(until),
                 _ => {
                     return lapse(match who {
                         Who::Person(_) => NO_PROOF,
-                        Who::Runner(_) => NO_OWNERS_PROOF,
+                        Who::Runner(_) | Who::Service(_) => NO_OWNERS_PROOF,
                     });
                 }
             }

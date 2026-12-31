@@ -421,7 +421,7 @@ know the name. After any change to an agent, its runner starts the next turn in 
 
 ### Tokens
 
-Every token belongs to one person or one runner, and every token expires: after 90 days unless its maker asks for 1
+Every token belongs to one person, one runner or one extension, and every token expires: after 90 days unless its maker asks for 1
 to 365 (`days`; 422 outside that). A token is shown once, when it is made. The server keeps only its hash.
 
 A person's token starts with `harbor_p_` and a runner's with `harbor_r_`, so whoever finds one knows what it is. The
@@ -464,6 +464,38 @@ Two other closes are about the token and are not `4001`:
 | `4001` | the token was revoked or has expired | signs in again with another token |
 | `4002` | the token is good, and the issuer's word for whoever holds it has run out (see Sessions), or it is a runner's and its org has closed (see Limits on an org); the same as a 401 with `"needs": "proof"` | keeps the token, shows a fresh ID token if it is the person's app, and otherwise opens the stream again every few seconds until it is let in |
 | `1013` | the server could not look the token up just now, or it is a person's and their org has closed | opens the stream again shortly |
+
+### Extensions
+
+An extension is an outside service that works with an org through this API. The server keeps its name, its tokens
+and which agents it is on for, and knows nothing of what it does. A server with none behaves as one that never heard
+of them.
+
+- `GET /v1/extensions` → `{"extensions": [{"id", "name", "created_at"}]}`: the org's extensions. An extension is
+  shown only itself.
+- `POST /v1/extensions {"name", "days"?}`, by an org admin → the extension, with `token`: its first token, as
+  `POST /v1/tokens` answers. A name is 1 to 32 lower-case letters, digits and hyphens, a letter first; 409 if the org
+  has one of that name.
+- `POST /v1/extensions/{id}/tokens {"label"?, "days"?}`, by an org admin → another token for it. An extension makes
+  itself the next one with `POST /v1/tokens`, as any holder does.
+- `POST /v1/extensions/{id}/remove`, by an org admin: every token of its is revoked and it reads nothing more. Its
+  name can be given again, to an extension that starts on for nobody.
+- `GET /v1/agents/{id}/extensions`, by the agent's owner → `{"extensions": [{"agent", "extension", "on",
+  "settings", "updated_at"}]}`.
+- `POST /v1/agents/{id}/extensions/{name} {"on", "settings"?}`, by the agent's owner → that switch. `settings` is a
+  JSON object of at most 65536 bytes that the extension gives a meaning to; the server stores it and never reads it,
+  and without it the settings stay as they were. The agent is logged as changed (`actor.changed`), so its runner
+  starts its next turn in a new session.
+- `GET /v1/extensions/agents`, by an extension → `{"agents": [...]}`: the switches that are on for it.
+
+An extension's token starts with `harbor_s_`. It reads with the eyes of the agents the extension is on for:
+`/v1/events`, `/v1/stream` and `/v1/tasks` give it what those agents may read by the reading rule, and nothing else.
+On for nobody, it reads no conversation. A stream carries an agent from when the switch is heard; what was said
+before is read with `/v1/events`. It posts nothing: every route that posts as someone answers 403. `GET /v1/me`
+answers `{"org", "extension", "name", "agents"}`.
+
+Where the server asks an issuer again (Sessions), an extension's token is not held to it, as no person answers for
+it. An org's admin made it, and can revoke it or remove the extension.
 
 ### Admin
 

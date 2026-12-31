@@ -221,11 +221,34 @@ diesel::table! {
         organization_id -> Uuid,
         person_id -> Nullable<Uuid>,
         runner_id -> Nullable<Uuid>,
+        extension_id -> Nullable<Uuid>,
         label -> Text,
         last_six -> Nullable<Text>,
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    extension (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        name -> Text,
+        created_at -> Timestamptz,
+        removed_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    agent_extension (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        extension_id -> Uuid,
+        actor_id -> Uuid,
+        enabled -> Bool,
+        settings -> Jsonb,
+        updated_at -> Timestamptz,
     }
 }
 
@@ -242,6 +265,7 @@ diesel::joinable!(token -> organization (organization_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     actor,
+    agent_extension,
     allowed_email,
     audit,
     audit_head,
@@ -250,6 +274,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     conversation_member,
     enrolment,
     event,
+    extension,
     invite,
     organization,
     proof,

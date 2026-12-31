@@ -66,6 +66,7 @@ use uuid::Uuid;
 use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, audit, body, db, hash_token, new_token};
 
 mod accounts;
+mod extensions;
 pub(crate) use accounts::email;
 
 type Ctx = State<Arc<App>>;
@@ -121,6 +122,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/people", get(admin_people).post(admin_person))
         .route("/v1/admin/orgs/{id}/people/{person}/name", post(admin_name_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
+        .route("/v1/extensions", get(extensions::extensions).post(extensions::new_extension))
+        .route("/v1/extensions/agents", get(extensions::served))
+        .route("/v1/extensions/{id}/tokens", post(extensions::new_extension_token))
+        .route("/v1/extensions/{id}/remove", post(extensions::remove_extension))
+        .route("/v1/agents/{id}/extensions", get(extensions::agent_extensions))
+        .route("/v1/agents/{id}/extensions/{name}", post(extensions::set_agent_extension))
         .route("/v1/tokens", get(my_tokens).post(new_my_token))
         .route("/v1/tokens/{id}/revoke", post(revoke_my_token))
         .route("/v1/tokens/revoke-all", post(revoke_all_my_tokens))
@@ -383,13 +390,15 @@ fn instructions(s: &str) -> Result<&str, ApiError> {
     }
 }
 
-/// Whose eyes the caller reads with: a person's own, or for a runner those of the agents it hosts.
+/// Whose eyes the caller reads with: a person's own, for a runner those of the agents it hosts, and for an extension
+/// those of the agents it is on for.
 async fn readers(app: &App, p: Principal) -> Result<Vec<Uuid>, ApiError> {
     Ok(match p.who {
         Who::Person(id) => vec![id],
         Who::Runner(r) => {
             app.directory(p.org).await?.by_id.values().filter(|a| a.runner_id == Some(r)).map(|a| a.id).collect()
         }
+        Who::Service(x) => db::served(&app.pool, p.org, x).await?,
     })
 }
 
@@ -399,6 +408,7 @@ async fn stream_readers(app: &App, p: Principal) -> Result<Vec<Uuid>, diesel::re
     match p.who {
         Who::Person(id) => Ok(vec![id]),
         Who::Runner(r) => db::hosted(&app.pool, p.org, r).await,
+        Who::Service(x) => db::served(&app.pool, p.org, x).await,
     }
 }
 
@@ -415,6 +425,7 @@ async fn sender(app: &App, p: Principal, as_: Option<&str>) -> Result<Arc<db::Ac
             .filter(|a| a.removed_at.is_none())
             .ok_or(ApiError::new(401, "that person is gone")),
         (Who::Person(_), Some(_)) => Err(ApiError::new(403, "a person posts as themself")),
+        (Who::Service(_), _) => Err(ApiError::new(403, "an extension reads, and posts nothing")),
         (Who::Runner(_), None) => Err(ApiError::new(422, "a runner must say which agent it posts as")),
         (Who::Runner(r), Some(agent)) => {
             let agent = id(agent)?;
@@ -834,6 +845,11 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
             agents.sort_by(|a, b| a.handle.cmp(&b.handle));
             let it = db::runner_by_id(&app.pool, p.org, id, app.limits.silent()).await?;
             json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "open_to_org": it.as_ref().is_some_and(|r| r.open_to_org), "keys_only": it.as_ref().is_some_and(|r| r.keys_only), "agents": agents})
+        }
+        Who::Service(id) => {
+            let it = db::extension_by_id(&app.pool, p.org, id).await?;
+            let agents = db::served(&app.pool, p.org, id).await?;
+            json!({"org": p.org, "extension": id, "name": it.map(|x| x.name), "agents": agents})
         }
     };
     me["org_slug"] = json!(org_slug);
@@ -1707,9 +1723,14 @@ async fn issue(
         }
         e => e.into(),
     })?;
-    let whose = if matches!(who, Who::Runner(_)) { "that runner" } else { "that person" };
+    let whose = match who {
+        Who::Person(_) => "that person",
+        Who::Runner(_) => "that runner",
+        Who::Service(_) => "that extension",
+    };
     match t {
         db::Stored::Made(t) => Ok((token, t)),
+        db::Stored::Removed if matches!(who, Who::Service(_)) => Err(ApiError::new(403, "that extension was removed")),
         // Removed between the look above and the writing: the removal has revoked every token, and this is not one more.
         db::Stored::Removed if matches!(who, Who::Runner(_)) => Err(ApiError::new(403, "that runner was removed")),
         db::Stored::Removed => Err(ApiError::new(403, "that person was removed from the space")),
@@ -1791,7 +1812,7 @@ async fn my_tokens(State(app): Ctx, p: Principal, Query(q): Query<Which>) -> Rep
 fn most_tokens(who: Who) -> i64 {
     match who {
         Who::Person(_) => 50,
-        Who::Runner(_) => 5,
+        Who::Runner(_) | Who::Service(_) => 5,
     }
 }
 
@@ -2075,8 +2096,9 @@ async fn pump(
                             if f.seq > 0 {
                                 last = f.seq;
                             }
-                            // One of the caller's actors was added or removed, or a runner may host a new agent.
-                            let moved = f.about.is_some_and(|a| scope.actors.contains(&a) || (f.conversation.is_none() && matches!(p.who, Who::Runner(_))));
+                            // One of the caller's actors was added or removed, or a runner may host a new agent, or an extension
+                            // may be on for one more or one fewer.
+                            let moved = f.about.is_some_and(|a| scope.actors.contains(&a) || (f.conversation.is_none() && matches!(p.who, Who::Runner(_) | Who::Service(_))));
                             let stranger = f.conversation.is_some_and(|c| !scope.knows(c) && !strangers.contains(&c));
                             if moved || stranger {
                                 let readers = stream_readers(&app, p).await?;
