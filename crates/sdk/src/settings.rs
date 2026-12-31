@@ -202,7 +202,7 @@ pub const OPTIONS: &[Opt] = &[
         kind: "choice",
         choices: SHARED_KEYS,
         title: "Key for your own agent program",
-        help: "For a runner shared with the org whose agent program is a command line of your own: the API key that program runs on. A shared runner does not start it until you say which. Empty says none.",
+        help: "For a runner shared with the space whose agent program is a command line of your own: the API key that program runs on. A shared runner does not start it until you say which. Empty says none.",
     },
 ];
 

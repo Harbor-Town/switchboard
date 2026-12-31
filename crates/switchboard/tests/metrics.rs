@@ -85,7 +85,7 @@ async fn an_open_stream_is_counted_while_it_is_open() {
     assert_eq!(value(&text, "sb_streams_opened_total "), 1.0);
     assert_eq!(value(&text, "sb_orgs_live "), 1.0);
     drop(stream);
-    assert_eq!(until(&server, "sb_orgs_live ", 0.0).await, 0.0, "an org nobody is reading is not live");
+    assert_eq!(until(&server, "sb_orgs_live ", 0.0).await, 0.0, "a space nobody is reading is not live");
     assert_eq!(value(&server.metrics().await, "sb_streams_opened_total "), 1.0);
 }
 

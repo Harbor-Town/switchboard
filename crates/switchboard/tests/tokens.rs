@@ -133,7 +133,7 @@ async fn a_runners_tokens_are_all_revoked_by_its_owner_or_an_org_admin_and_no_on
     let (id, runner) = (made["id"].as_str().unwrap(), Client::new(org.url(), made["token"].as_str().unwrap()));
     let copy = another(&org, &runner).await;
 
-    let refused = "you can revoke your own tokens and those of a runner you own; an admin of the org, anyone's";
+    let refused = "you can revoke your own tokens and those of a runner you own; an admin of the space, anyone's";
     assert_eq!(carol.post("/v1/tokens/revoke-all", json!({"runner": id})).await.fails(403), refused);
     assert_eq!(carol.post("/v1/tokens/revoke-all", json!({"person": bob_id})).await.fails(403), refused);
     assert_eq!(org.runner.post("/v1/tokens/revoke-all", json!({"runner": id})).await.fails(403), refused);

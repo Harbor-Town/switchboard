@@ -373,7 +373,7 @@ async fn prompt(
 ) -> Result<&'static str> {
     let text = prompt_text(blocks);
     let agent = s.agent.clone().context(if h.agents().is_empty() {
-        "this org has no agents yet"
+        "this space has no agents yet"
     } else {
         "this chat has no agent yet: pick one with the Agent option, then send the prompt again"
     })?;
@@ -535,7 +535,7 @@ pub async fn serve(settings: impl Fn() -> Result<Settings>) -> Result<()> {
                     let h = harbor.as_ref().context("no session yet")?;
                     let s = sessions.get_mut(params["sessionId"].as_str().unwrap_or_default()).context("no such session")?;
                     let value = params["value"].as_str().unwrap_or_default();
-                    let Some(agent) = h.find(value).filter(|a| a.agent && params["configId"] == "agent") else { bail!("the only option is `agent`, set to one of this org's agents") };
+                    let Some(agent) = h.find(value).filter(|a| a.agent && params["configId"] == "agent") else { bail!("the only option is `agent`, set to one of this space's agents") };
                     if let Some(with) = s.agent.as_ref().filter(|with| s.fixed && **with != agent.id) {
                         let with = h.find(with).map_or_else(|| with.clone(), |a| a.handle);
                         bail!("this chat is with @{with}; open a new chat to talk to @{}", agent.handle);

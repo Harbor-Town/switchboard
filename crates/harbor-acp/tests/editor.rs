@@ -437,6 +437,6 @@ async fn a_prompt_while_asks_are_paused_is_refused_with_why() {
     let (updates, done) = editor.answer(id, |_| false).await;
     assert_eq!(
         (updates, done.unwrap_err()["message"].as_str()),
-        (vec![], Some("423 asking agents is paused in this org: back on Monday"))
+        (vec![], Some("423 asking agents is paused in this space: back on Monday"))
     );
 }

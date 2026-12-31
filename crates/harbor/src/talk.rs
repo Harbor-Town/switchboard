@@ -40,7 +40,7 @@ async fn agent(api: &Client, handle: &str) -> Result<Agent> {
     let Some(found) = harbor_sdk::meant(agents(), "handle", handle) else {
         let all: Vec<_> = agents().filter_map(|a| a["handle"].as_str()).map(|h| format!("@{h}")).collect();
         if all.is_empty() {
-            bail!("there is no agent @{handle}: your organization has no agents yet");
+            bail!("there is no agent @{handle}: your space has no agents yet");
         }
         bail!("there is no agent @{handle}. There is {}", all.join(", "));
     };
@@ -504,7 +504,7 @@ pub async fn agents(args: Vec<String>, here: bool) -> Result<()> {
         ]);
     }
     if rows.is_empty() {
-        eprintln!("Your organization has no agents yet.");
+        eprintln!("Your space has no agents yet.");
     }
     let wide = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
     let (a, b, c) = (wide(0), wide(1), wide(2));

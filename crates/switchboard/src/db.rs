@@ -277,9 +277,9 @@ impl Refusal {
             Refusal::StopAsked => (409, "the task was already asked to stop"),
             Refusal::StopWhichTask => (422, "say which task to stop"),
             Refusal::AsksPaused => {
-                (423, "asking agents is paused in this org, so no agent can be asked anything until it resumes")
+                (423, "asking agents is paused in this space, so no agent can be asked anything until it resumes")
             }
-            Refusal::OrgFull => (403, "this org has no room for more people"),
+            Refusal::OrgFull => (403, "this space has no room for more people"),
             Refusal::SenderNotInConversation => (403, "the sender is not in that conversation"),
             Refusal::AddresseeNotInConversation => {
                 (422, "everyone a message is addressed to must be in the conversation")

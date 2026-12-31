@@ -11,7 +11,7 @@ pub async fn an_agent_is_owned_by_its_maker_and_hosted_by_the_runner_named(t: Ta
     assert_eq!((&made["kind"], &made["owner"], &made["runner"]), (&json!("agent"), &json!(org.me_id), &json!(org.runner_id)));
     assert_eq!((&made["harness"], &made["model"]), (&json!("claude"), &json!("opus")));
     let changed = org.log().await.into_iter().last().unwrap();
-    assert_eq!((&changed["kind"], &changed["body"]["handle"]), (&json!("actor.changed"), &json!("fox")), "the org hears of it on the stream");
+    assert_eq!((&changed["kind"], &changed["body"]["handle"]), (&json!("actor.changed"), &json!("fox")), "the space hears of it on the stream");
     assert_eq!((&changed["actor"], changed.get("conversation").filter(|c| !c.is_null())), (&json!(org.me_id), None));
 }
 
@@ -70,7 +70,7 @@ pub async fn startup_gives_the_runner_the_instructions_the_directory_does_not_sh
     let fox = org.agent_with(json!({"handle": "fox", "instructions": "Be brief."})).await.ok()["id"].as_str().unwrap().to_owned();
     assert_eq!(org.runner.get(&format!("/v1/agents/{fox}/startup")).await.ok()["instructions"], "Be brief.");
     let dir = org.me.get("/v1/directory").await.ok().to_string();
-    assert!(!dir.contains("Be brief."), "instructions are for the runner, not the org: {dir}");
+    assert!(!dir.contains("Be brief."), "instructions are for the runner, not the space: {dir}");
     let log = serde_json::to_string(&org.log().await).unwrap();
     assert!(!log.contains("Be brief."), "nor the log: {log}");
 }

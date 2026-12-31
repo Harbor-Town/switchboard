@@ -139,7 +139,7 @@ pub fn decide_shared(
     env: impl Fn(&str) -> Option<String>,
     kept: impl Fn(&str) -> Option<String>,
 ) -> Result<Given, String> {
-    const SHARED: &str = "my runner is shared with the org";
+    const SHARED: &str = "my runner is shared with the space";
     let in_env = |k: &str| env(k).is_some_and(|value| gives_a_key(k, &value));
     let is_kept = |k: &str| kept(k).filter(|value| !SWITCHES.contains(&k) && gives_a_key(k, value));
     let harness = which(cmd);
@@ -607,7 +607,7 @@ mod tests {
         // Kept or in the environment, it is the same.
         for said in [decide_shared(&cmd, None, held(env), |_| None), decide_shared(&cmd, None, |_| None, held(env))] {
             let said = said.unwrap_err();
-            assert!(said.starts_with("my runner is shared with the org"), "{said}");
+            assert!(said.starts_with("my runner is shared with the space"), "{said}");
             assert!(says.iter().all(|word| said.contains(word)), "{said}");
         }
     }

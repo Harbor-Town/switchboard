@@ -138,7 +138,7 @@ pub fn ask(question: &str, default: &str) -> Result<String> {
 
 /// One of these, by its number or its name.
 fn choose(slugs: &[String]) -> Result<String> {
-    println!("You are in more than one organization:");
+    println!("You are in more than one space:");
     for (n, slug) in slugs.iter().enumerate() {
         println!("  {}  {slug}", n + 1);
     }
@@ -178,12 +178,12 @@ struct New {
 
 /// Make an organization at Harbor's site for someone in none. Gives its slug and where its switchboard is.
 async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, new: &New) -> Result<(String, String)> {
-    println!("\n{email} is new to Harbor. Your organization is where you, your agents and anyone you invite talk.");
+    println!("\n{email} is new to Harbor. Your space is where you, your agents and anyone you invite talk.");
     let given = |said: &Option<String>, question: &str, default: &str| match said {
         Some(said) => Ok(said.clone()),
         None => ask(question, default),
     };
-    let organization = given(&new.organization, "Name your organization", "")?;
+    let organization = given(&new.organization, "Name your space", "")?;
     let name = given(&new.name, "Your name", "")?;
     let mut handle = given(&new.handle, "Your handle, which others mention you by", &mailbox_handle(email))?;
     let mut slug = plain(&organization, 63);
@@ -205,14 +205,14 @@ async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, n
                 return Ok((slug.to_owned(), url.to_owned()));
             }
             409 => {
-                println!("There is an organization called {slug} already.");
+                println!("There is a space called {slug} already.");
                 slug = ask("Another short name, in a-z, 0-9 and dashes", "")?;
             }
             400 | 422 if new.handle.is_none() && why.to_lowercase().contains("handle") => {
                 println!("{why}");
                 handle = ask("Your handle", "")?;
             }
-            _ => bail!("Harbor did not make the organization: {status} {why}"),
+            _ => bail!("Harbor did not make the space: {status} {why}"),
         }
     }
 }
@@ -321,17 +321,21 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
         let (status, found) = answer(http.get(format!("{site}/api/orgs")).bearer_auth(&id_token), "Harbor").await?;
         let orgs = found["orgs"]
             .as_array()
-            .with_context(|| format!("Harbor would not say which organizations you are in ({status})"))?;
+            .with_context(|| format!("Harbor would not say which spaces you are in ({status})"))?;
         let email = found["email"].as_str().unwrap_or("your email");
         if orgs.is_empty() {
             if invited_only {
-                bail!("{email} is not in an organization on Harbor yet. {}", who_invites());
+                bail!("{email} is not in a space on Harbor yet. {}", who_invites());
             }
             // Whoever says which one they mean is not put in another. `harbor setup` says it for them, as the one they
             // were signed in to: it may be gone.
-            if let Some(org) = org.as_ref().filter(|_| new.organization.is_none()) {
+            if let Some(org) = &org {
+                // What it was called says more than its id, which nobody typed.
+                let kept = before.as_ref().filter(|p| p["org_id"] == org.as_str()).and_then(|p| p["org"].as_str());
+                let org = kept.unwrap_or(org);
+                let first = if before.is_some() { "run `harbor logout`, and then" } else { "run" };
                 bail!(
-                    "{email} is not in the organization {org}, or in any other. To start with a new one, run `harbor logout` and then this again without --org"
+                    "{email} is not in the space {org}, or in any other. To start with a new one, {first} this again without --org"
                 );
             }
             // One is made as it is asked for in the command. Without that the site makes one by itself, if it is one
@@ -355,9 +359,8 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
                 None => choose(&slugs)?,
             };
             // By its id, as this computer keeps it, or by the name someone typed.
-            let its = harbor_sdk::meant(orgs, "slug", &slug).with_context(|| {
-                format!("you are not in an organization called {slug}; you are in: {}", slugs.join(", "))
-            })?;
+            let its = harbor_sdk::meant(orgs, "slug", &slug)
+                .with_context(|| format!("you are not in a space called {slug}; you are in: {}", slugs.join(", ")))?;
             let id = its["id"].as_str().unwrap_or(&slug).to_owned();
             if let Some(url) = its["url"].as_str() {
                 at = url.to_owned();

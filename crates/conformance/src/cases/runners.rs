@@ -36,7 +36,7 @@ pub async fn a_bad_runner_is_not_made(t: Target) {
     org.me.post("/v1/runners", json!({"name": "  "})).await.fails(422);
     org.me.post("/v1/runners", json!({"name": "laptop", "days": 0})).await.fails(422);
     org.me.post("/v1/runners", json!({"name": "laptop", "owner": bob})).await.fails(422);
-    assert_eq!(listed(&org.me).await.len(), 1, "only the one the org began with");
+    assert_eq!(listed(&org.me).await.len(), 1, "only the one the space began with");
 }
 
 pub async fn a_person_has_only_so_many_runners(t: Target) {

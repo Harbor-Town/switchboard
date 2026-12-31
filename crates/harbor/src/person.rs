@@ -135,7 +135,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
         let shared = take_flag(&mut args, "--shared");
         // Said, since a flag this does not know is passed over, and the runner made would be closed.
         if take_flag(&mut args, "--open-to-org") {
-            bail!("--open-to-org is now --shared: a runner the whole org asks, which runs on API keys alone");
+            bail!("--open-to-org is now --shared: a runner the whole space asks, which runs on API keys alone");
         }
         let days: Option<i64> =
             take(&mut args, "--days").map(|d| d.parse()).transpose().context("--days takes a number")?;
@@ -566,7 +566,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
             let handle = args.first().context("harbor remove <handle>")?;
             let id = id_of(handle).await?;
             call(http.post(format!("{url}/v1/people/{id}/remove")).bearer_auth(token).json(&json!({}))).await?;
-            println!("@{handle} is removed from the org; their tokens no longer work");
+            println!("@{handle} is removed from the space; their tokens no longer work");
         }
         _ => bail!("there is no command `{cmd}`. `harbor help` lists them"),
     }

@@ -122,7 +122,7 @@ pub async fn a_runner_is_here_once_its_stream_has_opened(t: Target) {
     let _stream = org.runner.stream(None).await;
     assert_eq!(here(&org).await, [("local".to_owned(), true), ("spare".to_owned(), false)]);
     let elsewhere = Org::new(&t).await;
-    assert_eq!(here(&elsewhere).await, [("local".to_owned(), false)], "another org's runners are its own");
+    assert_eq!(here(&elsewhere).await, [("local".to_owned(), false)], "another space's runners are its own");
 }
 
 pub async fn a_runner_is_gone_as_soon_as_its_stream_closes(t: Target) {

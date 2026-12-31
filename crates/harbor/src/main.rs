@@ -46,18 +46,18 @@ You:
   harbor acp [--agent <agent>]               Harbor in an editor that speaks ACP: the command to give the editor
   A script or a build server sets HARBOR_URL and HARBOR_TOKEN instead of signing in (`harbor token new`).
 
-Your organization:
+Your space:
   harbor agent <handle> [--runner <name>]    make an agent on a runner of yours
   harbor set <handle>, rename <old> <new>    change an agent
   harbor groups                              the groups you are in
   harbor group new|add|remove|leave <group>  make one, and change who is in it
   harbor computers                           the computers agents run on
   harbor computer add|remove <name>          the line that makes another computer yours, or take one away
-  harbor people, role, remove                the people in your organization
+  harbor people, role, remove                the people in your space
   harbor invite <email>, invites             let someone in, and who was
   harbor tokens, token new|revoke, rotate    the tokens you are signed in with
   harbor account delete                      delete your own account here
-  harbor tail, get <path>                    the organization's events as they happen, and any API path
+  harbor tail, get <path>                    the space's events as they happen, and any API path
   harbor init, send <agent> <text...>        for a switchboard being developed on: sign in through a .harbor.json in
                                              this folder, and watch every event of a turn. Where you are signed in
                                              too, `harbor <command> --here` uses the folder's
@@ -69,7 +69,7 @@ The runner on this machine, which hosts agents:
   harbor runner login|logout|run|config|key|sign-in|probe
 
 The switchboard on this machine, for whoever runs the server (with sudo):
-  harbor org add <slug> [--name <name>]      make an organization
+  harbor org add <slug> [--name <name>]      make a space
   harbor admin|member add <email>... --org <slug or id> [--bring-back]
                                              let them in; --bring-back, those who were removed too
   harbor audit export [--day <yyyy-mm-dd>]   print the audit log

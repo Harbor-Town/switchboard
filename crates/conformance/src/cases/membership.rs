@@ -220,7 +220,7 @@ pub async fn what_is_unread_is_kept_and_only_moves_forward(t: Target) {
     assert_eq!(org.me.put(&read_to, json!({"seq": at(1)})).await.ok(), json!({"last_read_seq": at(1)}));
     assert_eq!(listed(&org.me, &plan).await.unwrap()["unread"], 1);
     assert_eq!(org.me.put(&read_to, json!({"seq": at(0)})).await.ok(), json!({"last_read_seq": at(1)}), "it never moves back");
-    assert_eq!(org.me.put(&read_to, json!({"seq": i64::MAX})).await.ok(), json!({"last_read_seq": at(2)}), "nor past the org's newest event");
+    assert_eq!(org.me.put(&read_to, json!({"seq": i64::MAX})).await.ok(), json!({"last_read_seq": at(2)}), "nor past the space's newest event");
     assert_eq!(listed(&org.me, &plan).await.unwrap()["unread"], 0);
     assert_eq!(listed(&bob, &plan).await.unwrap()["unread"], 1, "each member has their own");
 

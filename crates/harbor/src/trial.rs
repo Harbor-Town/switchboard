@@ -210,13 +210,13 @@ async fn begin(http: &reqwest::Client, no_browser: bool, before: Option<Value>) 
         println!("\n{}", words(&trial));
         return Ok(false);
     }
-    let org = trial["organization"]["id"].as_str().context("Harbor did not say which organization it made")?;
+    let org = trial["organization"]["id"].as_str().context("Harbor did not say which space it made")?;
     let label = json!({"label": format!("harbor on {}", machine())});
     let got = match sign_in(http, &at, Some(&id_token), Some(org), label).await? {
         Answer::In(got) => got,
         Answer::Refused(status, why) => bail!("the switchboard would not sign you in: {status} {why}"),
         Answer::WhichOrg(_) | Answer::Handle { .. } => {
-            bail!("the switchboard does not know your new organization yet. Run `harbor try` again")
+            bail!("the switchboard does not know your new space yet. Run `harbor try` again")
         }
     };
     seat::keep(&at, &got, Some(&site), before).await?;

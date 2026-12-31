@@ -124,7 +124,7 @@ pub async fn a_bad_token_asked_of_the_admin_is_not_made(t: Target) {
         ("for a person and a runner", json!({"person": "ME", "runner": "RUNNER"}), 422),
         ("for a handle", json!({"person": "me"}), 422),
         ("for an agent", json!({"person": "AGENT"}), 422),
-        ("for someone in another org", json!({"person": "ELSEWHERE"}), 404),
+        ("for someone in another space", json!({"person": "ELSEWHERE"}), 404),
         ("for 366 days", json!({"person": "ME", "days": 366}), 422),
         ("with a label too long", json!({"person": "ME", "label": "x".repeat(101)}), 422),
     ];

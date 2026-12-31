@@ -52,10 +52,10 @@ async fn person(
             Ok((Client::new(url, token, None), id.to_owned(), a))
         }
         Answer::WhichOrg(slugs) => {
-            bail!("you are in more than one org; say which this runner is for with --org: {}", slugs.join(", "))
+            bail!("you are in more than one space; say which this runner is for with --org: {}", slugs.join(", "))
         }
         Answer::Handle { .. } => bail!(
-            "you have not joined an org on this switchboard yet. Accept your invite in the Harbor app or with `harbor login` first, then run this again"
+            "you have not joined a space on this switchboard yet. Accept your invite in the Harbor app or with `harbor login` first, then run this again"
         ),
         Answer::Refused(403, why) if invited_only && not_invited(&why) => {
             bail!("the switchboard would not sign you in: {why}. {}", who_invites())
@@ -200,7 +200,7 @@ pub async fn login(
     );
     if shared {
         println!(
-            "It is shared with the org: anyone in it may ask its agents, and they are started on API keys alone. Give it one with `harbor runner key set <harness>`."
+            "It is shared with the space: anyone in it may ask its agents, and they are started on API keys alone. Give it one with `harbor runner key set <harness>`."
         );
     }
     Ok(())
