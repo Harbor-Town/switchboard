@@ -147,13 +147,16 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
     if !args.iter().any(|a| a == "--url")
         && let Some(before) = seat::signed_in().unwrap_or_default()
     {
+        let new = args.iter().any(|a| a == "--organization");
         let mut again = |flag: &str, value: &Value| {
             if let Some(value) = value.as_str().filter(|_| !args.iter().any(|a| a == flag)) {
                 args.extend([flag.to_owned(), value.to_owned()]);
             }
         };
-        // What 0.4.2 and before kept has only its name.
-        again("--org", if before["org_id"].is_string() { &before["org_id"] } else { &before["org"] });
+        // What 0.4.2 and before kept has only its name. Someone who names a new one does not mean the one before.
+        if !new {
+            again("--org", if before["org_id"].is_string() { &before["org_id"] } else { &before["org"] });
+        }
         if !before["url"].as_str().is_some_and(harbor_sdk::signin::is_harbors) {
             again("--url", &before["url"]);
         }
