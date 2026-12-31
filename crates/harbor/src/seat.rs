@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use harbor_sdk::secret::{self, Kept};
 use harbor_sdk::signin::{
-    Answer, For, answer, by_invitation, machine, not_invited, sign_in, site_may_ask, who, who_invites,
+    Answer, For, NoSpace, answer, by_invitation, machine, not_invited, said as told, sign_in, site_may_ask, space, who,
+    who_invites,
 };
 use harbor_sdk::{Client, Error, settings, shown};
 use serde_json::{Value, json};
@@ -175,21 +176,6 @@ struct New {
     handle: Option<String>,
 }
 
-/// Have Harbor's site make a space for someone in no organization, which is an organization of one. The site chooses
-/// what it is called, and gives someone who has one that same one. Gives its id and where its switchboard is.
-async fn space(http: &reqwest::Client, site: &str, id_token: &str) -> Result<(String, String)> {
-    let (status, said) = answer(http.post(format!("{site}/api/space")).bearer_auth(id_token), "Harbor")
-        .await
-        .context("run `harbor login` again")?;
-    match (status, said["id"].as_str(), said["url"].as_str()) {
-        (200..=299, Some(id), Some(url)) => Ok((id.to_owned(), url.to_owned())),
-        _ => {
-            let why = said["message"].as_str().or(said["statusMessage"].as_str()).unwrap_or_default();
-            bail!("Harbor could not set you up: {status} {why}. Run `harbor login` again")
-        }
-    }
-}
-
 /// Make an organization at Harbor's site for someone in none. Gives its slug and where its switchboard is.
 async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, new: &New) -> Result<(String, String)> {
     println!("\n{email} is new to Harbor. Your organization is where you, your agents and anyone you invite talk.");
@@ -210,7 +196,7 @@ async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, n
             answer(http.post(format!("{site}/api/organizations")).bearer_auth(id_token).json(&body), "Harbor")
                 .await
                 .context("if it was made all the same, `harbor login` will find it")?;
-        let why = said["message"].as_str().or(said["statusMessage"].as_str()).unwrap_or_default();
+        let why = told(&said).unwrap_or_default();
         match status {
             200..=299 => {
                 let (Some(slug), Some(url)) = (said["slug"].as_str(), said["url"].as_str()) else {
@@ -341,15 +327,22 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             if invited_only {
                 bail!("{email} is not in an organization on Harbor yet. {}", who_invites());
             }
-            // Whoever says which one they mean is not put in another.
-            if let Some(org) = &org {
-                bail!("{email} is not in an organization called {org}, or in any other");
+            // Whoever says which one they mean is not put in another. `harbor setup` says it for them, as the one they
+            // were signed in to: it may be gone.
+            if let Some(org) = org.as_ref().filter(|_| new.organization.is_none()) {
+                bail!(
+                    "{email} is not in the organization {org}, or in any other. To start with a new one, run `harbor logout` and then this again without --org"
+                );
             }
             // One is made as it is asked for in the command. Without that the site makes one by itself, if it is one
             // that does: an older one does not say so, and what to call it is asked here.
             let named = new.organization.is_some() || new.name.is_some() || new.handle.is_some();
             let (its, url) = if config["spaces"] == true && !named {
-                space(&http, &site, &id_token).await?
+                match space(&http, &site, &id_token).await {
+                    Ok(space) => (space.id, space.url),
+                    Err(NoSpace { why, again: true }) => bail!("{why} Run `harbor login` again"),
+                    Err(NoSpace { why, .. }) => bail!("{why}"),
+                }
             } else {
                 make(&http, &site, &id_token, email, &new).await?
             };

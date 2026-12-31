@@ -47,7 +47,7 @@ async fn asked(http: &reqwest::Client, site: &str, token: &str, begin: bool) -> 
 }
 
 fn why(said: &Value) -> &str {
-    said["message"].as_str().or(said["statusMessage"].as_str()).unwrap_or("it did not say why")
+    harbor_sdk::signin::said(said).unwrap_or("it did not say why")
 }
 
 /// What came of asking the site to begin a trial, or to go on with one.

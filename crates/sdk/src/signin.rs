@@ -66,6 +66,55 @@ fn plain(v: Value) -> Value {
     }
 }
 
+/// What a site said was wrong, if it said anything.
+pub fn said(body: &Value) -> Option<&str> {
+    body["message"].as_str().or(body["statusMessage"].as_str()).filter(|s| !s.is_empty())
+}
+
+/// A space the site made: an organization of one, which it named itself.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Space {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    /// Where its switchboard is.
+    pub url: String,
+}
+
+/// Why there is none.
+#[derive(Debug)]
+pub struct NoSpace {
+    /// A sentence to show.
+    pub why: String,
+    /// Signing in again may well give one.
+    pub again: bool,
+}
+
+/// Have the site make a space for whoever this ID token is for, who is in no organization. They are asked nothing.
+/// Someone who has one is given that one, so where the answer is lost or cut short it is asked for again, for some ten
+/// seconds: ending there would cost them another mailed code.
+pub async fn space(http: &reqwest::Client, site: &str, id_token: &str) -> std::result::Result<Space, NoSpace> {
+    let mut waits = [0, 1, 3, 6].into_iter();
+    loop {
+        let asked = answer(http.post(format!("{site}/api/space")).bearer_auth(id_token), "Harbor").await;
+        let why = match asked {
+            Ok((200..=299, body)) => match serde_json::from_value::<Space>(body) {
+                Ok(space) if !space.id.is_empty() && !space.url.is_empty() => return Ok(space),
+                _ => "Harbor did not say where your space is.".to_owned(),
+            },
+            Ok((401, _)) => return Err(NoSpace { why: "That sign-in has run out.".to_owned(), again: true }),
+            Ok((status @ 300..=499, body)) => {
+                let why = said(&body).map_or_else(|| format!("Harbor could not set you up ({status})."), str::to_owned);
+                return Err(NoSpace { why, again: false });
+            }
+            Ok((status, _)) => format!("Harbor could not set you up just now ({status})."),
+            Err(e) => format!("{e:#}."),
+        };
+        let Some(wait) = waits.next() else { return Err(NoSpace { why, again: true }) };
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
 /// Whether this address is hosted Harbor's own.
 pub fn is_harbors(url: &str) -> bool {
     reqwest::Url::parse(url)
@@ -331,6 +380,38 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// A site that gives these answers to whoever asks for a space, one after the other, and then none.
+    async fn site(answers: &'static [(u16, &'static str)]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let at = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", at.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (status, body) in answers {
+                let (mut to, _) = at.accept().await.unwrap();
+                let _ = to.read(&mut [0u8; 4096]).await;
+                let head =
+                    format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                to.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[rstest]
+    #[case::lost_once(&[(502, ""), (200, r#"{"id":"s","slug":"ann","name":"Ann","url":"u"}"#)], Ok("s"))]
+    #[case::cut_short_once(&[(200, ""), (200, r#"{"id":"s","slug":"ann","name":"Ann","url":"u"}"#)], Ok("s"))]
+    #[case::refused(&[(429, r#"{"message":"Not today."}"#)], Err(("Not today.", false)))]
+    #[case::refused_without_a_word(&[(403, r#"{"message":""}"#)], Err(("Harbor could not set you up (403).", false)))]
+    #[case::too_late(&[(401, "")], Err(("That sign-in has run out.", true)))]
+    #[tokio::test]
+    async fn a_space_is_asked_for_again_when_its_answer_is_lost_and_not_when_it_is_refused(
+        #[case] answers: &'static [(u16, &'static str)],
+        #[case] comes: std::result::Result<&str, (&str, bool)>,
+    ) {
+        let got = space(&crate::tls::client(), &site(answers).await, "token").await;
+        assert_eq!(got.as_ref().map(|s| s.id.as_str()).map_err(|n| (n.why.as_str(), n.again)), comes);
+    }
 
     #[rstest]
     #[case("https://harbor.town", "https://switchboard.harbor.town", true)]

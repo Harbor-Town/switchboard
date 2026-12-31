@@ -26,6 +26,10 @@ fn in_env() -> Kept {
     Kept::Env
 }
 
+/// What `bwrap` is given to see whether the sandbox agents run in on Linux starts here, as some systems keep it from
+/// starting. `install/computer.sh` tries the same.
+pub const TRIES_BUBBLEWRAP: [&str; 8] = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"];
+
 /// The settings file's format, written in every file as `version`. It goes up when a file written by this program
 /// could be misread by an older one, and a file that says a later one is refused instead of being guessed at.
 pub const VERSION: u32 = 1;
