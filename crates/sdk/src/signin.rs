@@ -89,12 +89,13 @@ pub struct NoSpace {
 }
 
 /// Have the site make a space for whoever this ID token is for, who is in no organization. They are asked nothing.
-/// Someone who has one is given that one, so where the answer is lost or cut short it is asked for again, for some ten
-/// seconds: ending there would cost them another mailed code.
+/// Someone who has one is given that one, so where the answer is lost or cut short it is asked for again a few times:
+/// ending there would cost them another mailed code.
 pub async fn space(http: &reqwest::Client, site: &str, id_token: &str) -> std::result::Result<Space, NoSpace> {
     let mut waits = [0, 1, 3, 6].into_iter();
     loop {
-        let asked = answer(http.post(format!("{site}/api/space")).bearer_auth(id_token), "Harbor").await;
+        let request = http.post(format!("{site}/api/space")).bearer_auth(id_token).timeout(Duration::from_secs(20));
+        let asked = answer(request, "Harbor").await;
         let why = match asked {
             Ok((200..=299, body)) => match serde_json::from_value::<Space>(body) {
                 Ok(space) if !space.id.is_empty() && !space.url.is_empty() => return Ok(space),
