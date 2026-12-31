@@ -67,7 +67,7 @@ the environment, then a kept key, then the harness's own sign-in. Whose sign-in 
 business, and a personal runner takes asks from its owner alone. A harness with neither a key nor a sign-in says so
 when it is asked for a session, and its agent answers with how to give it one.
 
-A runner shared with the org (`harbor runner login --shared`) never uses a sign-in: a plan is one person's, not for an org
+A runner shared with the space (`harbor runner login --shared`) never uses a sign-in: a plan is one person's, not for a space
 to spend. It starts a harness on an API key alone, from the environment or kept with `harbor runner key set`:
 `ANTHROPIC_API_KEY` (or Bedrock or Vertex) for claude, `OPENAI_API_KEY` or `CODEX_API_KEY` for codex,
 `GEMINI_API_KEY` for gemini. opencode on a shared runner is coming soon. A command line of your own runs there once
@@ -178,13 +178,13 @@ harbor runner logout                                    # revoke the token and f
   can read, in a `runner-tokens` folder beside the settings file, which agents' sandbox hides whole. (One that a
   runner signed in before kept loose beside its settings is moved there when it is next renewed.) It is kept with the address of the switchboard it is for, and the runner sends it nowhere else: with
   another address in the settings file, `--url` or `HARBOR_URL`, it stops and says so. To move a runner to another
-  switchboard, `harbor runner logout` and `harbor runner login` again. If you are in several orgs, `--org <slug>` says which; a runner belongs to one. A program that has
+  switchboard, `harbor runner logout` and `harbor runner login` again. If you are in several spaces, `--org <slug>` says which; a runner belongs to one. A program that has
   already made the runner hands over its token with `harbor runner login --token-stdin`.
 - **Who may ask.** A runner you sign in is personal: your own machine, so its agents take asks from you alone. A
   message from anyone else that addresses one is refused, though everyone still reads what the agents do.
-  `harbor runner login --shared` makes one shared with the org instead, which takes asks from everyone in it and runs on
+  `harbor runner login --shared` makes one shared with the space instead, which takes asks from everyone in it and runs on
   API keys alone, as said under Try it, and `harbor init --shared` makes its runner so. A runner stays as it was made: to change
-  one, remove it and sign in another. A runner from before runners had owners is the org's, and runs as a shared
+  one, remove it and sign in another. A runner from before runners had owners is the space's, and runs as a shared
   one does.
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
   kept (never the token), the harness and model, the switches below, and each agent's folder. It is TOML, with the

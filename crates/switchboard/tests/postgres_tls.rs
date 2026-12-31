@@ -60,27 +60,37 @@ async fn proxy(to: SocketAddr) -> Proxy {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handshakes = Arc::new(AtomicUsize::new(0));
-    let counted = handshakes.clone();
-    tokio::spawn(async move {
-        while let Ok((mut client, _)) = listener.accept().await {
-            let (acceptor, counted) = (acceptor.clone(), counted.clone());
-            tokio::spawn(async move {
-                let mut first = [0; 8];
-                if client.read_exact(&mut first).await.is_err() || first != SSL_REQUEST {
-                    return;
-                }
-                if client.write_all(b"S").await.is_err() {
-                    return;
-                }
-                // A client that does not like the certificate ends it here.
-                let Ok(mut client) = acceptor.accept(client).await else { return };
-                counted.fetch_add(1, Ordering::SeqCst);
-                let Ok(mut postgres) = tokio::net::TcpStream::connect(to).await else { return };
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut postgres).await;
-            });
-        }
-    });
+    // `localhost` is both addresses on some computers, and the last one tried is the one whose failure is told.
+    let second = tokio::net::TcpListener::bind(("::1", port)).await.ok();
+    for listener in std::iter::once(listener).chain(second) {
+        tokio::spawn(answer(listener, acceptor.clone(), handshakes.clone(), to));
+    }
     Proxy { port, handshakes, ca: file }
+}
+
+async fn answer(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    counted: Arc<AtomicUsize>,
+    to: SocketAddr,
+) {
+    while let Ok((mut client, _)) = listener.accept().await {
+        let (acceptor, counted) = (acceptor.clone(), counted.clone());
+        tokio::spawn(async move {
+            let mut first = [0; 8];
+            if client.read_exact(&mut first).await.is_err() || first != SSL_REQUEST {
+                return;
+            }
+            if client.write_all(b"S").await.is_err() {
+                return;
+            }
+            // A client that does not like the certificate ends it here.
+            let Ok(mut client) = acceptor.accept(client).await else { return };
+            counted.fetch_add(1, Ordering::SeqCst);
+            let Ok(mut postgres) = tokio::net::TcpStream::connect(to).await else { return };
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut postgres).await;
+        });
+    }
 }
 
 /// The address of a test server's database, taken apart: `postgres://user:password@`, `host:port`, `/database`.

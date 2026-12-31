@@ -197,7 +197,7 @@ An agent's inbox is its tasks that are not closed. A runner that was away reads 
 
 The admin can pause asking agents anything in an org, and resume it (see Admin), optionally with a reason in its own
 words. While asks are paused, a post that would open a task is refused with 423 and nothing is stored. When a reason
-was given, the error is `asking agents is paused in this org: <reason>`. Everything else still goes through: people
+was given, the error is `asking agents is paused in this space: <reason>`. Everything else still goes through: people
 talk to people, and a reply owed still closes its task. The runner's replies address no one, so its tasks always
 close. A reply that addresses an agent opens a task, so it is refused like any other ask. A pause is the org's, never
 an agent's: no agent changes state, and a client learns of it from the 423. Why asks are paused, and who decides, is

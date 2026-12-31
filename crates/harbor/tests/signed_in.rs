@@ -321,7 +321,7 @@ async fn someone_new_is_given_a_space_and_asked_nothing_where_the_site_makes_the
     let mut c = harbor(dir.path(), &["login", "--no-browser", "--org", "acme"]);
     c.env("HARBOR_SITE", &url);
     let (code, _, err) = login(&server, c, "new@example.test", "").await;
-    assert!(code == Some(1) && err.contains("is not in a space called acme"), "{err}");
+    assert!(code == Some(1) && err.contains("is not in the space acme"), "{err}");
     assert!(site.made.lock().unwrap().is_empty());
 }
 
