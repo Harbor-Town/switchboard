@@ -432,7 +432,7 @@ pub async fn account(args: Vec<String>) -> Result<()> {
         let failed = match harbor_sdk::signin::answer(request, "Harbor").await {
             Ok((200..=299, _)) => None,
             Ok((status, said)) => {
-                let why = said["statusMessage"].as_str().or(said["message"].as_str()).unwrap_or_default();
+                let why = harbor_sdk::signin::said(&said).unwrap_or_default();
                 Some(anyhow::anyhow!("{status} {why}"))
             }
             Err(e) => Some(e),
@@ -444,7 +444,7 @@ pub async fn account(args: Vec<String>) -> Result<()> {
                 Err(Error::Refused(_)) => {
                     seat::forget()?;
                     bail!(
-                        "this sign-in no longer works, which is so once an account is deleted: {why:#}. `harbor login` says whether it is gone"
+                        "this sign-in no longer works, which is so once an account is deleted, or if it had ended before: {why:#}. If it is deleted, `harbor login` starts you anew"
                     );
                 }
                 _ => return Err(why.context("it was not deleted")),

@@ -219,8 +219,7 @@ fn can_run_agents(runner: &Path) -> Result<()> {
             "agents run in a sandbox, and on Linux that is bubblewrap, which is not here. Install it (sudo apt install bubblewrap, or sudo dnf install bubblewrap) and run this again"
         ),
         Some("bubblewrap") => {
-            let tried = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"];
-            run(as_service(Path::new("bwrap")).args(tried)).context(
+            run(as_service(Path::new("bwrap")).args(harbor_sdk::settings::TRIES_BUBBLEWRAP)).context(
                 "the sandbox agents run in does not start here. Ubuntu 24.04 and later keep it from starting until it has an AppArmor profile: https://harbor.town/docs",
             )?;
         }

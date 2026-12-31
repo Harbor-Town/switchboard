@@ -183,23 +183,46 @@ async fn an_invite_link_signs_someone_in_where_there_is_no_issuer() {
 struct Site {
     server: TestServer,
     open: bool,
+    /// It makes a space by itself for someone in no organization, and says so.
+    spaces: bool,
     made: Mutex<Vec<Value>>,
     mailed: Mutex<Vec<Value>>,
 }
 
 async fn site(server: &TestServer, open: bool) -> (String, Arc<Site>) {
-    let it = Arc::new(Site { server: server.clone(), open, made: Mutex::default(), mailed: Mutex::default() });
+    site_that(server, open, false).await
+}
+
+async fn site_that(server: &TestServer, open: bool, spaces: bool) -> (String, Arc<Site>) {
+    let it = Arc::new(Site { server: server.clone(), open, spaces, made: Mutex::default(), mailed: Mutex::default() });
     let app = Router::new()
         .route(
             "/api/config",
             get(|State(s): State<Arc<Site>>| async move {
-                Json(json!({"switchboard_url": s.server.url(), "sign_up": s.open}))
+                let mut config = json!({"switchboard_url": s.server.url(), "sign_up": s.open});
+                if s.spaces {
+                    config["spaces"] = true.into();
+                }
+                Json(config)
             }),
         )
         .route(
             "/api/orgs",
             get(|State(s): State<Arc<Site>>| async move {
                 Json(json!({"email": "new@example.test", "orgs": *s.made.lock().unwrap()}))
+            }),
+        )
+        .route(
+            "/api/space",
+            post(|State(s): State<Arc<Site>>| async move {
+                let admin = s.server.admin();
+                let made = admin.post("/v1/admin/orgs", json!({"slug": "new-1", "name": "New"})).await.ok();
+                let id = made["id"].as_str().unwrap();
+                let person = json!({"handle": "new", "name": "New", "email": "new@example.test"});
+                admin.post(&format!("/v1/admin/orgs/{id}/people"), person).await.ok();
+                let org = json!({"id": id, "slug": "new-1", "name": "New", "url": s.server.url()});
+                s.made.lock().unwrap().push(org.clone());
+                Json(org)
             }),
         )
         .route(
@@ -273,6 +296,33 @@ async fn someone_new_to_harbor_makes_their_organization() {
         login(&server, to_site(&["login", "--no-browser", "--org", &id]), "new@example.test", "").await;
     assert!(code == Some(0) && said.contains("Signed in as @new"), "{said}{err}");
     assert_eq!((&kept(dir)["org"], &kept(dir)["org_id"]), (&json!("bread"), &json!(id)));
+}
+
+/// Where the site makes a space by itself nothing is asked, unless the command says what the organization is to be.
+#[tokio::test]
+async fn someone_new_is_given_a_space_and_asked_nothing_where_the_site_makes_them() {
+    let server = TestServer::with_oidc().await;
+    for (named, called) in
+        [(&[][..], "new-1"), (&["--organization", "Bakery", "--name", "New", "--handle", "new"], "bakery")]
+    {
+        let (url, site) = site_that(&server, true, true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = harbor(dir.path(), &[&["login", "--no-browser"], named].concat());
+        c.env("HARBOR_SITE", &url);
+        let (code, said, err) = login(&server, c, "new@example.test", "").await;
+        assert!(code == Some(0) && said.contains("Signed in as @new"), "{said}{err}");
+        assert_eq!(kept(dir.path())["org_id"], site.made.lock().unwrap()[0]["id"]);
+        assert_eq!(kept(dir.path())["org"], called);
+    }
+
+    // Someone who says which one they mean is not put in a new one instead.
+    let (url, site) = site_that(&server, true, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = harbor(dir.path(), &["login", "--no-browser", "--org", "acme"]);
+    c.env("HARBOR_SITE", &url);
+    let (code, _, err) = login(&server, c, "new@example.test", "").await;
+    assert!(code == Some(1) && err.contains("is not in the organization acme"), "{err}");
+    assert!(site.made.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

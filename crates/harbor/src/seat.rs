@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use harbor_sdk::secret::{self, Kept};
 use harbor_sdk::signin::{
-    Answer, For, answer, by_invitation, machine, not_invited, sign_in, site_may_ask, who, who_invites,
+    Answer, For, NoSpace, answer, by_invitation, machine, not_invited, said as told, sign_in, site_may_ask, space, who,
+    who_invites,
 };
 use harbor_sdk::{Client, Error, settings, shown};
 use serde_json::{Value, json};
@@ -195,7 +196,7 @@ async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, n
             answer(http.post(format!("{site}/api/organizations")).bearer_auth(id_token).json(&body), "Harbor")
                 .await
                 .context("if it was made all the same, `harbor login` will find it")?;
-        let why = said["message"].as_str().or(said["statusMessage"].as_str()).unwrap_or_default();
+        let why = told(&said).unwrap_or_default();
         match status {
             200..=299 => {
                 let (Some(slug), Some(url)) = (said["slug"].as_str(), said["url"].as_str()) else {
@@ -326,8 +327,26 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             if invited_only {
                 bail!("{email} is not in an organization on Harbor yet. {}", who_invites());
             }
-            let (slug, url) = make(&http, &site, &id_token, email, &new).await?;
-            (org, at) = (Some(slug), url);
+            // Whoever says which one they mean is not put in another. `harbor setup` says it for them, as the one they
+            // were signed in to: it may be gone.
+            if let Some(org) = org.as_ref().filter(|_| new.organization.is_none()) {
+                bail!(
+                    "{email} is not in the organization {org}, or in any other. To start with a new one, run `harbor logout` and then this again without --org"
+                );
+            }
+            // One is made as it is asked for in the command. Without that the site makes one by itself, if it is one
+            // that does: an older one does not say so, and what to call it is asked here.
+            let named = new.organization.is_some() || new.name.is_some() || new.handle.is_some();
+            let (its, url) = if config["spaces"] == true && !named {
+                match space(&http, &site, &id_token).await {
+                    Ok(space) => (space.id, space.url),
+                    Err(NoSpace { why, again: true }) => bail!("{why} Run `harbor login` again"),
+                    Err(NoSpace { why, .. }) => bail!("{why}"),
+                }
+            } else {
+                make(&http, &site, &id_token, email, &new).await?
+            };
+            (org, at) = (Some(its), url);
         } else {
             let slugs: Vec<String> = orgs.iter().filter_map(|o| o["slug"].as_str()).map(str::to_owned).collect();
             let slug = match org.take() {
