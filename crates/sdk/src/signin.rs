@@ -92,7 +92,7 @@ pub struct NoSpace {
 /// Someone who has one is given that one, so where the answer is lost or cut short it is asked for again a few times:
 /// ending there would cost them another mailed code.
 pub async fn space(http: &reqwest::Client, site: &str, id_token: &str) -> std::result::Result<Space, NoSpace> {
-    let mut waits = [0, 1, 3, 6].into_iter();
+    let (began, mut waits) = (Instant::now(), [0, 1, 3, 6].into_iter());
     loop {
         let request = http.post(format!("{site}/api/space")).bearer_auth(id_token).timeout(Duration::from_secs(20));
         let asked = answer(request, "Harbor").await;
@@ -109,7 +109,9 @@ pub async fn space(http: &reqwest::Client, site: &str, id_token: &str) -> std::r
             Ok((status, _)) => format!("Harbor could not set you up just now ({status})."),
             Err(e) => format!("{e:#}."),
         };
-        let Some(wait) = waits.next() else { return Err(NoSpace { why, again: true }) };
+        // A site that takes long to say nothing is not asked all the times one that says so at once is.
+        let more = waits.next().filter(|_| began.elapsed() < Duration::from_secs(20));
+        let Some(wait) = more else { return Err(NoSpace { why, again: true }) };
         tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }

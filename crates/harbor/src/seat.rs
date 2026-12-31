@@ -329,12 +329,13 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             }
             // Whoever says which one they mean is not put in another. `harbor setup` says it for them, as the one they
             // were signed in to: it may be gone.
-            if let Some(org) = org.as_deref().filter(|_| new.organization.is_none()) {
+            if let Some(org) = &org {
                 // What it was called says more than its id, which nobody typed.
-                let kept = before.as_ref().filter(|p| p["org_id"] == org).and_then(|p| p["org"].as_str());
+                let kept = before.as_ref().filter(|p| p["org_id"] == org.as_str()).and_then(|p| p["org"].as_str());
                 let org = kept.unwrap_or(org);
+                let first = if before.is_some() { "run `harbor logout`, and then" } else { "run" };
                 bail!(
-                    "{email} is not in the space {org}, or in any other. To start with a new one, run `harbor logout` and then this again without --org"
+                    "{email} is not in the space {org}, or in any other. To start with a new one, {first} this again without --org"
                 );
             }
             // One is made as it is asked for in the command. Without that the site makes one by itself, if it is one
