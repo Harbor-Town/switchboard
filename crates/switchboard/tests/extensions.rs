@@ -86,6 +86,11 @@ async fn an_extension_posts_nothing_and_changes_nothing() {
         "an extension reads, and posts nothing"
     );
     notes.get(&format!("/v1/agents/{ada}/startup")).await.fails(403);
+    // A task of an agent it is on for is one it knows of. One of another agent's is not.
+    assert_eq!(notes.get(&format!("/v1/tasks/{task}")).await.ok()["id"], json!(task));
+    let bob = org.agent("bob").await;
+    let bobs = org.ask(&bob, "and this").await;
+    notes.get(&format!("/v1/tasks/{bobs}")).await.fails(404);
     notes.post("/v1/extensions", json!({"name": "more"})).await.fails(403);
     notes.post(&format!("/v1/extensions/{id}/remove"), json!({})).await.fails(403);
     notes.post(&format!("/v1/agents/{ada}/extensions/notes"), json!({"on": false})).await.fails(403);
@@ -109,6 +114,14 @@ async fn only_an_admin_names_one_and_only_an_owner_switches_it() {
     bob.get(&format!("/v1/agents/{ada}/extensions")).await.fails(403);
     org.me.post(&format!("/v1/agents/{ada}/extensions/nothing"), json!({"on": true})).await.fails(404);
     org.me.post(&format!("/v1/agents/{ada}/extensions/notes"), json!({"on": true, "settings": [1]})).await.fails(422);
+    let nul = json!({"on": true, "settings": {"sep": "\u{0}"}});
+    org.me.post(&format!("/v1/agents/{ada}/extensions/notes"), nul).await.fails(422);
+    // The most that is taken is kept, however the database writes it: many short keys grow most.
+    let many: serde_json::Map<String, Value> = (0..3600).map(|i| (format!("{i:04}"), json!(1))).collect();
+    assert!(json!(many).to_string().len() <= 32768);
+    switch(&org, &ada, "notes", json!({"on": false, "settings": many})).await;
+    let more: serde_json::Map<String, Value> = (0..4000).map(|i| (format!("{i:04}"), json!(1))).collect();
+    org.me.post(&format!("/v1/agents/{ada}/extensions/notes"), json!({"on": true, "settings": more})).await.fails(422);
     switch(&org, &ada, "notes", json!({"on": true})).await;
     assert_eq!(org.me.get(&format!("/v1/agents/{ada}/extensions")).await.ok()["extensions"][0]["on"], true);
     bob.post(&format!("/v1/extensions/{id}/remove"), json!({})).await.fails(403);
@@ -128,6 +141,20 @@ async fn a_removed_extension_reads_nothing_more_and_its_name_is_free() {
     let third = org.me.post(&format!("/v1/extensions/{id}/tokens"), json!({"label": "spare"})).await.ok();
     let third = Client::new(org.url(), third["token"].as_str().unwrap());
     assert_eq!(reads(&next).await, ["hello"]);
+
+    // Every token of its at once, by an admin: it stays, with its switches, and is given a new one.
+    let (bob, bob_id) = org.person("bob").await;
+    org.me.put(&format!("/v1/people/{bob_id}/role"), json!({"role": "member"})).await.ok();
+    bob.post("/v1/tokens/revoke-all", json!({"extension": id})).await.fails(403);
+    let stopped = org.me.post("/v1/tokens/revoke-all", json!({"extension": id})).await.ok();
+    assert_eq!(stopped["revoked"].as_array().unwrap().len(), 3);
+    for c in [&notes, &next, &third] {
+        assert!(c.get("/v1/me").await.fails(401).starts_with("this token was revoked"));
+    }
+    let fourth = org.me.post(&format!("/v1/extensions/{id}/tokens"), json!({})).await.ok();
+    let notes = Client::new(org.url(), fourth["token"].as_str().unwrap());
+    assert_eq!(reads(&notes).await, ["hello"]);
+    let (next, third) = (notes.clone(), notes.clone());
 
     org.me.post(&format!("/v1/extensions/{id}/remove"), json!({})).await.ok();
     for c in [&notes, &next, &third] {

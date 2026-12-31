@@ -783,7 +783,15 @@ async fn tasks(State(app): Ctx, p: Principal, Query(q): Query<TasksQuery>) -> Re
 }
 
 async fn task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>) -> Reply {
-    Ok(Json(json!(db::task_by_id(&app.pool, p.org, id).await?.ok_or(ApiError::new(404, "no such task"))?)))
+    let t = db::task_by_id(&app.pool, p.org, id).await?.ok_or(ApiError::new(404, "no such task"))?;
+    // An extension knows of a task only as the agents it is on for do: one of theirs, or one opened where they read.
+    if let Who::Service(_) = p.who {
+        let scope = db::scope(&app.pool, p.org, readers(&app, p).await?).await?;
+        if !scope.reads(Some(t.conversation_id), t.opened_seq, Some(t.assignee_id)) {
+            return Err(ApiError::new(404, "no such task"));
+        }
+    }
+    Ok(Json(json!(t)))
 }
 
 #[derive(Deserialize)]
@@ -1851,18 +1859,21 @@ async fn revoke_my_token(State(app): Ctx, p: Principal, Path(token): Path<String
 
 #[derive(Deserialize, Default)]
 struct Whose {
-    /// Someone else's: a person's id (for an org admin), or a runner's (for its owner, or an org admin).
+    /// Someone else's: a person's id (for an org admin), a runner's (for its owner, or an org admin), or an
+    /// extension's (for an org admin).
     person: Option<String>,
     runner: Option<String>,
+    extension: Option<String>,
 }
 
 /// Whose tokens `b` names, in this org: nobody (None), or one person or one runner.
 fn named(b: &Whose) -> Result<Option<Who>, ApiError> {
-    match (b.person.as_deref(), b.runner.as_deref()) {
-        (None, None) => Ok(None),
-        (Some(person), None) => Ok(Some(Who::Person(id(person)?))),
-        (None, Some(runner)) => Ok(Some(Who::Runner(id(runner)?))),
-        _ => Err(ApiError::new(422, "say whose tokens: a person's id or a runner's, not both")),
+    match (b.person.as_deref(), b.runner.as_deref(), b.extension.as_deref()) {
+        (None, None, None) => Ok(None),
+        (Some(person), None, None) => Ok(Some(Who::Person(id(person)?))),
+        (None, Some(runner), None) => Ok(Some(Who::Runner(id(runner)?))),
+        (None, None, Some(extension)) => Ok(Some(Who::Service(id(extension)?))),
+        _ => Err(ApiError::new(422, "say whose tokens: a person's id, a runner's or an extension's, and only one")),
     }
 }
 
@@ -1904,7 +1915,7 @@ async fn revoke_all_my_tokens(State(app): Ctx, p: Principal, b: Option<Json<Whos
 }
 
 async fn admin_revoke_all_tokens(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Whose>) -> Reply {
-    let who = named(&b)?.ok_or(ApiError::new(422, "say whose tokens: a person's id or a runner's"))?;
+    let who = named(&b)?.ok_or(ApiError::new(422, "say whose tokens: a person's id, a runner's or an extension's"))?;
     revoke_all_of(&app, id(&org)?, who).await
 }
 

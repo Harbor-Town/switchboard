@@ -154,7 +154,7 @@ async fn a_runners_tokens_are_all_revoked_by_its_owner_or_an_org_admin_and_no_on
     carol.get("/v1/me").await.ok();
     assert_eq!(
         org.me.post("/v1/tokens/revoke-all", json!({"person": bob_id, "runner": id})).await.fails(422),
-        "say whose tokens: a person's id or a runner's, not both"
+        "say whose tokens: a person's id, a runner's or an extension's, and only one"
     );
 }
 
@@ -177,7 +177,7 @@ async fn the_servers_admin_revokes_all_of_anyones_tokens() {
     let route = format!("/v1/admin/orgs/{}/tokens/revoke-all", org.id);
     assert_eq!(
         org.server.admin().post(&route, json!({})).await.fails(422),
-        "say whose tokens: a person's id or a runner's"
+        "say whose tokens: a person's id, a runner's or an extension's"
     );
     let revoked = org.server.admin().post(&route, json!({"runner": org.runner_id})).await.ok();
     assert_eq!(revoked["revoked"].as_array().unwrap().len(), 2);

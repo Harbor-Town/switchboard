@@ -478,19 +478,22 @@ of them.
   has one of that name.
 - `POST /v1/extensions/{id}/tokens {"label"?, "days"?}`, by an org admin → another token for it. An extension makes
   itself the next one with `POST /v1/tokens`, as any holder does.
+- `POST /v1/tokens/revoke-all {"extension": "<id>"}`, by an org admin: every token of its stops at once, and it
+  stays with its switches and settings, for a new token from the route above.
 - `POST /v1/extensions/{id}/remove`, by an org admin: every token of its is revoked and it reads nothing more. Its
   name can be given again, to an extension that starts on for nobody.
 - `GET /v1/agents/{id}/extensions`, by the agent's owner → `{"extensions": [{"agent", "extension", "on",
   "settings", "updated_at"}]}`.
 - `POST /v1/agents/{id}/extensions/{name} {"on", "settings"?}`, by the agent's owner → that switch. `settings` is a
-  JSON object of at most 65536 bytes that the extension gives a meaning to; the server stores it and never reads it,
+  JSON object of at most 32768 bytes, with no NUL in any string, that the extension gives a meaning to; the server stores it and never reads it,
   and without it the settings stay as they were. The agent is logged as changed (`actor.changed`), so its runner
   starts its next turn in a new session.
 - `GET /v1/extensions/agents`, by an extension → `{"agents": [...]}`: the switches that are on for it.
 
 An extension's token starts with `harbor_s_`. It reads with the eyes of the agents the extension is on for:
-`/v1/events`, `/v1/stream` and `/v1/tasks` give it what those agents may read by the reading rule, and nothing else.
-On for nobody, it reads no conversation. A stream carries an agent from when the switch is heard; what was said
+`/v1/events`, `/v1/stream`, `/v1/tasks` and `/v1/tasks/{id}` give it what those agents may read by the reading rule,
+and no other conversation or task. On for nobody, it reads none. It sees the directory and the runners, as everyone
+in the org does. A stream carries an agent from when the switch is heard; what was said
 before is read with `/v1/events`. It posts nothing: every route that posts as someone answers 403. `GET /v1/me`
 answers `{"org", "extension", "name", "agents"}`.
 

@@ -5,17 +5,30 @@
 //!   POST /v1/extensions                      name one, and be given its first token (an org admin)
 //!   POST /v1/extensions/{id}/tokens          another token for it (an org admin)
 //!   POST /v1/extensions/{id}/remove          remove it: its tokens stop working (an org admin)
+//!   POST /v1/tokens/revoke-all               with `extension`: stop every token of one at once (an org admin)
 //!   GET  /v1/extensions/agents               for the extension itself: the agents it is on for, with their settings
 //!   GET  /v1/agents/{id}/extensions          an agent's switches (its owner)
 //!   POST /v1/agents/{id}/extensions/{name}   switch one on or off for an agent, with settings (its owner)
 //!
 //! An extension's token (`harbor_s_`) reads as the agents the extension is on for: `/v1/events`, `/v1/stream` and
-//! `/v1/tasks` give it what those agents may read, by the reading rule, and nothing else. It posts nothing.
+//! `/v1/tasks` give it what those agents may read, by the reading rule, and no other conversation or task. It sees
+//! the org's directory, as everyone in the org does. It posts nothing.
 
 use super::*;
 
-/// The most an agent's settings for one extension can be, as JSON, in bytes.
-const SETTINGS_MAX: usize = 65536;
+/// The most an agent's settings for one extension can be, as JSON written with no spaces, in bytes. The database
+/// holds them to twice that as it writes them, with a space after each colon and comma, which this can never reach.
+const SETTINGS_MAX: usize = 32768;
+
+/// Whether a string or a key anywhere in this holds a NUL, which the database cannot keep.
+fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_nul),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
+}
 
 fn extension_name(s: &str) -> Result<&str, ApiError> {
     let ok = s.len() <= 32
@@ -57,15 +70,21 @@ pub(super) struct NewExtension {
 
 pub(super) async fn new_extension(State(app): Ctx, p: Principal, Json(b): Json<NewExtension>) -> Reply {
     admin_only(&app, p).await?;
-    let name = extension_name(&b.name)?;
+    let name = extension_name(&b.name)?.to_owned();
     let expires_at = expiry(b.days)?;
-    let made = db::create_extension(&app.pool, p.org, name)
-        .await?
-        .ok_or(ApiError::new(409, format!("this org already has an extension called {name}")))?;
-    let (token, t) = issue(&app, p.org, Who::Service(made.id), "", expires_at, None, Some(&p)).await?;
-    let mut v = json!(made);
-    v["token"] = issued(token, &t).0;
-    Ok(Json(v))
+    // The extension and its token are made even if the caller hangs up, so none is left without a token. One that
+    // is, because making the token failed, is given one with `POST /v1/extensions/{id}/tokens`.
+    audit::spawn(async move {
+        let made = db::create_extension(&app.pool, p.org, &name)
+            .await?
+            .ok_or(ApiError::new(409, format!("this org already has an extension called {name}")))?;
+        let (token, t) = issue(&app, p.org, Who::Service(made.id), "", expires_at, None, Some(&p)).await?;
+        let mut v = json!(made);
+        v["token"] = issued(token, &t).0;
+        Ok(Json(v))
+    })
+    .await
+    .map_err(|e| ApiError::new(500, format!("making the extension stopped: {e}")))?
 }
 
 #[derive(Deserialize, Default)]
@@ -145,9 +164,12 @@ pub(super) async fn set_agent_extension(
     let (agent, owner) = owned(&app, p, &agent).await?;
     let name = extension_name(&name)?;
     if let Some(settings) = &b.settings
-        && (!settings.is_object() || settings.to_string().len() > SETTINGS_MAX)
+        && (!settings.is_object() || settings.to_string().len() > SETTINGS_MAX || has_nul(settings))
     {
-        return Err(ApiError::new(422, format!("settings are a JSON object of at most {SETTINGS_MAX} bytes")));
+        return Err(ApiError::new(
+            422,
+            format!("settings are a JSON object of at most {SETTINGS_MAX} bytes, with no NUL in any string"),
+        ));
     }
     match db::set_switch(&app.pool, p.org, agent, owner, name, b.on, b.settings.as_ref()).await? {
         db::Switched::Set(s) => {
