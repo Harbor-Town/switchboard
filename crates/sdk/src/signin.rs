@@ -20,9 +20,7 @@ pub const ASK_US: &str = "hello@harbor.town";
 
 /// Who can let someone in to hosted Harbor while it is by invitation, for someone who is in no organization there.
 pub fn who_invites() -> String {
-    format!(
-        "An admin of your organization can invite that email. If you are not in one yet, ask us for an invite at {ASK_US}"
-    )
+    format!("An admin of your space can invite that email. If you are not in one yet, ask us for an invite at {ASK_US}")
 }
 
 /// Whether a switchboard turned someone away because nobody there has invited their email, and not for another reason
@@ -313,12 +311,12 @@ pub async fn sign_in(
                 // By its id, or by the name someone typed.
                 let found = crate::meant(orgs(), "slug", meant).and_then(|o| o["id"].as_str());
                 asked["org"] = json!(found.with_context(|| {
-                    format!("you are not in an org called {meant}; you are in: {}", slugs().join(", "))
+                    format!("you are not in a space called {meant}; you are in: {}", slugs().join(", "))
                 })?);
                 chosen = true;
             }
             (_, Some("handle")) => {
-                let name = a["org_name"].as_str().or(a["org_slug"].as_str()).unwrap_or("this org");
+                let name = a["org_name"].as_str().or(a["org_slug"].as_str()).unwrap_or("this space");
                 return Ok(Answer::Handle { org: name.to_owned(), taken: status == 409 });
             }
             _ => return Ok(Answer::Refused(status, a["error"].as_str().unwrap_or_default().to_owned())),

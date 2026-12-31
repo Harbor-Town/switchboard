@@ -52,7 +52,7 @@ impl Org {
     fn present(&self, handle: &str) -> Result<&Value> {
         let actor = self.actor(handle)?;
         if actor["removed_at"].is_string() {
-            bail!("@{} was removed from this organization", text(actor, "handle"));
+            bail!("@{} was removed from this space", text(actor, "handle"));
         }
         Ok(actor)
     }
@@ -122,7 +122,7 @@ pub async fn say(args: Vec<String>, here: bool) -> Result<()> {
     let org = Org::read(here).await?;
     let body = match org.place(&name).await? {
         Place::Actor(a) if a["removed_at"].is_string() => {
-            bail!("{} was removed from this organization", org.handle(&a["id"]))
+            bail!("{} was removed from this space", org.handle(&a["id"]))
         }
         Place::Actor(a) => json!({"to": [a["id"]], "text": said}),
         Place::Group(g) => {

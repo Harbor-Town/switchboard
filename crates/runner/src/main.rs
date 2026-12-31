@@ -151,7 +151,7 @@ async fn main() -> Result<()> {
             // Said, since a flag this parser does not know is passed over, and the runner made would be closed.
             if args.flag("--open-to-org") {
                 anyhow::bail!(
-                    "--open-to-org is now --shared: a runner the whole org asks, which runs on API keys alone"
+                    "--open-to-org is now --shared: a runner the whole space asks, which runs on API keys alone"
                 );
             }
             let given = match (args.flag("--token-stdin"), args.flag("--code-stdin")) {
@@ -573,7 +573,9 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     // shared runner does not start, fails every turn.
     let shared = hosted.setup.shared.load(Ordering::Relaxed);
     if shared {
-        say!("runner: shared with the org: its agents are started on API keys alone, never on what is signed in here");
+        say!(
+            "runner: shared with the space: its agents are started on API keys alone, never on what is signed in here"
+        );
     }
     if let Ok(now) = hosted.setup.conf.now()
         && let Err(e) =

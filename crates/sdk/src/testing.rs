@@ -418,7 +418,7 @@ impl Caller {
         let mut stream = Stream { frames, reader, hello: 0, protocol: 0 };
         let hello = stream.next().await;
         assert_eq!(hello["kind"], "hello", "a stream starts with hello, got {hello}");
-        stream.hello = hello["seq"].as_i64().expect("hello carries the org's seq");
+        stream.hello = hello["seq"].as_i64().expect("hello carries the space's seq");
         stream.protocol = hello["protocol"].as_i64().expect("hello carries the protocol's version");
         stream
     }

@@ -54,7 +54,7 @@ async fn org_admin(app: &App, p: Principal) -> Result<Arc<db::Actor>, ApiError> 
         Who::Person(_) => Some(sender(app, p, None).await?).filter(|a| a.is_admin()),
         Who::Runner(_) => None,
     }
-    .ok_or(ApiError::new(403, "only an admin of the org can do that"))
+    .ok_or(ApiError::new(403, "only an admin of the space can do that"))
 }
 
 pub(super) async fn accepts(State(app): Ctx) -> Json<Value> {
@@ -189,7 +189,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
                             return Ok(needs(
                                 StatusCode::CONFLICT,
                                 "org",
-                                "that email is in more than one org here; say which",
+                                "that email is in more than one space here; say which",
                                 json!({"orgs": orgs}),
                             ));
                         }
@@ -263,13 +263,13 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         Ok(db::SignedIn::Removed) => {
             return Err(ApiError::new(
                 403,
-                "you were removed from this org, or someone who was had this email; an admin can invite you",
+                "you were removed from this space, or someone who was had this email; an admin can invite you",
             ));
         }
         Ok(db::SignedIn::OtherAccount) => {
             return Err(ApiError::new(
                 403,
-                "that email is someone's in this org, and the issuer says you are a different account from theirs; an admin can invite you, and you join as someone new",
+                "that email is someone's in this space, and the issuer says you are a different account from theirs; an admin can invite you, and you join as someone new",
             ));
         }
         Ok(db::SignedIn::Ended) => return Err(ApiError::new(403, crate::ENDED)),
@@ -290,7 +290,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
         if !db::spend_sign_in(&app.pool, org, &hash, good_until).await? {
             return Err(ApiError::new(
                 401,
-                "the ID token is refused: it has already signed in to this org once; sign in again",
+                "the ID token is refused: it has already signed in to this space once; sign in again",
             ));
         }
         // The issuer has just vouched for them, and the token they are about to get works from that.
@@ -528,12 +528,14 @@ async fn changed(app: Arc<App>, p: Principal, by: Uuid, them: Uuid, change: db::
     .map_err(|_| ApiError::new(500, "the write was cut short"))??;
     match done {
         db::PersonChanged::Done(a, _) | db::PersonChanged::Same(a) => Ok(Json(person(&a, true))),
-        db::PersonChanged::NoSuchPerson => Err(ApiError::new(404, format!("no person in this org has the id {them}"))),
+        db::PersonChanged::NoSuchPerson => {
+            Err(ApiError::new(404, format!("no person in this space has the id {them}")))
+        }
         db::PersonChanged::LastAdmin if by == them => {
-            Err(ApiError::new(409, "you are the org's only admin; make someone else an admin first"))
+            Err(ApiError::new(409, "you are the space's only admin; make someone else an admin first"))
         }
         db::PersonChanged::LastAdmin => {
-            Err(ApiError::new(409, "they are the org's only admin; make someone else an admin first"))
+            Err(ApiError::new(409, "they are the space's only admin; make someone else an admin first"))
         }
     }
 }
@@ -594,7 +596,7 @@ pub(super) async fn reset_account(State(app): Ctx, p: Principal, Path(them): Pat
                 "they have no email, so nobody could prove to be them after a reset, and they would be locked out",
             ));
         }
-        db::Reset::NoOne => return Err(ApiError::new(404, format!("no person in this org has the id {them}"))),
+        db::Reset::NoOne => return Err(ApiError::new(404, format!("no person in this space has the id {them}"))),
     };
     let mut answer = person(&a, true);
     answer["tokens_revoked"] = revoked.len().into();
@@ -651,7 +653,7 @@ pub(super) async fn set_email(
             if !db::spend_sign_in(&app.pool, p.org, &proved.hash, proved.good_until).await? {
                 return Err(ApiError::new(
                     401,
-                    "the ID token is refused: it has already been used in this org; sign in again",
+                    "the ID token is refused: it has already been used in this space; sign in again",
                 ));
             }
             account = Some((proved.subject, proved.at));
@@ -661,7 +663,7 @@ pub(super) async fn set_email(
     let subject = account.as_ref().map(|(subject, _)| subject.as_str());
     let a = db::set_email(&app.pool, p.org, them, address.as_deref(), subject).await.map_err(|e| match e {
         diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _) => {
-            ApiError::new(409, "someone else in this org has that email, or is that account at the issuer")
+            ApiError::new(409, "someone else in this space has that email, or is that account at the issuer")
         }
         e => e.into(),
     })?;
@@ -686,7 +688,7 @@ pub(super) async fn set_email(
         app.proved();
     }
     app.forget_directory(p.org);
-    Ok(Json(person(&*a.ok_or(ApiError::new(404, format!("no person in this org has the id {them}")))?, true)))
+    Ok(Json(person(&*a.ok_or(ApiError::new(404, format!("no person in this space has the id {them}")))?, true)))
 }
 
 /// The email an admin gives a person they make.

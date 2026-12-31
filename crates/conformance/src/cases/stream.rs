@@ -88,8 +88,8 @@ pub async fn an_org_streams_only_its_own_events(t: Target) {
     let other = Org::new(&t).await;
     let (fox, theirs) = (org.agent("fox").await, other.agent("fox").await);
     let mut s = org.me.stream(None).await;
-    other.say(&theirs, "not for this org").await;
-    let mine = org.say(&fox, "for this org").await;
+    other.say(&theirs, "not for this space").await;
+    let mine = org.say(&fox, "for this space").await;
     assert_eq!(s.next().await, mine);
 }
 

@@ -111,7 +111,7 @@ async fn an_id_token_signs_in_to_an_org_once() {
     let first = sign_in(&acme, to(&acme, json!({"handle": "bob"}))).await.ok();
     for _ in 0..2 {
         let why = sign_in(&acme, to(&acme, json!({}))).await.fails(401);
-        assert_eq!(why, "the ID token is refused: it has already signed in to this org once; sign in again");
+        assert_eq!(why, "the ID token is refused: it has already signed in to this space once; sign in again");
     }
     client(&acme, &first).get("/v1/me").await.ok();
     assert_eq!(client(&acme, &first).get("/v1/tokens").await.ok()["tokens"].as_array().unwrap().len(), 1);
@@ -651,7 +651,7 @@ async fn an_only_admin_deletes_their_account_once_nobody_else_is_in_the_org() {
     let org = Org::new().await;
     let (_, code) = invite(&org.me, "bob@example.test", "member").await;
     let bob = client(&org, &sign_in(&org, json!({"invite": code, "handle": "bob"})).await.ok());
-    assert!(org.me.post("/v1/me/delete", json!({})).await.fails(409).contains("you are the org's only admin"));
+    assert!(org.me.post("/v1/me/delete", json!({})).await.fails(409).contains("you are the space's only admin"));
     bob.post("/v1/me/delete", json!({})).await.ok();
     let (_, open) = invite(&org.me, "carol@example.test", "member").await;
     org.me.post("/v1/me/delete", json!({})).await.ok();
@@ -915,7 +915,7 @@ async fn a_runner_from_before_that_is_the_orgs_takes_everyones_asks_and_an_open_
     let hers = format!("/v1/agents/{}", wren["id"].as_str().unwrap());
     assert_eq!(bob.post(&hers, json!({"runner": org.runner_id})).await.ok()["runner"], json!(org.runner_id));
     let its = format!("/v1/runners/{}", org.runner_id);
-    assert!(org.me.post(&its, json!({"open_to_org": false})).await.fails(422).contains("the org's own"));
+    assert!(org.me.post(&its, json!({"open_to_org": false})).await.fails(422).contains("the space's own"));
     bob.post(&format!("{its}/remove"), json!({})).await.fails(403);
     org.me.post(&format!("{its}/remove"), json!({})).await.ok();
 }

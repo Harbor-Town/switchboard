@@ -25,7 +25,9 @@ fn main() -> ExitCode {
         _ if listing => (String::new(), String::new()),
         (None, _) => return usage("say which switchboard to check: switchboard-conformance <url>, or SWITCHBOARD_URL"),
         (_, Err(_)) => {
-            return usage("set SWITCHBOARD_ADMIN_TOKEN to the server's admin token: each case makes an org of its own");
+            return usage(
+                "set SWITCHBOARD_ADMIN_TOKEN to the server's admin token: each case makes a space of its own",
+            );
         }
     };
     let target = Target::new(&url, &admin);

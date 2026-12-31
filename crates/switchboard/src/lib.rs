@@ -133,12 +133,12 @@ const NO_OWNERS_PROOF: &str =
 
 /// What the holder of a token is told when the time of their org is up. Nothing is wrong with the token: it works
 /// again if the org is given more.
-const ENDED: &str = "this org's time is up, and it is closed";
+const ENDED: &str = "this space's time is up, and it is closed";
 
 /// The same, for a runner, whose token is refused as one that waits on the issuer's word is. A runner then keeps what
 /// it was doing and asks again until it is let in, which those of 0.4.2 do for that answer and no other: a 403 has
 /// them throw a finished reply away.
-const ENDED_FOR_RUNNERS: &str = "this org's time is up, and it is closed: its runners wait until it opens again";
+const ENDED_FOR_RUNNERS: &str = "this space's time is up, and it is closed: its runners wait until it opens again";
 
 /// Why a good token does not work just now, as its holder is told.
 fn not_now(why: &'static str) -> ApiError {
@@ -485,11 +485,11 @@ impl From<diesel::result::Error> for ApiError {
             let (status, why) = r.answer();
             return match db::Refusal::detail(&e) {
                 Some(more) if r == db::Refusal::AsksPaused => {
-                    Self::new(status, format!("asking agents is paused in this org: {more}"))
+                    Self::new(status, format!("asking agents is paused in this space: {more}"))
                 }
                 Some(most) if r == db::Refusal::OrgFull => Self::new(
                     status,
-                    format!("this org is full: it has room for {most} people, and an open invite takes a place"),
+                    format!("this space is full: it has room for {most} people, and an open invite takes a place"),
                 ),
                 _ => Self::new(status, why),
             };
@@ -498,7 +498,7 @@ impl From<diesel::result::Error> for ApiError {
             E::NotFound => Self::new(404, "not found"),
             E::DatabaseError(K::UniqueViolation, _) => Self::new(409, "that already exists"),
             E::DatabaseError(K::ForeignKeyViolation, _) => {
-                Self::new(422, "that refers to something outside this org or that does not exist")
+                Self::new(422, "that refers to something outside this space or that does not exist")
             }
             _ => {
                 tracing::error!("database error: {e}");
@@ -712,7 +712,7 @@ mod tests {
     #[case::other_org(
         db(K::ForeignKeyViolation, "violates foreign key constraint", None),
         422,
-        "that refers to something outside this org or that does not exist"
+        "that refers to something outside this space or that does not exist"
     )]
     #[case::refused(db(K::Unknown, "anything at all", Some("task_closed")), 409, "the task is already closed")]
     #[case::refused_forbidden(

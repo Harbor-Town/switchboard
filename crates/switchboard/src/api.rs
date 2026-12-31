@@ -625,7 +625,7 @@ async fn may_ask(
                 403,
                 if waits(runner) {
                     format!(
-                        "@{} runs on a runner {owner} shares with the org, which has not yet said it runs on API keys alone: it takes asks only from them until it is updated and connects",
+                        "@{} runs on a runner {owner} shares with the space, which has not yet said it runs on API keys alone: it takes asks only from them until it is updated and connects",
                         agent.handle
                     )
                 } else {
@@ -666,7 +666,7 @@ async fn may_start(app: &App, org: Uuid, from: &db::Actor, task: Uuid) -> Result
     }
     Err(ApiError::new(
         403,
-        "this runner is shared with the org and has not said it runs on API keys alone: until it is updated it starts turns only for its owner",
+        "this runner is shared with the space and has not said it runs on API keys alone: until it is updated it starts turns only for its owner",
     ))
 }
 
@@ -882,7 +882,7 @@ async fn post_runner(State(app): Ctx, p: Principal, Json(b): Json<NewRunner>) ->
                     format!("you already have {RUNNERS_EACH} runners: remove one you no longer use"),
                 ));
             }
-            db::RunnerMade::NoSuchOwner => return Err(ApiError::new(403, "you were removed from the org")),
+            db::RunnerMade::NoSuchOwner => return Err(ApiError::new(403, "you were removed from the space")),
         };
         let (token, t) = issue(&app, p.org, Who::Runner(id), "", expires_at, None, Some(&p)).await?;
         Ok(Json(json!({
@@ -949,8 +949,7 @@ async fn update_runner(
 const SOMEBODYS: &str = "a runner is one person's";
 
 /// What asking who may ask a runner with no owner is told. One made before every runner had an owner is the org's.
-const NO_OWNER: &str =
-    "a runner with no owner is the org's own, which everyone in the org asks already: `open_to_org` is for a person's";
+const NO_OWNER: &str = "a runner with no owner is the space's own, which everyone in the space asks already: `open_to_org` is for a person's";
 
 /// Remove a runner for good. Its tokens stop working at once, on every instance, and its stream closes. The agents
 /// it hosted stay, and wait for their owner to move them to another runner.
@@ -960,7 +959,7 @@ async fn remove_runner(State(app): Ctx, p: Principal, Path(runner): Path<String>
     let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
     // An org admin can remove anyone's runner: a machine that should no longer be in the org is theirs to cut off.
     if !runs(&app, p, &it).await? && !is_org_admin(&app, p).await? {
-        return Err(ApiError::new(403, "only the runner's owner or an admin of the org can remove it"));
+        return Err(ApiError::new(403, "only the runner's owner or an admin of the space can remove it"));
     }
     let revoked = db::remove_runner(&app.pool, p.org, runner).await?.ok_or_else(gone)?;
     revoked.into_iter().for_each(|t| app.forget_token(t));
@@ -1106,9 +1105,9 @@ async fn enrol(State(app): Ctx, From(from): From, Json(b): Json<Enrol>) -> Reply
                 format!("whoever is adding this machine already has {RUNNERS_EACH} runners: they remove one, then this code works"),
             )),
             Ok(db::Enrolled::Ended) => Err(ApiError::new(403, crate::ENDED)),
-            Ok(db::Enrolled::Not(_)) => Err(ApiError::new(403, "whoever was adding this machine was removed from the org")),
+            Ok(db::Enrolled::Not(_)) => Err(ApiError::new(403, "whoever was adding this machine was removed from the space")),
             Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
-                Err(ApiError::new(409, "a runner in that org already has this machine's name: ask for a code with another name"))
+                Err(ApiError::new(409, "a runner in that space already has this machine's name: ask for a code with another name"))
             }
             Err(e) => Err(e.into()),
         }
@@ -1141,7 +1140,7 @@ async fn post_conversation(State(app): Ctx, p: Principal, Json(b): Json<NewConve
         Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
             Err(ApiError::new(
                 409,
-                format!("there is already a group called `{}` in this org; pick another title", b.title),
+                format!("there is already a group called `{}` in this space; pick another title", b.title),
             ))
         }
         made => Ok(Json(json!({"conversation": made?}))),
@@ -1385,7 +1384,7 @@ async fn admin_limits(State(app): Ctx, _: Admin, Path(org): Path<String>) -> Rep
 async fn admin_set_limits(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<NewLimits>) -> Reply {
     let org = id(&org)?;
     if b.most_people.flatten().is_some_and(|n| !(1..=1_000_000).contains(&n)) {
-        return Err(ApiError::new(422, "an org has room for 1 to 1000000 people, or `null` for no limit"));
+        return Err(ApiError::new(422, "a space has room for 1 to 1000000 people, or `null` for no limit"));
     }
     let now = db::set_limits(&app.pool, org, b.most_people, b.ends_at).await.map_err(|e| in_org(org, e))?;
     // Tokens refused because it had ended are read again when next shown, and tokens taken until now are too: the other
@@ -1434,18 +1433,18 @@ async fn admin_delete_org(State(app): Ctx, _: Admin, Path(org): Path<String>) ->
     let pool = app.pool.clone();
     let deleting = audit::spawn(async move { db::delete_org(&pool, org).await });
     let deleted =
-        deleting.await.map_err(|_| ApiError::new(500, "the org could not be deleted"))?.map_err(|e| match e {
+        deleting.await.map_err(|_| ApiError::new(500, "the space could not be deleted"))?.map_err(|e| match e {
             diesel::result::Error::NotFound => ApiError::new(404, format!("no org has the id {org}")),
             // Something refers to it that is not deleted with it. That is ours to mend, and it is all still there.
             e => {
                 tracing::error!("org {org} could not be deleted: {e}");
-                ApiError::new(500, "the org could not be deleted, and nothing of it was")
+                ApiError::new(500, "the space could not be deleted, and nothing of it was")
             }
         })?;
     match deleted {
         db::Deleted::Gone => Ok(Json(json!({"id": org, "deleted": true}))),
         db::Deleted::Open => {
-            Err(ApiError::new(409, "that org is open: only one that has closed is deleted. Set its `ends_at` first"))
+            Err(ApiError::new(409, "that space is open: only one that has closed is deleted. Set its `ends_at` first"))
         }
     }
 }
@@ -1557,7 +1556,7 @@ async fn admin_name_person(
     let (org, them) = (id(&org)?, id(&them)?);
     let (handle, name) = (handle(&b.handle)?, name("name", &b.name)?);
     let now = db::name_person(&app.pool, org, them, handle, name).await.map_err(|e| match e {
-        diesel::result::Error::NotFound => ApiError::new(404, format!("no person in that org has the id {them}")),
+        diesel::result::Error::NotFound => ApiError::new(404, format!("no person in that space has the id {them}")),
         e => e.into(),
     })?;
     app.directory_changed(org);
@@ -1614,7 +1613,7 @@ async fn admin_runner(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b
         .map_err(|e| in_org(org, e))?
     {
         db::RunnerMade::Made(id) => id,
-        _ => return Err(ApiError::new(404, "no person in that org has the owner's id")),
+        _ => return Err(ApiError::new(404, "no person in that space has the owner's id")),
     };
     let (token, t) = issue(&app, org, Who::Runner(id), "", expires_at, None, None).await?;
     Ok(Json(json!({
@@ -1658,7 +1657,7 @@ async fn issue(
     if let Who::Person(person) = who
         && app.actor(org, person).await?.is_some_and(|a| a.removed_at.is_some())
     {
-        return Err(ApiError::new(403, "that person was removed from the org"));
+        return Err(ApiError::new(403, "that person was removed from the space"));
     }
     if let Who::Runner(runner) = who
         && db::runner_by_id(&app.pool, org, runner, app.limits.silent()).await?.is_some_and(|r| r.deleted_at.is_some())
@@ -1681,7 +1680,7 @@ async fn issue(
     .await
     .map_err(|e| match e {
         diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::ForeignKeyViolation, _) => {
-            ApiError::new(404, "no one in that org has that id")
+            ApiError::new(404, "no one in that space has that id")
         }
         e => e.into(),
     })?;
@@ -1690,7 +1689,7 @@ async fn issue(
         db::Stored::Made(t) => Ok((token, t)),
         // Removed between the look above and the writing: the removal has revoked every token, and this is not one more.
         db::Stored::Removed if matches!(who, Who::Runner(_)) => Err(ApiError::new(403, "that runner was removed")),
-        db::Stored::Removed => Err(ApiError::new(403, "that person was removed from the org")),
+        db::Stored::Removed => Err(ApiError::new(403, "that person was removed from the space")),
         db::Stored::CallerRevoked => Err(ApiError::new(401, "the token this came with was revoked")),
         db::Stored::Full => Err(ApiError::new(
             409,
@@ -1756,7 +1755,7 @@ async fn is_org_admin(app: &App, p: Principal) -> Result<bool, ApiError> {
 async fn my_tokens(State(app): Ctx, p: Principal, Query(q): Query<Which>) -> Reply {
     let all = q.all.is_some_and(|v| v != "0" && v != "false");
     if all && !is_org_admin(&app, p).await? {
-        return Err(ApiError::new(403, "only an admin of the org can list everyone's tokens"));
+        return Err(ApiError::new(403, "only an admin of the space can list everyone's tokens"));
     }
     Ok(listed(db::tokens(&app.pool, p.org, (!all).then_some(p.who)).await?, Some(p.token)))
 }
@@ -1851,7 +1850,7 @@ async fn revoke_all_my_tokens(State(app): Ctx, p: Principal, b: Option<Json<Whos
             if !owned && !is_org_admin(&app, p).await? {
                 return Err(ApiError::new(
                     403,
-                    "you can revoke your own tokens and those of a runner you own; an admin of the org, anyone's",
+                    "you can revoke your own tokens and those of a runner you own; an admin of the space, anyone's",
                 ));
             }
             who
@@ -1895,7 +1894,7 @@ async fn audit_page(app: &App, org: Option<Uuid>, q: AuditQuery) -> Reply {
 /// The caller's org's audit log, for its admins.
 async fn audit_log(State(app): Ctx, p: Principal, Query(q): Query<AuditQuery>) -> Reply {
     if !is_org_admin(&app, p).await? {
-        return Err(ApiError::new(403, "only an admin of the org can read its audit log"));
+        return Err(ApiError::new(403, "only an admin of the space can read its audit log"));
     }
     audit_page(&app, Some(p.org), q).await
 }
@@ -1933,7 +1932,7 @@ async fn admin_revoke_token(State(app): Ctx, _: Admin, Path((org, token)): Path<
     let (org, token) = (id(&org)?, id(&token)?);
     let t = db::revoke_token(&app.pool, org, token, None)
         .await?
-        .ok_or(ApiError::new(404, format!("that org has no token with the id {token}")))?;
+        .ok_or(ApiError::new(404, format!("that space has no token with the id {token}")))?;
     app.forget_token(t.id);
     Ok(Json(json!(t)))
 }

@@ -321,7 +321,7 @@ async fn someone_new_is_given_a_space_and_asked_nothing_where_the_site_makes_the
     let mut c = harbor(dir.path(), &["login", "--no-browser", "--org", "acme"]);
     c.env("HARBOR_SITE", &url);
     let (code, _, err) = login(&server, c, "new@example.test", "").await;
-    assert!(code == Some(1) && err.contains("is not in an organization called acme"), "{err}");
+    assert!(code == Some(1) && err.contains("is not in a space called acme"), "{err}");
     assert!(site.made.lock().unwrap().is_empty());
 }
 
@@ -337,8 +337,8 @@ async fn nobody_signs_up_where_that_is_not_open() {
     let (before, _) = said.split_once("/activate").unwrap();
     assert!(before.contains("invite-only") && before.contains("hello@harbor.town"), "{said}");
     assert!(code == Some(1) && !said.contains("Press Enter"), "{said}");
-    assert!(err.contains("new@example.test is not in an organization"), "{err}");
-    assert!(err.contains("An admin of your organization can invite") && err.contains("hello@harbor.town"), "{err}");
+    assert!(err.contains("new@example.test is not in a space"), "{err}");
+    assert!(err.contains("An admin of your space can invite") && err.contains("hello@harbor.town"), "{err}");
     assert!(site.made.lock().unwrap().is_empty());
 }
 
@@ -356,7 +356,7 @@ async fn a_code_that_ran_out_says_an_invite_may_be_missing_only_where_one_is_nee
     };
     let (_, err) = ran_out(&["login", "--no-browser"], &site(&server, false).await.0).await;
     assert!(err.contains("has probably not been invited") && err.contains("hello@harbor.town"), "{err}");
-    assert!(err.contains("An admin of your organization can invite"), "{err}");
+    assert!(err.contains("An admin of your space can invite"), "{err}");
 
     let open = site(&server, true).await.0;
     for args in [&["login", "--no-browser"][..], &["login", "--no-browser", "--url", server.url()]] {

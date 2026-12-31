@@ -135,7 +135,7 @@ async fn a_deleted_org_leaves_nothing_but_its_audit_log() {
     for (table, n) in rows(&org).await {
         assert_eq!(n, 0, "{table}");
     }
-    assert_eq!(rows(&other).await, before, "another org lost something");
+    assert_eq!(rows(&other).await, before, "another space lost something");
     other.me.get("/v1/directory").await.ok();
 
     // Its tokens are nobody's, and its name is free.

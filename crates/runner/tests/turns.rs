@@ -250,7 +250,7 @@ async fn a_shared_runner_takes_the_orgs_asks_and_starts_nothing_without_an_api_k
         let (events, task) = asked(&bob, &mut bobs, agent).await;
         assert_eq!(kinds(&events), vec!["task.started", "message"], "no step, no delta: no harness ran");
         let text = reply(&events)["text"].as_str().unwrap();
-        assert!(text.contains("my runner is shared with the org") && text.contains(says), "{text}");
+        assert!(text.contains("my runner is shared with the space") && text.contains(says), "{text}");
         assert_eq!(
             (&reply(&events)["failed"], org.task(&task).await["state"].as_str()),
             (&json!(true), Some("closed"))

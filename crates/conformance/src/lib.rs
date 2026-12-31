@@ -78,7 +78,7 @@ impl Org {
         let slug = format!("conformance-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let id = target.admin().post("/v1/admin/orgs", json!({"slug": slug, "name": slug})).await.ok()["id"]
             .as_str()
-            .expect("an org has an id")
+            .expect("a space has an id")
             .to_owned();
         let none = target.client("");
         let mut org = Org {

@@ -165,7 +165,7 @@ async fn a_runner_is_signed_in_as_shared_with_the_org() {
         said.push_str(&line);
     }
     assert!(login.wait().await.unwrap().success());
-    assert!(said.contains("shared with the org"), "{said}");
+    assert!(said.contains("shared with the space"), "{said}");
 
     let listed = org.me.get("/v1/runners").await.ok();
     let it = listed["runners"].as_array().unwrap().iter().find(|r| r["name"] == "rack").unwrap();

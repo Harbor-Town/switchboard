@@ -45,7 +45,7 @@ async fn an_open_invite_and_an_allowed_email_each_take_a_place() {
     assert_eq!(places(&org).await, (json!(3), json!(2)));
 
     let no = invite(&org, "cat@example.test").await;
-    let why = "this org is full: it has room for 3 people, and an open invite takes a place";
+    let why = "this space is full: it has room for 3 people, and an open invite takes a place";
     assert_eq!((no.status, &no.body["error"]), (403, &json!(why)));
     org.me.post("/v1/allowed", json!({"emails": ["cat@example.test"]})).await.fails(403);
     let person = json!({"handle": "cat", "name": "Cat"});
@@ -116,7 +116,7 @@ async fn an_org_closes_at_its_time_and_opens_again_with_the_same_tokens() {
     limit(&org, json!({"ends_at": at})).await;
     assert!(org.me.get("/v1/me").await.ok()["org_ends_at"].is_string());
     let (code, why) = stream.closed().await;
-    assert_eq!((code, why.as_str()), (1013, "this org's time is up, and it is closed"));
+    assert_eq!((code, why.as_str()), (1013, "this space's time is up, and it is closed"));
     // As it is told to wait on the issuer, which is what has a runner keep its work.
     assert_eq!(hosting.closed().await.0, 4002);
     assert!(Utc::now() >= at, "it was open until then");
