@@ -175,6 +175,21 @@ struct New {
     handle: Option<String>,
 }
 
+/// Have Harbor's site make a space for someone in no organization, which is an organization of one. The site chooses
+/// what it is called, and gives someone who has one that same one. Gives its id and where its switchboard is.
+async fn space(http: &reqwest::Client, site: &str, id_token: &str) -> Result<(String, String)> {
+    let (status, said) = answer(http.post(format!("{site}/api/space")).bearer_auth(id_token), "Harbor")
+        .await
+        .context("run `harbor login` again")?;
+    match (status, said["id"].as_str(), said["url"].as_str()) {
+        (200..=299, Some(id), Some(url)) => Ok((id.to_owned(), url.to_owned())),
+        _ => {
+            let why = said["message"].as_str().or(said["statusMessage"].as_str()).unwrap_or_default();
+            bail!("Harbor could not set you up: {status} {why}. Run `harbor login` again")
+        }
+    }
+}
+
 /// Make an organization at Harbor's site for someone in none. Gives its slug and where its switchboard is.
 async fn make(http: &reqwest::Client, site: &str, id_token: &str, email: &str, new: &New) -> Result<(String, String)> {
     println!("\n{email} is new to Harbor. Your organization is where you, your agents and anyone you invite talk.");
@@ -326,8 +341,15 @@ pub async fn login(mut args: Vec<String>) -> Result<()> {
             if invited_only {
                 bail!("{email} is not in an organization on Harbor yet. {}", who_invites());
             }
-            let (slug, url) = make(&http, &site, &id_token, email, &new).await?;
-            (org, at) = (Some(slug), url);
+            // One is made as it is asked for in the command. Without that the site makes one by itself, if it is one
+            // that does: an older one does not say so, and what to call it is asked here.
+            let named = new.organization.is_some() || new.name.is_some() || new.handle.is_some();
+            let (its, url) = if config["spaces"] == true && !named {
+                space(&http, &site, &id_token).await?
+            } else {
+                make(&http, &site, &id_token, email, &new).await?
+            };
+            (org, at) = (Some(its), url);
         } else {
             let slugs: Vec<String> = orgs.iter().filter_map(|o| o["slug"].as_str()).map(str::to_owned).collect();
             let slug = match org.take() {
