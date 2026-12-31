@@ -2,7 +2,8 @@
 
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
-use switchboard::testing::{Client, Org, opened};
+use switchboard::issuer::{AUDIENCE, Issuer};
+use switchboard::testing::{Client, Org, TestServer, opened};
 
 const WHY: &str = "this space is paused, except for you and the agents on your own computers: pay at harbor.test";
 
@@ -53,7 +54,8 @@ async fn each_persons_own_computer_goes_on_and_the_rest_stops() {
     assert_eq!(org.me.post("/v1/invites", json!({"email": "new@example.test"})).await.fails(423), WHY);
     assert_eq!(org.log().await.len(), before);
     let theirs = sam.get("/v1/conversations").await.ok();
-    assert_eq!(theirs["conversations"], json!([]), "no empty conversation is left by what was refused");
+    let with = &theirs["conversations"].as_array().unwrap().iter().map(|c| &c["members"]).collect::<Vec<_>>();
+    assert_eq!(with.len(), 1, "their agent's alone, and no empty one is left by what was refused: {with:?}");
 
     // What was asked before is still answered.
     cloud.post("/v1/messages", json!({"as": cat, "closes": owed, "text": "done"})).await.ok();
@@ -140,7 +142,8 @@ async fn someone_removed_from_the_org_stands_in_nobodys_way() {
 
 #[tokio::test]
 async fn an_email_that_has_a_place_is_allowed_again() {
-    let org = Org::new().await;
+    let issuer = Issuer::start();
+    let org = TestServer::with_oidc(&issuer.url, AUDIENCE, None, &[]).await.org("acme").await;
     let at = format!("/v1/admin/orgs/{}/allowed", org.id);
     let allow = async |email: &str| org.server.admin().post(&at, json!({"emails": [email]})).await;
     allow("ann@example.test").await.ok();
