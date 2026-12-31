@@ -455,6 +455,12 @@ fn too_many(why: impl Into<String>) -> ApiError {
 pub struct ApiError(pub StatusCode, pub String, pub Option<&'static str>);
 
 impl ApiError {
+    /// What is refused under a pause that leaves each person their own computers, and why it is paused.
+    pub fn only_own(reason: Option<&str>) -> Self {
+        let (status, why) = db::Refusal::OnlyOwn.answer();
+        Self::new(status, reason.map_or_else(|| why.to_owned(), |more| format!("{why}: {more}")))
+    }
+
     pub fn new(status: u16, why: impl Into<String>) -> Self {
         Self(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), why.into(), None)
     }
@@ -487,7 +493,7 @@ impl From<diesel::result::Error> for ApiError {
                 Some(more) if r == db::Refusal::AsksPaused => {
                     Self::new(status, format!("asking agents is paused in this space: {more}"))
                 }
-                Some(more) if r == db::Refusal::OnlyOwn => Self::new(status, format!("{why}: {more}")),
+                Some(more) if r == db::Refusal::OnlyOwn => Self::only_own(Some(more)),
                 Some(most) if r == db::Refusal::OrgFull => Self::new(
                     status,
                     format!("this space is full: it has room for {most} people, and an open invite takes a place"),

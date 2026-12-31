@@ -756,12 +756,7 @@ pub async fn dm_conversation(pool: &Pool, org: Uuid, a: Uuid, b: Uuid) -> Result
                     .collect();
                 diesel::insert_into(conversation_member::table).values(rows).execute(c).await?;
                 // It is made for what `a` is about to say in it: refused that, they leave no empty one.
-                diesel::sql_query("SELECT sb_only_own($1, $2, $3, '{}')")
-                    .bind::<st::Uuid, _>(org)
-                    .bind::<st::Uuid, _>(a)
-                    .bind::<st::Uuid, _>(id)
-                    .execute(c)
-                    .await?;
+                only_own(c, org, id, a, Some(b)).await?;
                 Ok(id)
             }
             None => {
@@ -778,9 +773,32 @@ pub async fn dm_conversation(pool: &Pool, org: Uuid, a: Uuid, b: Uuid) -> Result
     .await
 }
 
+/// Refuse with `Refusal::OnlyOwn` what this person or agent would say in a conversation, to `to` if it names one
+/// other: see `sb_only_own` in the migration.
+async fn only_own(
+    c: &mut AsyncPgConnection,
+    org: Uuid,
+    conversation: Uuid,
+    from: Uuid,
+    to: Option<Uuid>,
+) -> Result<(), diesel::result::Error> {
+    // Only an agent is asked anything, and not by itself.
+    let asked = "ARRAY(SELECT id FROM actor WHERE id = $4 AND kind = 'agent' AND id <> $2)";
+    diesel::sql_query(format!("SELECT sb_only_own($1, $2, $3, {asked})"))
+        .bind::<st::Uuid, _>(org)
+        .bind::<st::Uuid, _>(from)
+        .bind::<st::Uuid, _>(conversation)
+        .bind::<st::Nullable<st::Uuid>, _>(to)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// Make a group for `by`, who is one of its members.
 pub async fn group_conversation(
     pool: &Pool,
     org: Uuid,
+    by: Uuid,
     title: &str,
     members: &[Uuid],
 ) -> Result<Uuid, diesel::result::Error> {
@@ -807,6 +825,8 @@ pub async fn group_conversation(
             })
             .collect();
         diesel::insert_into(conversation_member::table).values(rows).execute(c).await?;
+        // Nobody else is brought in while each is left only their own.
+        only_own(c, org, id, by, None).await?;
         Ok(id)
     })
     .await

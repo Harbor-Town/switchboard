@@ -369,6 +369,10 @@ fn invited(i: &db::Invite) -> Value {
 /// Invite an email. The answer carries the invite's code, this once: pass it on to whoever it is for.
 pub(super) async fn new_invite(State(app): Ctx, p: Principal, Json(b): Json<NewInvite>) -> Reply {
     let by = org_admin(&app, p).await?;
+    // Also for an email that has a place, which `sb_room` lets by: its new code would let nobody in.
+    if let Some(pause) = db::pause(&app.pool, p.org).await?.filter(|p| p.only_own) {
+        return Err(ApiError::only_own(pause.reason.as_deref()));
+    }
     let address = email(&b.email)?;
     let expires_at = match b.days.unwrap_or(INVITE_DAYS) {
         d @ 1..=INVITE_DAYS_MAX => Utc::now() + chrono::Duration::days(d),

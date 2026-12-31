@@ -54,6 +54,9 @@ async fn each_persons_own_computer_goes_on_and_the_rest_stops() {
     assert_eq!(org.me.post("/v1/invites", json!({"email": "new@example.test"})).await.fails(423), WHY);
     assert_eq!(org.log().await.len(), before);
     let theirs = sam.get("/v1/conversations").await.ok();
+    let mine = org.me.get("/v1/conversations").await.ok();
+    let mine = mine["conversations"].as_array().unwrap();
+    assert!(mine.iter().all(|c| !c["members"].as_array().unwrap().contains(&json!(bee))), "{mine:?}");
     let with = &theirs["conversations"].as_array().unwrap().iter().map(|c| &c["members"]).collect::<Vec<_>>();
     assert_eq!(with.len(), 1, "their agent's alone, and no empty one is left by what was refused: {with:?}");
 
@@ -90,6 +93,9 @@ async fn a_group_goes_on_while_nobody_else_is_in_it() {
     let add = json!({"actor": sam_id});
     let into = format!("/v1/conversations/{alone}/members");
     assert_eq!(org.me.post(&into, add).await.fails(423), WHY);
+    let made = json!({"title": "c", "members": [fox, sam_id]});
+    assert_eq!(org.me.post("/v1/conversations", made).await.fails(423), WHY);
+    org.me.post("/v1/conversations", json!({"title": "d", "members": [fox]})).await.ok();
     let owl = org.agent("owl").await;
     org.me.post(&into, json!({"actor": owl})).await.ok();
     // Sam leaves, and it is theirs alone.
@@ -122,6 +128,8 @@ async fn nobody_new_gets_in_with_an_invite_from_before() {
     let body = json!({"invite": invited["code"], "handle": "ann"});
     only_own(&org, &[]).await;
     assert_eq!(join().post("/v1/sign-in", body.clone()).await.fails(423), WHY);
+    let again = org.me.post("/v1/invites", json!({"email": "ann@example.test"})).await;
+    assert_eq!(again.fails(423), WHY, "a new code would let nobody in, and end the one they have");
     asks(&org, json!({"paused": false})).await;
     join().post("/v1/sign-in", body).await.ok();
     let refused = org.me.get("/v1/audit?action=sign_in.refused").await.ok();

@@ -1139,7 +1139,7 @@ async fn post_conversation(State(app): Ctx, p: Principal, Json(b): Json<NewConve
         }
     }
     // The group's id is new and its members are listed once each, so the only thing that can be taken is its title.
-    match db::group_conversation(&app.pool, p.org, &b.title, &members).await {
+    match db::group_conversation(&app.pool, p.org, from.id, &b.title, &members).await {
         Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
             Err(ApiError::new(
                 409,

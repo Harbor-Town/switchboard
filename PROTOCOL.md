@@ -209,7 +209,7 @@ that. A runner is on its owner's own computer if it is not shared and the admin 
 a computer in the cloud is. A person and the agents on their own computers go on asking and answering each other, in
 conversations no other person is in. Everything else that is said is refused with 423, `this space is paused, except
 for you and the agents on your own computers: <reason>`: an ask to any other agent, any message where another person is,
-and another person added to a group, and
+and another person brought into a group, and
 every invite and every sign-in that would bring someone new. A reply owed still closes its task, unless it asks one
 of those agents, and all of it can still be read. Whoever
 pauses the org names its `hosted` runners again when one is added. An org in which all asks are paused stays so when
