@@ -52,6 +52,8 @@ async fn each_persons_own_computer_goes_on_and_the_rest_stops() {
     }
     assert_eq!(org.me.post("/v1/invites", json!({"email": "new@example.test"})).await.fails(423), WHY);
     assert_eq!(org.log().await.len(), before);
+    let theirs = sam.get("/v1/conversations").await.ok();
+    assert_eq!(theirs["conversations"], json!([]), "no empty conversation is left by what was refused");
 
     // What was asked before is still answered.
     cloud.post("/v1/messages", json!({"as": cat, "closes": owed, "text": "done"})).await.ok();
@@ -83,6 +85,11 @@ async fn a_group_goes_on_while_nobody_else_is_in_it() {
     assert_eq!(org.me.post("/v1/messages", ask(&with_sam)).await.fails(423), WHY);
     assert_eq!(org.me.post("/v1/messages", say(&with_sam)).await.fails(423), WHY);
     sam.get(&format!("/v1/events?conversation={with_sam}")).await.ok();
+    let add = json!({"actor": sam_id});
+    let into = format!("/v1/conversations/{alone}/members");
+    assert_eq!(org.me.post(&into, add).await.fails(423), WHY);
+    let owl = org.agent("owl").await;
+    org.me.post(&into, json!({"actor": owl})).await.ok();
     // Sam leaves, and it is theirs alone.
     sam.delete(&format!("/v1/conversations/{with_sam}/members/{sam_id}")).await.ok();
     org.me.post("/v1/messages", ask(&with_sam)).await.ok();
@@ -115,6 +122,55 @@ async fn nobody_new_gets_in_with_an_invite_from_before() {
     assert_eq!(join().post("/v1/sign-in", body.clone()).await.fails(423), WHY);
     asks(&org, json!({"paused": false})).await;
     join().post("/v1/sign-in", body).await.ok();
+    let refused = org.me.get("/v1/audit?action=sign_in.refused").await.ok();
+    assert_eq!(refused["entries"][0]["detail"]["why"], "org_paused");
+}
+
+#[tokio::test]
+async fn someone_removed_from_the_org_stands_in_nobodys_way() {
+    let org = Org::new().await;
+    let (_, sam_id) = org.person("sam").await;
+    let fox = org.agent("fox").await;
+    let group = json!({"title": "a", "members": [fox, sam_id]});
+    let group = org.me.post("/v1/conversations", group).await.ok()["conversation"].clone();
+    org.me.post(&format!("/v1/people/{sam_id}/remove"), json!({})).await.ok();
+    only_own(&org, &[]).await;
+    org.me.post("/v1/messages", json!({"conversation": group, "to": [fox], "text": "hello"})).await.ok();
+}
+
+#[tokio::test]
+async fn an_email_that_has_a_place_is_allowed_again() {
+    let org = Org::new().await;
+    let at = format!("/v1/admin/orgs/{}/allowed", org.id);
+    let allow = async |email: &str| org.server.admin().post(&at, json!({"emails": [email]})).await;
+    allow("ann@example.test").await.ok();
+    only_own(&org, &[]).await;
+    allow("ann@example.test").await.ok();
+    assert_eq!(allow("bob@example.test").await.fails(423), WHY);
+}
+
+#[tokio::test]
+async fn a_pause_of_all_agents_is_not_loosened() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    asks(&org, json!({"paused": true, "reason": "by hand"})).await;
+    let still = only_own(&org, &[]).await;
+    assert_eq!((&still["only_own"], &still["asks_paused_reason"]), (&json!(false), &json!("by hand")));
+    tell(&org.me, &fox).await.fails(423);
+}
+
+#[tokio::test]
+async fn naming_another_hosted_runner_is_in_the_log_and_an_unknown_one_is_refused() {
+    let org = Org::new().await;
+    only_own(&org, &[]).await;
+    only_own(&org, &[&org.runner_id]).await;
+    only_own(&org, &[&org.runner_id]).await;
+    let log = org.me.get("/v1/audit?action=org.asks_paused").await.ok();
+    let named: Vec<&Value> = log["entries"].as_array().unwrap().iter().map(|e| &e["detail"]["hosted"]).collect();
+    assert_eq!(named.len(), 2);
+    assert!(named.contains(&&json!([org.runner_id])));
+    let nobodys = json!({"paused": true, "only_own": true, "hosted": [org.me_id]});
+    org.server.admin().post(&format!("/v1/admin/orgs/{}/asks", org.id), nobodys).await.fails(422);
 }
 
 #[tokio::test]

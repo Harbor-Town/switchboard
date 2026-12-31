@@ -68,6 +68,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0014_events_by_task", include_str!("../../../migrations/0014_events_by_task.sql")),
     ("0015_tasks_by_parent", include_str!("../../../migrations/0015_tasks_by_parent.sql")),
     ("0016_only_own_computers", include_str!("../../../migrations/0016_only_own_computers.sql")),
+    ("0017_only_own_gaps", include_str!("../../../migrations/0017_only_own_gaps.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -754,6 +755,13 @@ pub async fn dm_conversation(pool: &Pool, org: Uuid, a: Uuid, b: Uuid) -> Result
                     })
                     .collect();
                 diesel::insert_into(conversation_member::table).values(rows).execute(c).await?;
+                // It is made for what `a` is about to say in it: refused that, they leave no empty one.
+                diesel::sql_query("SELECT sb_only_own($1, $2, $3, '{}')")
+                    .bind::<st::Uuid, _>(org)
+                    .bind::<st::Uuid, _>(a)
+                    .bind::<st::Uuid, _>(id)
+                    .execute(c)
+                    .await?;
                 Ok(id)
             }
             None => {
@@ -2717,6 +2725,9 @@ pub struct Pause {
     pub since: DateTime<Utc>,
     pub reason: Option<String>,
     pub only_own: bool,
+    /// With `only_own`: the runners told to be on no computer of their owner's. For the server's admin alone.
+    #[serde(skip)]
+    pub hosted: Vec<Option<Uuid>>,
 }
 
 /// How an org's asks are to be paused.
@@ -2735,17 +2746,18 @@ pub async fn pause(pool: &Pool, org: Uuid) -> Result<Option<Pause>, diesel::resu
 }
 
 async fn pause_in(c: &mut AsyncPgConnection, org: Uuid) -> Result<Option<Pause>, diesel::result::Error> {
-    use organization::{asks_paused_only_own, asks_paused_reason, asks_paused_since};
-    let (at, reason, only_own): (Option<DateTime<Utc>>, _, _) = organization::table
+    use organization::{asks_paused_hosted, asks_paused_only_own, asks_paused_reason, asks_paused_since};
+    let (at, reason, only_own, hosted): (Option<DateTime<Utc>>, _, _, _) = organization::table
         .find(org)
-        .select((asks_paused_since, asks_paused_reason, asks_paused_only_own))
+        .select((asks_paused_since, asks_paused_reason, asks_paused_only_own, asks_paused_hosted))
         .first(c)
         .await?;
-    Ok(at.map(|since| Pause { since, reason, only_own }))
+    Ok(at.map(|since| Pause { since, reason, only_own, hosted }))
 }
 
 /// Pause asking agents in the org, or resume with `None`. Pausing again keeps when it began and takes the rest anew.
-/// Gives the pause it is in now. `NotFound` if there is no such org.
+/// Gives the pause it is in now. An org whose agents are all paused stays so when it is asked for `only_own`: a narrower
+/// pause is no reason to let go on what somebody stopped. `NotFound` if there is no such org.
 pub async fn set_asks_paused(
     pool: &Pool,
     org: Uuid,
@@ -2759,6 +2771,9 @@ pub async fn set_asks_paused(
     c.transaction(async |c| {
         organization::table.find(org).select(organization::id).for_no_key_update().first::<Uuid>(c).await?;
         let before = pause_in(c, org).await?;
+        if to.as_ref().is_some_and(|p| p.only_own) && before.as_ref().is_some_and(|p| !p.only_own) {
+            return Ok(before);
+        }
         let q = diesel::update(organization::table.find(org));
         match &to {
             Some(p) => {
@@ -2787,8 +2802,9 @@ pub async fn set_asks_paused(
         if before != now {
             let action = if now.is_some() { "org.asks_paused" } else { "org.asks_resumed" };
             let mut detail = json!({"reason": to.as_ref().and_then(|p| p.reason)});
-            if to.is_some_and(|p| p.only_own) {
+            if let Some(p) = to.filter(|p| p.only_own) {
                 detail["only_own"] = json!(true);
+                detail["hosted"] = json!(p.hosted);
             }
             record(c, Entry { org: Some(org), action, target: Some(("org", Some(org), "")), detail }).await?;
         }

@@ -1362,6 +1362,11 @@ async fn admin_asks(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b):
     if reason.is_some_and(|r| r.chars().count() > 500) {
         return Err(ApiError::new(422, "a reason is at most 500 characters"));
     }
+    // One that is not here would leave an agent answering that is meant to stop.
+    let known = db::runner_asks(&app.pool, org, &b.hosted).await?;
+    if let Some(no) = b.hosted.iter().find(|&&h| known.iter().all(|&(id, ..)| id != h)) {
+        return Err(ApiError::new(422, format!("no runner of that space has the id {no}")));
+    }
     let to = b.paused.then_some(db::Pausing { reason, only_own: b.only_own, hosted: &b.hosted });
     let now = db::set_asks_paused(&app.pool, org, to).await.map_err(|e| in_org(org, e))?;
     Ok(Json(json!({

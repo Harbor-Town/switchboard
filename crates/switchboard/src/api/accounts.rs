@@ -231,6 +231,7 @@ pub(super) async fn sign_in(State(app): Ctx, Json(b): Json<SignIn>) -> Result<Re
             Ok(db::SignedIn::OtherAccount) => Some("other_account"),
             Ok(db::SignedIn::Ended) => Some("org_ended"),
             Err(e) if db::Refusal::of(e) == Some(db::Refusal::OrgFull) => Some("org_full"),
+            Err(e) if db::Refusal::of(e) == Some(db::Refusal::OnlyOwn) => Some("org_paused"),
             _ => None,
         };
         if let Some(why) = why {

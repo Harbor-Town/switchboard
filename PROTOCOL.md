@@ -209,8 +209,11 @@ that. A runner is on its owner's own computer if it is not shared and the admin 
 a computer in the cloud is. A person and the agents on their own computers go on asking and answering each other, in
 conversations no other person is in. Everything else that is said is refused with 423, `this space is paused, except
 for you and the agents on your own computers: <reason>`: an ask to any other agent, any message where another person is,
-and every invite and every sign-in that would bring someone new. A reply owed still closes its task, unless it asks one
-of those agents, and all of it can still be read. A switchboard from before `only_own` pauses all asks instead.
+and another person added to a group, and
+every invite and every sign-in that would bring someone new. A reply owed still closes its task, unless it asks one
+of those agents, and all of it can still be read. Whoever
+pauses the org names its `hosted` runners again when one is added. An org in which all asks are paused stays so when
+`only_own` is asked for: resume it first. A switchboard from before `only_own` pauses all asks instead.
 
 ### Stopping
 
@@ -790,7 +793,7 @@ The actions a server writes now. A reader must expect others: new ones are added
 | Action | Written when | `detail` |
 | --- | --- | --- |
 | `org.made` | an org is made (in the server's log and the org's) | `name` |
-| `org.asks_paused`, `org.asks_resumed` | asks to agents are paused or resumed | `reason`, and `only_own` if own computers go on |
+| `org.asks_paused`, `org.asks_resumed` | asks to agents are paused or resumed | `reason`, and `only_own` and `hosted` if own computers go on |
 | `org.limits_changed` | how many people an org has room for, or when it closes, is changed | `most_people`, `ends_at` |
 | `org.renamed` | an org is given another slug or name (in the server's log and the org's) | `slug_before`, `slug`, `name_before`, `name` |
 | `org.deleted` | an org is deleted with everything in it (in the server's log and the org's) | |
@@ -801,7 +804,7 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `person.email_changed` | a person's email is set, changed or cleared; the issuer gives their account another; or it goes to a new person who joined with it as another account | `from`, `to`, and `by` for the last two (`issuer`, `another_account`) |
 | `person.account_reset` | an admin has the account at the issuer that a person is forgotten; their tokens and their runners' are revoked | `had_account`, `tokens_revoked`, `enrolments_withdrawn` |
 | `person.removed`, `person.deleted_account` | an admin removes someone, or they delete their account | `tokens_revoked`, `runners_removed`, `enrolments_withdrawn` |
-| `sign_in.refused` | a proved email is turned away, or an invite's code that no longer works is tried | `why` (`not_invited`, `removed`, `invite_not_open`, `other_account`, `org_full`, `org_ended`), `by`, and `invite` for a code |
+| `sign_in.refused` | a proved email is turned away, or an invite's code that no longer works is tried | `why` (`not_invited`, `removed`, `invite_not_open`, `other_account`, `org_full`, `org_paused`, `org_ended`), `by`, and `invite` for a code |
 | `invite.made`, `invite.revoked` | | `role`, `expires_at`, `replaced_one_waiting` |
 | `allowed.added`, `allowed.removed` | an email is put on or taken off the allowed list | `role` |
 | `token.made`, `token.revoked` | | `for`, `expires_at`. A token revoked as it was made, because its person's account was reset at that moment, has `for` and `by: "account_reset"`. |
