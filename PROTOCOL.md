@@ -50,7 +50,7 @@ reads the address a request came to. The token alone says which org a request is
 - **TLS:** the server speaks plain HTTP and expects TLS to end in front of it. Anything but a local switchboard is
   reached over `https://`, and its stream over `wss://`.
 - **Errors:** a non-2xx status and `{"error": "<what went wrong>"}`. 401 no or bad token, 403 not yours to do, 404
-  no such thing, 409 it already happened, 422 the request does not make sense, 423 asks are paused (see Pausing asks),
+  no such thing, 409 it already happened, 422 the request does not make sense, 423 the org is paused (see Pausing asks),
   429 too many (see Limits). The text is for a person to read; a client acts on the status, never on the words.
 
 ### Versions
@@ -200,8 +200,17 @@ words. While asks are paused, a post that would open a task is refused with 423 
 was given, the error is `asking agents is paused in this org: <reason>`. Everything else still goes through: people
 talk to people, and a reply owed still closes its task. The runner's replies address no one, so its tasks always
 close. A reply that addresses an agent opens a task, so it is refused like any other ask. A pause is the org's, never
-an agent's: no agent changes state, and a client learns of it from the 423. Why asks are paused, and who decides, is
+an agent's: no agent changes state. A client learns of it from the 423, and from `asks_paused` in `GET /v1/me`:
+`{"since", "reason", "only_own"}`, which is not there when nothing is paused. Why asks are paused, and who decides, is
 not part of this protocol.
+
+With `only_own`, the pause leaves each person the agents on their own computers, and stops what the org is for beyond
+that. A runner is on its owner's own computer if it is not shared and the admin did not name it in `hosted`, as one on
+a computer in the cloud is. A person and the agents on their own computers go on asking and answering each other, in
+conversations no other person is in. Everything else that is said is refused with 423, `this space is paused, except
+for you and the agents on your own computers: <reason>`: an ask to any other agent, any message where another person is,
+and every invite and every sign-in that would bring someone new. A reply owed still closes its task, unless it asks one
+of those agents, and all of it can still be read. A switchboard from before `only_own` pauses all asks instead.
 
 ### Stopping
 
@@ -471,7 +480,7 @@ These take the server's admin token.
 | `POST /v1/admin/orgs/{id}/tokens` | `person` or `runner` (an id), optionally `label`, `days` | A token for them, with the secret. An agent has none: its runner signs in for it. |
 | `POST /v1/admin/orgs/{id}/tokens/{token}/revoke` | `{}` | Revokes anyone's token in the org. |
 | `POST /v1/admin/orgs/{id}/tokens/revoke-all` | `person` or `runner` (an id) | Revokes every working token of that holder. |
-| `POST /v1/admin/orgs/{id}/asks` | `paused` (true or false), optionally `reason` (1 to 500 characters, only when pausing) | `{"id", "asks_paused_since", "asks_paused_reason"}`, both null once resumed. Pausing again keeps when it began and takes the new reason. |
+| `POST /v1/admin/orgs/{id}/asks` | `paused` (true or false), optionally `reason` (1 to 500 characters, only when pausing), `only_own` (true to leave people the agents on their own computers) and with it `hosted` (ids of runners that are on no computer of their owner's) | `{"id", "asks_paused_since", "asks_paused_reason", "only_own"}`, the first two null once resumed. Pausing again keeps when it began and takes the new reason. |
 | `GET /v1/admin/orgs/{id}/limits`, `POST` | for the post, `most_people` (1 to 1000000, or null for no limit), `ends_at` (a time, or null for never); what is left out stays as it is | `{"id", "most_people", "ends_at", "people", "places_held"}`: see Limits on an org. |
 | `POST /v1/admin/orgs/{id}/name` | `slug`, `name` | `{"id", "slug", "name"}`. The org's id and everything in it stay, and every token goes on working. The old slug is free for another org from then on. 409 if another org has the new one, or if `SB_OIDC_JOIN` names an org by the old or the new one: set to the org's id, it holds whatever the org is called. **Rename an org before anyone in it hosts agents on a computer of theirs:** programs up to `harbor` 0.4.2 and the app 0.4.1 keep the slug to know the org by, so the app stops hosting that org's agents when it is next started, and `harbor setup` says the computer is in another org. |
 | `POST /v1/admin/orgs/{id}/delete` | `{}` | `{"id", "deleted": true}`: the org and everything in it is deleted, for good. 409 if the org is open: set its `ends_at` first, which stops everyone who is signed in. 409 too if `SB_OIDC_JOIN` names it. Its audit log stays, under its id, for as long as the server keeps entries. It holds the names and emails of who did what, and nothing that was said. |
@@ -781,7 +790,7 @@ The actions a server writes now. A reader must expect others: new ones are added
 | Action | Written when | `detail` |
 | --- | --- | --- |
 | `org.made` | an org is made (in the server's log and the org's) | `name` |
-| `org.asks_paused`, `org.asks_resumed` | asks to agents are paused or resumed | `reason` |
+| `org.asks_paused`, `org.asks_resumed` | asks to agents are paused or resumed | `reason`, and `only_own` if own computers go on |
 | `org.limits_changed` | how many people an org has room for, or when it closes, is changed | `most_people`, `ends_at` |
 | `org.renamed` | an org is given another slug or name (in the server's log and the org's) | `slug_before`, `slug`, `name_before`, `name` |
 | `org.deleted` | an org is deleted with everything in it (in the server's log and the org's) | |

@@ -151,6 +151,8 @@ diesel::table! {
         created_at -> Timestamptz,
         most_people -> Nullable<Int4>,
         ends_at -> Nullable<Timestamptz>,
+        asks_paused_only_own -> Bool,
+        asks_paused_hosted -> Array<Nullable<Uuid>>,
     }
 }
 

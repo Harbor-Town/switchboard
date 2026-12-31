@@ -484,7 +484,8 @@ just load --orgs 1 --posters 32 --subs 100 --secs 5
 - **Here is a held stream.** A runner is here while its stream is open, and gone the moment it closes. A stream that
   answers no ping for 25 seconds is closed, so a machine that lost power reads as gone within half a minute.
 - **Asks can be paused.** While the admin has paused asks in an org, any post that would open a task is refused
-  with 423 and the admin's reason. Replies owed still close their tasks, and nothing about an agent changes.
+  with 423 and the admin's reason. Replies owed still close their tasks, and nothing about an agent changes. A pause
+  can leave each person the agents on their own computers (`only_own`), and stop messages to others and invites.
 - **A person's machine takes asks from that person.** A runner with an owner refuses, with 403, a message from
   anyone else that would open a task for one of its agents. Reading is not limited by this. Every runner a
   switchboard makes has an owner, who may make it shared with the org (`open_to_org`), which is said once as it is made. A shared runner takes everyone's

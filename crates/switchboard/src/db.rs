@@ -67,6 +67,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0013_organization_limits", include_str!("../../../migrations/0013_organization_limits.sql")),
     ("0014_events_by_task", include_str!("../../../migrations/0014_events_by_task.sql")),
     ("0015_tasks_by_parent", include_str!("../../../migrations/0015_tasks_by_parent.sql")),
+    ("0016_only_own_computers", include_str!("../../../migrations/0016_only_own_computers.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -233,6 +234,7 @@ pub enum Refusal {
     StopAsked,
     StopWhichTask,
     AsksPaused,
+    OnlyOwn,
     OrgFull,
     SenderNotInConversation,
     AddresseeNotInConversation,
@@ -279,6 +281,7 @@ impl Refusal {
             Refusal::AsksPaused => {
                 (423, "asking agents is paused in this space, so no agent can be asked anything until it resumes")
             }
+            Refusal::OnlyOwn => (423, "this space is paused, except for you and the agents on your own computers"),
             Refusal::OrgFull => (403, "this space has no room for more people"),
             Refusal::SenderNotInConversation => (403, "the sender is not in that conversation"),
             Refusal::AddresseeNotInConversation => {
@@ -2708,35 +2711,85 @@ pub async fn runner_left(pool: &Pool, id: Uuid, stream: Uuid) -> Result<(), dies
     announce_runner(&mut c, id).await
 }
 
-/// Pause asking agents anything in the org, or resume. Pausing again keeps when it began and takes the new reason.
-/// Gives since when asks have been paused and why, both `None` once resumed. `NotFound` if there is no such org.
+/// A pause of an org's asks: since when, why, and whether each person's own computers go on (0016).
+#[derive(Queryable, Serialize, Clone, Debug, PartialEq)]
+pub struct Pause {
+    pub since: DateTime<Utc>,
+    pub reason: Option<String>,
+    pub only_own: bool,
+}
+
+/// How an org's asks are to be paused.
+pub struct Pausing<'a> {
+    pub reason: Option<&'a str>,
+    /// Leave each person their agents on their own computers, and stop the rest of what the org is for.
+    pub only_own: bool,
+    /// With `only_own`: runners that have an owner and are on no computer of theirs.
+    pub hosted: &'a [Uuid],
+}
+
+/// The pause an org is in, if it is in one.
+pub async fn pause(pool: &Pool, org: Uuid) -> Result<Option<Pause>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    pause_in(&mut c, org).await
+}
+
+async fn pause_in(c: &mut AsyncPgConnection, org: Uuid) -> Result<Option<Pause>, diesel::result::Error> {
+    use organization::{asks_paused_only_own, asks_paused_reason, asks_paused_since};
+    let (at, reason, only_own): (Option<DateTime<Utc>>, _, _) = organization::table
+        .find(org)
+        .select((asks_paused_since, asks_paused_reason, asks_paused_only_own))
+        .first(c)
+        .await?;
+    Ok(at.map(|since| Pause { since, reason, only_own }))
+}
+
+/// Pause asking agents in the org, or resume with `None`. Pausing again keeps when it began and takes the rest anew.
+/// Gives the pause it is in now. `NotFound` if there is no such org.
 pub async fn set_asks_paused(
     pool: &Pool,
     org: Uuid,
-    paused: bool,
-    reason: Option<&str>,
-) -> Result<(Option<DateTime<Utc>>, Option<String>), diesel::result::Error> {
-    use organization::{asks_paused_reason as why, asks_paused_since as since};
+    to: Option<Pausing<'_>>,
+) -> Result<Option<Pause>, diesel::result::Error> {
+    use organization::{
+        asks_paused_hosted as hosted, asks_paused_only_own as only_own, asks_paused_reason as why,
+        asks_paused_since as since,
+    };
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
-        let before: (Option<DateTime<Utc>>, Option<String>) =
-            organization::table.find(org).select((since, why)).for_no_key_update().first(c).await?;
+        organization::table.find(org).select(organization::id).for_no_key_update().first::<Uuid>(c).await?;
+        let before = pause_in(c, org).await?;
         let q = diesel::update(organization::table.find(org));
-        let now = if paused {
-            q.set((since.eq(diesel::dsl::sql("coalesce(asks_paused_since, now())")), why.eq(reason)))
-                .returning((since, why))
-                .get_result(c)
+        match &to {
+            Some(p) => {
+                q.set((
+                    since.eq(diesel::dsl::sql("coalesce(asks_paused_since, now())")),
+                    why.eq(p.reason),
+                    only_own.eq(p.only_own),
+                    hosted.eq(p.hosted.iter().copied().map(Some).collect::<Vec<_>>()),
+                ))
+                .execute(c)
                 .await?
-        } else {
-            q.set((since.eq(None::<DateTime<Utc>>), why.eq(None::<String>)))
-                .returning((since, why))
-                .get_result(c)
+            }
+            None => {
+                q.set((
+                    since.eq(None::<DateTime<Utc>>),
+                    why.eq(None::<String>),
+                    only_own.eq(false),
+                    hosted.eq(Vec::<Option<Uuid>>::new()),
+                ))
+                .execute(c)
                 .await?
+            }
         };
-        // Resumed when not paused, or paused again for the same reason, nothing changed.
-        if before.0.is_some() != paused || (paused && before.1.as_deref() != reason) {
-            let action = if paused { "org.asks_paused" } else { "org.asks_resumed" };
-            let detail = json!({"reason": reason});
+        let now = pause_in(c, org).await?;
+        // Resumed when not paused, or paused again as it was, nothing changed.
+        if before != now {
+            let action = if now.is_some() { "org.asks_paused" } else { "org.asks_resumed" };
+            let mut detail = json!({"reason": to.as_ref().and_then(|p| p.reason)});
+            if to.is_some_and(|p| p.only_own) {
+                detail["only_own"] = json!(true);
+            }
             record(c, Entry { org: Some(org), action, target: Some(("org", Some(org), "")), detail }).await?;
         }
         Ok(now)

@@ -487,6 +487,7 @@ impl From<diesel::result::Error> for ApiError {
                 Some(more) if r == db::Refusal::AsksPaused => {
                     Self::new(status, format!("asking agents is paused in this space: {more}"))
                 }
+                Some(more) if r == db::Refusal::OnlyOwn => Self::new(status, format!("{why}: {more}")),
                 Some(most) if r == db::Refusal::OrgFull => Self::new(
                     status,
                     format!("this space is full: it has room for {most} people, and an open invite takes a place"),

@@ -839,6 +839,9 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
     me["org_slug"] = json!(org_slug);
     me["org_name"] = json!(org_name);
     me["org_ends_at"] = json!(limits.ends_at);
+    if let Some(pause) = db::pause(&app.pool, p.org).await? {
+        me["asks_paused"] = json!(pause);
+    }
     me["token"] =
         json!({"id": p.token, "expires_at": p.expires_at, "expires_in_days": days_left(p.expires_at - Utc::now())});
     Ok(Json(me))
@@ -1338,20 +1341,35 @@ struct NewOrg {
 struct Asks {
     paused: bool,
     reason: Option<String>,
+    /// Leave each person their agents on their own computers: see `migrations/0016_only_own_computers.sql`.
+    #[serde(default)]
+    only_own: bool,
+    /// With `only_own`: the runners that are on no computer of their owner's.
+    #[serde(default)]
+    hosted: Vec<Uuid>,
 }
 
-/// Pause asking agents anything in the org, or resume. The reason, if any, is handed back to whoever is refused.
+/// Pause asking agents in the org, or resume. The reason, if any, is handed back to whoever is refused.
 async fn admin_asks(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Asks>) -> Reply {
     let org = id(&org)?;
     let reason = b.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
     if !b.paused && reason.is_some() {
         return Err(ApiError::new(422, "a reason is only for pausing"));
     }
+    if b.only_own && !b.paused || !b.hosted.is_empty() && !b.only_own {
+        return Err(ApiError::new(422, "`only_own` is only for pausing, and `hosted` only for `only_own`"));
+    }
     if reason.is_some_and(|r| r.chars().count() > 500) {
         return Err(ApiError::new(422, "a reason is at most 500 characters"));
     }
-    let (since, why) = db::set_asks_paused(&app.pool, org, b.paused, reason).await.map_err(|e| in_org(org, e))?;
-    Ok(Json(json!({"id": org, "asks_paused_since": since, "asks_paused_reason": why})))
+    let to = b.paused.then_some(db::Pausing { reason, only_own: b.only_own, hosted: &b.hosted });
+    let now = db::set_asks_paused(&app.pool, org, to).await.map_err(|e| in_org(org, e))?;
+    Ok(Json(json!({
+        "id": org,
+        "asks_paused_since": now.as_ref().map(|p| p.since),
+        "asks_paused_reason": now.as_ref().and_then(|p| p.reason.as_deref()),
+        "only_own": now.is_some_and(|p| p.only_own),
+    })))
 }
 
 /// Told apart: a limit that is not given, which stays as it is, and one given as `null`, which is taken away.
