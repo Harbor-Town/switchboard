@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use harbor_sdk::secret::write_private;
 use harbor_sdk::settings::{self, Settings};
 use harbor_sdk::signin::machine;
 use harbor_sdk::{Client, shown};
@@ -460,6 +461,37 @@ fn ours() -> bool {
 const PATH_IS: (&str, &str) =
     if cfg!(target_os = "macos") { ("<key>PATH</key><string>", "</string>") } else { ("Environment=\"PATH=", "\"\n") };
 
+/// The path in the service's file.
+fn service_path(text: &str) -> String {
+    let path = between(text, PATH_IS.0, PATH_IS.1);
+    if cfg!(target_os = "macos") { path.replace("&amp;", "&") } else { path.replace("%%", "%") }
+}
+
+/// The oldest Node that every agent's program runs on: Claude's asks for it. `install/computer.sh` goes by the same.
+const OLDEST_NODE: u32 = 22;
+
+/// Whether the Node in this folder is new enough, and has the npx that starts the agents' programs.
+fn good_node(dir: &Path) -> bool {
+    let said = || run(Command::new(dir.join("node")).arg("--version")).ok();
+    let major = |v: String| v.trim().strip_prefix('v')?.split('.').next()?.parse::<u32>().ok();
+    dir.join("npx").is_file() && said().and_then(major).is_some_and(|major| major >= OLDEST_NODE)
+}
+
+/// Where the Node is that a service with this path should find first: Harbor's own, or else, where the one it finds is
+/// too old, one of this shell's that is not.
+fn newer_node(path: &str) -> Option<PathBuf> {
+    if let Some(own) = own_node() {
+        return Some(own);
+    }
+    let finds = std::env::split_paths(path).find(|dir| dir.join("node").is_file());
+    if finds.is_some_and(|dir| good_node(&dir)) {
+        return None;
+    }
+    let here = std::env::var("PATH").unwrap_or_default();
+    // Where it really is, as `path` says.
+    std::env::split_paths(&here).find(|dir| good_node(dir))?.canonicalize().ok()
+}
+
 /// The service's file with this folder first on its path, and nothing else of it changed. None where it is already.
 fn led_by(text: &str, folder: &Path) -> Option<String> {
     let folder = folder.display().to_string();
@@ -479,12 +511,8 @@ fn led_by(text: &str, folder: &Path) -> Option<String> {
 fn keeps_on(runner: &Path) -> bool {
     let Ok(text) = service_file().and_then(|f| Ok(std::fs::read_to_string(f)?)) else { return false };
     let config = settings::default_file();
-    let path = between(&text, PATH_IS.0, PATH_IS.1);
-    let (starts, path) = if cfg!(target_os = "macos") {
-        (program_line(runner, &config), path.replace("&amp;", "&"))
-    } else {
-        (exec_line(runner, &config), path.replace("%%", "%"))
-    };
+    let starts = if cfg!(target_os = "macos") { program_line(runner, &config) } else { exec_line(runner, &config) };
+    let path = service_path(&text);
     text.contains(&starts) && std::env::split_paths(&path).any(|dir| dir.join("npx").is_file())
 }
 
@@ -563,18 +591,6 @@ fn unit(runner: &Path, config: &Path, env: &[(String, String)]) -> String {
     )
 }
 
-/// Write it for its owner alone to read: the address of a proxy can have a password in it.
-fn write(file: &Path, text: &str) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(file)?.write_all(text.as_bytes())
-}
-
 /// Write what has this computer start the runner, and give where it is.
 fn write_service(runner: &Path) -> Result<PathBuf> {
     let env = environment();
@@ -597,7 +613,7 @@ fn write_service(runner: &Path) -> Result<PathBuf> {
     };
     let file = service_file()?;
     std::fs::create_dir_all(file.parent().context("the service's folder")?)?;
-    write(&file, &text).with_context(|| format!("could not write {}", file.display()))?;
+    write_private(&file, &text).with_context(|| format!("could not write {}", file.display()))?;
     Ok(file)
 }
 
@@ -658,11 +674,12 @@ pub async fn start_again(runner: Option<PathBuf>) -> Result<()> {
     }
     // The service from before is kept while it still does: what it was given of its shell may not be in this one.
     let file = if keeps_on(&runner) { service_file()? } else { write_service(&runner)? };
-    // But an update may have brought a Node, where the one the service finds has become too old for the agents' programs.
-    if let Some(node) = own_node()
-        && let Some(text) = led_by(&std::fs::read_to_string(&file)?, &node)
+    // But the Node it finds may be too old by now for the agents' programs, and a newer one be here.
+    let text = std::fs::read_to_string(&file)?;
+    if let Some(node) = newer_node(&service_path(&text))
+        && let Some(text) = led_by(&text, &node)
     {
-        write(&file, &text).with_context(|| format!("could not write {}", file.display()))?;
+        write_private(&file, &text).with_context(|| format!("could not write {}", file.display()))?;
     }
     stop()?;
     // Whoever is signed in here can be told when it is back. A computer whose person signed out runs on all the same.
@@ -714,7 +731,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use super::{keeps, led_by, plist, unit};
+    use super::{good_node, keeps, led_by, newer_node, plist, unit};
 
     #[test]
     fn a_unit_says_what_it_is_given_whatever_is_in_it() {
@@ -746,6 +763,27 @@ mod tests {
         let now = led_by(&file("/old/node:/bin"), Path::new("/a&b 100%/node/bin")).unwrap();
         assert_eq!(now, file("/a&b 100%/node/bin:/old/node:/bin"));
         assert_eq!(led_by(&now, Path::new("/a&b 100%/node/bin")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_node_is_good_from_22_on_and_with_npx() {
+        use std::os::unix::fs::PermissionsExt;
+        let all = tempfile::tempdir().unwrap();
+        let node = |name: &str, says: &str| {
+            let dir = all.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("node"), format!("#!/bin/sh\necho {says}\n")).unwrap();
+            std::fs::set_permissions(dir.join("node"), PermissionsExt::from_mode(0o755)).unwrap();
+            dir
+        };
+        let [old, new, bare] = [node("old", "v20.19.0"), node("new", "v22.1.0"), node("bare", "v24.0.0")];
+        for dir in [&old, &new] {
+            std::fs::write(dir.join("npx"), "").unwrap();
+        }
+        assert_eq!([&old, &new, &bare].map(|dir| good_node(dir)), [false, true, false]);
+        // A service that finds a good one first is left alone, whatever is behind it.
+        assert_eq!(newer_node(&format!("{}:{}", new.display(), old.display())), None);
     }
 
     #[test]

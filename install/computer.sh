@@ -225,14 +225,22 @@ elif installed "$place/node.sha256" "$node_sha" && "$place/node/bin/node" --vers
   say "already installed"
 else
   fetch "$node_url" "$node_sha" "$work/node.tar.gz"
-  rm -rf "$place/node" "$place/node.sha256"
-  mkdir "$place/node"
-  tar -xzf "$work/node.tar.gz" -C "$place/node" --strip-components 1
-  "$place/node/bin/node" --version >/dev/null || die "this Node does not start on this computer"
-  say "$node_sha" >"$place/node.sha256"
-  say "installed in $place/node"
-  # A runner that goes on was started with another Node, or one from before.
-  [ ! -e "$place/bin/runner" ] || [ -e "$only" ] || : >"$place/restart"
+  mkdir "$work/node"
+  tar -xzf "$work/node.tar.gz" -C "$work/node" --strip-components 1
+  if "$work/node/bin/node" --version >/dev/null 2>&1; then
+    rm -rf "$place/node" "$place/node.sha256"
+    mv "$work/node" "$place/node"
+    say "$node_sha" >"$place/node.sha256"
+    say "installed in $place/node"
+    # A runner that goes on was started with another Node, or one from before.
+    [ ! -e "$place/bin/runner" ] || [ -e "$only" ] || : >"$place/restart"
+  elif [ -n "$own_node" ] && command -v npx >/dev/null 2>&1; then
+    # nodejs.org's is not for every Linux (an old glibc). What ran here until now goes on, and is updated all the same.
+    say "nodejs.org's does not start on this computer, so yours is used: $(node --version). Claude's program needs 22 or"
+    say "later: install one with this computer's own tools"
+  else
+    die "nodejs.org's Node does not start on this computer. Install Node 22 or later with its own tools, and run this again"
+  fi
 fi
 
 step "3. harbor $version"
