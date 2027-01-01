@@ -126,6 +126,91 @@ impl Default for Settings {
     }
 }
 
+/// Which agent each folder on this computer is, whatever space it is in: `folders.toml` in Harbor's folder. Folders are
+/// named for people to find, by an org's short name and an agent's handle, and both can become another's. What a runner's
+/// own settings say is not enough, as they are gone once it is forgotten and the folder stays.
+///
+/// Releases up to 0.5.0 write no such file and do not read it, so what other runners' settings here say counts too.
+pub struct Folders {
+    dir: PathBuf,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Owners {
+    #[serde(default = "this_version")]
+    version: u32,
+    /// The agent's id, by its folder.
+    #[serde(default)]
+    folders: BTreeMap<String, String>,
+}
+
+impl Folders {
+    /// Those kept in `dir`, Harbor's folder (`dir()`).
+    pub fn of(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    /// The folder agent `id` is to work in, by `settings`: the one they have for it, or else the one it had here
+    /// before, or else a new one. It is the agent's from then on, and no other agent is given it.
+    pub fn give(&self, settings: &Settings, id: &str, handle: &str) -> io::Result<PathBuf> {
+        let file = self.dir.join("folders.toml");
+        let _held = lock(&file)?;
+        let mut owners: Owners = match std::fs::read_to_string(&file) {
+            Ok(text) => toml::from_str(&text).map_err(|e| bad(format!("{} cannot be read: {e}", file.display())))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Owners { version: VERSION, ..Owners::default() },
+            Err(e) => return Err(e),
+        };
+        if owners.version > VERSION {
+            return Err(bad(format!("{} was written by a newer Harbor: update this one", file.display())));
+        }
+        let name = |folder: &Path| folder.to_string_lossy().into_owned();
+        let folder = match settings.agents.get(id) {
+            Some(agent) => agent.folder.clone(),
+            None => {
+                let base = settings.base();
+                let before = owners.folders.iter().find(|(f, of)| *of == id && Path::new(f).parent() == Some(&base));
+                match before {
+                    Some((folder, _)) => PathBuf::from(folder),
+                    None => {
+                        let others = self.in_settings();
+                        settings.free_folder(id, handle, |folder| {
+                            owners.folders.get(&name(folder)).or_else(|| others.get(folder)).cloned()
+                        })
+                    }
+                }
+            }
+        };
+        // Two agents that were given one folder before this was kept, or by hand, go on sharing it: it is the first's.
+        if let std::collections::btree_map::Entry::Vacant(free) = owners.folders.entry(name(&folder)) {
+            free.insert(id.to_owned());
+            write_private(&file, &toml::to_string(&owners).map_err(|e| bad(e.to_string()))?)?;
+        }
+        Ok(folder)
+    }
+
+    /// The agents' folders in every runner's settings here: the one of `default_file`, and those the app keeps, each in
+    /// a folder of its own a few down. What cannot be read says nothing.
+    fn in_settings(&self) -> BTreeMap<PathBuf, String> {
+        fn look(dir: &Path, deep: u8, found: &mut BTreeMap<PathBuf, String>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let (path, kind) = (entry.path(), entry.file_type());
+                if kind.as_ref().is_ok_and(|k| k.is_dir()) {
+                    if deep > 0 {
+                        look(&path, deep - 1, found);
+                    }
+                } else if (entry.file_name() == "runner.toml" || entry.file_name() == "settings.toml")
+                    && let Ok(settings) = Settings::load(&path)
+                {
+                    found.extend(settings.agents.into_iter().map(|(id, agent)| (agent.folder, id)));
+                }
+            }
+        }
+        let mut found = BTreeMap::new();
+        look(&self.dir, 3, &mut found);
+        found
+    }
+}
+
 /// One setting a person can change.
 pub struct Opt {
     /// Its name in the file and in `harbor runner config set`.
@@ -330,23 +415,16 @@ impl Settings {
             .unwrap_or_else(|| home().join("Harbor").join(self.org.as_deref().unwrap_or("agents")))
     }
 
-    /// The folder agent `id` works in. The first time an agent is seen it is given one named for its handle, which
-    /// it keeps from then on; true is returned with it when that happened, so the caller can save the file.
-    pub fn folder_of(&mut self, id: &str, handle: &str) -> (PathBuf, bool) {
-        if let Some(agent) = self.agents.get(id) {
-            return (agent.folder.clone(), false);
-        }
+    /// The folder a new agent works in, named for its handle: the first that is no other agent's, of this file's or,
+    /// as `owner` says by agent id, of any on this computer.
+    pub fn free_folder(&self, id: &str, handle: &str, owner: impl Fn(&Path) -> Option<String>) -> PathBuf {
         let base = self.base();
-        let taken = |folder: &Path| self.agents.values().any(|a| a.folder == folder);
-        let mut folder = base.join(handle);
-        // Another agent had this handle once and kept the folder.
-        let mut n = 2;
-        while taken(&folder) {
-            folder = base.join(format!("{handle}-{n}"));
-            n += 1;
-        }
-        self.agents.insert(id.to_owned(), Agent { handle: Some(handle.to_owned()), folder: folder.clone() });
-        (folder, true)
+        let taken = |folder: &Path| {
+            self.agents.iter().any(|(other, a)| other != id && a.folder == folder)
+                || owner(folder).is_some_and(|other| other != id)
+        };
+        let names = std::iter::once(handle.to_owned()).chain((2..).map(|n| format!("{handle}-{n}")));
+        names.map(|name| base.join(name)).find(|folder| !taken(folder)).expect("there is always another name")
     }
 
     /// Change one setting from its written form, as `harbor runner config set` and a settings screen give it.
@@ -423,7 +501,7 @@ mod tests {
             sandbox: false,
             ..Settings::default()
         };
-        s.folder_of("a1", "fox");
+        s.agents.insert("a1".into(), Agent { handle: Some("fox".into()), folder: "/work/fox".into() });
         s.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), s);
         assert_eq!(Settings::load(&file.with_file_name("none.toml")).unwrap_err().kind(), io::ErrorKind::NotFound);
@@ -499,12 +577,51 @@ folder = "/work/fox"
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
+    /// A folder to keep Harbor's files in, and settings as a runner of the org `acme` has them.
+    fn a_computer(name: &str) -> (PathBuf, Settings) {
+        let dir = std::env::temp_dir().join(format!("harbor-folders-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (dir, Settings { folder: Some("/work/acme".into()), ..Settings::default() })
+    }
+
     #[test]
-    fn an_agent_keeps_its_folder_when_it_is_renamed_and_never_shares_one() {
-        let mut s = Settings { folder: Some("/work".into()), ..Settings::default() };
-        assert_eq!(s.folder_of("a1", "fox"), (PathBuf::from("/work/fox"), true));
-        assert_eq!(s.folder_of("a1", "vixen"), (PathBuf::from("/work/fox"), false));
-        assert_eq!(s.folder_of("a2", "fox"), (PathBuf::from("/work/fox-2"), true));
+    fn an_agent_keeps_its_folder_and_no_other_is_given_it_in_any_space() {
+        let (dir, mut acme) = a_computer("spaces");
+        let folders = Folders::of(dir.clone());
+        let fox = folders.give(&acme, "a1", "fox").unwrap();
+        assert_eq!(fox, Path::new("/work/acme/fox"));
+        acme.agents.insert("a1".into(), Agent { handle: None, folder: fox.clone() });
+        assert_eq!(folders.give(&acme, "a1", "vixen").unwrap(), fox, "renamed");
+        assert_eq!(folders.give(&acme, "a2", "fox").unwrap(), Path::new("/work/acme/fox-2"));
+        // Another space that has the short name now: nothing in its settings says that the folder is taken. And the
+        // first again, set up anew.
+        let (_, other) = a_computer("none");
+        assert_eq!(folders.give(&other, "b1", "fox").unwrap(), Path::new("/work/acme/fox-3"));
+        assert_eq!(folders.give(&other, "a1", "renamed").unwrap(), fox);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_that_an_older_release_gave_out_is_known_from_that_runners_settings() {
+        let (dir, mut acme) = a_computer("older");
+        acme.agents.insert("a1".into(), Agent { handle: None, folder: "/work/acme/fox".into() });
+        acme.save(&dir.join("hosted/switchboard.example/r1/settings.toml")).unwrap();
+        let (_, other) = a_computer("none");
+        let given = Folders::of(dir.clone()).give(&other, "b1", "fox").unwrap();
+        assert_eq!(given, Path::new("/work/acme/fox-2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_list_of_folders_that_cannot_be_read_is_not_written_over() {
+        let (dir, acme) = a_computer("newer");
+        std::fs::create_dir_all(&dir).unwrap();
+        for text in [format!("version = {}\n", VERSION + 1), "not a list".into()] {
+            std::fs::write(dir.join("folders.toml"), &text).unwrap();
+            assert!(Folders::of(dir.clone()).give(&acme, "a1", "fox").is_err());
+            assert_eq!(std::fs::read_to_string(dir.join("folders.toml")).unwrap(), text);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
