@@ -84,6 +84,27 @@ impl Conf {
         }
     }
 
+    /// Agent `id` is called this now. A person names it so to `harbor runner config`, which reads the file, so the file says
+    /// it too.
+    pub fn called(&self, id: &str, handle: &str) {
+        let mut saved = self.saved.lock().unwrap();
+        self.read_again(&mut saved);
+        let Some(file) = &self.file else { return };
+        if saved.0.agents.get(id).is_none_or(|a| a.handle.as_deref() == Some(handle)) {
+            return;
+        }
+        let renamed = Settings::change(file, false, |s| {
+            if let Some(agent) = s.agents.get_mut(id) {
+                agent.handle = Some(handle.to_owned());
+            }
+            Ok(s.clone())
+        });
+        match renamed {
+            Ok(now) => *saved = (now, None),
+            Err(e) => say!("runner: that an agent is called @{handle} now could not be written down: {e}"),
+        }
+    }
+
     /// The folder agent `id` works in, made if it is not there. An agent seen for the first time is given one, and
     /// the file is told so that it keeps it.
     pub fn folder(&self, id: &str, handle: &str) -> Result<PathBuf> {
@@ -94,18 +115,6 @@ impl Conf {
                 // What was changed in the file a moment ago, from the app or `harbor runner config`, is kept: the file is
                 // written from what it says now, not from what it said when it was last looked at.
                 self.read_again(&mut saved);
-                // Its handle is how a person names it to `config`, so it is kept as it is now.
-                if let Some(file) = &self.file
-                    && saved.0.agents.get(id).is_some_and(|a| a.handle.as_deref() != Some(handle))
-                    && let Ok(now) = Settings::change(file, false, |s| {
-                        if let Some(agent) = s.agents.get_mut(id) {
-                            agent.handle = Some(handle.to_owned());
-                        }
-                        Ok(s.clone())
-                    })
-                {
-                    *saved = (now, changed_at(file));
-                }
                 if let Some(agent) = saved.0.agents.get(id) {
                     // One it has is its own, whether or not that can be written down.
                     let _ = self.folders.give(&saved.0, id, handle);
@@ -141,7 +150,8 @@ impl Conf {
             });
         match kept {
             Ok((folder, now)) => {
-                *saved = (now, changed_at(file));
+                // With no time, so that it is read again: someone may have changed it since.
+                *saved = (now, None);
                 Ok(folder)
             }
             Err(e) => {
@@ -248,6 +258,7 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
                 agent.approve = approve;
                 Ok(())
             })?;
+            println!("{who} is set to {}.", words[2]);
             // One that was started by an older release cannot read this, and goes on as it was.
             println!(
                 "If this runner has been running since before Harbor was last updated, restart it for this to hold."

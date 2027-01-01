@@ -866,7 +866,8 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
             let mut agents: Vec<_> = dir.by_id.values().filter(|a| a.runner_id == Some(id)).collect();
             agents.sort_by(|a, b| a.handle.cmp(&b.handle));
             let it = db::runner_by_id(&app.pool, p.org, id, app.limits.silent()).await?;
-            json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "open_to_org": it.as_ref().is_some_and(|r| r.open_to_org), "keys_only": it.as_ref().is_some_and(|r| r.keys_only), "agents": agents})
+            // `takes_answers`: a runner asks nobody on a switchboard from before `POST /v1/tasks/{id}/answer`.
+            json!({"org": p.org, "runner": id, "takes_answers": true, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "open_to_org": it.as_ref().is_some_and(|r| r.open_to_org), "keys_only": it.as_ref().is_some_and(|r| r.keys_only), "agents": agents})
         }
     };
     me["org_slug"] = json!(org_slug);

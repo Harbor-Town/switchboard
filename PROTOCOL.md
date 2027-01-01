@@ -230,7 +230,8 @@ stores a `task.answer` event. Nobody else may (403), nor once the task is closed
 the first that names a question still open and one of its options. A question nobody answers is refused after 20 minutes
 and one whose turn is stopped is dropped, and the runner says so with `{"type": "permission_update", "id", "status":
 "expired" | "cancelled" | "unreachable"}`. The last is for a question whose runner has no owner, or one who is not in the
-conversation: nobody who could answer reads it, so it is refused at once. Waiting does not count towards the 30 minutes a
+conversation: nobody who could answer reads it, so it is refused at once. So is every question where a runner's
+`GET /v1/me` does not say `takes_answers`, as on a switchboard from before this. Waiting does not count towards the 30 minutes a
 turn may take. An app that knows none of this shows a turn under way, which can be stopped.
 
 ### Stopping

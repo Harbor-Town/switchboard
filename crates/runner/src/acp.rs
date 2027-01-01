@@ -47,8 +47,9 @@ fn turn_limit() -> Duration {
         .map_or(Duration::from_secs(30 * 60), Duration::from_millis)
 }
 
-/// An answer to what a harness asked: the id its `permission` step gave it, and the id of the option chosen.
-pub type Answer = (String, String);
+/// An answer to what a harness asked: the id its `permission` step gave it, and the id of the option chosen. None is for
+/// one that could not be passed on.
+pub type Answer = (String, Option<String>);
 
 /// What a harness asked and is waiting to hear.
 struct Asked {
@@ -139,9 +140,12 @@ impl Harness {
             eprintln!("  -> {line}");
         }
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await?;
-        Ok(())
+        // One that reads no more would hold this up for good.
+        let written = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(60), written).await.context("the harness stopped listening")??)
     }
 
     /// Answer the harness's permission request.
@@ -177,14 +181,14 @@ impl Harness {
         let mut give_up: Option<tokio::time::Instant> = None;
         let mut asked: Vec<Asked> = Vec::new();
         let limit = (method == "session/prompt").then(turn_limit);
-        let (mut worked, mut since) = (Duration::ZERO, tokio::time::Instant::now());
+        let (mut worked, mut since, mut waited) = (Duration::ZERO, tokio::time::Instant::now(), false);
         loop {
-            // The clock stands still while a question is open.
+            // The clock stands still while a question is open: what has passed counts unless one was.
             let now = tokio::time::Instant::now();
-            if asked.is_empty() {
+            if !waited {
                 worked += now - since;
             }
-            since = now;
+            (since, waited) = (now, !asked.is_empty());
             let over = limit.filter(|_| asked.is_empty()).map(|l| now + l.saturating_sub(worked));
             let soonest = asked.iter().map(|a| a.until).min();
             let line = tokio::select! {
@@ -193,10 +197,17 @@ impl Harness {
                 }
                 Some((ask, option)) = next(&mut self.answers), if !asked.is_empty() => {
                     // One given twice, or to a question of an earlier turn, or naming no option there is, answers nothing.
-                    let is = |a: &Asked| a.id == ask && a.options.as_array().is_some_and(|o| o.iter().any(|o| o["optionId"] == option.as_str()));
+                    let offers = |a: &Asked, option: &str| {
+                        a.options.as_array().is_some_and(|all| all.iter().any(|o| o["optionId"] == option))
+                    };
+                    let is = |a: &Asked| a.id == ask && option.as_deref().is_none_or(|o| offers(a, o));
                     if let Some(i) = asked.iter().position(is) {
                         let it = asked.remove(i);
-                        self.answer(&it.request, json!({"outcome": "selected", "optionId": option})).await?;
+                        let outcome = match option {
+                            Some(option) => json!({"outcome": "selected", "optionId": option}),
+                            None => permission(&it.options, false),
+                        };
+                        self.answer(&it.request, outcome).await?;
                     }
                     continue;
                 }
