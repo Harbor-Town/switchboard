@@ -157,25 +157,36 @@ fn caffeinate(how: &str) -> Option<std::process::Child> {
 
 /// Keeps the machine awake as the settings say, whether or not a turn is running. On a Mac; elsewhere nothing is done.
 #[derive(Default)]
-pub struct Stay(Option<(StayAwake, Option<std::process::Child>)>);
+pub struct Stay {
+    how: StayAwake,
+    by: Option<std::process::Child>,
+    /// That it could not be started was said.
+    said: bool,
+}
 
 impl Stay {
-    pub fn now(&mut self, how: Option<StayAwake>) {
-        if self.0.as_ref().map(|(how, _)| *how) == how {
+    /// What the settings say now. Called again and again, as what keeps it awake can end, and is then started anew.
+    pub fn now(&mut self, how: StayAwake) {
+        if how != self.how {
+            self.end();
+            (self.how, self.said) = (how, false);
+        }
+        let option = match how {
+            StayAwake::Off => return,
+            StayAwake::Plugged => "-s",
+            StayAwake::Always => "-i",
+        };
+        if !cfg!(target_os = "macos") || self.by.as_mut().is_some_and(|by| matches!(by.try_wait(), Ok(None))) {
             return;
         }
-        self.end();
-        self.0 = how.map(|how| {
-            let option = match how {
-                StayAwake::Plugged => "-s",
-                StayAwake::Always => "-i",
-            };
-            (how, cfg!(target_os = "macos").then(|| caffeinate(option)).flatten())
-        });
+        self.by = caffeinate(option);
+        if self.by.is_none() && !std::mem::replace(&mut self.said, true) {
+            say!("runner: this Mac could not be kept awake; it is tried again");
+        }
     }
 
     fn end(&mut self) {
-        if let Some((_, Some(mut child))) = self.0.take() {
+        if let Some(mut child) = self.by.take() {
             let _ = child.kill();
             let _ = child.wait();
         }

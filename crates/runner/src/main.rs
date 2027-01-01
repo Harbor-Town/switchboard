@@ -588,7 +588,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     tokio::spawn(async move {
         let mut stay = procs::Stay::default();
         loop {
-            stay.now(conf.now().ok().and_then(|s| s.stay_awake));
+            stay.now(conf.now().map(|s| s.stay_awake).unwrap_or_default());
             tokio::time::sleep(settings_poll()).await;
             if conf.reload() {
                 say!("runner: the settings changed; each agent takes them up at its next turn");

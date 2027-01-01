@@ -679,10 +679,23 @@ async fn the_machine_is_kept_awake_between_tasks_as_the_settings_say() {
         seen.await.unwrap_or_else(|_| panic!("{how} is kept: {}", !kept));
     };
     until("-s", true).await;
+    // Ended by someone else, it is started again: the one seen after is another.
+    let by = || {
+        let asked = std::process::Command::new("pgrep").args(["-f", &format!("caffeinate -s -w {pid}")]).output();
+        String::from_utf8(asked.unwrap().stdout).unwrap().trim().to_owned()
+    };
+    let first = by();
+    assert!(std::process::Command::new("kill").arg(&first).status().unwrap().success());
+    let again = tokio::time::timeout(PATIENCE, async {
+        while by().is_empty() || by() == first {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    again.await.expect("it is kept awake again");
     assert!(config(&dir, &["set", "stay_awake", "always"]).status.success());
     until("-i", true).await;
     until("-s", false).await;
-    assert!(config(&dir, &["set", "stay_awake", ""]).status.success());
+    assert!(config(&dir, &["set", "stay_awake", "off"]).status.success());
     until("-i", false).await;
     assert!(config(&dir, &["set", "stay_awake", "plugged"]).status.success());
     until("-s", true).await;

@@ -81,8 +81,8 @@ pub struct Settings {
     pub keep_awake: bool,
     /// The machine is also kept from sleeping between tasks, so that its agents can be asked at any time. A release up
     /// to 0.5.0 does not know of it, and leaves it out of a file that it writes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stay_awake: Option<StayAwake>,
+    #[serde(default)]
+    pub stay_awake: StayAwake,
     /// Where a new agent's folder is made. None is `~/Harbor/<org>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
@@ -123,7 +123,7 @@ impl Default for Settings {
             sandbox: true,
             tools: true,
             keep_awake: true,
-            stay_awake: None,
+            stay_awake: StayAwake::Off,
             folder: None,
             harness_key: None,
             stopped: false,
@@ -290,9 +290,12 @@ impl Folders {
 }
 
 /// When a machine is kept awake though nothing is asked of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StayAwake {
+    /// Never.
+    #[default]
+    Off,
     /// While it is on mains power.
     Plugged,
     /// On its battery too.
@@ -373,9 +376,9 @@ pub const OPTIONS: &[Opt] = &[
         key: "stay_awake",
         flag: None,
         kind: "choice",
-        choices: &["plugged", "always"],
+        choices: &["off", "plugged", "always"],
         title: "Keep this Mac awake between tasks",
-        help: "So that your agents can be asked at any time: while it is plugged in, or always, which uses up its battery. The screen can be locked, and the lid has to stay open. Empty lets it sleep when no agent is working.",
+        help: "So that your agents can be asked at any time: while it is plugged in, or always, which uses up its battery. The screen can be locked, and the lid has to stay open. Off lets it sleep when no agent is working.",
     },
     Opt {
         key: "harness_key",
@@ -526,10 +529,10 @@ impl Settings {
             "keep_awake" => self.keep_awake = switch(value)?,
             "stay_awake" => {
                 self.stay_awake = match text().as_deref() {
-                    None => None,
-                    Some("plugged") => Some(StayAwake::Plugged),
-                    Some("always") => Some(StayAwake::Always),
-                    Some(other) => return Err(bad(format!("`{other}` is neither plugged nor always"))),
+                    None | Some("off") => StayAwake::Off,
+                    Some("plugged") => StayAwake::Plugged,
+                    Some("always") => StayAwake::Always,
+                    Some(other) => return Err(bad(format!("`{other}` is none of off, plugged and always"))),
                 }
             }
             "harness" => self.harness = text().ok_or_else(|| bad("name an agent program"))?,
@@ -619,6 +622,7 @@ harness = "claude"
 sandbox = true
 tools = true
 keep_awake = true
+stay_awake = "off"
 stopped = true
 
 [token]
@@ -827,8 +831,8 @@ folder = "/work/fox"
     #[case("sandbox", "off", |s: &Settings| !s.sandbox)]
     #[case("tools", "no", |s: &Settings| !s.tools)]
     #[case("keep_awake", "false", |s: &Settings| !s.keep_awake)]
-    #[case("stay_awake", "plugged", |s: &Settings| s.stay_awake == Some(StayAwake::Plugged))]
-    #[case("stay_awake", "", |s: &Settings| s.stay_awake.is_none())]
+    #[case("stay_awake", "plugged", |s: &Settings| s.stay_awake == StayAwake::Plugged)]
+    #[case("stay_awake", "off", |s: &Settings| s.stay_awake == StayAwake::Off)]
     #[case("harness", "codex", |s: &Settings| s.harness == "codex")]
     #[case("model", " opus ", |s: &Settings| s.model.as_deref() == Some("opus"))]
     #[case("folder", "/work", |s: &Settings| s.folder.as_deref() == Some(Path::new("/work")))]
@@ -846,7 +850,7 @@ folder = "/work/fox"
 
     #[rstest]
     #[case("sandbox", "maybe", "neither on nor off")]
-    #[case("stay_awake", "never", "neither plugged nor always")]
+    #[case("stay_awake", "never", "none of off, plugged and always")]
     #[case("token", "harbor_r_x", "there is no setting `token`")]
     #[case("url", " ", "cannot be empty")]
     #[case("harness_key", "ANTHROPIC_AUTH_TOKEN", "is not a key a shared runner runs on")]
