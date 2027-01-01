@@ -596,20 +596,26 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
 /// A harness runs in a process group of its own, so what it started and left running goes when the runner does.
 #[cfg(unix)]
 #[rstest]
-#[case::asked_to_stop("-TERM")]
-#[case::interrupted("-INT")]
+#[case::asked_to_stop("-TERM", &[], 0)]
+#[case::interrupted("-INT", &[], 0)]
+// Where a clean end says that it was refused, and would have launchd leave it stopped.
+#[case::not_refused("-TERM", &["--refused-is-done"], 143)]
 #[tokio::test]
-async fn a_stopped_runner_takes_its_harnesses_and_what_they_started_with_it(#[case] signal: &str) {
+async fn a_stopped_runner_takes_its_harnesses_and_what_they_started_with_it(
+    #[case] signal: &str,
+    #[case] flags: &[&str],
+    #[case] code: i32,
+) {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let mut runner = runner(&org, &["--unrestricted"], &[]);
+    let mut runner = runner(&org, &[&["--unrestricted"], flags].concat(), &[]);
     let said = ask_and_wait(&org, &mut stream, &fox, "!spawn").await["text"].as_str().unwrap().to_owned();
     let left_running = said.strip_prefix("spawned ").unwrap_or_else(|| panic!("{said}"));
     assert!(alive(left_running));
 
     std::process::Command::new("kill").args([signal, &runner.id().unwrap().to_string()]).status().unwrap();
-    assert!(runner.wait().await.unwrap().success(), "a runner asked to stop ends well");
+    assert_eq!(runner.wait().await.unwrap().code(), Some(code));
     assert!(gone(left_running).await, "what the harness started is stopped too");
 }
 

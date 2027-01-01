@@ -94,6 +94,12 @@ impl Service {
         Ok(config.map_or_else(|| home.join(".config"), PathBuf::from).join("systemd/user").join(self.unit()))
     }
 
+    /// Whether this computer can keep a runner going for a person: a Mac does, and Linux with a systemd of theirs.
+    pub fn can_be() -> bool {
+        MAC || (cfg!(target_os = "linux")
+            && run(Command::new("systemctl").args(["--user", "show-environment"])).is_ok())
+    }
+
     /// Whether this computer has it.
     pub fn is_there(&self) -> bool {
         self.file().is_ok_and(|f| f.is_file())

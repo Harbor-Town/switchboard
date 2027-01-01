@@ -54,7 +54,8 @@
 //! waiting. Only one copy of a runner runs on a machine, and on a Mac the machine is kept awake while a task runs.
 //!
 //! A runner whose sign-in is refused for good ends with code 77, so that whoever keeps it up stops trying. launchd can
-//! tell only a clean end from another, so for it `--refused-is-done` makes that one clean.
+//! tell only a clean end from another, so for it `--refused-is-done` makes that one clean, and 143 the end of one that was
+//! asked to stop.
 //!
 //! With `--shell-env` it first takes the variables of the person's login shell, for one that the system starts.
 //!
@@ -194,11 +195,13 @@ async fn main() -> Result<()> {
                 names: Arc::default(),
                 running: Arc::default(),
             };
+            let mut asked = false;
             let ended = tokio::select! {
                 ended = run(api.clone(), setup.clone()) => ended,
                 why = procs::quit(parent_pipe) => {
                     say!("runner: stopping, because {why}");
                     interrupt(&api, &setup).await;
+                    asked = true;
                     Ok(())
                 }
             };
@@ -210,6 +213,11 @@ async fn main() -> Result<()> {
                 // Said apart from every other ending, so that whoever keeps this runner up (the app) stops trying.
                 say!("runner: {e:#}");
                 std::process::exit(if refused_is_done { 0 } else { REFUSED });
+            }
+            // A clean end says there that it was refused. Whoever ends this by hand has it started again, and launchd does
+            // not do so with one it was told to stop.
+            if asked && refused_is_done {
+                std::process::exit(STOPPED);
             }
             ended
         }
@@ -496,6 +504,9 @@ const CLOSE_FOR: Duration = Duration::from_secs(600);
 /// How the runner ends when the switchboard turns its token down and it has no way to a new one: it was revoked or
 /// removed, and starting it again changes nothing. The app knows this number (`REFUSED` in its hosting).
 const REFUSED: i32 = 77;
+/// How one that was asked to stop ends where a clean end says that it was refused (`--refused-is-done`): as a shell says it
+/// of a program that SIGTERM ended.
+const STOPPED: i32 = 143;
 
 /// How long the runner waits before it asks again, when the switchboard is waiting on the issuer's word for the
 /// runner's owner: 15 seconds, or the milliseconds in HARBOR_PROOF_WAIT_MS, which the tests shorten. The owner's app
