@@ -7,7 +7,7 @@
 #
 #   1. checks the computer. On Linux the agents' sandbox is bubblewrap: where that is missing or not allowed to start,
 #      this says so and uses sudo for it. Nothing else here needs an administrator;
-#   2. downloads Node, which the harnesses run on, unless you have Node 20 or later;
+#   2. downloads Node, which the harnesses run on, unless you have Node 22 or later;
 #   3. downloads the command harbor and the runner. Each file is kept only if it is the one pinned below;
 #   4. has your shell find harbor, by a line in its settings if it needs one;
 #   5. runs `harbor setup`: you sign in, or sign up, and it finds an agent program here that answers (Claude Code, Codex
@@ -121,10 +121,10 @@ only=$place/only-harbor
   die "this computer has Harbor already, so nothing was changed. Run \`harbor update\`, and then \`harbor try\`"
 if [ "$try" = 1 ] || { [ "$setup" = 0 ] && [ -e "$only" ]; }; then hosts=0; else hosts=1; fi
 
-# The Node there is does if it is new enough and has npx, which starts the harnesses.
+# The Node there is does if it is new enough for the harnesses (Claude's asks for 22) and has npx, which starts them.
 own_node=$(command -v node 2>/dev/null || :)
 major=$(node --version 2>/dev/null | sed -n 's/^v\([0-9]*\)\..*/\1/p' || :)
-if [ -n "$own_node" ] && [ "${major:-0}" -ge 20 ] && command -v npx >/dev/null 2>&1; then need_node=0; else need_node=1; fi
+if [ -n "$own_node" ] && [ "${major:-0}" -ge 22 ] && command -v npx >/dev/null 2>&1; then need_node=0; else need_node=1; fi
 sandbox_starts() { [ "$hosts" = 0 ] || [ "$os" = Darwin ] || bwrap --ro-bind / / --dev /dev --proc /proc true 2>/dev/null; }
 
 step "The plan"
@@ -231,6 +231,8 @@ else
   "$place/node/bin/node" --version >/dev/null || die "this Node does not start on this computer"
   say "$node_sha" >"$place/node.sha256"
   say "installed in $place/node"
+  # A runner that goes on was started with another Node, or one from before.
+  [ ! -e "$place/bin/runner" ] || [ -e "$only" ] || : >"$place/restart"
 fi
 
 step "3. harbor $version"

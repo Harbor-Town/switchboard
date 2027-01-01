@@ -6,7 +6,7 @@
 sh harbor-install-computer-<version>-linux.sh   # a release's own: computer.sh here pins the one before
 ```
 
-It is run as you, not as root. It puts Node (unless you have 20 or later), the runner and the command `harbor` in
+It is run as you, not as root. It puts Node (unless you have 22 or later), the runner and the command `harbor` in
 `~/.local/share/harbor`, links `~/.local/bin/harbor` to it, and runs `harbor setup`: you sign in or sign up, it finds a
 Claude Code, Codex or other harness that answers, has your computer start the runner when you log in, and makes the
 agent. The runner and its agents run as you, in the sandbox, so an agent can use the plan you are signed in to. On
