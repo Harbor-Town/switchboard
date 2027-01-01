@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use harbor_sdk::secret::write_private;
+use harbor_sdk::service::{Service, Starts};
 use harbor_sdk::settings::{self, Settings};
 use harbor_sdk::signin::machine;
 use harbor_sdk::{Client, shown};
@@ -43,6 +43,9 @@ const KEPT: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
     "SSL_CERT_FILE",
 ];
+
+/// What keeps the runner going that this command sets up: one on a computer, and the app's have others.
+const OURS: Service = Service::of_this_computer();
 
 /// The harnesses looked for, the likeliest first: the program people have it as, the folder it keeps its state in, and
 /// the variable its key is in.
@@ -182,19 +185,19 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
     let connected = here(&api, &id).await?;
     if no_service {
         println!("Not asked to. Start it with: harbor runner run");
-    } else if connected && !ours() {
+    } else if connected && !OURS.is_there() {
         println!("Something runs it here already, such as the Harbor app, so nothing was added");
-    } else if connected && !restart && keeps_on(&runner) {
+    } else if connected && !restart && OURS.keeps(&runner, &settings::default_file()) {
         // Starting it again would end the turns it is in the middle of.
         println!("It is connected, and starts when you sign in to this computer");
     } else {
-        let file = write_service(&runner)?;
-        stop()?;
+        write_service(&runner)?;
+        OURS.stop()?;
         // The one that was stopped is not to be taken for the one about to start.
         wait_until(&api, &id, false, Duration::from_secs(10)).await?;
-        start(&file)?;
+        start()?;
         if !wait_until(&api, &id, true, Duration::from_secs(45)).await? {
-            bail!("the runner was started and has not connected. It says why in: {}", log_line()?);
+            bail!("the runner was started and has not connected. It says why in: {}", OURS.log_line()?);
         }
         println!("It is connected, and starts when you sign in to this computer");
     }
@@ -437,36 +440,6 @@ async fn wait_until(api: &Client, id: &str, connected: bool, most: Duration) -> 
     Ok(true)
 }
 
-const LABEL: &str = "town.harbor.runner";
-const UNIT: &str = "harbor-runner.service";
-
-/// The file that has this computer start the runner: a launch agent on a Mac, a user's unit of systemd on Linux.
-fn service_file() -> Result<PathBuf> {
-    let home = home()?;
-    if cfg!(target_os = "macos") {
-        return Ok(home.join("Library/LaunchAgents").join(format!("{LABEL}.plist")));
-    }
-    // Where systemd looks, which it settled as they signed in: a variable this shell alone has does not move it.
-    let its = run(Command::new("systemctl").args(["--user", "show-environment"])).unwrap_or_default();
-    let config = its.lines().find_map(|l| l.strip_prefix("XDG_CONFIG_HOME=")).filter(|p| p.starts_with('/'));
-    Ok(config.map_or_else(|| home.join(".config"), PathBuf::from).join("systemd/user").join(UNIT))
-}
-
-/// Whether the runner here is one this command keeps running.
-fn ours() -> bool {
-    service_file().is_ok_and(|f| f.is_file())
-}
-
-/// What the path is between in the service's file.
-const PATH_IS: (&str, &str) =
-    if cfg!(target_os = "macos") { ("<key>PATH</key><string>", "</string>") } else { ("Environment=\"PATH=", "\"\n") };
-
-/// The path in the service's file.
-fn service_path(text: &str) -> String {
-    let path = between(text, PATH_IS.0, PATH_IS.1);
-    if cfg!(target_os = "macos") { path.replace("&amp;", "&") } else { path.replace("%%", "%") }
-}
-
 /// The oldest Node that every agent's program runs on: Claude's asks for it. `install/computer.sh` goes by the same.
 const OLDEST_NODE: u32 = 22;
 
@@ -492,170 +465,20 @@ fn newer_node(path: &str) -> Option<PathBuf> {
     std::env::split_paths(&here).find(|dir| good_node(dir))?.canonicalize().ok()
 }
 
-/// The service's file with this folder first on its path, and nothing else of it changed. None where it is already.
-fn led_by(text: &str, folder: &Path) -> Option<String> {
-    let folder = folder.display().to_string();
-    // As `plist` and `unit` write it.
-    let folder = if cfg!(target_os = "macos") {
-        xml(&folder)
-    } else {
-        let whole = quoted(&folder);
-        whole[1..whole.len() - 1].to_owned()
-    };
-    let led = format!("{}{folder}:", PATH_IS.0);
-    (!text.contains(&led)).then(|| text.replacen(PATH_IS.0, &led, 1))
-}
-
-/// Whether the service there is starts this runner, and still finds what an agent needs. What else this shell has is
-/// not looked at: another terminal's path is another, and the one the service has is as good.
-fn keeps_on(runner: &Path) -> bool {
-    let Ok(text) = service_file().and_then(|f| Ok(std::fs::read_to_string(f)?)) else { return false };
+/// Write what has this computer start the runner.
+fn write_service(runner: &Path) -> Result<()> {
     let config = settings::default_file();
-    let starts = if cfg!(target_os = "macos") { program_line(runner, &config) } else { exec_line(runner, &config) };
-    let path = service_path(&text);
-    text.contains(&starts) && std::env::split_paths(&path).any(|dir| dir.join("npx").is_file())
-}
-
-fn between<'a>(text: &'a str, before: &str, after: &str) -> &'a str {
-    text.split_once(before).and_then(|(_, rest)| rest.split_once(after)).map_or("", |(it, _)| it)
-}
-
-fn log_file() -> Result<PathBuf> {
-    Ok(home()?.join("Library/Logs/Harbor/runner.log"))
-}
-
-fn log_line() -> Result<String> {
-    Ok(if cfg!(target_os = "macos") {
-        log_file()?.display().to_string()
-    } else {
-        format!("journalctl --user -u {UNIT}")
-    })
-}
-
-fn xml(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-/// Inside double quotes systemd reads a backslash, a quote and a percent sign as its own.
-fn quoted(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
-}
-
-// In both the settings are named, or a `.harbor.json` in the folder it is started in would make it a developer's runner.
-
-/// What launchd starts. It can tell a clean end from another and no more, so the runner is to end cleanly when its
-/// sign-in is refused: starting it again changes nothing until it is signed in anew.
-fn program_line(runner: &Path, config: &Path) -> String {
-    let [runner, config] = [runner, config].map(|p| xml(&p.to_string_lossy()));
-    format!(
-        "<key>ProgramArguments</key><array><string>{runner}</string><string>run</string><string>--config</string><string>{config}</string><string>--refused-is-done</string></array>"
-    )
-}
-
-/// What systemd starts. In a command a dollar sign is its own too.
-fn exec_line(runner: &Path, config: &Path) -> String {
-    let [runner, config] = [runner, config].map(|p| quoted(&p.to_string_lossy()).replace('$', "$$"));
-    format!("ExecStart={runner} run --config {config}\n")
-}
-
-fn plist(runner: &Path, config: &Path, env: &[(String, String)], log: &Path) -> String {
-    let vars: String =
-        env.iter().map(|(k, v)| format!("    <key>{}</key><string>{}</string>\n", xml(k), xml(v))).collect();
-    let (starts, log) = (program_line(runner, config), xml(&log.to_string_lossy()));
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>{LABEL}</string>
-  {starts}
-  <key>EnvironmentVariables</key><dict>
-{vars}  </dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ThrottleInterval</key><integer>30</integer>
-  <key>ProcessType</key><string>Interactive</string>
-  <key>StandardOutPath</key><string>{log}</string>
-  <key>StandardErrorPath</key><string>{log}</string>
-</dict>
-</plist>
-"#
-    )
-}
-
-fn unit(runner: &Path, config: &Path, env: &[(String, String)]) -> String {
-    let vars: String = env.iter().map(|(k, v)| format!("Environment={}\n", quoted(&format!("{k}={v}")))).collect();
-    let starts = exec_line(runner, config);
-    format!(
-        "[Unit]\nDescription=Harbor runner\n\n[Service]\n{vars}{starts}Restart=always\nRestartSec=5\n# Its sign-in was refused: starting it again changes nothing until it is signed in anew.\nRestartPreventExitStatus=77\n# Without this, one harness out of memory takes the runner and every other agent's turn with it.\nOOMPolicy=continue\n\n[Install]\nWantedBy=default.target\n"
-    )
-}
-
-/// Write what has this computer start the runner, and give where it is.
-fn write_service(runner: &Path) -> Result<PathBuf> {
-    let env = environment();
-    if env.iter().any(|(_, v)| v.contains(['\n', '\r'])) {
-        bail!("a variable of this shell has a line break in it, which a service cannot be given");
-    }
-    let mac = cfg!(target_os = "macos");
-    if !mac && run(Command::new("systemctl").args(["--user", "show-environment"])).is_err() {
-        bail!(
-            "this computer has no systemd for you to start the runner with. Start it yourself with `harbor runner run`, and give --no-service here"
-        );
-    }
-    let config = settings::default_file();
-    let text = if mac {
-        let log = log_file()?;
-        std::fs::create_dir_all(log.parent().context("the log's folder")?)?;
-        plist(runner, &config, &env, &log)
-    } else {
-        unit(runner, &config, &env)
-    };
-    let file = service_file()?;
-    std::fs::create_dir_all(file.parent().context("the service's folder")?)?;
-    write_private(&file, &text).with_context(|| format!("could not write {}", file.display()))?;
-    Ok(file)
-}
-
-/// The person's own part of launchd.
-fn domain() -> Result<String> {
-    Ok(format!("gui/{}", run(Command::new("id").arg("-u"))?.trim()))
-}
-
-/// Stop the runner this computer keeps running, if it does.
-fn stop() -> Result<()> {
-    if cfg!(target_os = "macos") {
-        let job = format!("{}/{LABEL}", domain()?);
-        if run(Command::new("launchctl").args(["print", &job])).is_ok() {
-            run(Command::new("launchctl").args(["bootout", &job]))?;
-        }
-    } else {
-        run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
-        run(Command::new("systemctl").args(["--user", "stop", UNIT]))?;
-    }
-    Ok(())
+    OURS.write(&Starts { runner, config: &config, options: &[], env: &environment() })
 }
 
 /// Start it now, and whenever the person signs in to this computer.
-fn start(file: &Path) -> Result<()> {
-    if cfg!(target_os = "macos") {
-        let domain = domain()?;
-        // One that was just taken out is still going for a moment, and is refused until it has gone.
-        let since = Instant::now();
-        while let Err(e) = run(Command::new("launchctl").arg("bootstrap").arg(&domain).arg(file)) {
-            if since.elapsed() > Duration::from_secs(15) {
-                return Err(e.context("macOS would not start the runner"));
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    } else {
-        run(Command::new("systemctl").args(["--user", "enable", "-q", "--now", UNIT]))?;
-        // Without this it stops when they sign out, as on a server reached by ssh.
-        if run(Command::new("loginctl").arg("enable-linger")).is_err() {
-            println!(
-                "It stops when you sign out of this computer. To keep it running: sudo loginctl enable-linger \"$USER\""
-            );
-        }
+fn start() -> Result<()> {
+    OURS.start()?;
+    // Without this it stops when they sign out, as on a server reached by ssh.
+    if Service::linger().is_err() {
+        println!(
+            "It stops when you sign out of this computer. To keep it running: sudo loginctl enable-linger \"$USER\""
+        );
     }
     Ok(())
 }
@@ -667,21 +490,20 @@ pub async fn start_again(runner: Option<PathBuf>) -> Result<()> {
     // The installer's note to itself that a new program waits to be started.
     let waits = runner.parent().and_then(Path::parent).map(|place| place.join("restart"));
     let done = || waits.iter().for_each(|note| drop(std::fs::remove_file(note)));
-    if !ours() {
+    if !OURS.is_there() {
         println!("`harbor setup` keeps no runner running here. If you start it yourself, stop it and start it again");
         done();
         return Ok(());
     }
     // The service from before is kept while it still does: what it was given of its shell may not be in this one.
-    let file = if keeps_on(&runner) { service_file()? } else { write_service(&runner)? };
-    // But the Node it finds may be too old by now for the agents' programs, and a newer one be here.
-    let text = std::fs::read_to_string(&file)?;
-    if let Some(node) = newer_node(&service_path(&text))
-        && let Some(text) = led_by(&text, &node)
-    {
-        write_private(&file, &text).with_context(|| format!("could not write {}", file.display()))?;
+    if !OURS.keeps(&runner, &settings::default_file()) {
+        write_service(&runner)?;
     }
-    stop()?;
+    // But the Node it finds may be too old by now for the agents' programs, and a newer one be here.
+    if let Some(node) = newer_node(&OURS.path()?) {
+        OURS.look_first_in(&node)?;
+    }
+    OURS.stop()?;
     // Whoever is signed in here can be told when it is back. A computer whose person signed out runs on all the same.
     let id = Settings::load(&settings::default_file()).ok().and_then(|s| s.runner);
     let api = seat::signed_in()
@@ -696,13 +518,13 @@ pub async fn start_again(runner: Option<PathBuf>) -> Result<()> {
         // no reason to leave it stopped.
         let _ = wait_until(api, id, false, Duration::from_secs(10)).await;
     }
-    start(&file)?;
+    start()?;
     match &watched {
         Some((api, id)) if !matches!(wait_until(api, id, true, Duration::from_secs(45)).await, Ok(true)) => {
-            bail!("the runner was started and has not been seen to connect. What it says is in: {}", log_line()?)
+            bail!("the runner was started and has not been seen to connect. What it says is in: {}", OURS.log_line()?)
         }
         Some(_) => println!("The runner is started and connected"),
-        None => println!("The runner is started. What it says is in: {}", log_line()?),
+        None => println!("The runner is started. What it says is in: {}", OURS.log_line()?),
     }
     done();
     Ok(())
@@ -710,15 +532,10 @@ pub async fn start_again(runner: Option<PathBuf>) -> Result<()> {
 
 /// `harbor setup --remove`: stop it here, and leave everything else.
 fn remove() -> Result<()> {
-    let file = service_file()?;
-    if !file.is_file() {
+    if !OURS.is_there() {
         bail!("`harbor setup` keeps no runner running here");
     }
-    stop()?;
-    if !cfg!(target_os = "macos") {
-        run(Command::new("systemctl").args(["--user", "disable", "-q", UNIT]))?;
-    }
-    std::fs::remove_file(&file).with_context(|| format!("could not remove {}", file.display()))?;
+    OURS.remove()?;
     println!(
         "The runner here is stopped and does not start again. Its agents stay, and wait for it: `harbor setup` starts it again, and `harbor runner logout` with `harbor computer remove <name>` takes this computer away"
     );
@@ -727,43 +544,9 @@ fn remove() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use pretty_assertions::assert_eq;
 
-    use super::{keeps, led_by, plist, unit};
-
-    #[test]
-    fn a_unit_says_what_it_is_given_whatever_is_in_it() {
-        let env = [("PATH".to_owned(), r#"/a b:/c"d:/100%:/e\f"#.to_owned())];
-        let unit = unit(Path::new("/opt/a $b/runner"), Path::new("/c/runner.toml"), &env);
-        assert!(unit.contains(r#"Environment="PATH=/a b:/c\"d:/100%%:/e\\f""#), "{unit}");
-        assert!(unit.contains(r#"ExecStart="/opt/a $$b/runner" run --config "/c/runner.toml""#), "{unit}");
-    }
-
-    #[test]
-    fn a_launch_agent_is_xml_whatever_is_in_it() {
-        let env = [("PATH".to_owned(), "/a&b:/<c>".to_owned())];
-        let plist = plist(Path::new("/x&y/runner"), Path::new("/c"), &env, Path::new("/log"));
-        assert!(plist.contains("<key>PATH</key><string>/a&amp;b:/&lt;c&gt;</string>"), "{plist}");
-        assert!(plist.contains("<string>/x&amp;y/runner</string><string>run</string>"), "{plist}");
-    }
-
-    #[test]
-    fn a_node_that_an_update_brought_comes_first_for_the_service_there_is() {
-        let (program, config) = (Path::new("/h/bin/runner"), Path::new("/c/runner.toml"));
-        let file = |path: &str| {
-            let env = [("HTTPS_PROXY".to_owned(), "http://p".to_owned()), ("PATH".to_owned(), path.to_owned())];
-            if cfg!(target_os = "macos") {
-                plist(program, config, &env, Path::new("/log"))
-            } else {
-                unit(program, config, &env)
-            }
-        };
-        let now = led_by(&file("/old/node:/bin"), Path::new("/a&b 100%/node/bin")).unwrap();
-        assert_eq!(now, file("/a&b 100%/node/bin:/old/node:/bin"));
-        assert_eq!(led_by(&now, Path::new("/a&b 100%/node/bin")), None);
-    }
+    use super::keeps;
 
     #[cfg(unix)]
     #[test]
