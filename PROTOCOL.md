@@ -226,11 +226,12 @@ tool call it is about, and the rest is the harness's own account of it. `kind` o
 `allow_always`, `reject_once` or `reject_always`.
 
 The owner of the computer the agent runs on answers with `POST /v1/tasks/{id}/answer` and `{"ask", "option"}`, which
-stores a `task.answer` event. Nobody else may (403), nor once the task is closed (409). For a runner with no owner, an
-admin of the org answers. The switchboard does not read steps, so it takes an answer to anything: the runner goes by
+stores a `task.answer` event. Nobody else may (403), nor once the task is closed (409). The switchboard does not read steps, so it takes an answer to anything: the runner goes by
 the first that names a question still open and one of its options. A question nobody answers is refused after 20 minutes
 and one whose turn is stopped is dropped, and the runner says so with `{"type": "permission_update", "id", "status":
-"expired" | "cancelled"}`. An app that knows none of this shows a turn under way, which can be stopped.
+"expired" | "cancelled" | "unreachable"}`. The last is for a question whose runner has no owner, or one who is not in the
+conversation: nobody who could answer reads it, so it is refused at once. Waiting does not count towards the 30 minutes a
+turn may take. An app that knows none of this shows a turn under way, which can be stopped.
 
 ### Stopping
 

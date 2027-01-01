@@ -94,6 +94,18 @@ impl Conf {
                 // What was changed in the file a moment ago, from the app or `harbor runner config`, is kept: the file is
                 // written from what it says now, not from what it said when it was last looked at.
                 self.read_again(&mut saved);
+                // Its handle is how a person names it to `config`, so it is kept as it is now.
+                if let Some(file) = &self.file
+                    && saved.0.agents.get(id).is_some_and(|a| a.handle.as_deref() != Some(handle))
+                    && let Ok(now) = Settings::change(file, false, |s| {
+                        if let Some(agent) = s.agents.get_mut(id) {
+                            agent.handle = Some(handle.to_owned());
+                        }
+                        Ok(s.clone())
+                    })
+                {
+                    *saved = (now, changed_at(file));
+                }
                 if let Some(agent) = saved.0.agents.get(id) {
                     // One it has is its own, whether or not that can be written down.
                     let _ = self.folders.give(&saved.0, id, handle);
@@ -214,10 +226,20 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
         ["approve", who, approve] => {
             let approve: Approve = approve.parse()?;
             Settings::change(file, false, |s| {
-                let named = |(id, a): &(&String, &mut Agent)| {
-                    id == who || a.handle.as_deref() == Some(who.trim_start_matches('@'))
-                };
-                let (_, agent) = s.agents.iter_mut().find(named).ok_or_else(|| {
+                let handle = Some(who.trim_start_matches('@'));
+                let named: Vec<_> = s
+                    .agents
+                    .iter()
+                    .filter(|(id, a)| *id == who || a.handle.as_deref() == handle)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if named.len() > 1 {
+                    return Err(std::io::Error::other(format!(
+                        "more than one agent here was called {who}: name it by its id ({})",
+                        named.join(", ")
+                    )));
+                }
+                let agent = named.first().and_then(|id| s.agents.get_mut(id)).ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("this runner has no agent called {who}: give it a folder first (`config agent <id> <folder>`)"),
@@ -226,6 +248,10 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
                 agent.approve = approve;
                 Ok(())
             })?;
+            // One that was started by an older release cannot read this, and goes on as it was.
+            println!(
+                "If this runner has been running since before Harbor was last updated, restart it for this to hold."
+            );
         }
         ["agent", who, folder] => {
             let folder = std::path::absolute(folder)?;

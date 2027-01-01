@@ -194,6 +194,7 @@ async fn main() -> Result<()> {
                 shared: Arc::default(),
                 names: Arc::default(),
                 answers: Arc::default(),
+                owner: Arc::default(),
                 running: Arc::default(),
             };
             let mut asked = false;
@@ -600,6 +601,8 @@ struct Setup {
     shared: Arc<AtomicBool>,
     /// The turns under way, task to agent, for closing them if the runner is stopped.
     running: Arc<Mutex<HashMap<String, String>>>,
+    /// The person whose computer this is, as the switchboard last said. None for a runner that is the org's.
+    owner: Arc<Mutex<Option<String>>>,
     /// Where the owner's answers to what a turn asks go, by its task.
     answers: Waiting,
     /// Everyone in the org, id to handle, as the stream last gave them. For telling an agent who wrote to it.
@@ -626,6 +629,16 @@ impl Drop for Answers {
 }
 
 impl Setup {
+    /// Whether this computer's owner reads the conversation this task is in, and so what its turn asks.
+    async fn owner_reads(&self, api: &Client, task: &str) -> Result<bool> {
+        let Some(owner) = self.owner.lock().unwrap().clone() else { return Ok(false) };
+        let task = api.get(&format!("/v1/tasks/{task}")).await?;
+        let all = api.get("/v1/conversations").await?;
+        Ok(all["conversations"].as_array().into_iter().flatten().any(|c| {
+            c["id"] == task["conversation"] && c["members"].as_array().is_some_and(|m| m.contains(&json!(owner)))
+        }))
+    }
+
     fn name(&self, id: &str) -> String {
         self.names.lock().unwrap().get(id).cloned().unwrap_or("someone".into())
     }
@@ -767,6 +780,7 @@ impl Hosted {
     async fn learn(&mut self) -> Result<()> {
         let me = self.api.get("/v1/me").await?;
         self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
+        *self.setup.owner.lock().unwrap() = me["owner"].as_str().map(str::to_owned);
         self.setup.shared.store(me["owner"].is_null() || me["open_to_org"] == true, Ordering::Relaxed);
         let renewed = self.setup.renews
             && login::renew(&self.api, &self.setup.conf, &me).await.unwrap_or_else(|e| {
@@ -1022,7 +1036,8 @@ async fn turn(
     if setup.changed.lock().unwrap().remove(agent) {
         *session = None;
     }
-    // So do a folder or a setting changed since: the session begins again with what holds now.
+    // So do a folder or a setting changed since: the session begins again with what holds now, a moment ago included.
+    setup.conf.reload();
     let now = setup.conf.now()?;
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
     // And a key kept or removed since, or the key its owner says a command line runs on: a harness holds what it was
@@ -1030,9 +1045,10 @@ async fn turn(
     let shared = setup.shared.load(Ordering::Relaxed);
     let whose = keys::Shared { shared, stated: now.harness_key.as_deref().filter(|_| shared) };
     let began_with = format!(
-        "{cwd:?} {} {} {} {:?} {:?} {whose:?}",
+        "{cwd:?} {} {:?} {} {:?} {:?} {whose:?}",
         now.sandbox,
-        now.tools,
+        // A harness keeps what it was always allowed for as long as its session lasts.
+        now.approve(agent),
         now.harness,
         now.model,
         keys::changed()
@@ -1071,9 +1087,9 @@ async fn turn(
     let Session { harness, id, cmd, .. } = session.as_mut().unwrap();
     // Each turn goes by what holds as it begins.
     harness.approve = now.approve(agent);
-    let answers = Answers::of(&setup.answers, &job.task);
-    harness.answers = (harness.approve == Approve::Ask).then_some(answers.1);
-    let _answers = answers.0;
+    let asks = harness.approve == Approve::Ask && setup.owner_reads(api, &job.task).await?;
+    let (_answers, answers) = asks.then(|| Answers::of(&setup.answers, &job.task)).unzip();
+    harness.answers = answers;
     prompt.push_str(&format!("@{} says: {}", job.from, job.text));
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
@@ -1088,6 +1104,16 @@ async fn turn(
             tokio::select! {
                 u = rx.recv() => match u {
                     Some(Update::Text(t)) => { full.push_str(&t); pending.push_str(&t); }
+                    // The turn waits on a question, so one that did not get through is sent until it does.
+                    Some(Update::Step(step)) if step["type"] == "permission" => {
+                        let (path, started) = (format!("/v1/tasks/{task}/steps"), Instant::now());
+                        while let Err(e) = api2.post(&path, &json!({"as": agent2, "step": step})).await
+                            && !e.status().is_some_and(|s| (400..500).contains(&s))
+                            && started.elapsed() < acp::answer_wait()
+                        {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
                     Some(Update::Step(step)) => { let _ = api2.post(&format!("/v1/tasks/{task}/steps"), &json!({"as": agent2, "step": step})).await; }
                     None => break,
                 },
@@ -1105,11 +1131,7 @@ async fn turn(
         }
     };
     let awake = now.keep_awake.then(procs::awake);
-    // A turn that waits for a person is given the time they take.
-    let minutes = if harness.approve == Approve::Ask { 120 } else { 30 };
-    let ended = tokio::time::timeout(Duration::from_secs(minutes * 60), harness.prompt(id, &prompt, &tx, asked))
-        .await
-        .with_context(|| format!("the turn ran past {minutes} minutes"))?;
+    let ended = harness.prompt(id, &prompt, &tx, asked).await;
     drop(awake);
     drop(tx);
     let full = relay.await?;
@@ -1356,6 +1378,7 @@ mod tests {
             shared: Arc::default(),
             names: Arc::default(),
             answers: Arc::default(),
+            owner: Arc::default(),
             running: Arc::default(),
         };
         Hosted {

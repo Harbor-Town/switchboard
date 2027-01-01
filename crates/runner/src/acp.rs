@@ -32,11 +32,19 @@ fn stop_grace() -> Duration {
 }
 
 /// How long the computer's owner has to answer what a harness asks. After that it is refused, and the turn goes on.
-fn answer_wait() -> Duration {
+pub fn answer_wait() -> Duration {
     std::env::var("HARBOR_ANSWER_WAIT_MS")
         .ok()
         .and_then(|ms| ms.parse().ok())
         .map_or(Duration::from_secs(20 * 60), Duration::from_millis)
+}
+
+/// How long a harness may work on one turn. The time it waits for a person is not counted.
+fn turn_limit() -> Duration {
+    std::env::var("HARBOR_TURN_LIMIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(30 * 60), Duration::from_millis)
 }
 
 /// An answer to what a harness asked: the id its `permission` step gave it, and the id of the option chosen.
@@ -168,9 +176,21 @@ impl Harness {
         // Set once the harness has been told to cancel.
         let mut give_up: Option<tokio::time::Instant> = None;
         let mut asked: Vec<Asked> = Vec::new();
+        let limit = (method == "session/prompt").then(turn_limit);
+        let (mut worked, mut since) = (Duration::ZERO, tokio::time::Instant::now());
         loop {
+            // The clock stands still while a question is open.
+            let now = tokio::time::Instant::now();
+            if asked.is_empty() {
+                worked += now - since;
+            }
+            since = now;
+            let over = limit.filter(|_| asked.is_empty()).map(|l| now + l.saturating_sub(worked));
             let soonest = asked.iter().map(|a| a.until).min();
             let line = tokio::select! {
+                _ = tokio::time::sleep_until(over.unwrap_or(now)), if over.is_some() => {
+                    bail!("the turn ran past {} minutes", turn_limit().as_secs() / 60)
+                }
                 Some((ask, option)) = next(&mut self.answers), if !asked.is_empty() => {
                     // One given twice, or to a question of an earlier turn, or naming no option there is, answers nothing.
                     let is = |a: &Asked| a.id == ask && a.options.as_array().is_some_and(|o| o.iter().any(|o| o["optionId"] == option.as_str()));
@@ -221,13 +241,19 @@ impl Harness {
                     let outcome = match (give_up, self.approve, updates) {
                         (Some(_), ..) => json!({"outcome": "cancelled"}),
                         (None, Approve::Ask, Some(tx)) if self.answers.is_some() => {
-                            let id = format!("ask-{}", req.as_str().map_or_else(|| req.to_string(), str::to_owned));
+                            let id = question_id(req);
                             let _ = tx.send(Update::Step(question(&id, &msg["params"])));
                             let until = tokio::time::Instant::now() + answer_wait();
                             asked.push(Asked { id, request: req.clone(), options: options.clone(), until });
                             continue;
                         }
-                        // Asked where nobody can be: refused, as it was not to go on unasked.
+                        // Nobody who may answer reads this conversation: it is said and refused.
+                        (None, Approve::Ask, Some(tx)) => {
+                            let id = question_id(req);
+                            let _ = tx.send(Update::Step(question(&id, &msg["params"])));
+                            unanswered(updates, &id, "unreachable");
+                            permission(options, false)
+                        }
                         (None, approve, _) => permission(options, approve == Approve::Allow),
                     };
                     self.answer(req, outcome).await?;
@@ -333,6 +359,11 @@ async fn next(answers: &mut Option<UnboundedReceiver<Answer>>) -> Option<Answer>
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// What a question is called on the switchboard: the harness's own id for the request, which is its session's alone.
+fn question_id(request: &Value) -> String {
+    format!("ask-{}", request.as_str().map_or_else(|| request.to_string(), str::to_owned))
 }
 
 /// A permission request as a step: what the harness wants to do, in its own words, and what it can be answered.

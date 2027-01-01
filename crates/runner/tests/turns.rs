@@ -563,6 +563,60 @@ async fn an_agent_set_to_ask_waits_for_its_owner(
     assert_eq!(rest.last().unwrap()["body"]["text"], format!("Mock turn 1 (tool {tool}). You said: @me says: hello"));
 }
 
+/// What is set is what holds from the next turn on, in a new session, as a harness keeps what it was always allowed.
+#[tokio::test]
+async fn what_an_agent_may_do_changes_at_its_next_turn() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("ask-changed", &org);
+    let mut stream = org.me.stream(None).await;
+    // A file looked at only once an hour: it is the turn that reads it again.
+    let _runner =
+        runner_with_settings_and(&org, &dir, json!({"sandbox": false}), &[], &[("HARBOR_SETTINGS_POLL_MS", "3600000")]);
+    let said = |tool: &str| format!("Mock turn 1 (tool {tool}). You said: @me says: hello");
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], said("allowed"));
+    assert!(config(&dir, &["approve", "@fox", "deny"]).status.success());
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], said("refused"));
+    assert!(!config(&dir, &["approve", "@owl", "deny"]).status.success());
+}
+
+/// The owner alone may answer, so where they do not read what is asked it is refused at once.
+#[tokio::test]
+async fn a_question_the_owner_cannot_read_is_refused_at_once() {
+    let org = Org::new().await;
+    let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
+    let dir = folder("ask-unread", &org);
+    let mut heard = org.runner.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let _runner = runner_with_settings(&org, &dir, settings, &[]);
+    // From one agent to another, in a conversation of their own.
+    let sent = org.runner.post("/v1/messages", json!({"as": owl, "to": [fox], "text": "hello"})).await.ok();
+    let task = sent["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
+    let all = turn(&mut heard, &task).await;
+    assert!(
+        all.iter()
+            .any(|e| e["body"] == json!({"type": "permission_update", "id": "ask-9001", "status": "unreachable"}))
+    );
+    assert!(all.last().unwrap()["body"]["text"].as_str().unwrap().contains("(tool refused)"));
+}
+
+/// The time a harness waits for a person is not its own.
+#[tokio::test]
+async fn waiting_for_an_answer_does_not_count_towards_a_turn() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("ask-long", &org);
+    let mut stream = org.me.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let env = [("HARBOR_ANSWER_WAIT_MS", "3000"), ("HARBOR_TURN_LIMIT_MS", "1500")];
+    let _runner = runner_with_settings_and(&org, &dir, settings, &[], &env);
+    let task = org.ask(&fox, "hello").await;
+    let all = turn(&mut stream, &task).await;
+    assert!(all.last().unwrap()["body"]["text"].as_str().unwrap().contains("(tool refused)"), "{all:?}");
+}
+
 /// A turn that waits for an answer can still be stopped.
 #[tokio::test]
 async fn a_turn_that_asks_is_stopped_while_it_waits() {

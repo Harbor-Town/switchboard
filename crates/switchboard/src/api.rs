@@ -729,11 +729,7 @@ async fn answer_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b
         Some(runner) => db::runner_asks(&app.pool, p.org, &[runner]).await?.first().and_then(|r| r.1),
         None => None,
     };
-    let theirs = match owner {
-        Some(owner) => owner == me,
-        None => is_org_admin(&app, p).await?,
-    };
-    if !theirs {
+    if owner != Some(me) {
         return Err(ApiError::new(403, "only the owner of the computer an agent runs on answers what it asks"));
     }
     let body = body::json(body::Answer { ask: b.ask, option: b.option });
