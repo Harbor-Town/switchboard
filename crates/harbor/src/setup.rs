@@ -67,14 +67,14 @@ fn step(what: &str) {
     println!("\n== {what}");
 }
 
-/// The path the runner is given: this shell's, with the Node that Harbor's installer put beside it first, where there
-/// was none to use. And the folder `npx` is really in: a manager of Node versions may have put it in one that lasts as
+/// The path the runner is given: this shell's, with a Node that the agents' programs run on first, where the one it
+/// finds is none. And the folder `npx` is really in: a manager of Node versions may have put it in one that lasts as
 /// long as this shell.
 pub fn path() -> String {
     let path = std::env::var("PATH").unwrap_or_default();
     let has_npx = |dir: &PathBuf| dir.join("npx").is_file();
-    if let Some(own) = own_node() {
-        return format!("{}:{path}", own.display());
+    if let Some(node) = newer_node(&path) {
+        return format!("{}:{path}", node.display());
     }
     let npx = std::env::split_paths(&path).find(has_npx).and_then(|d| d.canonicalize().ok());
     match npx {
@@ -196,17 +196,21 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
         // Starting it again would end the turns it is in the middle of.
         println!("It is connected, and starts when you sign in to this computer");
     } else {
-        match newer {
-            Some(node) => {
-                println!("It is started again with a newer Node, which the agents' programs need");
-                OURS.look_first_in(&node)?;
-            }
-            None => write_service(&runner)?,
+        if newer.is_none() {
+            write_service(&runner)?;
         }
         OURS.stop()?;
-        // The one that was stopped is not to be taken for the one about to start.
-        wait_until(&api, &id, false, Duration::from_secs(10)).await?;
+        // Only now: cut short before, the next setup finds again that it is to be done. And whether it can be or not, the
+        // runner is started again.
+        let led = newer.map_or(Ok(()), |node| {
+            println!("It is started again with a newer Node, which the agents' programs need");
+            OURS.look_first_in(&node)
+        });
+        // The one that was stopped is not to be taken for the one about to start. A switchboard that cannot say just now is
+        // no reason to leave it stopped.
+        let _ = wait_until(&api, &id, false, Duration::from_secs(10)).await;
         start()?;
+        led?;
         if !wait_until(&api, &id, true, Duration::from_secs(45)).await? {
             bail!("the runner was started and has not connected. It says why in: {}", OURS.log_line()?);
         }
