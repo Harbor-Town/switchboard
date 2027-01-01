@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
-use harbor_sdk::settings::{OPTIONS, Settings};
+use harbor_sdk::settings::{self, Agent, Folders, OPTIONS, Settings};
 
 /// The flags of `harbor runner run` that override a setting for one run, with the setting and the value each stands for.
 /// A flag whose value is None takes the next argument.
@@ -28,6 +28,8 @@ pub struct Conf {
     over: Vec<(&'static str, String)>,
     /// `--cwd`: every agent works in this folder, whatever the file says.
     cwd: Option<PathBuf>,
+    /// Which agent each folder on this computer is.
+    folders: Folders,
 }
 
 fn changed_at(file: &Path) -> Option<SystemTime> {
@@ -42,7 +44,8 @@ impl Conf {
         cwd: Option<PathBuf>,
     ) -> Result<Self> {
         let at = file.as_deref().and_then(changed_at);
-        let conf = Self { file, saved: Mutex::new((saved, at)), over, cwd };
+        let folders = Folders::of(settings::dir());
+        let conf = Self { file, saved: Mutex::new((saved, at)), over, cwd, folders };
         conf.now()?;
         Ok(conf)
     }
@@ -91,35 +94,13 @@ impl Conf {
                 // What was changed in the file a moment ago, from the app or `harbor runner config`, is kept: the file is
                 // written from what it says now, not from what it said when it was last looked at.
                 self.read_again(&mut saved);
-                let (folder, new) = saved.0.folder_of(id, handle);
-                match (new, &self.file) {
-                    // Written under the file's lock, from what the file says then, so a change made at that moment
-                    // by the app or `harbor runner config` is kept too.
-                    (true, Some(file)) => {
-                        match Settings::change(file, false, |s| Ok((s.folder_of(id, handle).0, s.clone())))
-                            // No file yet: it is made from what this runner runs with, which now has the folder.
-                            .or_else(|e| match e.kind() {
-                                std::io::ErrorKind::NotFound => Settings::change(file, true, |s| {
-                                    *s = saved.0.clone();
-                                    Ok((folder.clone(), s.clone()))
-                                }),
-                                _ => Err(e),
-                            }) {
-                            Ok((kept, now)) => {
-                                *saved = (now, changed_at(file));
-                                kept
-                            }
-                            Err(e) => {
-                                say!(
-                                    "runner: @{handle} works in {} for now; it could not be kept in {}: {e}",
-                                    folder.display(),
-                                    file.display()
-                                );
-                                folder
-                            }
-                        }
-                    }
-                    _ => folder,
+                if let Some(agent) = saved.0.agents.get(id) {
+                    // One it has is its own, whether or not that can be written down.
+                    let _ = self.folders.give(&saved.0, id, handle);
+                    agent.folder.clone()
+                } else {
+                    self.new_folder(&mut saved, id, handle)
+                        .with_context(|| format!("no folder can be given to @{handle}"))?
                 }
             }
         };
@@ -127,6 +108,52 @@ impl Conf {
             .with_context(|| format!("could not make the folder {}", folder.display()))?;
         Ok(folder)
     }
+
+    /// Give a new agent its folder, and have the settings file say so. It is picked under the file's lock, from what the
+    /// file says then, so a change made at that moment by the app or `harbor runner config` is kept too.
+    fn new_folder(
+        &self,
+        saved: &mut (Settings, Option<SystemTime>),
+        id: &str,
+        handle: &str,
+    ) -> std::io::Result<PathBuf> {
+        let Some(file) = &self.file else { return place(&self.folders, &mut saved.0, id, handle) };
+        let kept = Settings::change(file, false, |s| Ok((place(&self.folders, s, id, handle)?, s.clone())))
+            // No file yet: it is made from what this runner runs with.
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Settings::change(file, true, |s| {
+                    *s = saved.0.clone();
+                    Ok((place(&self.folders, s, id, handle)?, s.clone()))
+                }),
+                _ => Err(e),
+            });
+        match kept {
+            Ok((folder, now)) => {
+                *saved = (now, changed_at(file));
+                Ok(folder)
+            }
+            Err(e) => {
+                let folder = place(&self.folders, &mut saved.0, id, handle)?;
+                say!(
+                    "runner: @{handle} works in {} for now; it could not be kept in {}: {e}",
+                    folder.display(),
+                    file.display()
+                );
+                Ok(folder)
+            }
+        }
+    }
+}
+
+/// Give agent `id` a folder in these settings, unless they have one for it.
+fn place(folders: &Folders, s: &mut Settings, id: &str, handle: &str) -> std::io::Result<PathBuf> {
+    let (folder, kept) = folders.give(s, id, handle)?;
+    if let Err(e) = kept {
+        say!("runner: that {} is @{handle}'s could not be written down: {e}", folder.display());
+    }
+    let agent = || Agent { handle: Some(handle.to_owned()), folder: folder.clone() };
+    s.agents.entry(id.to_owned()).or_insert_with(agent);
+    Ok(folder)
 }
 
 /// The settings file a command works on: the one `--config` names, or this user's own.
@@ -228,6 +255,12 @@ mod tests {
         dir
     }
 
+    /// Keeps what it writes down of folders in `dir` too.
+    fn conf(dir: &Path, file: &Path, saved: Settings, over: Vec<(&'static str, String)>) -> Conf {
+        let conf = Conf::new(Some(file.to_owned()), saved, over, None).unwrap();
+        Conf { folders: Folders::of(dir.to_owned()), ..conf }
+    }
+
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
     }
@@ -239,13 +272,12 @@ mod tests {
         Settings { url: "http://saved".into(), folder: Some(dir.join("agents")), ..Settings::default() }
             .save(&file)
             .unwrap();
-        let conf = Conf::new(
-            Some(file.clone()),
+        let conf = conf(
+            &dir,
+            &file,
             Settings::load(&file).unwrap(),
             vec![("sandbox", "off".into()), ("harness", "mock".into())],
-            None,
-        )
-        .unwrap();
+        );
         let now = conf.now().unwrap();
         assert_eq!((now.sandbox, now.harness.as_str(), now.url.as_str()), (false, "mock", "http://saved"));
         // An agent's folder is saved, and the flags are not saved with it.
@@ -258,17 +290,15 @@ mod tests {
     fn an_agent_gets_a_folder_of_its_own_that_is_made_and_saved() {
         let dir = tmp("folder");
         let file = dir.join("runner.toml");
-        let conf = Conf::new(
-            Some(file.clone()),
-            Settings { folder: Some(dir.join("agents")), ..Settings::default() },
-            vec![],
-            None,
-        )
-        .unwrap();
+        let conf = conf(&dir, &file, Settings { folder: Some(dir.join("agents")), ..Settings::default() }, vec![]);
         let fox = conf.folder("a1", "fox").unwrap();
         assert_eq!((fox.clone(), fox.is_dir()), (dir.join("agents/fox"), true));
         assert_eq!(conf.folder("a1", "vixen").unwrap(), fox, "a renamed agent keeps its folder");
         assert_eq!(Settings::load(&file).unwrap().agents["a1"].folder, fox);
+        // While the list of whose each folder is says nothing, an agent goes on in the one it has, and a new one gets none.
+        std::fs::write(dir.join("folders.toml"), "not a list").unwrap();
+        assert_eq!(conf.folder("a1", "fox").unwrap(), fox);
+        assert!(conf.folder("a2", "owl").is_err());
     }
 
     #[test]
@@ -276,7 +306,7 @@ mod tests {
         let dir = tmp("kept");
         let file = dir.join("runner.toml");
         Settings { folder: Some(dir.join("agents")), ..Settings::default() }.save(&file).unwrap();
-        let conf = Conf::new(Some(file.clone()), Settings::load(&file).unwrap(), vec![], None).unwrap();
+        let conf = conf(&dir, &file, Settings::load(&file).unwrap(), vec![]);
         // Changed from outside, and not yet seen by the runner when it writes the file itself.
         command(&file, &words("set harness codex"), false).unwrap();
         let later = SystemTime::now() + std::time::Duration::from_secs(2);

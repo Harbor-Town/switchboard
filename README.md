@@ -195,7 +195,8 @@ harbor runner logout                                    # revoke the token and f
   Every change to it is made under a lock, so the runner, `harbor runner config` and the app never lose each other's, and a
   file that cannot be read is never written over. `--config <file>` names another, which is how one machine runs a second runner. `harbor runner config show --json`
   describes every setting for a program that draws them. A flag on `harbor runner run` overrides a setting for that run.
-- **Folders.** Each agent works in a folder of its own, `~/Harbor/<org>/<handle>` unless you choose another.
+- **Folders.** Each agent works in a folder of its own, `~/Harbor/<org>/<handle>` unless you choose another. A folder stays its
+  agent's for good, also when its space or handle becomes another's: `folders.toml` beside the settings says whose each is.
 - **The sandbox** is on unless you turn it off. An agent can read most of the machine but write only in its folder,
   in temporary folders and where its harness keeps its own state, and it cannot read SSH private keys, cloud
   credentials, browser profiles or Harbor's own files, nor the runner's settings and token file where `--config`
