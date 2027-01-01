@@ -296,8 +296,9 @@ fn program_line(runner: &Path, config: &Path, options: &[&str]) -> String {
 
 /// What systemd starts, without the end of the line. In a command a dollar sign is its own too.
 fn exec_line(runner: &Path, config: &Path, options: &[&str]) -> String {
-    let [runner, config] = [runner, config].map(|p| quoted(&p.to_string_lossy()).replace('$', "$$"));
-    let options: String = options.iter().map(|o| format!(" {o}")).collect();
+    let word = |word: &str| quoted(word).replace('$', "$$");
+    let [runner, config] = [runner, config].map(|p| word(&p.to_string_lossy()));
+    let options: String = options.iter().map(|o| format!(" {}", word(o))).collect();
     format!("ExecStart={runner} run --config {config}{options}")
 }
 
@@ -351,8 +352,8 @@ mod tests {
         let text = unit(&Starts { runner, config, options: &[], env: &env });
         assert!(text.contains(r#"Environment="PATH=/a b:/c\"d:/100%%:/e\\f""#), "{text}");
         assert!(text.contains("ExecStart=\"/opt/a $$b/runner\" run --config \"/c/runner.toml\"\n"), "{text}");
-        let text = unit(&Starts { runner, config, options: &["--shell-env"], env: &env });
-        assert!(text.contains("run --config \"/c/runner.toml\" --shell-env\n"), "{text}");
+        let text = unit(&Starts { runner, config, options: &["--in", "/a b/100%"], env: &env });
+        assert!(text.contains("run --config \"/c/runner.toml\" \"--in\" \"/a b/100%%\"\n"), "{text}");
     }
 
     #[test]
