@@ -84,27 +84,6 @@ impl Conf {
         }
     }
 
-    /// Agent `id` is called this now. A person names it so to `harbor runner config`, which reads the file, so the file says
-    /// it too.
-    pub fn called(&self, id: &str, handle: &str) {
-        let mut saved = self.saved.lock().unwrap();
-        self.read_again(&mut saved);
-        let Some(file) = &self.file else { return };
-        if saved.0.agents.get(id).is_none_or(|a| a.handle.as_deref() == Some(handle)) {
-            return;
-        }
-        let renamed = Settings::change(file, false, |s| {
-            if let Some(agent) = s.agents.get_mut(id) {
-                agent.handle = Some(handle.to_owned());
-            }
-            Ok(s.clone())
-        });
-        match renamed {
-            Ok(now) => *saved = (now, None),
-            Err(e) => say!("runner: that an agent is called @{handle} now could not be written down: {e}"),
-        }
-    }
-
     /// The folder agent `id` works in, made if it is not there. An agent seen for the first time is given one, and
     /// the file is told so that it keeps it.
     pub fn folder(&self, id: &str, handle: &str) -> Result<PathBuf> {

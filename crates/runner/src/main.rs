@@ -828,7 +828,6 @@ impl Hosted {
         if a["runner"] != self.runner.as_str() {
             return None;
         }
-        self.setup.conf.called(id, handle);
         if self.queues.contains_key(id) {
             if changed {
                 self.setup.changed.lock().unwrap().insert(id.to_owned());
@@ -1109,9 +1108,9 @@ async fn turn(
             tokio::select! {
                 u = rx.recv() => match u {
                     Some(Update::Text(t)) => { full.push_str(&t); pending.push_str(&t); }
-                    // The turn waits on a question, so one that does not get through is sent again while the turn lasts.
-                    // After two minutes nobody is going to be asked, and the harness is told no.
-                    Some(Update::Step(step)) if step["type"] == "permission" => {
+                    // The turn waits on a question, so one that does not get through is sent again while the turn lasts, and so is
+                    // word that one stands no longer. After two minutes nobody is going to be asked, and the harness is told no.
+                    Some(Update::Step(step)) if step["type"] == "permission" || step["type"] == "permission_update" => {
                         let (path, started) = (format!("/v1/tasks/{task}/steps"), Instant::now());
                         while let Err(e) = api2.post(&path, &json!({"as": agent2, "step": step})).await {
                             let refused = !matches!(e, harbor_sdk::Error::Waiting(_))

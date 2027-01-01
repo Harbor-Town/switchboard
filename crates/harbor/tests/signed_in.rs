@@ -775,29 +775,14 @@ async fn what_was_said_between_two_is_read_past_a_turn_of_many_steps() {
 }
 
 #[tokio::test]
-async fn what_an_agent_asks_is_read_and_answered() {
+async fn an_answer_is_passed_on() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let dir = signed_in(&org);
-    let go = |args: &'static [&'static str]| run(harbor(dir.path(), args), "");
     let task = org.ask(&fox, "tidy up").await;
-    org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": fox})).await.ok();
-    assert_eq!(go(&["answer", "fox"]).await.1, "fox is asking nothing now\n");
-    assert_eq!(go(&["answer", "fox", "1"]).await.0, Some(1), "an answer to nothing is said to be none");
-    for id in ["a", "b"] {
-        let step = json!({"type": "permission", "id": id, "title": format!("Run {id}"), "paths": ["/work"],
-            "options": [{"id": "y", "name": "Allow once"}, {"id": "n", "name": "Reject"}]});
-        org.runner.post(&format!("/v1/tasks/{task}/steps"), json!({"as": fox, "step": step})).await.ok();
-    }
-    let (_, said, _) = go(&["answer", "fox"]).await;
-    assert!(said.starts_with("@fox asks to do this: Run a\n  /work\n  1  Allow once\n  2  Reject\n"), "{said}");
-    assert_eq!(go(&["answer", "fox", "3"]).await.0, Some(1));
-    // By its number, then by its name, each to the oldest that stands.
-    assert_eq!(go(&["answer", "fox", "2"]).await.1, "told @fox: Reject\n");
-    assert_eq!(go(&["answer", "fox", "allow", "once"]).await.1, "told @fox: Allow once\n");
-    let heard: Vec<_> =
-        org.log().await.into_iter().filter(|e| e["kind"] == "task.answer").map(|e| e["body"].clone()).collect();
-    assert_eq!(heard, [json!({"ask": "a", "option": "n"}), json!({"ask": "b", "option": "y"})]);
+    assert_eq!(run(harbor(dir.path(), &["answer", &task, "ask-1", "once"]), "").await.1, "answered\n");
+    let heard = org.log().await.into_iter().find(|e| e["kind"] == "task.answer").unwrap();
+    assert_eq!((&heard["task"], &heard["body"]), (&json!(task), &json!({"ask": "ask-1", "option": "once"})));
 }
 
 #[tokio::test]

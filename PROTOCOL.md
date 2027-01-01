@@ -216,10 +216,12 @@ of those agents, and all of it can still be read. Whoever
 pauses the org names its `hosted` runners again when one is added. An org in which all asks are paused stays so when
 `only_own` is asked for: resume it first. A switchboard from before `only_own` pauses all asks instead.
 
-### Asking first
+### What a harness asks
 
-An agent can be set to ask before its harness does something. Its runner then passes each ACP `session/request_permission`
-on as a `step`, and the turn waits:
+A harness runs in its own mode, which the runner never changes, and in it still asks permission for some things. The
+agent's setting says who answers: the runner says yes (the default), the owner of the computer is asked, or the runner
+says no. It blocks nothing that the harness does not ask about. To ask the owner, the runner passes the ACP
+`session/request_permission` on as a `step`, and the turn waits:
 
 `{"type": "permission", "id", "call", "title", "kind", "paths", "options": [{"id", "name", "kind"}]}`. `call` is the
 tool call it is about, and the rest is the harness's own account of it. `kind` of an option is ACP's: `allow_once`,

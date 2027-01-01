@@ -311,87 +311,13 @@ pub async fn stop(mut args: Vec<String>, here: bool) -> Result<()> {
     failed.map_or(Ok(()), |e| Err(explained(e)))
 }
 
-/// What a turn asks and waits to hear, oldest first: the bodies of its `permission` steps that nothing has closed.
-fn open_questions(events: &[Value]) -> Vec<Value> {
-    let mut open: Vec<Value> = Vec::new();
-    for e in events {
-        let body = &e["body"];
-        match (text(e, "kind"), text(body, "type")) {
-            ("step", "permission") => open.push(body.clone()),
-            ("step", "permission_update") => open.retain(|q| q["id"] != body["id"]),
-            // An answer that is none of those it offered is not taken.
-            ("task.answer", _) => {
-                open.retain(|q| q["id"] != body["ask"] || !list(q, "options").iter().any(|o| o["id"] == body["option"]))
-            }
-            _ => {}
-        }
-    }
-    open
-}
-
-/// A question as it is read in a terminal, and the command that answers it.
-pub fn question(ask: &Value, who: &str) -> String {
-    let mut lines =
-        vec![format!("asks to do this: {}", shown(ask["title"].as_str().unwrap_or("something it does not name")))];
-    lines.extend(list(ask, "paths").iter().filter_map(Value::as_str).map(|p| format!("  {}", shown(p))));
-    for (at, option) in list(ask, "options").iter().enumerate() {
-        lines.push(format!("  {}  {}", at + 1, shown(option["name"].as_str().unwrap_or(text(option, "id")))));
-    }
-    lines.push(format!("Answer with its number: harbor answer {who} <number>"));
-    lines.join("\n")
-}
-
-/// `harbor answer`: what an agent, or a task by its id, asks before it goes on, or the answer to the oldest of it.
+/// `harbor answer`: pass on an answer to what a turn asks, by the ids its `permission` step gave. For a script: a person
+/// answers in the app.
 pub async fn answer(args: Vec<String>, here: bool) -> Result<()> {
-    let (what, given) = match args.as_slice() {
-        [what] => (what, None),
-        [what, given @ ..] if !given.is_empty() => (what, Some(given.join(" "))),
-        _ => bail!("harbor answer <agent, or a task's id> [<answer>]"),
-    };
-    let org = Org::read(here).await?;
-    let tasks = if harbor_sdk::reads_as_id(what) && org.named(what).is_none() {
-        vec![org.api.get(&format!("/v1/tasks/{what}")).await.map_err(explained)?]
-    } else {
-        let path = format!("/v1/tasks?assignee={}", text(org.actor(what)?, "id"));
-        list(&org.api.get(&path).await.map_err(explained)?, "tasks")
-    };
-    for task in &tasks {
-        let (id, opened) = (text(task, "id"), task["opened_seq"].as_i64().unwrap_or(0));
-        let (mut events, mut before) = (Vec::new(), i64::MAX);
-        while before > opened {
-            let path = format!("/v1/events?conversation={}&before={before}&limit={PAGE}", text(task, "conversation"));
-            let mut page = list(&org.api.get(&path).await.map_err(explained)?, "events");
-            let (full, first) = (page.len() == PAGE, page.first().and_then(|e| e["seq"].as_i64()));
-            page.retain(|e| e["task"] == id);
-            events.splice(0..0, page);
-            match first {
-                Some(first) if full => before = first,
-                _ => break,
-            }
-        }
-        let Some(ask) = open_questions(&events).into_iter().next() else { continue };
-        let who = org.handle(&task["assignee"]);
-        let Some(given) = given else {
-            println!("{who} {}", question(&ask, what));
-            return Ok(());
-        };
-        let options = list(&ask, "options");
-        let by_number = given.parse::<usize>().ok().and_then(|n| options.get(n.checked_sub(1)?));
-        let by_name =
-            || options.iter().find(|o| text(o, "id") == given || text(o, "name").eq_ignore_ascii_case(&given));
-        let Some(option) = by_number.or_else(by_name) else {
-            bail!("that is not one of its answers. {who} {}", question(&ask, what));
-        };
-        let body = json!({"ask": ask["id"], "option": option["id"]});
-        org.api.post(&format!("/v1/tasks/{id}/answer"), &body).await.map_err(explained)?;
-        println!("told {who}: {}", shown(option["name"].as_str().unwrap_or(text(option, "id"))));
-        return Ok(());
-    }
-    // An answer to nothing did not do what was asked of it.
-    if given.is_some() {
-        bail!("{what} is asking nothing now");
-    }
-    println!("{what} is asking nothing now");
+    let [task, ask, option] = args.as_slice() else { bail!("harbor answer <task> <question> <option>, by their ids") };
+    let body = json!({"ask": ask, "option": option});
+    client(here)?.post(&format!("/v1/tasks/{task}/answer"), &body).await.map_err(explained)?;
+    println!("answered");
     Ok(())
 }
 

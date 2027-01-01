@@ -116,8 +116,10 @@ pub struct Agent {
     pub approve: Approve,
 }
 
-/// What an agent's program is answered when it asks whether it may do something, such as run a command or read outside
-/// its folder. What is not asked is not stopped by this: that is the sandbox's.
+/// Who answers when an agent's program asks permission: Harbor says yes, the computer's owner is asked, or Harbor says no.
+///
+/// Not to be confused with the program's mode (Claude's is `auto`, where it decides most things itself). The mode is the
+/// program's own, and Harbor never changes it. This blocks nothing either: what the program does not ask, it does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Approve {

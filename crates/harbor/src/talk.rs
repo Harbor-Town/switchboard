@@ -192,20 +192,12 @@ async fn turn(api: &Client, to: &Agent, said: &Said<'_>, show: &Show, ctrl_c: &m
                 let title = shown(e["body"]["title"].as_str().unwrap_or("working"));
                 eprintln!("  · {}", title.lines().next().unwrap_or_default());
             }
-            // Shown whatever else is: the turn waits for it.
+            // Said whatever else is shown: the turn waits for it.
             Some("step") if e["body"]["type"] == "permission" => {
                 if std::mem::take(&mut mid_line) {
                     println!();
                 }
-                eprintln!("@{} {}", to.handle, crate::org::question(&e["body"], &to.handle));
-            }
-            Some("step") if e["body"]["type"] == "permission_update" => {
-                let why = match e["body"]["status"].as_str() {
-                    Some("expired") => "nobody answered in time, so it was told no",
-                    Some("unreachable") => "nobody who may answer that is here, so it was told no",
-                    _ => "that is not asked any more",
-                };
-                eprintln!("  · {why}");
+                eprintln!("  · @{} asks something before it goes on. Answer in the Harbor app.", to.handle);
             }
             Some("delta") if show.typing => {
                 let piece = shown(e["body"]["text"].as_str().unwrap_or_default());

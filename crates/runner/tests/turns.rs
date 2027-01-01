@@ -578,14 +578,9 @@ async fn what_an_agent_may_do_changes_at_its_next_turn() {
     assert!(config(&dir, &["approve", "@fox", "deny"]).status.success());
     assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], said("refused"));
     assert!(!config(&dir, &["approve", "@owl", "deny"]).status.success());
-    // Renamed, it goes by its new name here before it has had another turn, and its old one is nobody's.
-    org.me.post(&format!("/v1/agents/{fox}"), json!({"handle": "vixen"})).await.ok();
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    while !config(&dir, &["approve", "@vixen", "allow"]).status.success() {
-        assert!(tokio::time::Instant::now() < deadline, "the settings file never heard of its new name");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(!config(&dir, &["approve", "@fox", "deny"]).status.success());
+    // By its id too, which is what the app goes by.
+    assert!(config(&dir, &["approve", &fox, "allow"]).status.success());
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], said("allowed"));
 }
 
 /// The owner alone may answer, so where they do not read what is asked it is refused at once.

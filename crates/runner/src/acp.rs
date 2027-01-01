@@ -273,6 +273,13 @@ impl Harness {
                 (Some(other), Some(req)) => {
                     self.send(json!({"jsonrpc": "2.0", "id": req, "error": {"code": -32601, "message": format!("{other} is not offered by this client")}})).await?;
                 }
+                // It wants to know no more, as when the call it was about was dropped.
+                (Some("$/cancel_request"), None) => {
+                    let gone = &msg["params"]["requestId"];
+                    for it in asked.extract_if(.., |a| a.request == *gone) {
+                        unanswered(updates, &it.id, "cancelled");
+                    }
+                }
                 (Some("session/update"), None) => {
                     if let (Some(tx), Some(u)) = (updates, update(&msg["params"]["update"])) {
                         let _ = tx.send(u);
