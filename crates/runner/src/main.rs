@@ -4,6 +4,7 @@
 //!
 //!   harbor runner run    [--config FILE] [--url U] [--harness NAME] [--model M] [--cwd DIR] [--unrestricted] [--no-tools]
 //!                        [--no-keep-awake] [--parent-pipe] [--refused-is-done]
+//!                        [--shell-env [--path-first FOLDER]]
 //!   harbor runner config [--config FILE] [show [--json] | path | set KEY VALUE | agent ID FOLDER]
 //!   harbor runner login  --url URL [--org SLUG] [--name NAME] [--shared] [--no-browser]
 //!                        [--token-stdin | --code-stdin] [--config FILE]
@@ -54,6 +55,8 @@
 //!
 //! A runner whose sign-in is refused for good ends with code 77, so that whoever keeps it up stops trying. launchd can
 //! tell only a clean end from another, so for it `--refused-is-done` makes that one clean.
+//!
+//! With `--shell-env` it first takes the variables of the person's login shell, for one that the system starts.
 //!
 //! A turn's reply closes its task, so the runner keeps trying to post it for `CLOSE_FOR`: through a switchboard that
 //! is busy, restarting or out of reach, and through a refused token while a new one may be saved. The reply carries a
@@ -113,6 +116,9 @@ async fn main() -> Result<()> {
     if args.flag("--version") || args.0.first().is_some_and(|a| a == "version") {
         println!("{}", version(json));
         return Ok(());
+    }
+    if args.0.first().is_some_and(|a| a == "run") && args.flag("--shell-env") {
+        return Err(as_from_a_shell(args.value("--path-first")).await);
     }
     // Before anything is read or started: what the runner holds is not for the agents it runs.
     sandbox::close_to_others()?;
@@ -211,6 +217,55 @@ async fn main() -> Result<()> {
             "usage: harbor runner login --url <switchboard> | harbor runner run | harbor runner config | harbor runner key | harbor runner sign-in <harness> | harbor runner logout | harbor runner probe <harness> | harbor runner --version"
         ),
     }
+}
+
+/// Start this same runner over with the variables of the person's login shell, for one the system starts, which has
+/// next to none. They are read anew at each start, and so are written nowhere. `first` is a folder to look for programs
+/// in before all others. It returns only if it could not be done.
+#[cfg(unix)]
+async fn as_from_a_shell(first: Option<String>) -> anyhow::Error {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::process::CommandExt;
+
+    let (program, args) = match std::env::current_exe() {
+        Ok(program) => (program, started_over(std::env::args().skip(1))),
+        Err(e) => return e.into(),
+    };
+    let shell = harbor_sdk::shell::env().await;
+    if shell.is_none() {
+        say!("runner: your shell did not say its variables, so programs only it knows of are not found");
+    }
+    let mut env: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (name, value) in shell.into_iter().flatten() {
+        // Where Harbor's own things are is for whoever set this runner up to say. And a token the person has in
+        // their shell is not this runner's.
+        if !name.starts_with("HARBOR_") {
+            env.insert(name.into(), value.into());
+        }
+    }
+    if let Some(first) = first {
+        let mut path = OsString::from(first);
+        if let Some(rest) = env.get(OsStr::new("PATH")) {
+            path.push(":");
+            path.push(rest);
+        }
+        env.insert("PATH".into(), path);
+    }
+    std::process::Command::new(program).args(args).env_clear().envs(env).exec().into()
+}
+
+#[cfg(not(unix))]
+async fn as_from_a_shell(_: Option<String>) -> anyhow::Error {
+    anyhow::anyhow!("--shell-env is for a Mac or Linux")
+}
+
+/// The same words without the two that had it start over.
+#[cfg(unix)]
+fn started_over(args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut args = Args(args.collect());
+    args.flag("--shell-env");
+    args.value("--path-first");
+    args.0
 }
 
 /// The runner is stopping with turns under way. Each is closed as failed, so that whoever asked is not left waiting

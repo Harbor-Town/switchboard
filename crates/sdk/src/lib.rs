@@ -12,6 +12,7 @@ pub mod latest;
 pub mod secret;
 pub mod service;
 pub mod settings;
+pub mod shell;
 pub mod signin;
 #[cfg(feature = "testing")]
 pub mod testing;
