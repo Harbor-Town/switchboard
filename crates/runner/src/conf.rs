@@ -94,56 +94,13 @@ impl Conf {
                 // What was changed in the file a moment ago, from the app or `harbor runner config`, is kept: the file is
                 // written from what it says now, not from what it said when it was last looked at.
                 self.read_again(&mut saved);
-                let new = !saved.0.agents.contains_key(id);
-                let folder = match (self.folders.give(&saved.0, id, handle), saved.0.agents.get(id)) {
-                    (Ok(folder), _) => folder,
-                    // One it has is its own, whatever became of the list.
-                    (Err(_), Some(agent)) => agent.folder.clone(),
-                    // A list that is there and says nothing: a folder picked without it could be another space's.
-                    (Err(e), None) if e.kind() == std::io::ErrorKind::InvalidData => {
-                        return Err(e).context(format!("no folder can be given to @{handle}"));
-                    }
-                    // Harbor's folder cannot be written, as in a container that is given one to read.
-                    (Err(e), None) => {
-                        say!("runner: which folder is @{handle}'s could not be written down: {e}");
-                        saved.0.free_folder(id, handle, |_| None)
-                    }
-                };
-                if let (true, Some(file)) = (new, &self.file) {
-                    let agent = Agent { handle: Some(handle.to_owned()), folder: folder.clone() };
-                    // Written under the file's lock, from what the file says then, so a change made at that moment
-                    // by the app or `harbor runner config` is kept too.
-                    let kept = Settings::change(file, false, |s| {
-                        s.agents.entry(id.to_owned()).or_insert(agent.clone());
-                        Ok(s.clone())
-                    })
-                    // No file yet: it is made from what this runner runs with.
-                    .or_else(|e| match e.kind() {
-                        std::io::ErrorKind::NotFound => Settings::change(file, true, |s| {
-                            *s = saved.0.clone();
-                            s.agents.insert(id.to_owned(), agent.clone());
-                            Ok(s.clone())
-                        }),
-                        _ => Err(e),
-                    });
-                    match kept {
-                        Ok(now) => {
-                            let folder = now.agents[id].folder.clone();
-                            *saved = (now, changed_at(file));
-                            folder
-                        }
-                        Err(e) => {
-                            say!(
-                                "runner: @{handle} works in {} for now; it could not be kept in {}: {e}",
-                                folder.display(),
-                                file.display()
-                            );
-                            saved.0.agents.insert(id.to_owned(), agent);
-                            folder
-                        }
-                    }
+                if let Some(agent) = saved.0.agents.get(id) {
+                    // One it has is its own, whether or not that can be written down.
+                    let _ = self.folders.give(&saved.0, id, handle);
+                    agent.folder.clone()
                 } else {
-                    folder
+                    self.new_folder(&mut saved, id, handle)
+                        .with_context(|| format!("no folder can be given to @{handle}"))?
                 }
             }
         };
@@ -151,6 +108,52 @@ impl Conf {
             .with_context(|| format!("could not make the folder {}", folder.display()))?;
         Ok(folder)
     }
+
+    /// Give a new agent its folder, and have the settings file say so. It is picked under the file's lock, from what the
+    /// file says then, so a change made at that moment by the app or `harbor runner config` is kept too.
+    fn new_folder(
+        &self,
+        saved: &mut (Settings, Option<SystemTime>),
+        id: &str,
+        handle: &str,
+    ) -> std::io::Result<PathBuf> {
+        let Some(file) = &self.file else { return place(&self.folders, &mut saved.0, id, handle) };
+        let kept = Settings::change(file, false, |s| Ok((place(&self.folders, s, id, handle)?, s.clone())))
+            // No file yet: it is made from what this runner runs with.
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Settings::change(file, true, |s| {
+                    *s = saved.0.clone();
+                    Ok((place(&self.folders, s, id, handle)?, s.clone()))
+                }),
+                _ => Err(e),
+            });
+        match kept {
+            Ok((folder, now)) => {
+                *saved = (now, changed_at(file));
+                Ok(folder)
+            }
+            Err(e) => {
+                let folder = place(&self.folders, &mut saved.0, id, handle)?;
+                say!(
+                    "runner: @{handle} works in {} for now; it could not be kept in {}: {e}",
+                    folder.display(),
+                    file.display()
+                );
+                Ok(folder)
+            }
+        }
+    }
+}
+
+/// Give agent `id` a folder in these settings, unless they have one for it.
+fn place(folders: &Folders, s: &mut Settings, id: &str, handle: &str) -> std::io::Result<PathBuf> {
+    let (folder, kept) = folders.give(s, id, handle)?;
+    if let Err(e) = kept {
+        say!("runner: that {} is @{handle}'s could not be written down: {e}", folder.display());
+    }
+    let agent = || Agent { handle: Some(handle.to_owned()), folder: folder.clone() };
+    s.agents.entry(id.to_owned()).or_insert_with(agent);
+    Ok(folder)
 }
 
 /// The settings file a command works on: the one `--config` names, or this user's own.
