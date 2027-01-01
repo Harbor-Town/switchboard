@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
-use harbor_sdk::settings::{self, Agent, Folders, OPTIONS, Settings};
+use harbor_sdk::settings::{self, Agent, Approve, Folders, OPTIONS, Settings};
 
 /// The flags of `harbor runner run` that override a setting for one run, with the setting and the value each stands for.
 /// A flag whose value is None takes the next argument.
@@ -151,7 +151,7 @@ fn place(folders: &Folders, s: &mut Settings, id: &str, handle: &str) -> std::io
     if let Err(e) = kept {
         say!("runner: that {} is @{handle}'s could not be written down: {e}", folder.display());
     }
-    let agent = || Agent { handle: Some(handle.to_owned()), folder: folder.clone() };
+    let agent = || Agent { handle: Some(handle.to_owned()), folder: folder.clone(), approve: Approve::Allow };
     s.agents.entry(id.to_owned()).or_insert_with(agent);
     Ok(folder)
 }
@@ -180,7 +180,7 @@ fn written(v: &serde_json::Value) -> String {
     }
 }
 
-/// `harbor runner config [show [--json] | path | set KEY VALUE | agent ID FOLDER]`
+/// `harbor runner config [show [--json] | path | set KEY VALUE | agent ID FOLDER | approve ID allow|ask|deny]`
 pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
     let s = load_or_new(file)?;
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -211,6 +211,22 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
         }
         ["path"] => println!("{}", file.display()),
         ["set", key, value] => Settings::change(file, true, |s| s.set(key, value))?,
+        ["approve", who, approve] => {
+            let approve: Approve = approve.parse()?;
+            Settings::change(file, false, |s| {
+                let named = |(id, a): &(&String, &mut Agent)| {
+                    id == who || a.handle.as_deref() == Some(who.trim_start_matches('@'))
+                };
+                let (_, agent) = s.agents.iter_mut().find(named).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("this runner has no agent called {who}: give it a folder first (`config agent <id> <folder>`)"),
+                    )
+                })?;
+                agent.approve = approve;
+                Ok(())
+            })?;
+        }
         ["agent", who, folder] => {
             let folder = std::path::absolute(folder)?;
             Settings::change(file, true, |s| {
@@ -223,7 +239,7 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
                     Some(id) => s.agents.get_mut(&id).unwrap().folder = folder,
                     // Not hosted yet. An id is taken at its word, so a folder can be chosen before an agent's first turn.
                     None if who.len() == 36 && who.chars().all(|c| c.is_ascii_hexdigit() || c == '-') => {
-                        _ = s.agents.insert(who.to_string(), harbor_sdk::settings::Agent { handle: None, folder })
+                        _ = s.agents.insert(who.to_string(), Agent { handle: None, folder, approve: Approve::Allow })
                     }
                     None => {
                         return Err(std::io::Error::new(
@@ -236,7 +252,7 @@ pub fn command(file: &Path, words: &[String], json: bool) -> Result<()> {
             })?;
         }
         _ => bail!(
-            "usage: harbor runner config [show [--json] | path | set <{}> <value> | agent <handle or id> <folder>]",
+            "usage: harbor runner config [show [--json] | path | set <{}> <value> | agent <handle or id> <folder> | approve <handle or id> <allow|ask|deny>]",
             OPTIONS.iter().map(|o| o.key).collect::<Vec<_>>().join("|")
         ),
     }

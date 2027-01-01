@@ -90,7 +90,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use harbor_sdk::settings::Settings;
+use harbor_sdk::settings::{Approve, Settings};
 use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -193,6 +193,7 @@ async fn main() -> Result<()> {
                 changed: Arc::default(),
                 shared: Arc::default(),
                 names: Arc::default(),
+                answers: Arc::default(),
                 running: Arc::default(),
             };
             let mut asked = false;
@@ -599,8 +600,29 @@ struct Setup {
     shared: Arc<AtomicBool>,
     /// The turns under way, task to agent, for closing them if the runner is stopped.
     running: Arc<Mutex<HashMap<String, String>>>,
+    /// Where the owner's answers to what a turn asks go, by its task.
+    answers: Waiting,
     /// Everyone in the org, id to handle, as the stream last gave them. For telling an agent who wrote to it.
     names: Arc<Mutex<HashMap<String, String>>>,
+}
+
+type Waiting = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<acp::Answer>>>>;
+
+/// The place of one turn among those that may be answered, given up when the turn ends.
+struct Answers(Waiting, String);
+
+impl Answers {
+    fn of(waiting: &Waiting, task: &str) -> (Self, mpsc::UnboundedReceiver<acp::Answer>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        waiting.lock().unwrap().insert(task.to_owned(), tx);
+        (Self(waiting.clone(), task.to_owned()), rx)
+    }
+}
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
 }
 
 impl Setup {
@@ -868,6 +890,14 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         {
             stops.send_modify(|s| _ = s.insert(task.to_owned()));
         }
+        // The switchboard takes an answer from this computer's owner alone.
+        if e["kind"] == "task.answer"
+            && let (Some(task), Some(ask), Some(option)) =
+                (e["task"].as_str(), e["body"]["ask"].as_str(), e["body"]["option"].as_str())
+            && let Some(turn) = hosted.setup.answers.lock().unwrap().get(task)
+        {
+            let _ = turn.send((ask.to_owned(), option.to_owned()));
+        }
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {
             hosted.actor(&e["body"], true);
@@ -1025,7 +1055,6 @@ async fn turn(
             cwd,
             &given,
         )?;
-        h.allow_tools = now.tools;
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
         tokio::time::timeout(Duration::from_secs(60), h.initialize())
             .await
@@ -1040,6 +1069,11 @@ async fn turn(
         *session = Some(Session { harness: h, id, began_with, cmd });
     }
     let Session { harness, id, cmd, .. } = session.as_mut().unwrap();
+    // Each turn goes by what holds as it begins.
+    harness.approve = now.approve(agent);
+    let answers = Answers::of(&setup.answers, &job.task);
+    harness.answers = (harness.approve == Approve::Ask).then_some(answers.1);
+    let _answers = answers.0;
     prompt.push_str(&format!("@{} says: {}", job.from, job.text));
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
@@ -1071,9 +1105,11 @@ async fn turn(
         }
     };
     let awake = now.keep_awake.then(procs::awake);
-    let ended = tokio::time::timeout(Duration::from_secs(1800), harness.prompt(id, &prompt, &tx, asked))
+    // A turn that waits for a person is given the time they take.
+    let minutes = if harness.approve == Approve::Ask { 120 } else { 30 };
+    let ended = tokio::time::timeout(Duration::from_secs(minutes * 60), harness.prompt(id, &prompt, &tx, asked))
         .await
-        .context("the turn ran past 30 minutes")?;
+        .with_context(|| format!("the turn ran past {minutes} minutes"))?;
     drop(awake);
     drop(tx);
     let full = relay.await?;
@@ -1319,6 +1355,7 @@ mod tests {
             changed: Arc::default(),
             shared: Arc::default(),
             names: Arc::default(),
+            answers: Arc::default(),
             running: Arc::default(),
         };
         Hosted {

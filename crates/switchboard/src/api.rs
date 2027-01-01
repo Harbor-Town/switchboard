@@ -2,6 +2,7 @@
 //!
 //!   POST /v1/messages              say something; opens a task for each agent addressed, or closes one as its reply
 //!   POST /v1/tasks/{id}/start      the assignee's harness began the turn
+//!   POST /v1/tasks/{id}/answer     answer what its turn asks before it goes on (the owner of the computer it runs on)
 //!   POST /v1/tasks/{id}/steps      one step of the turn (stored)
 //!   POST /v1/tasks/{id}/deltas     a piece of the reply as it is typed (pushed, never stored)
 //!   POST /v1/tasks/{id}/stop       ask the assignee to stop the turn; anyone in the org can
@@ -110,6 +111,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/tasks/{id}/steps", post(post_step))
         .route("/v1/tasks/{id}/deltas", post(post_delta))
         .route("/v1/tasks/{id}/stop", post(stop_task))
+        .route("/v1/tasks/{id}/answer", post(answer_task))
         .route("/v1/events", get(events))
         .route("/v1/stream", get(stream))
         .route("/v1/admin/orgs", post(admin_org))
@@ -703,6 +705,41 @@ async fn stop_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b):
         body: body::json(body::Empty {}),
     };
     Ok(Json(json!(append(&app, p.org, a).await?)))
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    /// The `id` of the `permission` step that asked.
+    ask: String,
+    /// The `id` of one of its options.
+    option: String,
+}
+
+/// Answer what a turn asks before it goes on. What an agent does, it does to the computer it runs on, so the answer is
+/// that computer's owner's alone to give: never an agent's, nor anyone else's who can read the conversation.
+async fn answer_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<Answer>) -> Reply {
+    if b.ask.len() > 200 || b.option.len() > 200 {
+        return Err(ApiError::new(422, "`ask` and `option` are ids, of 200 bytes at most"));
+    }
+    let Who::Person(me) = p.who else { return Err(ApiError::new(403, "a person answers what an agent asks")) };
+    let none = || ApiError::new(404, "no such task");
+    let task = db::task_by_id(&app.pool, p.org, id).await?.ok_or_else(none)?;
+    let agent = app.actor(p.org, task.assignee_id).await?.ok_or_else(none)?;
+    let owner = match agent.runner_id {
+        Some(runner) => db::runner_asks(&app.pool, p.org, &[runner]).await?.first().and_then(|r| r.1),
+        None => None,
+    };
+    let theirs = match owner {
+        Some(owner) => owner == me,
+        None => is_org_admin(&app, p).await?,
+    };
+    if !theirs {
+        return Err(ApiError::new(403, "only the owner of the computer an agent runs on answers what it asks"));
+    }
+    let body = body::json(body::Answer { ask: b.ask, option: b.option });
+    let event = db::answer(&app.pool, p.org, me, id, body).await?;
+    app.hub.poke(p.org);
+    Ok(Json(json!(event)))
 }
 
 #[derive(Deserialize)]

@@ -7,10 +7,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use harbor_sdk::settings::Approve;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// What a harness reports while it works on a prompt.
 #[derive(Debug, PartialEq)]
@@ -30,6 +31,26 @@ fn stop_grace() -> Duration {
         .map_or(Duration::from_secs(5), Duration::from_millis)
 }
 
+/// How long the computer's owner has to answer what a harness asks. After that it is refused, and the turn goes on.
+fn answer_wait() -> Duration {
+    std::env::var("HARBOR_ANSWER_WAIT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(20 * 60), Duration::from_millis)
+}
+
+/// An answer to what a harness asked: the id its `permission` step gave it, and the id of the option chosen.
+pub type Answer = (String, String);
+
+/// What a harness asked and is waiting to hear.
+struct Asked {
+    /// The step's id for it, and the harness's own for the request.
+    id: String,
+    request: Value,
+    options: Value,
+    until: tokio::time::Instant,
+}
+
 pub struct Harness {
     /// Dropped with the harness, which stops it and everything it started.
     _group: crate::procs::Group,
@@ -37,8 +58,10 @@ pub struct Harness {
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next: u64,
-    /// Answer the harness's permission requests with "allow once". Off, they are rejected.
-    pub allow_tools: bool,
+    /// What the harness's permission requests are answered: "allow once", "reject once", or what `answers` says.
+    pub approve: Approve,
+    /// The owner's answers for the turn under way, where they are asked.
+    pub answers: Option<UnboundedReceiver<Answer>>,
     /// Print every line in and out, for the probe.
     pub trace: bool,
     /// The ways to give it a key that the harness offered at initialize, and the one used, if any.
@@ -91,7 +114,8 @@ impl Harness {
             stdin,
             lines,
             next: 0,
-            allow_tools: false,
+            approve: Approve::Deny,
+            answers: None,
             trace: false,
             auth_methods: Vec::new(),
             signed_in_with: None,
@@ -110,6 +134,11 @@ impl Harness {
         self.stdin.write_all(line.as_bytes()).await?;
         self.stdin.flush().await?;
         Ok(())
+    }
+
+    /// Answer the harness's permission request.
+    async fn answer(&mut self, request: &Value, outcome: Value) -> Result<()> {
+        self.send(json!({"jsonrpc": "2.0", "id": request, "result": {"outcome": outcome}})).await
     }
 
     /// Send a request and read until its answer, handling whatever the harness sends in between.
@@ -138,8 +167,27 @@ impl Harness {
         let mut stop = std::pin::pin!(stop);
         // Set once the harness has been told to cancel.
         let mut give_up: Option<tokio::time::Instant> = None;
+        let mut asked: Vec<Asked> = Vec::new();
         loop {
+            let soonest = asked.iter().map(|a| a.until).min();
             let line = tokio::select! {
+                Some((ask, option)) = next(&mut self.answers), if !asked.is_empty() => {
+                    // One given twice, or to a question of an earlier turn, or naming no option there is, answers nothing.
+                    let is = |a: &Asked| a.id == ask && a.options.as_array().is_some_and(|o| o.iter().any(|o| o["optionId"] == option.as_str()));
+                    if let Some(i) = asked.iter().position(is) {
+                        let it = asked.remove(i);
+                        self.answer(&it.request, json!({"outcome": "selected", "optionId": option})).await?;
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep_until(soonest.unwrap_or_else(tokio::time::Instant::now)), if soonest.is_some() => {
+                    let now = tokio::time::Instant::now();
+                    for it in asked.extract_if(.., |a| a.until <= now).collect::<Vec<_>>() {
+                        unanswered(updates, &it.id, "expired");
+                        self.answer(&it.request, permission(&it.options, false)).await?;
+                    }
+                    continue;
+                }
                 line = self.lines.next_line() => Some(line?),
                 _ = &mut stop, if give_up.is_none() => None,
                 _ = tokio::time::sleep_until(give_up.unwrap_or_else(tokio::time::Instant::now)), if give_up.is_some() => bail!("the harness did not stop within {:?} of being asked", stop_grace()),
@@ -147,6 +195,11 @@ impl Harness {
             let Some(line) = line else {
                 self.send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}))
                     .await?;
+                // ACP: once a turn is cancelled, every permission request still open is answered `cancelled`.
+                for it in std::mem::take(&mut asked) {
+                    unanswered(updates, &it.id, "cancelled");
+                    self.answer(&it.request, json!({"outcome": "cancelled"})).await?;
+                }
                 give_up = Some(tokio::time::Instant::now() + stop_grace());
                 continue;
             };
@@ -164,13 +217,20 @@ impl Harness {
                     return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
                 }
                 (Some("session/request_permission"), Some(req)) => {
-                    // ACP: once a turn is cancelled, every permission request still open is answered `cancelled`.
-                    let outcome = if give_up.is_some() {
-                        json!({"outcome": "cancelled"})
-                    } else {
-                        permission(&msg["params"]["options"], self.allow_tools)
+                    let options = &msg["params"]["options"];
+                    let outcome = match (give_up, self.approve, updates) {
+                        (Some(_), ..) => json!({"outcome": "cancelled"}),
+                        (None, Approve::Ask, Some(tx)) if self.answers.is_some() => {
+                            let id = format!("ask-{}", req.as_str().map_or_else(|| req.to_string(), str::to_owned));
+                            let _ = tx.send(Update::Step(question(&id, &msg["params"])));
+                            let until = tokio::time::Instant::now() + answer_wait();
+                            asked.push(Asked { id, request: req.clone(), options: options.clone(), until });
+                            continue;
+                        }
+                        // Asked where nobody can be: refused, as it was not to go on unasked.
+                        (None, approve, _) => permission(options, approve == Approve::Allow),
                     };
-                    self.send(json!({"jsonrpc": "2.0", "id": req, "result": {"outcome": outcome}})).await?;
+                    self.answer(req, outcome).await?;
                 }
                 // This client offers no file or terminal access, so any other request is one it does not serve.
                 (Some(other), Some(req)) => {
@@ -264,6 +324,36 @@ impl Harness {
             )
             .await?;
         Ok(r["stopReason"].as_str().unwrap_or("unknown").to_owned())
+    }
+}
+
+/// The next answer, or never where there are none to come.
+async fn next(answers: &mut Option<UnboundedReceiver<Answer>>) -> Option<Answer> {
+    match answers {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A permission request as a step: what the harness wants to do, in its own words, and what it can be answered.
+fn question(id: &str, asked: &Value) -> Value {
+    let call = &asked["toolCall"];
+    let list = |v: &Value, each: fn(&Value) -> Value| v.as_array().into_iter().flatten().map(each).collect::<Value>();
+    json!({
+        "type": "permission",
+        "id": id,
+        "call": call["toolCallId"],
+        "title": call["title"],
+        "kind": call["kind"],
+        "paths": list(&call["locations"], |l| l["path"].clone()),
+        "options": list(&asked["options"], |o| json!({"id": o["optionId"], "name": o["name"], "kind": o["kind"]})),
+    })
+}
+
+/// Say that a question stands no longer, though nobody answered it.
+fn unanswered(updates: Option<&UnboundedSender<Update>>, id: &str, status: &str) {
+    if let Some(tx) = updates {
+        let _ = tx.send(Update::Step(json!({"type": "permission_update", "id": id, "status": status})));
     }
 }
 

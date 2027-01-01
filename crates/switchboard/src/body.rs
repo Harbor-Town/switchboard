@@ -4,6 +4,7 @@
 //!   message         `Message`
 //!   task.started    `Empty`
 //!   task.stop       `Empty`
+//!   task.answer     `Answer`
 //!   member.changed  `MemberChanged`
 //!   actor.changed   `db::Actor`, as the directory shows it
 //!   step            whatever object the runner posted: it is the harness's own account of a tool call, a plan or a
@@ -49,6 +50,14 @@ pub struct Opens {
 pub enum MemberChanged {
     Added(Uuid),
     Removed(Uuid),
+}
+
+#[derive(Serialize, Debug)]
+pub struct Answer {
+    /// What is answered, by the id its step gave it.
+    pub ask: String,
+    /// The one of that step's options that was chosen, by its id.
+    pub option: String,
 }
 
 #[derive(Serialize, Debug)]

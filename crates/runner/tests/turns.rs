@@ -56,6 +56,17 @@ fn folder(name: &str, org: &Org) -> std::path::PathBuf {
 /// The runner for `org`'s runner `local`, as a person's own: going by a settings file in `dir`, its token kept in a
 /// file beside it.
 fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags: &[&str]) -> Child {
+    runner_with_settings_and(org, dir, settings, flags, &[])
+}
+
+/// The same, with these variables.
+fn runner_with_settings_and(
+    org: &Org,
+    dir: &std::path::Path,
+    settings: Value,
+    flags: &[&str],
+    env: &[(&str, &str)],
+) -> Child {
     let mut all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock", "folder": dir.join("agents")});
     all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
     std::fs::write(dir.join("runner.toml"), toml::to_string(&all).unwrap()).unwrap();
@@ -67,6 +78,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
         .env("HARBOR_SETTINGS_POLL_MS", "200")
+        .envs(env.iter().copied())
         .current_dir(std::env::temp_dir())
         .kill_on_drop(true)
         .spawn()
@@ -506,6 +518,69 @@ async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(
         settings.get("tools").cloned().unwrap_or(json!(true)),
         "a flag is never written to the file"
     );
+}
+
+/// An agent set to ask has what its harness asks passed on, and its turn waits for the owner.
+#[rstest]
+#[case::yes(Some("yes"), "allowed", None)]
+#[case::no(Some("no"), "refused", None)]
+#[case::nobody_answers(None, "refused", Some("expired"))]
+#[tokio::test]
+async fn an_agent_set_to_ask_waits_for_its_owner(
+    #[case] option: Option<&str>,
+    #[case] tool: &str,
+    #[case] ended: Option<&str>,
+) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder(&format!("ask-{tool}-{}", option.is_some()), &org);
+    let mut stream = org.me.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let wait = if option.is_some() { "60000" } else { "300" };
+    let _runner = runner_with_settings_and(&org, &dir, settings, &[], &[("HARBOR_ANSWER_WAIT_MS", wait)]);
+    let task = org.ask(&fox, "hello").await;
+    let asked = turn_until(&mut stream, &task, |e| e["body"]["type"] == "permission").await.pop().unwrap();
+    assert_eq!(
+        asked["body"],
+        json!({"type": "permission", "id": "ask-9001", "call": "call-1", "title": "Look around", "kind": "read", "paths": ["/work/notes"],
+            "options": [{"id": "yes", "name": "Allow", "kind": "allow_once"}, {"id": "no", "name": "Reject", "kind": "reject_once"}]})
+    );
+    if let Some(option) = option {
+        let answer = |ask: &str, option: &str| {
+            let (me, path, body) = (&org.me, format!("/v1/tasks/{task}/answer"), json!({"ask": ask, "option": option}));
+            async move { me.post(&path, body).await.ok() }
+        };
+        // To another question, and with no such option: neither is taken for the answer.
+        answer("ask-1", "yes").await;
+        answer("ask-9001", "perhaps").await;
+        answer("ask-9001", option).await;
+    }
+    let rest = turn(&mut stream, &task).await;
+    let said =
+        rest.iter().find(|e| e["body"]["type"] == "permission_update").map(|e| e["body"]["status"].as_str().unwrap());
+    assert_eq!(said, ended);
+    assert_eq!(rest.last().unwrap()["body"]["text"], format!("Mock turn 1 (tool {tool}). You said: @me says: hello"));
+}
+
+/// A turn that waits for an answer can still be stopped.
+#[tokio::test]
+async fn a_turn_that_asks_is_stopped_while_it_waits() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("ask-stop", &org);
+    let mut stream = org.me.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let _runner = runner_with_settings(&org, &dir, settings, &[]);
+    let task = org.ask(&fox, "hello").await;
+    turn_until(&mut stream, &task, |e| e["body"]["type"] == "permission").await;
+    org.me.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.ok();
+    let rest = turn(&mut stream, &task).await;
+    assert!(
+        rest.iter().any(|e| e["body"] == json!({"type": "permission_update", "id": "ask-9001", "status": "cancelled"}))
+    );
+    assert_eq!(rest.last().unwrap()["body"]["stopped"], true);
 }
 
 #[test]

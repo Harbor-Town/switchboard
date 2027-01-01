@@ -32,6 +32,11 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    /// Store the answer to what a turn asked; see migrations/0018_task_answer.sql.
+    fn sb_answer(org: st::Uuid, actor: st::Uuid, task: st::Uuid, body: st::Jsonb) -> st::Record<(st::BigInt, st::Timestamptz, st::Uuid)>;
+}
+
+diesel::define_sql_function! {
     /// Add someone to a group or remove them; see migrations/0001_init.sql.
     fn sb_member(org: st::Uuid, by: st::Uuid, conversation: st::Uuid, actor: st::Uuid, add: st::Bool) -> st::Record<(st::BigInt, st::Timestamptz)>;
 }
@@ -69,6 +74,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0015_tasks_by_parent", include_str!("../../../migrations/0015_tasks_by_parent.sql")),
     ("0016_only_own_computers", include_str!("../../../migrations/0016_only_own_computers.sql")),
     ("0017_only_own_gaps", include_str!("../../../migrations/0017_only_own_gaps.sql")),
+    ("0018_task_answer", include_str!("../../../migrations/0018_task_answer.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -348,6 +354,28 @@ pub async fn append(pool: &Pool, a: Append) -> Result<(Event, Option<TaskTimes>)
         created_at,
     };
     Ok((event, times))
+}
+
+/// Store an answer to what this task's turn asked.
+pub async fn answer(
+    pool: &Pool,
+    org: Uuid,
+    actor: Uuid,
+    task: Uuid,
+    body: Value,
+) -> Result<Event, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let (seq, created_at, conversation): (i64, DateTime<Utc>, Uuid) =
+        diesel::select(sb_answer(org, actor, task, &body)).get_result(&mut c).await?;
+    Ok(Event {
+        seq,
+        kind: "task.answer".into(),
+        conversation_id: Some(conversation),
+        actor_id: actor,
+        task_id: Some(task),
+        body,
+        created_at,
+    })
 }
 
 /// When a task was opened and when its turn started, if it has: for saying how long it waited and ran. The start is

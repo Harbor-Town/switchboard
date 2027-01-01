@@ -108,28 +108,37 @@ fn main() {
                 };
                 let text = msg["params"]["prompt"][0]["text"].as_str().unwrap_or("");
                 let mut allowed = "skipped";
+                let mut cancelled = false;
                 if tool {
                     update(
                         json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Look around", "kind": "read", "status": "pending"}),
                     );
                     let options = json!([{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]);
                     send(
-                        json!({"jsonrpc": "2.0", "id": 9000 + turns, "method": "session/request_permission", "params": {"sessionId": session, "toolCall": {"toolCallId": "call-1"}, "options": options}}),
+                        json!({"jsonrpc": "2.0", "id": 9000 + turns, "method": "session/request_permission", "params": {"sessionId": session, "toolCall": {"toolCallId": "call-1", "title": "Look around", "kind": "read", "locations": [{"path": "/work/notes"}]}, "options": options}}),
                     );
-                    // The next line in is the answer to the permission request.
-                    let answer = lines.recv().unwrap_or(Value::Null);
+                    // A cancel that comes first is kept for the reply; the answer comes after it.
+                    let answer = loop {
+                        let line = lines.recv().unwrap_or(Value::Null);
+                        if line["method"] != "session/cancel" {
+                            break line;
+                        }
+                        cancelled = true;
+                    };
                     allowed = if answer["result"]["outcome"]["optionId"] == "yes" { "allowed" } else { "refused" };
                     update(
                         json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": if allowed == "allowed" { "completed" } else { "failed" }}),
                     );
                 }
                 let last = text.lines().last().unwrap_or("");
-                let mut cancelled = false;
                 let said = last
                     .split_once(" says: ")
                     .and_then(|(_, what)| act(what))
                     .unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
                 'words: for (n, word) in said.split_inclusive(' ').enumerate() {
+                    if cancelled {
+                        break;
+                    }
                     // A cancel is heard before each word. Before the second, a held turn waits to be let go, and
                     // listens while it does.
                     loop {
