@@ -84,10 +84,11 @@ pub fn path() -> String {
 }
 
 /// Where the Node is that Harbor's installer put beside this command, if it did: .../node/bin for .../bin/harbor, with
-/// links followed.
+/// links followed. One that does not start here is none: the installer of 0.4.2 left such a one where nodejs.org's does
+/// not run.
 fn own_node() -> Option<PathBuf> {
     let own = std::env::current_exe().ok()?.canonicalize().ok()?.parent()?.parent()?.join("node/bin");
-    own.join("npx").is_file().then_some(own)
+    good_node(&own).then_some(own)
 }
 
 /// What the service is given of this environment.
@@ -183,15 +184,25 @@ pub async fn setup(mut args: Vec<String>, runner: Option<PathBuf>) -> Result<()>
 
     step("Keeping it running");
     let connected = here(&api, &id).await?;
+    let config = settings::default_file();
+    // Whether the service there is will do as it is, but for the Node it finds.
+    let kept = connected && !restart && OURS.keeps(&runner, &config);
+    let newer = if kept { newer_node(&OURS.path()?) } else { None };
     if no_service {
         println!("Not asked to. Start it with: harbor runner run");
     } else if connected && !OURS.is_there() {
         println!("Something runs it here already, such as the Harbor app, so nothing was added");
-    } else if connected && !restart && OURS.keeps(&runner, &settings::default_file()) {
+    } else if kept && newer.is_none() {
         // Starting it again would end the turns it is in the middle of.
         println!("It is connected, and starts when you sign in to this computer");
     } else {
-        write_service(&runner)?;
+        match newer {
+            Some(node) => {
+                println!("It is started again with a newer Node, which the agents' programs need");
+                OURS.look_first_in(&node)?;
+            }
+            None => write_service(&runner)?,
+        }
         OURS.stop()?;
         // The one that was stopped is not to be taken for the one about to start.
         wait_until(&api, &id, false, Duration::from_secs(10)).await?;
@@ -450,13 +461,13 @@ fn good_node(dir: &Path) -> bool {
     dir.join("npx").is_file() && said().and_then(major).is_some_and(|major| major >= OLDEST_NODE)
 }
 
-/// Where the Node is that a service with this path should find first: Harbor's own, or else, where the one it finds is
-/// too old, one of this shell's that is not.
+/// Where the Node is that a service with this path should find first and does not: Harbor's own, or else, where the one
+/// it finds is too old, one of this shell's that is not.
 fn newer_node(path: &str) -> Option<PathBuf> {
-    if let Some(own) = own_node() {
-        return Some(own);
-    }
     let finds = std::env::split_paths(path).find(|dir| dir.join("node").is_file());
+    if let Some(own) = own_node() {
+        return (finds.as_ref() != Some(&own)).then_some(own);
+    }
     if finds.is_some_and(|dir| good_node(&dir)) {
         return None;
     }

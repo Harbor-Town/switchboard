@@ -238,6 +238,8 @@ else
     # nodejs.org's is not for every Linux (an old glibc). What ran here until now goes on, and is updated all the same.
     say "nodejs.org's does not start on this computer, so yours is used: $(node --version). Claude's program needs 22 or"
     say "later: install one with this computer's own tools"
+    # The installer of 0.4.2 left nodejs.org's here all the same, and it would be looked for first.
+    "$place/node/bin/node" --version >/dev/null 2>&1 || rm -rf "$place/node" "$place/node.sha256"
   else
     die "nodejs.org's Node does not start on this computer. Install Node 22 or later with its own tools, and run this again"
   fi
