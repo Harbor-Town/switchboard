@@ -14,7 +14,7 @@
 //!                          which is this program run as `mock-harness --sign-in`. `mock-key` is offered and is a key
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
-//! `!write PATH`, `!read PATH`, and `!spawn`, which starts a child that outlives the turn and gives its pid.
+//! `!write PATH`, `!read PATH`, `!ask`, which asks a clarifying question, and `!spawn`, which starts a child that outlives the turn and gives its pid.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -131,9 +131,22 @@ fn main() {
                     );
                 }
                 let last = text.lines().last().unwrap_or("");
-                let said = last
-                    .split_once(" says: ")
-                    .and_then(|(_, what)| act(what))
+                let mut answered = None;
+                if last.ends_with("!ask") {
+                    send(
+                        json!({"jsonrpc": "2.0", "id": 8000 + turns, "method": "elicitation/create", "params": {"sessionId": session, "mode": "form", "message": "Which one?", "requestedSchema": {"type": "object", "properties": {"question_0": {"type": "string", "oneOf": [{"const": "Red", "title": "Red"}, {"const": "Blue", "title": "Blue"}]}}}}}),
+                    );
+                    answered = loop {
+                        let line = lines.recv().unwrap_or(Value::Null);
+                        if line["method"] != "session/cancel" {
+                            break Some(line);
+                        }
+                        cancelled = true;
+                    };
+                }
+                let said = answered
+                    .map(|a| format!("told {}", a.get("result").unwrap_or(&a["error"]["code"])))
+                    .or_else(|| last.split_once(" says: ").and_then(|(_, what)| act(what)))
                     .unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
                 'words: for (n, word) in said.split_inclusive(' ').enumerate() {
                     if cancelled {

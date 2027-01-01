@@ -59,7 +59,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::Instrument as _;
 use uuid::Uuid;
@@ -709,17 +709,24 @@ async fn stop_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b):
 
 #[derive(Deserialize)]
 struct Answer {
-    /// The `id` of the `permission` step that asked.
+    /// The `id` of the step that asked.
     ask: String,
-    /// The `id` of one of its options.
-    option: String,
+    /// To a `permission` step: the `id` of one of its options.
+    option: Option<String>,
+    /// To a `form` step: the form filled in, or null to leave it unanswered.
+    #[serde(default)]
+    form: Option<Map<String, Value>>,
 }
 
-/// Answer what a turn asks before it goes on. What an agent does, it does to the computer it runs on, so the answer is
-/// that computer's owner's alone to give: never an agent's, nor anyone else's who can read the conversation.
+/// Answer what a turn asks before it goes on. What an agent does, it does to the computer it runs on, so leave to do it
+/// (`option`) is that computer's owner's alone to give: never an agent's, nor anyone else's who can read the conversation.
+/// A clarifying question (`form`) gives no leave: whoever asked the agent answers it too.
 async fn answer_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<Answer>) -> Reply {
-    if b.ask.len() > 200 || b.option.len() > 200 {
+    if b.ask.len() > 200 || b.option.as_ref().is_some_and(|o| o.len() > 200) {
         return Err(ApiError::new(422, "`ask` and `option` are ids, of 200 bytes at most"));
+    }
+    if b.option.is_some() && b.form.is_some() {
+        return Err(ApiError::new(422, "an answer has an `option` or a `form`, not both"));
     }
     let Who::Person(me) = p.who else { return Err(ApiError::new(403, "a person answers what an agent asks")) };
     let none = || ApiError::new(404, "no such task");
@@ -729,10 +736,12 @@ async fn answer_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b
         Some(runner) => db::runner_asks(&app.pool, p.org, &[runner]).await?.first().and_then(|r| r.1),
         None => None,
     };
-    if owner != Some(me) {
+    let asked = b.option.is_none() && task.waiter_id == me;
+    if owner != Some(me) && !asked {
         return Err(ApiError::new(403, "only the owner of the computer an agent runs on answers what it asks"));
     }
-    let body = body::json(body::Answer { ask: b.ask, option: b.option });
+    let body =
+        body::json(body::Answer { ask: b.ask, answer: b.option.map_or(body::Said::Form(b.form), body::Said::Option) });
     let event = db::answer(&app.pool, p.org, me, id, body).await?;
     app.hub.poke(p.org);
     Ok(Json(json!(event)))

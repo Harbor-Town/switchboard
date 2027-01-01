@@ -195,6 +195,8 @@ async fn main() -> Result<()> {
                 names: Arc::default(),
                 answers: Arc::default(),
                 owner: Arc::default(),
+                takes_answers: Arc::default(),
+                people: Arc::default(),
                 running: Arc::default(),
             };
             let mut asked = false;
@@ -580,6 +582,8 @@ async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(),
 struct Job {
     task: String,
     from: String,
+    /// Whether a person asked, and not another agent.
+    by_person: bool,
     text: String,
     /// The task was already running when this runner started: an earlier run of the runner was working it and ended.
     interrupted: bool,
@@ -604,8 +608,12 @@ struct Setup {
     /// The person whose computer this is, who answers what its agents ask. None for a runner that is the org's, and where
     /// the switchboard is from before it took answers.
     owner: Arc<Mutex<Option<String>>>,
-    /// Where the owner's answers to what a turn asks go, by its task.
+    /// Where the answers to what a turn asks go, by its task.
     answers: Waiting,
+    /// Whether the switchboard takes them: one from before it did does not say so.
+    takes_answers: Arc<AtomicBool>,
+    /// Those in `names` who are people, by id.
+    people: Arc<Mutex<HashSet<String>>>,
     /// Everyone in the org, id to handle, as the stream last gave them. For telling an agent who wrote to it.
     names: Arc<Mutex<HashMap<String, String>>>,
 }
@@ -784,6 +792,7 @@ impl Hosted {
         self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
         *self.setup.owner.lock().unwrap() =
             me["owner"].as_str().filter(|_| me["takes_answers"] == true).map(str::to_owned);
+        self.setup.takes_answers.store(me["takes_answers"] == true, Ordering::Relaxed);
         self.setup.shared.store(me["owner"].is_null() || me["open_to_org"] == true, Ordering::Relaxed);
         let renewed = self.setup.renews
             && login::renew(&self.api, &self.setup.conf, &me).await.unwrap_or_else(|e| {
@@ -825,6 +834,9 @@ impl Hosted {
     fn note(&mut self, a: &Value, changed: bool) -> Option<(String, mpsc::UnboundedReceiver<Job>)> {
         let (id, handle) = (a["id"].as_str()?, a["handle"].as_str()?);
         self.setup.names.lock().unwrap().insert(id.to_owned(), handle.to_owned());
+        if a["kind"] == "person" {
+            self.setup.people.lock().unwrap().insert(id.to_owned());
+        }
         if a["runner"] != self.runner.as_str() {
             return None;
         }
@@ -885,6 +897,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             let _ = hosted.queues[id].send(Job {
                 task,
                 from,
+                by_person: hosted.setup.people.lock().unwrap().contains(e["actor"].as_str().unwrap_or_default()),
                 text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                 interrupted: t["state"] == "running",
             });
@@ -907,13 +920,16 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         {
             stops.send_modify(|s| _ = s.insert(task.to_owned()));
         }
-        // The switchboard takes an answer from this computer's owner alone.
+        // The switchboard has seen to who may give it.
         if e["kind"] == "task.answer"
-            && let (Some(task), Some(ask), Some(option)) =
-                (e["task"].as_str(), e["body"]["ask"].as_str(), e["body"]["option"].as_str())
+            && let (Some(task), Some(ask)) = (e["task"].as_str(), e["body"]["ask"].as_str())
             && let Some(turn) = hosted.setup.answers.lock().unwrap().get(task)
         {
-            let _ = turn.send((ask.to_owned(), Some(option.to_owned())));
+            let said = match e["body"]["option"].as_str() {
+                Some(option) => acp::Said::Option(option.to_owned()),
+                None => acp::Said::Form(e["body"]["form"].clone()),
+            };
+            let _ = turn.send((ask.to_owned(), said));
         }
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {
@@ -930,6 +946,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
                 let _ = queue.send(Job {
                     task: task.to_owned(),
                     from,
+                    by_person: hosted.setup.people.lock().unwrap().contains(e["actor"].as_str().unwrap_or_default()),
                     text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                     interrupted: false,
                 });
@@ -1074,6 +1091,7 @@ async fn turn(
             cwd,
             &given,
         )?;
+        h.clarifies = setup.takes_answers.load(Ordering::Relaxed);
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
         tokio::time::timeout(Duration::from_secs(60), h.initialize())
             .await
@@ -1090,8 +1108,11 @@ async fn turn(
     let Session { harness, id, cmd, .. } = session.as_mut().unwrap();
     // Each turn goes by what holds as it begins.
     harness.approve = now.approve(agent);
-    let asks = harness.approve == Approve::Ask && setup.owner_reads(api, &job.task).await;
-    let (_answers, answers) = asks.then(|| Answers::of(&setup.answers, &job.task)).unzip();
+    let takes = setup.takes_answers.load(Ordering::Relaxed);
+    harness.owner_reads =
+        (harness.approve == Approve::Ask || !job.by_person) && setup.owner_reads(api, &job.task).await;
+    harness.someone_reads = job.by_person || harness.owner_reads;
+    let (_answers, answers) = takes.then(|| Answers::of(&setup.answers, &job.task)).unzip();
     harness.answers = answers;
     prompt.push_str(&format!("@{} says: {}", job.from, job.text));
 
@@ -1110,14 +1131,14 @@ async fn turn(
                     Some(Update::Text(t)) => { full.push_str(&t); pending.push_str(&t); }
                     // The turn waits on a question, so one that does not get through is sent again while the turn lasts, and so is
                     // word that one stands no longer. After two minutes nobody is going to be asked, and the harness is told no.
-                    Some(Update::Step(step)) if step["type"] == "permission" || step["type"] == "permission_update" => {
+                    Some(Update::Step(step)) if ["permission", "form", "permission_update"].iter().any(|t| step["type"] == *t) => {
                         let (path, started) = (format!("/v1/tasks/{task}/steps"), Instant::now());
                         while let Err(e) = api2.post(&path, &json!({"as": agent2, "step": step})).await {
                             let refused = !matches!(e, harbor_sdk::Error::Waiting(_))
                                 && e.status().is_some_and(|s| (400..500).contains(&s) && s != 429);
                             if refused || started.elapsed() > Duration::from_secs(120) {
                                 if let (Some(turn), Some(ask)) = (&unasked, step["id"].as_str()) {
-                                    let _ = turn.send((ask.to_owned(), None));
+                                    let _ = turn.send((ask.to_owned(), acp::Said::Nothing));
                                 }
                                 break;
                             }
@@ -1392,6 +1413,8 @@ mod tests {
             names: Arc::default(),
             answers: Arc::default(),
             owner: Arc::default(),
+            takes_answers: Arc::default(),
+            people: Arc::default(),
             running: Arc::default(),
         };
         Hosted {

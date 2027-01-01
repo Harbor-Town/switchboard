@@ -105,6 +105,27 @@ pub async fn only_the_computers_owner_answers_what_a_turn_asks(t: Target) {
     org.me.post(&path, yes).await.fails(409);
 }
 
+/// A clarifying question gives no leave to do anything, so whoever asked the agent answers it too.
+pub async fn whoever_asked_answers_a_clarifying_question(t: Target) {
+    let org = Org::new(&t).await;
+    let ((bob, _), (mia, _)) = (org.person("bob").await, org.person("mia").await);
+    // On a computer everyone may ask: bob asks, and it is me's.
+    let shared = org.me.post("/v1/runners", json!({"name": "shared", "open_to_org": true})).await.ok();
+    let runner = org.client(shared["token"].as_str().unwrap());
+    let _here = runner.stream_keys_only(None).await;
+    let fox = org.agent_with(json!({"handle": "fox", "runner": shared["id"]})).await.ok()["id"].clone();
+    let sent = bob.post("/v1/messages", json!({"to": [fox], "text": "a long job"})).await.ok();
+    let task = sent["body"]["opens"][0]["task"].as_str().unwrap();
+    let path = format!("/v1/tasks/{task}/answer");
+    let form = json!({"ask": "ask-1", "form": {"question_0": "Blue"}});
+    mia.post(&path, form.clone()).await.fails(403);
+    runner.post(&path, form.clone()).await.fails(403);
+    assert_eq!(bob.post(&path, form.clone()).await.ok()["body"], form);
+    org.me.post(&path, json!({"ask": "ask-1", "form": null})).await.ok();
+    bob.post(&path, json!({"ask": "ask-1", "option": "yes"})).await.fails(403);
+    bob.post(&path, json!({"ask": "ask-1", "option": "yes", "form": {}})).await.fails(422);
+}
+
 /// A turn that went wrong still closes its task, and the reply says it is not an answer.
 pub async fn a_failed_turn_closes_its_task_with_a_reply_marked_failed(t: Target) {
     let org = Org::new(&t).await;

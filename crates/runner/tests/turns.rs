@@ -583,6 +583,36 @@ async fn what_an_agent_may_do_changes_at_its_next_turn() {
     assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], said("allowed"));
 }
 
+/// A clarifying question is passed on whatever the agent's setting is, and its form comes back as it was filled in.
+#[rstest]
+#[case::answered(Some(json!({"question_0": "Blue"})), json!({"action": "accept", "content": {"question_0": "Blue"}}))]
+#[case::left(Some(Value::Null), json!({"action": "decline"}))]
+#[case::nobody_answers(None, json!({"action": "decline"}))]
+#[tokio::test]
+async fn a_clarifying_question_is_passed_on_and_its_answer_back(#[case] form: Option<Value>, #[case] told: Value) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("clarify", &org);
+    let mut stream = org.me.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "deny"}}});
+    let wait = if form.is_some() { "60000" } else { "300" };
+    let env = [("HARBOR_ANSWER_WAIT_MS", wait), ("MOCK_TOOL", "0")];
+    let _runner = runner_with_settings_and(&org, &dir, settings, &[], &env);
+    let task = org.ask(&fox, "!ask").await;
+    let asked = turn_until(&mut stream, &task, |e| e["body"]["type"] == "form").await.pop().unwrap();
+    assert_eq!((&asked["body"]["id"], &asked["body"]["message"]), (&json!("ask-8001"), &json!("Which one?")));
+    assert_eq!(asked["body"]["form"]["properties"]["question_0"]["oneOf"][1]["const"], "Blue");
+    if let Some(form) = form {
+        let path = format!("/v1/tasks/{task}/answer");
+        // Leave to do something is no answer to it.
+        org.me.post(&path, json!({"ask": "ask-8001", "option": "yes"})).await.ok();
+        org.me.post(&path, json!({"ask": "ask-8001", "form": form})).await.ok();
+    }
+    let rest = turn(&mut stream, &task).await;
+    assert_eq!(rest.last().unwrap()["body"]["text"], format!("told {told}"));
+}
+
 /// The owner alone may answer, so where they do not read what is asked it is refused at once.
 #[tokio::test]
 async fn a_question_the_owner_cannot_read_is_refused_at_once() {

@@ -85,6 +85,7 @@ cases! {
         only_the_assignee_starts_steps_or_closes_a_task,
         anyone_in_the_org_may_ask_a_task_to_stop_and_the_assignee_then_closes_it,
         only_the_computers_owner_answers_what_a_turn_asks,
+        whoever_asked_answers_a_clarifying_question,
         a_failed_turn_closes_its_task_with_a_reply_marked_failed,
         a_runner_is_here_once_its_stream_has_opened,
         a_runner_is_gone_as_soon_as_its_stream_closes,
