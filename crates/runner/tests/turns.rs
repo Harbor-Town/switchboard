@@ -172,6 +172,47 @@ async fn a_question_asked_while_the_runner_was_away_is_answered_when_it_starts()
     );
 }
 
+/// Started by the system, as the one the app keeps going in the background is: what an agent needs is known to the
+/// person's login shell alone, and to who set the runner up. A token of Harbor's in that shell is not the runner's.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_runner_the_system_starts_has_what_the_persons_shell_has() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let org = Org::new().await;
+    let dir = folder("shell-env", &org);
+    let program = |name: &str, text: &str| {
+        std::fs::write(dir.join(name), text).unwrap();
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir.join(name)
+    };
+    let mock = env!("CARGO_BIN_EXE_mock-harness");
+    let shell = program(
+        "shell",
+        &format!(
+            "#!/bin/sh\nexport MINE='{mock}' HARBOR_RUNNER_TOKEN=x HARBOR_HOME=/x XDG_CONFIG_HOME=/x\nexec /bin/sh -c \"$4\"\n"
+        ),
+    );
+    program("my-harness", "#!/bin/sh\nexec \"$MINE\"\n");
+    let all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "my-harness", "harness_key": "none", "sandbox": false, "folder": dir.join("agents")});
+    std::fs::write(dir.join("runner.toml"), toml::to_string(&all).unwrap()).unwrap();
+    std::fs::write(dir.join("runner.token"), format!("{} {}", org.runner.token, org.url())).unwrap();
+    let _runner = Command::new(exe())
+        .args(["run", "--config"])
+        .arg(dir.join("runner.toml"))
+        .args(["--shell-env", "--path-first"])
+        .arg(&dir)
+        .env_clear()
+        .envs([("PATH", "/usr/bin:/bin".as_ref()), ("SHELL", shell.as_os_str()), ("HARBOR_HOME", home().as_ref())])
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the runner starts");
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let text = ask_and_wait(&org, &mut stream, &fox, "hello").await["text"].as_str().unwrap().to_owned();
+    assert!(text.starts_with("Mock turn 1"), "{text}");
+}
+
 #[tokio::test]
 async fn an_agent_made_while_the_runner_runs_is_hosted_and_one_changed_begins_a_new_session() {
     let org = Org::new().await;
