@@ -239,12 +239,14 @@ async fn as_from_a_shell(first: Option<String>) -> anyhow::Error {
     }
     let mut env: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for (name, value) in shell.into_iter().flatten() {
-        // Where Harbor's own things are is for whoever set this runner up to say. And a token the person has in
-        // their shell is not this runner's.
+        // A token the person has in their shell is not this runner's.
         if !name.starts_with("HARBOR_") {
             env.insert(name.into(), value.into());
         }
     }
+    // Where Harbor's own things are is for whoever set this runner up to say. It is said outright, as it may follow
+    // from a variable that the shell has otherwise, and the sandbox would then hide another folder from agents.
+    env.insert("HARBOR_HOME".into(), harbor_sdk::settings::dir().into());
     if let Some(first) = first {
         let mut path = OsString::from(first);
         if let Some(rest) = env.get(OsStr::new("PATH")) {

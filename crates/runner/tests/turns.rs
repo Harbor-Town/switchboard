@@ -189,7 +189,9 @@ async fn a_runner_the_system_starts_has_what_the_persons_shell_has() {
     let mock = env!("CARGO_BIN_EXE_mock-harness");
     let shell = program(
         "shell",
-        &format!("#!/bin/sh\nexport MINE='{mock}' HARBOR_RUNNER_TOKEN=x HARBOR_HOME=/x\nexec /bin/sh -c \"$4\"\n"),
+        &format!(
+            "#!/bin/sh\nexport MINE='{mock}' HARBOR_RUNNER_TOKEN=x HARBOR_HOME=/x XDG_CONFIG_HOME=/x\nexec /bin/sh -c \"$4\"\n"
+        ),
     );
     program("my-harness", "#!/bin/sh\nexec \"$MINE\"\n");
     let all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "my-harness", "harness_key": "none", "sandbox": false, "folder": dir.join("agents")});
