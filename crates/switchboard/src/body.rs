@@ -11,7 +11,7 @@
 //!                   thought, which the switchboard passes on and never reads
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 fn no(b: &bool) -> bool {
@@ -56,8 +56,17 @@ pub enum MemberChanged {
 pub struct Answer {
     /// What is answered, by the id its step gave it.
     pub ask: String,
-    /// The one of that step's options that was chosen, by its id.
-    pub option: String,
+    #[serde(flatten)]
+    pub answer: Said,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Said {
+    /// The one of a `permission` step's options that was chosen, by its id.
+    Option(String),
+    /// A `form` step's form filled in, or null where it was left unanswered.
+    Form(Option<Map<String, Value>>),
 }
 
 #[derive(Serialize, Debug)]

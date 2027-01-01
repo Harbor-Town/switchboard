@@ -83,7 +83,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `message` | yes | the task whose turn sent it, or the task it closes | `text`, and when they apply `to`, `opens`, `closes`, `stopped`, `failed` |
 | `task.started` | yes | the task | `{}` |
 | `task.stop` | yes | the task | `{}`. Its `actor` is whoever asked. |
-| `task.answer` | yes | the task | `{"ask", "option"}`: the ids of a `permission` step of the task and of the option chosen. Its `actor` is the owner of the computer. |
+| `task.answer` | yes | the task | `{"ask", "option"}` or `{"ask", "form"}`: the id of a step of the task that asks, and what was said to it, see What a harness asks. Its `actor` is whoever answered. |
 | `step` | yes | the task | whatever the runner posted, see Steps |
 | `actor.changed` | yes | | the actor as the directory now shows it, see The directory |
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
@@ -236,6 +236,14 @@ conversation: nobody who could answer reads it, so it is refused at once. So is 
 `GET /v1/me` does not say `takes_answers`, as on a switchboard from before this. Waiting does not count towards the 30 minutes a
 turn may take. `GET /v1/me` says `takes_answers` to a person too, so an app offers asking only where it
 works. An app that knows none of this shows a turn under way, which can be stopped.
+
+A harness may also ask a clarifying question, such as which of two designs is wanted (ACP's `elicitation/create`, as a
+form). It has no yes or no, so it is passed on whatever the agent's setting is, and its form goes out and comes back as
+it is: `{"type": "form", "id", "message", "form"}`, where `form` is ACP's `requestedSchema`. The answer is
+`{"ask", "form"}` to the same address, with the fields by name, or `null` to leave it unanswered. Whoever asked the agent
+may give it, and the owner of its computer. Nobody answering in 20 minutes leaves it unanswered, and the turn goes on. A
+form that names no tool call is a tool server's, and may ask for leave to do something: it is not passed on. The
+runner tells a harness that it may ask only where the switchboard says `takes_answers`.
 
 ### Stopping
 
