@@ -90,7 +90,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use harbor_sdk::settings::Settings;
+use harbor_sdk::settings::{Approve, Settings};
 use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -193,6 +193,8 @@ async fn main() -> Result<()> {
                 changed: Arc::default(),
                 shared: Arc::default(),
                 names: Arc::default(),
+                answers: Arc::default(),
+                owner: Arc::default(),
                 running: Arc::default(),
             };
             let mut asked = false;
@@ -599,11 +601,46 @@ struct Setup {
     shared: Arc<AtomicBool>,
     /// The turns under way, task to agent, for closing them if the runner is stopped.
     running: Arc<Mutex<HashMap<String, String>>>,
+    /// The person whose computer this is, who answers what its agents ask. None for a runner that is the org's, and where
+    /// the switchboard is from before it took answers.
+    owner: Arc<Mutex<Option<String>>>,
+    /// Where the owner's answers to what a turn asks go, by its task.
+    answers: Waiting,
     /// Everyone in the org, id to handle, as the stream last gave them. For telling an agent who wrote to it.
     names: Arc<Mutex<HashMap<String, String>>>,
 }
 
+type Waiting = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<acp::Answer>>>>;
+
+/// The place of one turn among those that may be answered, given up when the turn ends.
+struct Answers(Waiting, String);
+
+impl Answers {
+    fn of(waiting: &Waiting, task: &str) -> (Self, mpsc::UnboundedReceiver<acp::Answer>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        waiting.lock().unwrap().insert(task.to_owned(), tx);
+        (Self(waiting.clone(), task.to_owned()), rx)
+    }
+}
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
 impl Setup {
+    /// Whether this computer's owner reads the conversation this task is in, and so what its turn asks. Where that cannot
+    /// be learnt now they are asked: a turn does not fail over it.
+    async fn owner_reads(&self, api: &Client, task: &str) -> bool {
+        let Some(owner) = self.owner.lock().unwrap().clone() else { return false };
+        let Ok(task) = api.get(&format!("/v1/tasks/{task}")).await else { return true };
+        let Ok(all) = api.get("/v1/conversations").await else { return true };
+        all["conversations"].as_array().into_iter().flatten().any(|c| {
+            c["id"] == task["conversation"] && c["members"].as_array().is_some_and(|m| m.contains(&json!(owner)))
+        })
+    }
+
     fn name(&self, id: &str) -> String {
         self.names.lock().unwrap().get(id).cloned().unwrap_or("someone".into())
     }
@@ -745,6 +782,8 @@ impl Hosted {
     async fn learn(&mut self) -> Result<()> {
         let me = self.api.get("/v1/me").await?;
         self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
+        *self.setup.owner.lock().unwrap() =
+            me["owner"].as_str().filter(|_| me["takes_answers"] == true).map(str::to_owned);
         self.setup.shared.store(me["owner"].is_null() || me["open_to_org"] == true, Ordering::Relaxed);
         let renewed = self.setup.renews
             && login::renew(&self.api, &self.setup.conf, &me).await.unwrap_or_else(|e| {
@@ -867,6 +906,14 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             && let Some(task) = e["task"].as_str().filter(|t| seen.contains(*t))
         {
             stops.send_modify(|s| _ = s.insert(task.to_owned()));
+        }
+        // The switchboard takes an answer from this computer's owner alone.
+        if e["kind"] == "task.answer"
+            && let (Some(task), Some(ask), Some(option)) =
+                (e["task"].as_str(), e["body"]["ask"].as_str(), e["body"]["option"].as_str())
+            && let Some(turn) = hosted.setup.answers.lock().unwrap().get(task)
+        {
+            let _ = turn.send((ask.to_owned(), Some(option.to_owned())));
         }
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {
@@ -992,7 +1039,8 @@ async fn turn(
     if setup.changed.lock().unwrap().remove(agent) {
         *session = None;
     }
-    // So do a folder or a setting changed since: the session begins again with what holds now.
+    // So do a folder or a setting changed since: the session begins again with what holds now, a moment ago included.
+    setup.conf.reload();
     let now = setup.conf.now()?;
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
     // And a key kept or removed since, or the key its owner says a command line runs on: a harness holds what it was
@@ -1000,9 +1048,10 @@ async fn turn(
     let shared = setup.shared.load(Ordering::Relaxed);
     let whose = keys::Shared { shared, stated: now.harness_key.as_deref().filter(|_| shared) };
     let began_with = format!(
-        "{cwd:?} {} {} {} {:?} {:?} {whose:?}",
+        "{cwd:?} {} {:?} {} {:?} {:?} {whose:?}",
         now.sandbox,
-        now.tools,
+        // A harness keeps what it was always allowed for as long as its session lasts.
+        now.approve(agent),
         now.harness,
         now.model,
         keys::changed()
@@ -1025,7 +1074,6 @@ async fn turn(
             cwd,
             &given,
         )?;
-        h.allow_tools = now.tools;
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
         tokio::time::timeout(Duration::from_secs(60), h.initialize())
             .await
@@ -1040,6 +1088,11 @@ async fn turn(
         *session = Some(Session { harness: h, id, began_with, cmd });
     }
     let Session { harness, id, cmd, .. } = session.as_mut().unwrap();
+    // Each turn goes by what holds as it begins.
+    harness.approve = now.approve(agent);
+    let asks = harness.approve == Approve::Ask && setup.owner_reads(api, &job.task).await;
+    let (_answers, answers) = asks.then(|| Answers::of(&setup.answers, &job.task)).unzip();
+    harness.answers = answers;
     prompt.push_str(&format!("@{} says: {}", job.from, job.text));
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
@@ -1047,6 +1100,7 @@ async fn turn(
     // showing now, and the reply carries the whole text anyway.
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (api2, agent2, task) = (api.clone(), agent.to_owned(), job.task.clone());
+    let unasked = setup.answers.lock().unwrap().get(&job.task).cloned();
     let relay = tokio::spawn(async move {
         let (mut full, mut pending) = (String::new(), String::new());
         let mut tick = tokio::time::interval(Duration::from_millis(80));
@@ -1054,6 +1108,25 @@ async fn turn(
             tokio::select! {
                 u = rx.recv() => match u {
                     Some(Update::Text(t)) => { full.push_str(&t); pending.push_str(&t); }
+                    // The turn waits on a question, so one that does not get through is sent again while the turn lasts, and so is
+                    // word that one stands no longer. After two minutes nobody is going to be asked, and the harness is told no.
+                    Some(Update::Step(step)) if step["type"] == "permission" || step["type"] == "permission_update" => {
+                        let (path, started) = (format!("/v1/tasks/{task}/steps"), Instant::now());
+                        while let Err(e) = api2.post(&path, &json!({"as": agent2, "step": step})).await {
+                            let refused = !matches!(e, harbor_sdk::Error::Waiting(_))
+                                && e.status().is_some_and(|s| (400..500).contains(&s) && s != 429);
+                            if refused || started.elapsed() > Duration::from_secs(120) {
+                                if let (Some(turn), Some(ask)) = (&unasked, step["id"].as_str()) {
+                                    let _ = turn.send((ask.to_owned(), None));
+                                }
+                                break;
+                            }
+                            if rx.is_closed() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
                     Some(Update::Step(step)) => { let _ = api2.post(&format!("/v1/tasks/{task}/steps"), &json!({"as": agent2, "step": step})).await; }
                     None => break,
                 },
@@ -1071,9 +1144,7 @@ async fn turn(
         }
     };
     let awake = now.keep_awake.then(procs::awake);
-    let ended = tokio::time::timeout(Duration::from_secs(1800), harness.prompt(id, &prompt, &tx, asked))
-        .await
-        .context("the turn ran past 30 minutes")?;
+    let ended = harness.prompt(id, &prompt, &tx, asked).await;
     drop(awake);
     drop(tx);
     let full = relay.await?;
@@ -1319,6 +1390,8 @@ mod tests {
             changed: Arc::default(),
             shared: Arc::default(),
             names: Arc::default(),
+            answers: Arc::default(),
+            owner: Arc::default(),
             running: Arc::default(),
         };
         Hosted {

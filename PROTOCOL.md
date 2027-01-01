@@ -83,6 +83,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `message` | yes | the task whose turn sent it, or the task it closes | `text`, and when they apply `to`, `opens`, `closes`, `stopped`, `failed` |
 | `task.started` | yes | the task | `{}` |
 | `task.stop` | yes | the task | `{}`. Its `actor` is whoever asked. |
+| `task.answer` | yes | the task | `{"ask", "option"}`: the ids of a `permission` step of the task and of the option chosen. Its `actor` is the owner of the computer. |
 | `step` | yes | the task | whatever the runner posted, see Steps |
 | `actor.changed` | yes | | the actor as the directory now shows it, see The directory |
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
@@ -215,6 +216,27 @@ of those agents, and all of it can still be read. Whoever
 pauses the org names its `hosted` runners again when one is added. An org in which all asks are paused stays so when
 `only_own` is asked for: resume it first. A switchboard from before `only_own` pauses all asks instead.
 
+### What a harness asks
+
+A harness runs in its own mode, which the runner never changes, and in it still asks permission for some things. The
+agent's setting says who answers: the runner says yes (the default), the owner of the computer is asked, or the runner
+says no. It blocks nothing that the harness does not ask about. To ask the owner, the runner passes the ACP
+`session/request_permission` on as a `step`, and the turn waits:
+
+`{"type": "permission", "id", "call", "title", "kind", "paths", "options": [{"id", "name", "kind"}]}`. `call` is the
+tool call it is about, and the rest is the harness's own account of it. `kind` of an option is ACP's: `allow_once`,
+`allow_always`, `reject_once` or `reject_always`.
+
+The owner of the computer the agent runs on answers with `POST /v1/tasks/{id}/answer` and `{"ask", "option"}`, which
+stores a `task.answer` event. Nobody else may (403), nor once the task is closed (409). The switchboard does not read steps, so it takes an answer to anything: the runner goes by
+the first that names a question still open and one of its options. A question nobody answers is refused after 20 minutes
+and one whose turn is stopped is dropped, and the runner says so with `{"type": "permission_update", "id", "status":
+"expired" | "cancelled" | "unreachable"}`. The last is for a question whose runner has no owner, or one who is not in the
+conversation: nobody who could answer reads it, so it is refused at once. So is every question where a runner's
+`GET /v1/me` does not say `takes_answers`, as on a switchboard from before this. Waiting does not count towards the 30 minutes a
+turn may take. `GET /v1/me` says `takes_answers` to a person too, so an app offers asking only where it
+works. An app that knows none of this shows a turn under way, which can be stopped.
+
 ### Stopping
 
 Anyone in the org can ask a task that is not closed to stop, with `POST /v1/tasks/{id}/stop`. That stores a
@@ -264,6 +286,7 @@ Runners and their owners.
 | `POST /v1/tasks/{id}/start` | `as` | Marks the turn begun. Stores `task.started`. 409 if the task was asked to stop. 403 on a shared runner without `keys_only`, unless its owner waits on the task. |
 | `POST /v1/tasks/{id}/steps` | `as`, `step` | Stores one `step` event with `step`, a JSON object, as its body. |
 | `POST /v1/tasks/{id}/deltas` | `as`, `text` | Pushes a `delta`. Owner only. Stores nothing. |
+| `POST /v1/tasks/{id}/answer` | `ask`, `option` | Answers what its turn asks: see "Asking first". Stores `task.answer`. The owner of the agent's computer. |
 | `POST /v1/tasks/{id}/stop` | `as` for a runner, else `{}` | Asks the assignee to stop. Stores `task.stop`. Anyone in the org, whoever may ask the agent. |
 | `GET /v1/tasks?assignee=<id>` | | `{"tasks": [...]}`: that actor's tasks that are not closed, oldest first. Without `assignee`, those in the conversations the caller is in now, and those assigned to the caller's actors: what a client reads once after `hello` to know who is working and who is owed a reply. |
 | `GET /v1/tasks/{id}` | | One task. |

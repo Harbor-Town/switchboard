@@ -35,6 +35,11 @@ pub const TRIES_BUBBLEWRAP: [&str; 8] = ["--ro-bind", "/", "/", "--dev", "/dev",
 /// could be misread by an older one, and a file that says a later one is refused instead of being guessed at.
 pub const VERSION: u32 = 1;
 
+/// The format of a file in which an agent asks first or is refused (`Agent::approve`). A release up to 0.5.0-rc.11 would
+/// pass over that and let the agent do anything, so a file that says it is one that they refuse. All others go on
+/// being written as `VERSION`.
+const WITH_APPROVE: u32 = 2;
+
 fn this_version() -> u32 {
     VERSION
 }
@@ -106,6 +111,43 @@ pub struct Agent {
     pub handle: Option<String>,
     /// The folder the agent works in.
     pub folder: PathBuf,
+    /// What is answered when its program asks before it does something.
+    #[serde(default, skip_serializing_if = "Approve::is_allow")]
+    pub approve: Approve,
+}
+
+/// Who answers when an agent's program asks permission: Harbor says yes, the computer's owner is asked, or Harbor says no.
+///
+/// Not to be confused with the program's mode (Claude's is `auto`, where it decides most things itself). The mode is the
+/// program's own, and Harbor never changes it. This blocks nothing either: what the program does not ask, it does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Approve {
+    /// Yes, without asking anyone.
+    #[default]
+    Allow,
+    /// What the computer's owner says.
+    Ask,
+    /// No.
+    Deny,
+}
+
+impl Approve {
+    fn is_allow(&self) -> bool {
+        *self == Self::Allow
+    }
+}
+
+impl std::str::FromStr for Approve {
+    type Err = io::Error;
+    fn from_str(s: &str) -> io::Result<Self> {
+        match s {
+            "allow" => Ok(Self::Allow),
+            "ask" => Ok(Self::Ask),
+            "deny" => Ok(Self::Deny),
+            _ => Err(bad(format!("`{s}` is none of allow, ask and deny"))),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -338,7 +380,7 @@ pub const OPTIONS: &[Opt] = &[
         kind: "switch",
         choices: &[],
         title: "Allow tools",
-        help: "Agents may run commands and edit files without asking. Off, every tool an agent asks for is refused.",
+        help: "Agents may run commands and edit files, each as it is set to. Off, every tool an agent asks for is refused.",
     },
     Opt {
         key: "harness",
@@ -474,9 +516,9 @@ impl Settings {
             version: u32,
         }
         let Versioned { version } = toml::from_str(&text).map_err(not_settings)?;
-        if version > VERSION {
+        if version > WITH_APPROVE {
             return Err(bad(format!(
-                "{} was written by a newer Harbor (its settings are version {version}, and this one reads up to {VERSION}): update this one",
+                "{} was written by a newer Harbor (its settings are version {version}, and this one reads up to {WITH_APPROVE}): update this one",
                 file.display()
             )));
         }
@@ -501,7 +543,12 @@ impl Settings {
 
     /// Write the file whole, readable by its owner alone. Anything that may run beside another writer uses `change`.
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        write_private(file, &toml::to_string(self).map_err(|e| bad(format!("these settings cannot be written: {e}")))?)
+        let version = if self.agents.values().all(|a| a.approve == Approve::Allow) { VERSION } else { WITH_APPROVE };
+        let written = Self { version, ..self.clone() };
+        write_private(
+            file,
+            &toml::to_string(&written).map_err(|e| bad(format!("these settings cannot be written: {e}")))?,
+        )
     }
 
     /// Where new agents' folders are made.
@@ -512,6 +559,15 @@ impl Settings {
             let org = self.org.as_deref().filter(|org| only_a_name(org));
             home().join("Harbor").join(org.unwrap_or("agents"))
         })
+    }
+
+    /// What agent `id` is answered when it asks. Where tools are off, every agent is refused.
+    pub fn approve(&self, id: &str) -> Approve {
+        match self.agents.get(id) {
+            _ if !self.tools => Approve::Deny,
+            Some(agent) => agent.approve,
+            None => Approve::Allow,
+        }
     }
 
     /// Change one setting from its written form, as `harbor runner config set` and a settings screen give it.
@@ -596,7 +652,10 @@ mod tests {
             sandbox: false,
             ..Settings::default()
         };
-        s.agents.insert("a1".into(), Agent { handle: Some("fox".into()), folder: "/work/fox".into() });
+        s.agents.insert(
+            "a1".into(),
+            Agent { handle: Some("fox".into()), folder: "/work/fox".into(), approve: Approve::Allow },
+        );
         s.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), s);
         assert_eq!(Settings::load(&file.with_file_name("none.toml")).unwrap_err().kind(), io::ErrorKind::NotFound);
@@ -612,7 +671,10 @@ mod tests {
             stopped: true,
             ..Settings::default()
         };
-        s.agents.insert("a1".into(), Agent { handle: Some("fox".into()), folder: "/work/fox".into() });
+        s.agents.insert(
+            "a1".into(),
+            Agent { handle: Some("fox".into()), folder: "/work/fox".into(), approve: Approve::Allow },
+        );
         assert_eq!(
             toml::to_string(&s).unwrap(),
             r#"version = 1
@@ -641,7 +703,7 @@ folder = "/work/fox"
         let file = std::env::temp_dir().join(format!("harbor-settings-{}-newer/runner.toml", std::process::id()));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         // Its `token` is no longer what this program reads: it is still told to update, not that the file is broken.
-        let newer = format!("version = {}\nurl = \"http://here\"\ntoken = \"keychain\"\n", VERSION + 1);
+        let newer = format!("version = {}\nurl = \"http://here\"\ntoken = \"keychain\"\n", WITH_APPROVE + 1);
         std::fs::write(&file, &newer).unwrap();
         let e = Settings::load(&file).unwrap_err().to_string();
         assert!(e.contains("written by a newer Harbor"), "{e}");
@@ -651,6 +713,27 @@ folder = "/work/fox"
         Settings::change(&file, false, |s| s.set("sandbox", "off")).unwrap();
         assert!(std::fs::read_to_string(&file).unwrap().starts_with(&format!("version = {VERSION}\n")));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// An older release passes over what it does not know, and would let an agent that asks do anything.
+    #[test]
+    fn a_file_in_which_an_agent_asks_is_one_an_older_release_refuses() {
+        let dir = std::env::temp_dir().join(format!("harbor-approve-{}", std::process::id()));
+        let file = dir.join("runner.toml");
+        let mut s = Settings::default();
+        let fox = |approve| Agent { handle: None, folder: "/work/fox".into(), approve };
+        for (approve, version) in [(Approve::Allow, 1), (Approve::Ask, 2), (Approve::Deny, 2), (Approve::Allow, 1)] {
+            s.agents.insert("a1".into(), fox(approve));
+            s.save(&file).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.starts_with(&format!("version = {version}\n")), "{text}");
+            assert_eq!(Settings::load(&file).unwrap(), s);
+            assert_eq!((s.approve("a1"), s.approve("another")), (approve, Approve::Allow));
+        }
+        s.agents.insert("a1".into(), fox(Approve::Ask));
+        s.tools = false;
+        assert_eq!(s.approve("a1"), Approve::Deny, "no tools is no for every agent");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -684,7 +767,7 @@ folder = "/work/fox"
 
     fn has(settings: &Settings, id: &str, folder: &Path) -> Settings {
         let mut settings = settings.clone();
-        settings.agents.insert(id.into(), Agent { handle: None, folder: folder.to_owned() });
+        settings.agents.insert(id.into(), Agent { handle: None, folder: folder.to_owned(), approve: Approve::Allow });
         settings
     }
 
@@ -792,7 +875,7 @@ folder = "/work/fox"
         std::fs::create_dir_all(dir.join("harbor")).unwrap();
         // Another runner's settings say as much of whose a folder is.
         for file in [file, dir.join("harbor/runner.toml")] {
-            for text in [format!("version = {}\n", VERSION + 1), "not a list".into()] {
+            for text in [format!("version = {}\n", WITH_APPROVE + 1), "not a list".into()] {
                 std::fs::write(&file, &text).unwrap();
                 assert!(folders.give(&new, "a1", "fox").is_err());
                 assert_eq!(std::fs::read_to_string(&file).unwrap(), text);

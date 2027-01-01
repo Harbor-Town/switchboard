@@ -56,6 +56,17 @@ fn folder(name: &str, org: &Org) -> std::path::PathBuf {
 /// The runner for `org`'s runner `local`, as a person's own: going by a settings file in `dir`, its token kept in a
 /// file beside it.
 fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags: &[&str]) -> Child {
+    runner_with_settings_and(org, dir, settings, flags, &[])
+}
+
+/// The same, with these variables.
+fn runner_with_settings_and(
+    org: &Org,
+    dir: &std::path::Path,
+    settings: Value,
+    flags: &[&str],
+    env: &[(&str, &str)],
+) -> Child {
     let mut all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock", "folder": dir.join("agents")});
     all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
     std::fs::write(dir.join("runner.toml"), toml::to_string(&all).unwrap()).unwrap();
@@ -67,6 +78,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
         .env("HARBOR_SETTINGS_POLL_MS", "200")
+        .envs(env.iter().copied())
         .current_dir(std::env::temp_dir())
         .kill_on_drop(true)
         .spawn()
@@ -506,6 +518,126 @@ async fn tools_are_allowed_or_not_as_the_settings_and_the_flags_say(
         settings.get("tools").cloned().unwrap_or(json!(true)),
         "a flag is never written to the file"
     );
+}
+
+/// An agent set to ask has what its harness asks passed on, and its turn waits for the owner.
+#[rstest]
+#[case::yes(Some("yes"), "allowed", None)]
+#[case::no(Some("no"), "refused", None)]
+#[case::nobody_answers(None, "refused", Some("expired"))]
+#[tokio::test]
+async fn an_agent_set_to_ask_waits_for_its_owner(
+    #[case] option: Option<&str>,
+    #[case] tool: &str,
+    #[case] ended: Option<&str>,
+) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder(&format!("ask-{tool}-{}", option.is_some()), &org);
+    let mut stream = org.me.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let wait = if option.is_some() { "60000" } else { "300" };
+    let _runner = runner_with_settings_and(&org, &dir, settings, &[], &[("HARBOR_ANSWER_WAIT_MS", wait)]);
+    let task = org.ask(&fox, "hello").await;
+    let asked = turn_until(&mut stream, &task, |e| e["body"]["type"] == "permission").await.pop().unwrap();
+    assert_eq!(
+        asked["body"],
+        json!({"type": "permission", "id": "ask-9001", "call": "call-1", "title": "Look around", "kind": "read", "paths": ["/work/notes"],
+            "options": [{"id": "yes", "name": "Allow", "kind": "allow_once"}, {"id": "no", "name": "Reject", "kind": "reject_once"}]})
+    );
+    if let Some(option) = option {
+        let answer = |ask: &str, option: &str| {
+            let (me, path, body) = (&org.me, format!("/v1/tasks/{task}/answer"), json!({"ask": ask, "option": option}));
+            async move { me.post(&path, body).await.ok() }
+        };
+        // To another question, and with no such option: neither is taken for the answer.
+        answer("ask-1", "yes").await;
+        answer("ask-9001", "perhaps").await;
+        answer("ask-9001", option).await;
+    }
+    let rest = turn(&mut stream, &task).await;
+    let said =
+        rest.iter().find(|e| e["body"]["type"] == "permission_update").map(|e| e["body"]["status"].as_str().unwrap());
+    assert_eq!(said, ended);
+    assert_eq!(rest.last().unwrap()["body"]["text"], format!("Mock turn 1 (tool {tool}). You said: @me says: hello"));
+}
+
+/// What is set is what holds from the next turn on, in a new session, as a harness keeps what it was always allowed.
+#[tokio::test]
+async fn what_an_agent_may_do_changes_at_its_next_turn() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("ask-changed", &org);
+    let mut stream = org.me.stream(None).await;
+    // A file looked at only once an hour: it is the turn that reads it again.
+    let _runner =
+        runner_with_settings_and(&org, &dir, json!({"sandbox": false}), &[], &[("HARBOR_SETTINGS_POLL_MS", "3600000")]);
+    let said = |tool: &str| format!("Mock turn 1 (tool {tool}). You said: @me says: hello");
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], said("allowed"));
+    assert!(config(&dir, &["approve", "@fox", "deny"]).status.success());
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], said("refused"));
+    assert!(!config(&dir, &["approve", "@owl", "deny"]).status.success());
+    // By its id too, which is what the app goes by.
+    assert!(config(&dir, &["approve", &fox, "allow"]).status.success());
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "hello").await["text"], said("allowed"));
+}
+
+/// The owner alone may answer, so where they do not read what is asked it is refused at once.
+#[tokio::test]
+async fn a_question_the_owner_cannot_read_is_refused_at_once() {
+    let org = Org::new().await;
+    let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
+    let dir = folder("ask-unread", &org);
+    let mut heard = org.runner.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let _runner = runner_with_settings(&org, &dir, settings, &[]);
+    // From one agent to another, in a conversation of their own.
+    let sent = org.runner.post("/v1/messages", json!({"as": owl, "to": [fox], "text": "hello"})).await.ok();
+    let task = sent["body"]["opens"][0]["task"].as_str().unwrap().to_owned();
+    let all = turn(&mut heard, &task).await;
+    assert!(
+        all.iter()
+            .any(|e| e["body"] == json!({"type": "permission_update", "id": "ask-9001", "status": "unreachable"}))
+    );
+    assert!(all.last().unwrap()["body"]["text"].as_str().unwrap().contains("(tool refused)"));
+}
+
+/// The time a harness waits for a person is not its own.
+#[tokio::test]
+async fn waiting_for_an_answer_does_not_count_towards_a_turn() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("ask-long", &org);
+    let mut stream = org.me.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let env = [("HARBOR_ANSWER_WAIT_MS", "3000"), ("HARBOR_TURN_LIMIT_MS", "1500")];
+    let _runner = runner_with_settings_and(&org, &dir, settings, &[], &env);
+    let task = org.ask(&fox, "hello").await;
+    let all = turn(&mut stream, &task).await;
+    assert!(all.last().unwrap()["body"]["text"].as_str().unwrap().contains("(tool refused)"), "{all:?}");
+}
+
+/// A turn that waits for an answer can still be stopped.
+#[tokio::test]
+async fn a_turn_that_asks_is_stopped_while_it_waits() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder("ask-stop", &org);
+    let mut stream = org.me.stream(None).await;
+    let settings =
+        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let _runner = runner_with_settings(&org, &dir, settings, &[]);
+    let task = org.ask(&fox, "hello").await;
+    turn_until(&mut stream, &task, |e| e["body"]["type"] == "permission").await;
+    org.me.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.ok();
+    let rest = turn(&mut stream, &task).await;
+    assert!(
+        rest.iter().any(|e| e["body"] == json!({"type": "permission_update", "id": "ask-9001", "status": "cancelled"}))
+    );
+    assert_eq!(rest.last().unwrap()["body"]["stopped"], true);
 }
 
 #[test]

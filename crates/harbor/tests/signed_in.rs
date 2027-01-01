@@ -775,6 +775,17 @@ async fn what_was_said_between_two_is_read_past_a_turn_of_many_steps() {
 }
 
 #[tokio::test]
+async fn an_answer_is_passed_on() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let task = org.ask(&fox, "tidy up").await;
+    assert_eq!(run(harbor(dir.path(), &["answer", &task, "ask-1", "once"]), "").await.1, "answered\n");
+    let heard = org.log().await.into_iter().find(|e| e["kind"] == "task.answer").unwrap();
+    assert_eq!((&heard["task"], &heard["body"]), (&json!(task), &json!({"ask": "ask-1", "option": "once"})));
+}
+
+#[tokio::test]
 async fn an_agent_is_stopped_by_its_name() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;

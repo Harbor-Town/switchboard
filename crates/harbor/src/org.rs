@@ -311,6 +311,16 @@ pub async fn stop(mut args: Vec<String>, here: bool) -> Result<()> {
     failed.map_or(Ok(()), |e| Err(explained(e)))
 }
 
+/// `harbor answer`: pass on an answer to what a turn asks, by the ids its `permission` step gave. For a script: a person
+/// answers in the app.
+pub async fn answer(args: Vec<String>, here: bool) -> Result<()> {
+    let [task, ask, option] = args.as_slice() else { bail!("harbor answer <task> <question> <option>, by their ids") };
+    let body = json!({"ask": ask, "option": option});
+    client(here)?.post(&format!("/v1/tasks/{task}/answer"), &body).await.map_err(explained)?;
+    println!("answered");
+    Ok(())
+}
+
 /// `harbor computers`: the runners here, and those that were asked for and have not come yet.
 pub async fn computers(here: bool) -> Result<()> {
     let org = Org::read(here).await?;

@@ -86,6 +86,25 @@ pub async fn anyone_in_the_org_may_ask_a_task_to_stop_and_the_assignee_then_clos
     assert_eq!((&closing["body"]["stopped"], org.task(&task).await["state"].as_str()), (&json!(true), Some("closed")));
 }
 
+/// What an agent asks before it goes on is answered by the owner of the computer it runs on, and by nobody else.
+pub async fn only_the_computers_owner_answers_what_a_turn_asks(t: Target) {
+    let org = Org::new(&t).await;
+    let fox = org.agent("fox").await;
+    let (bob, _) = org.person("bob").await;
+    let task = org.ask(&fox, "a long job").await;
+    runner(&org, &fox, &task, "start").await.ok();
+    let (path, yes) = (format!("/v1/tasks/{task}/answer"), json!({"ask": "ask-1", "option": "yes"}));
+    bob.post(&path, yes.clone()).await.fails(403);
+    org.runner.post(&path, yes.clone()).await.fails(403);
+    let mut stream = org.runner.stream(None).await;
+    let stored = org.me.post(&path, yes.clone()).await.ok();
+    let heard = stream.until(|e| e["kind"] == "task.answer").await;
+    assert_eq!((&heard["seq"], &heard["task"], &heard["body"]), (&stored["seq"], &json!(task), &yes));
+    assert_eq!(org.task(&task).await["state"], "running", "an answer moves nothing");
+    reply(&org, &fox, &task, "done").await.ok();
+    org.me.post(&path, yes).await.fails(409);
+}
+
 /// A turn that went wrong still closes its task, and the reply says it is not an answer.
 pub async fn a_failed_turn_closes_its_task_with_a_reply_marked_failed(t: Target) {
     let org = Org::new(&t).await;
