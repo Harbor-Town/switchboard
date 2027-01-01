@@ -20,6 +20,16 @@ pub struct Service {
     runner: Option<String>,
 }
 
+/// How a service's runner stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Up,
+    /// It is not running. The system starts it again in a while, if it was started at all.
+    Down,
+    /// It ended for good: the switchboard no longer takes its sign-in.
+    Refused,
+}
+
 /// What a service starts.
 pub struct Starts<'a> {
     pub runner: &'a Path,
@@ -193,14 +203,14 @@ impl Service {
         std::fs::remove_file(&file).with_context(|| format!("could not remove {}", file.display()))
     }
 
-    /// The runner's process, while it is running.
-    pub fn pid(&self) -> Option<u32> {
+    /// How the runner stands.
+    pub fn standing(&self) -> Standing {
         let said = if MAC {
-            run(Command::new("launchctl").args(["print", &format!("{}/{}", domain().ok()?, self.label())])).ok()?
+            domain().and_then(|own| run(Command::new("launchctl").args(["print", &format!("{own}/{}", self.label())])))
         } else {
-            run(Command::new("systemctl").args(["--user", "show", "-p", "MainPID", &self.unit()])).ok()?
+            run(Command::new("systemctl").args(["--user", "show", "-p", "MainPID,ExecMainStatus", &self.unit()]))
         };
-        pid_in(&said)
+        said.map_or(Standing::Down, |said| standing_in(&said))
     }
 
     fn log_file(&self) -> Result<PathBuf> {
@@ -238,13 +248,21 @@ fn tail(file: &Path) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&end).into_owned())
 }
 
-/// The process in what launchd (`pid = 12`) or systemd (`MainPID=12`) says of a service. Systemd says 0 for none.
-fn pid_in(said: &str) -> Option<u32> {
-    let after = |line: &str| {
-        let (name, pid) = line.split_once('=')?;
-        matches!(name.trim(), "pid" | "MainPID").then(|| pid.trim().parse().ok())?
+/// What launchd or systemd says of a service. The process of one that is down is missing or 0. One whose sign-in was
+/// refused ended cleanly for launchd (`--refused-is-done`), which nothing else does unasked, and with 77 for systemd.
+fn standing_in(said: &str) -> Standing {
+    let of = |names: [&str; 2]| {
+        let value = |line: &str| line.split_once('=').filter(|(n, _)| names.contains(&n.trim()))?.1.trim().parse().ok();
+        said.lines().find_map(value)
     };
-    said.lines().find_map(after).filter(|pid| *pid != 0)
+    let (process, ended): (Option<i64>, Option<i64>) =
+        (of(["pid", "MainPID"]), of(["last exit code", "ExecMainStatus"]));
+    let refused = if said.contains("MainPID") { 77 } else { 0 };
+    match process {
+        Some(1..) => Standing::Up,
+        _ if ended == Some(refused) => Standing::Refused,
+        _ => Standing::Down,
+    }
 }
 
 /// The person's own part of launchd.
@@ -408,9 +426,12 @@ mod tests {
     }
 
     #[test]
-    fn a_running_service_has_a_process() {
-        assert_eq!(pid_in("gui/501/town.harbor.runner = {\n\tstate = running\n\n\tpid = 4711\n"), Some(4711));
-        assert_eq!(pid_in("gui/501/town.harbor.runner = {\n\tstate = not running\n\tlast exit code = 0\n"), None);
-        assert_eq!([pid_in("MainPID=12\n"), pid_in("MainPID=0\n")], [Some(12), None]);
+    fn a_service_is_up_or_down_or_refused() {
+        use Standing::{Down, Refused, Up};
+        let mac = |rest: &str| standing_in(&format!("gui/501/town.harbor.runner = {{\n\tstate = x\n{rest}\n}}\n"));
+        assert_eq!(mac("\tlast exit code = (never exited)\n\tpid = 4711"), Up);
+        assert_eq!([mac("\tlast exit code = 1"), mac("\tlast exit code = 0")], [Down, Refused]);
+        let linux = |pid, status| standing_in(&format!("MainPID={pid}\nExecMainStatus={status}\n"));
+        assert_eq!([linux(12, 0), linux(0, 0), linux(0, 77)], [Up, Down, Refused]);
     }
 }
