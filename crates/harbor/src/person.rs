@@ -11,6 +11,7 @@
 //!   harbor set <handle> [--instructions TEXT] [--harness H] [--model M]    change an agent; an empty harness or model clears it
 //!   harbor rename <handle> <new handle>                                    give an agent a new handle; its id stays
 //!   harbor send <handle> <text...>                                         message an agent and show its turn and reply; Ctrl-C asks it to stop
+//!   harbor answer <agent or task> [<answer>]                               what it asks before it goes on, or the answer to it
 //!   harbor stop <task>                                                     ask a task's assignee to stop the turn
 //!   harbor tail                                                            print the org's stream as it happens
 //!   harbor get <path>                                                      GET any API path, as the person
@@ -215,6 +216,9 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     }
     if cmd == "group" {
         return crate::org::group(args, here).await;
+    }
+    if cmd == "answer" {
+        return crate::org::answer(args, here).await;
     }
     if cmd == "stop" {
         return crate::org::stop(args, here).await;

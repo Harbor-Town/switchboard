@@ -232,7 +232,8 @@ and one whose turn is stopped is dropped, and the runner says so with `{"type": 
 "expired" | "cancelled" | "unreachable"}`. The last is for a question whose runner has no owner, or one who is not in the
 conversation: nobody who could answer reads it, so it is refused at once. So is every question where a runner's
 `GET /v1/me` does not say `takes_answers`, as on a switchboard from before this. Waiting does not count towards the 30 minutes a
-turn may take. An app that knows none of this shows a turn under way, which can be stopped.
+turn may take. `GET /v1/me` says `takes_answers` to a person too, so an app offers asking only where it
+works. An app that knows none of this shows a turn under way, which can be stopped.
 
 ### Stopping
 

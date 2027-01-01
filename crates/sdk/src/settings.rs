@@ -378,7 +378,7 @@ pub const OPTIONS: &[Opt] = &[
         kind: "switch",
         choices: &[],
         title: "Allow tools",
-        help: "Agents may run commands and edit files without asking. Off, every tool an agent asks for is refused.",
+        help: "Agents may run commands and edit files, each as it is set to. Off, every tool an agent asks for is refused.",
     },
     Opt {
         key: "harness",
