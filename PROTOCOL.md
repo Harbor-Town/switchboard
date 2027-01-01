@@ -489,17 +489,17 @@ of them.
   of that conversation, by the reading rule. For what the extension may not read itself the answer is false.
 - `POST /v1/extensions/{id}/remove`, by an org admin: every token of its is revoked and it reads nothing more. Its
   name can be given again, to an extension that starts on for nobody.
-- `GET /v1/agents/{id}/extensions`, by the agent's owner → `{"extensions": [{"agent", "extension", "on",
+- `GET /v1/agents/{id}/extensions`, by the agent's owner or an org admin → `{"extensions": [{"agent", "extension", "on",
   "settings", "updated_at"}]}`.
 - `POST /v1/agents/{id}/extensions/{name} {"on", "settings"?}`, by the agent's owner → that switch. `settings` is a
   JSON object of at most 32768 bytes, with no NUL in any string, that the extension gives a meaning to; the server stores it and never reads it,
-  and without it the settings stay as they were. The agent is logged as changed (`actor.changed`), so its runner
+  and without it the settings stay as they were. An org admin may switch another's agent off, and no more. The agent is logged as changed (`actor.changed`), so its runner
   starts its next turn in a new session.
 - `GET /v1/extensions/agents`, by an extension → `{"agents": [...]}`: the switches that are on for it.
 
 An extension's token starts with `harbor_s_`. It reads with the eyes of the agents the extension is on for:
 `/v1/events`, `/v1/stream`, `/v1/tasks` and `/v1/tasks/{id}` give it what those agents may read by the reading rule,
-and no other conversation or task. On for nobody, it reads none. It sees the directory and the runners, as everyone
+and no other conversation or task. On for nobody, it reads none, and it does not read as an agent whose owner was removed from the org. It sees the directory and the runners, as everyone
 in the org does. A stream carries an agent from when the switch is heard; what was said
 before is read with `/v1/events`. It posts nothing: every route that posts as someone answers 403. `GET /v1/me`
 answers `{"org", "extension", "name", "agents"}`.

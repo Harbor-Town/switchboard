@@ -292,3 +292,75 @@ async fn an_extension_learns_who_may_read_what_it_read_and_nothing_of_what_it_ma
     let events = json!([{"conversation": to_ada, "seq": 0}]);
     notes.post("/v1/readable", json!({"actor": cy_id, "events": events})).await.fails(422);
 }
+
+#[tokio::test]
+async fn an_agent_whose_owner_is_gone_is_read_by_no_extension_and_an_admin_switches_any_agent_off() {
+    let org = Org::new().await;
+    let (notes, _) = extension(&org, "notes").await;
+    let (bob, bob_id) = org.person("bob").await;
+    org.me.put(&format!("/v1/people/{bob_id}/role"), json!({"role": "member"})).await.ok();
+    let runner = bob.post("/v1/runners", json!({"name": "bobs"})).await.ok();
+    let fox = bob.post("/v1/agents", json!({"handle": "fox", "name": "Fox", "runner": runner["id"]})).await.ok();
+    let fox = fox["id"].as_str().unwrap();
+    bob.post(&format!("/v1/agents/{fox}/extensions/notes"), json!({"on": true, "settings": {"a": 1}})).await.ok();
+    bob.post("/v1/messages", json!({"to": [fox], "text": "to fox"})).await.ok();
+    assert_eq!(reads(&notes).await, ["to fox"]);
+
+    // An admin sees another's agent's switches, and switches one off, and does no more than that.
+    let seen = org.me.get(&format!("/v1/agents/{fox}/extensions")).await.ok();
+    assert_eq!(seen["extensions"][0]["on"], json!(true));
+    let at = format!("/v1/agents/{fox}/extensions/notes");
+    assert!(org.me.post(&at, json!({"on": true})).await.fails(403).contains("an admin switches one off"));
+    org.me.post(&at, json!({"on": false, "settings": {}})).await.fails(403);
+    let off = org.me.post(&at, json!({"on": false})).await.ok();
+    assert_eq!((&off["on"], &off["settings"]), (&json!(false), &json!({"a": 1})));
+    assert_eq!(reads(&notes).await, [] as [&str; 0]);
+
+    // Its owner switches it on again and is then removed: the extension reads as the agent no more.
+    bob.post(&format!("/v1/agents/{fox}/extensions/notes"), json!({"on": true})).await.ok();
+    assert_eq!(reads(&notes).await, ["to fox"]);
+    org.me.post(&format!("/v1/people/{bob_id}/remove"), json!({})).await.ok();
+    assert_eq!(reads(&notes).await, [] as [&str; 0]);
+    assert_eq!(notes.get("/v1/me").await.ok()["agents"], json!([]));
+}
+
+#[tokio::test]
+async fn settings_the_database_would_write_too_long_are_refused_and_not_an_error() {
+    let org = Org::new().await;
+    let ada = org.agent("ada").await;
+    extension(&org, "notes").await;
+    // Each is a few bytes here and hundreds of digits as the database writes it.
+    let wide: Vec<f64> = vec![1e300; 400];
+    let at = format!("/v1/agents/{ada}/extensions/notes");
+    let why = org.me.post(&at, json!({"on": true, "settings": {"a": wide}})).await.fails(422);
+    assert!(why.contains("too large"), "{why}");
+}
+
+#[tokio::test]
+async fn an_agent_that_left_a_group_still_reads_its_task_there_and_readable_says_so() {
+    let org = Org::new().await;
+    let ada = org.agent("ada").await;
+    let (notes, _) = extension(&org, "notes").await;
+    switch(&org, &ada, "notes", json!({"on": true})).await;
+    let group = org.me.post("/v1/conversations", json!({"title": "a", "members": [ada]})).await.ok();
+    let group = group["conversation"].as_str().unwrap();
+    let asked = org.me.post("/v1/messages", json!({"conversation": group, "to": [ada], "text": "hello"})).await.ok();
+    let task = asked["body"]["opens"][0]["task"].as_str().unwrap();
+    // Ada is taken out of the group with her task open: what is part of the task is still hers to read, by the
+    // rule's other half, and what is said there beside it is not.
+    org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": ada})).await.ok();
+    org.me.delete(&format!("/v1/conversations/{group}/members/{ada}")).await.ok();
+    let closing = json!({"as": ada, "closes": task, "stopped": true, "text": "(Stopped.)"});
+    let started = org.runner.post("/v1/messages", closing).await.ok();
+    let beside = org.me.post("/v1/messages", json!({"conversation": group, "text": "beside"})).await.ok();
+    let ask = async |actor: &str, seq: &Value| {
+        let events = json!([{"conversation": group, "seq": seq}]);
+        notes.post("/v1/readable", json!({"actor": actor, "events": events})).await.ok()["readable"][0].clone()
+    };
+    assert_eq!(ask(&ada, &started["seq"]).await, json!(true), "her own task's reply, after she left");
+    assert_eq!(ask(&ada, &beside["seq"]).await, json!(false), "what was said after she left");
+    assert_eq!(ask(&org.me_id, &started["seq"]).await, json!(true), "`me` is in the group");
+    // A seq that is not in the conversation named is nobody's to read there.
+    let elsewhere = org.say(&ada, "to ada").await;
+    assert_eq!(ask(&org.me_id, &elsewhere["seq"]).await, json!(false));
+}

@@ -626,10 +626,13 @@ pub async fn asked(
     let mut c = pool.get().await.map_err(pool_error)?;
     let rows: Vec<(String, Option<String>, Option<String>)> = agent_extension::table
         .inner_join(extension::table.on(extension::id.eq(agent_extension::extension_id)))
+        .inner_join(actor::table.on(actor::id.eq(agent_extension::actor_id)))
         .filter(agent_extension::organization_id.eq(org))
         .filter(agent_extension::actor_id.eq(agent))
         .filter(agent_extension::enabled.eq(true))
         .filter(extension::removed_at.is_null())
+        .filter(actor::removed_at.is_null())
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(OWNER_IS_HERE))
         .filter(extension::url.is_not_null())
         .select((extension::name, extension::url, extension::secret))
         .order(extension::name)
@@ -709,7 +712,31 @@ pub async fn remove_extension(
     .await
 }
 
-/// The agents an extension is on for: whose eyes it reads with. None once it is removed, and never an agent that was.
+/// An agent whose owner was removed from the org is one no extension works for: its owner switched the extension
+/// on, and is no longer there to switch it off.
+const OWNER_IS_HERE: &str =
+    "EXISTS (SELECT 1 FROM actor owner WHERE owner.id = actor.owner_id AND owner.removed_at IS NULL)";
+
+/// What was posted at these seqs of an org: the conversation, and the owner of the task it was part of, if any.
+/// These are what the reading rule is asked about.
+pub async fn posted_at(
+    pool: &Pool,
+    org: Uuid,
+    seqs: &[i64],
+) -> Result<std::collections::HashMap<i64, (Option<Uuid>, Option<Uuid>)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let rows: Vec<(i64, Option<Uuid>, Option<Uuid>)> = event::table
+        .left_join(task::table.on(task::id.nullable().eq(event::task_id)))
+        .filter(event::organization_id.eq(org))
+        .filter(event::seq.eq_any(seqs))
+        .select((event::seq, event::conversation_id, task::assignee_id.nullable()))
+        .load(&mut c)
+        .await?;
+    Ok(rows.into_iter().map(|(seq, conversation, owner)| (seq, (conversation, owner))).collect())
+}
+
+/// The agents an extension is on for: whose eyes it reads with. None once it is removed, and never an agent that
+/// was, or whose owner was.
 pub async fn served(pool: &Pool, org: Uuid, id: Uuid) -> Result<Vec<Uuid>, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     agent_extension::table
@@ -720,6 +747,7 @@ pub async fn served(pool: &Pool, org: Uuid, id: Uuid) -> Result<Vec<Uuid>, diese
         .filter(agent_extension::enabled.eq(true))
         .filter(extension::removed_at.is_null())
         .filter(actor::removed_at.is_null())
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(OWNER_IS_HERE))
         .select(agent_extension::actor_id)
         .order(agent_extension::actor_id)
         .load(&mut c)
@@ -783,18 +811,22 @@ pub enum Switched {
     NoExtension,
 }
 
+/// What `set_switch` is asked: the agent, the person asking, its owner if it has to be theirs (an admin switching
+/// another's agent off names none), the extension's name, and the switch.
+pub struct SetSwitch<'a> {
+    pub agent: Uuid,
+    pub by: Uuid,
+    pub owner: Option<Uuid>,
+    pub name: &'a str,
+    pub on: bool,
+    pub settings: Option<&'a Value>,
+}
+
 /// Switch an extension on or off for an agent, by its owner. Without `settings` they stay as they were. The agent is
 /// logged as changed, so its runner starts its next turn in a new session and the extension's stream reads its
 /// stays again.
-pub async fn set_switch(
-    pool: &Pool,
-    org: Uuid,
-    agent: Uuid,
-    owner: Uuid,
-    name: &str,
-    on: bool,
-    settings: Option<&Value>,
-) -> Result<Switched, diesel::result::Error> {
+pub async fn set_switch(pool: &Pool, org: Uuid, set: SetSwitch<'_>) -> Result<Switched, diesel::result::Error> {
+    let SetSwitch { agent, by, owner, name, on, settings } = set;
     let mut c = pool.get().await.map_err(pool_error)?;
     c.transaction(async |c| {
         let seq = next_seq(c, org).await?;
@@ -802,14 +834,17 @@ pub async fn set_switch(
             .filter(actor::organization_id.eq(org))
             .filter(actor::id.eq(agent))
             .filter(actor::kind.eq("agent"))
-            .filter(actor::owner_id.eq(owner))
             .filter(actor::removed_at.is_null())
             .select(Actor::as_select())
             .for_no_key_update()
             .first(c)
             .await
             .optional()?;
-        let Some(theirs) = theirs else { return Ok(Switched::NotTheirs) };
+        // With an owner named, the agent has to be that person's still: it can be handed on between the check that
+        // let the caller in and here.
+        let Some(theirs) = theirs.filter(|a| owner.is_none() || a.owner_id == owner) else {
+            return Ok(Switched::NotTheirs);
+        };
         let found: Option<Uuid> = extension::table
             .filter(extension::organization_id.eq(org))
             .filter(extension::name.eq(name))
@@ -839,7 +874,7 @@ pub async fn set_switch(
             .returning((agent_extension::enabled, agent_extension::settings, agent_extension::updated_at))
             .get_result(c)
             .await?;
-        logged(c, seq, owner, &theirs).await?;
+        logged(c, seq, by, &theirs).await?;
         let target = Some(("agent", Some(agent), theirs.handle.as_str()));
         let detail = json!({"extension": name, "on": on});
         record(c, Entry { org: Some(org), action: "agent.extension_set", target, detail }).await?;

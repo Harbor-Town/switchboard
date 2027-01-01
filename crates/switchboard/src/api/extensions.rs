@@ -173,8 +173,19 @@ pub(super) async fn readable(State(app): Ctx, p: Principal, Json(b): Json<Readab
     }
     let mine = db::scope(&app.pool, p.org, readers(&app, p).await?).await?;
     let theirs = db::scope(&app.pool, p.org, vec![actor]).await?;
-    let readable: Vec<bool> =
-        asked.into_iter().map(|(c, seq)| mine.reads(Some(c), seq, None) && theirs.reads(Some(c), seq, None)).collect();
+    // What is at each seq: only something posted in that conversation can be read there, and a task's owner reads
+    // what was part of the task wherever it was.
+    let seqs: Vec<i64> = asked.iter().map(|a| a.1).collect();
+    let posted = db::posted_at(&app.pool, p.org, &seqs).await?;
+    let readable: Vec<bool> = asked
+        .into_iter()
+        .map(|(c, seq)| match posted.get(&seq) {
+            Some((Some(at), owner)) if *at == c => {
+                mine.reads(Some(c), seq, *owner) && theirs.reads(Some(c), seq, *owner)
+            }
+            _ => false,
+        })
+        .collect();
     Ok(Json(json!({"readable": readable})))
 }
 
@@ -219,21 +230,23 @@ pub(super) async fn served(State(app): Ctx, p: Principal) -> Reply {
     Ok(Json(json!({"agents": db::switches(&app.pool, p.org, None, Some(me)).await?})))
 }
 
-/// The agent, if the caller is the person who owns it.
-async fn owned(app: &App, p: Principal, agent: &str) -> Result<(Uuid, Uuid), ApiError> {
-    let Who::Person(owner) = p.who else {
+/// The agent and the person calling, if they own it, or are an admin of the org: an admin sees any agent's switches
+/// and switches them off, so that one whose owner is away or gone is not left on. Says whether they own it.
+async fn owned(app: &App, p: Principal, agent: &str) -> Result<(Uuid, Uuid, bool), ApiError> {
+    let Who::Person(person) = p.who else {
         return Err(ApiError::new(403, "an agent's extensions are set by the person who owns it"));
     };
     let agent = id(agent)?;
     match app.actor(p.org, agent).await? {
-        Some(a) if a.kind == "agent" && a.owner_id == Some(owner) => Ok((agent, owner)),
+        Some(a) if a.kind == "agent" && a.owner_id == Some(person) => Ok((agent, person, true)),
+        Some(a) if a.kind == "agent" && is_org_admin(app, p).await? => Ok((agent, person, false)),
         Some(a) if a.kind == "agent" => Err(ApiError::new(403, "only the agent's owner sets its extensions")),
         _ => Err(ApiError::new(404, format!("no agent here has the id {agent}"))),
     }
 }
 
 pub(super) async fn agent_extensions(State(app): Ctx, p: Principal, Path(agent): Path<String>) -> Reply {
-    let (agent, _) = owned(&app, p, &agent).await?;
+    let (agent, ..) = owned(&app, p, &agent).await?;
     Ok(Json(json!({"extensions": db::switches(&app.pool, p.org, Some(agent), None).await?})))
 }
 
@@ -252,7 +265,10 @@ pub(super) async fn set_agent_extension(
     Path((agent, name)): Path<(String, String)>,
     Json(b): Json<SetSwitch>,
 ) -> Reply {
-    let (agent, owner) = owned(&app, p, &agent).await?;
+    let (agent, person, theirs) = owned(&app, p, &agent).await?;
+    if !theirs && (b.on || b.settings.is_some()) {
+        return Err(ApiError::new(403, "only the agent's owner sets its extensions: an admin switches one off"));
+    }
     let name = extension_name(&name)?;
     if let Some(settings) = &b.settings
         && (!settings.is_object() || settings.to_string().len() > SETTINGS_MAX || has_nul(settings))
@@ -262,7 +278,24 @@ pub(super) async fn set_agent_extension(
             format!("settings are a JSON object of at most {SETTINGS_MAX} bytes, with no NUL in any string"),
         ));
     }
-    match db::set_switch(&app.pool, p.org, agent, owner, name, b.on, b.settings.as_ref()).await? {
+    let set = db::SetSwitch {
+        agent,
+        by: person,
+        owner: theirs.then_some(person),
+        name,
+        on: b.on,
+        settings: b.settings.as_ref(),
+    };
+    let set = match db::set_switch(&app.pool, p.org, set).await {
+        // The database writes a number out in full, so settings within the limit here can pass its own.
+        Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::CheckViolation, info))
+            if info.constraint_name() == Some("agent_extension_settings_check") =>
+        {
+            return Err(ApiError::new(422, "settings are too large as the database writes them: use smaller numbers"));
+        }
+        set => set?,
+    };
+    match set {
         db::Switched::Set(s) => {
             app.directory_changed(p.org);
             Ok(Json(json!(s)))
