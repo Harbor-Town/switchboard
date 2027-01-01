@@ -231,7 +231,9 @@ async fn as_from_a_shell(first: Option<String>) -> anyhow::Error {
         Ok(program) => (program, started_over(std::env::args().skip(1))),
         Err(e) => return e.into(),
     };
-    let shell = harbor_sdk::shell::env().await;
+    // Nobody is waiting for it, and as a computer starts a shell may take long. What it does not say now is missed
+    // until the runner is next started.
+    let shell = harbor_sdk::shell::env(Duration::from_secs(60)).await;
     if shell.is_none() {
         say!("runner: your shell did not say its variables, so programs only it knows of are not found");
     }
