@@ -586,7 +586,9 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     // The settings file is read again when it changes. Each agent takes what changed at its next turn.
     let conf = hosted.setup.conf.clone();
     tokio::spawn(async move {
+        let mut stay = procs::Stay::default();
         loop {
+            stay.now(conf.now().map(|s| s.stay_awake).unwrap_or_default());
             tokio::time::sleep(settings_poll()).await;
             if conf.reload() {
                 say!("runner: the settings changed; each agent takes them up at its next turn");

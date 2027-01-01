@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use harbor_sdk::settings::StayAwake;
 
 /// How long a group has to end after it is asked to, before it is killed.
 #[cfg(unix)]
@@ -144,6 +145,60 @@ pub fn only_copy(id: &str) -> Result<std::fs::File> {
     Ok(file)
 }
 
+/// What keeps a Mac from sleeping until it is killed or this runner has ended: on its battery too (`-i`), or only on
+/// mains power (`-s`).
+fn caffeinate(how: &str) -> Option<std::process::Child> {
+    std::process::Command::new("/usr/bin/caffeinate")
+        .args([how, "-w", &std::process::id().to_string()])
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Keeps the machine awake as the settings say, whether or not a turn is running. On a Mac; elsewhere nothing is done.
+#[derive(Default)]
+pub struct Stay {
+    how: StayAwake,
+    by: Option<std::process::Child>,
+    /// That it could not be started was said.
+    said: bool,
+}
+
+impl Stay {
+    /// What the settings say now. Called again and again, as what keeps it awake can end, and is then started anew.
+    pub fn now(&mut self, how: StayAwake) {
+        if how != self.how {
+            self.end();
+            (self.how, self.said) = (how, false);
+        }
+        let option = match how {
+            StayAwake::Off => return,
+            StayAwake::Plugged => "-s",
+            StayAwake::Always => "-i",
+        };
+        if !cfg!(target_os = "macos") || self.by.as_mut().is_some_and(|by| matches!(by.try_wait(), Ok(None))) {
+            return;
+        }
+        self.by = caffeinate(option);
+        if self.by.is_none() && !std::mem::replace(&mut self.said, true) {
+            say!("runner: this Mac could not be kept awake; it is tried again");
+        }
+    }
+
+    fn end(&mut self) {
+        if let Some(mut child) = self.by.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Stay {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 /// How many turns are running, and what keeps the machine awake for them.
 static AWAKE: Mutex<(usize, Option<std::process::Child>)> = Mutex::new((0, None));
 
@@ -155,11 +210,7 @@ pub fn awake() -> Awake {
     let mut awake = AWAKE.lock().unwrap();
     awake.0 += 1;
     if awake.0 == 1 && cfg!(target_os = "macos") {
-        awake.1 = std::process::Command::new("/usr/bin/caffeinate")
-            .args(["-i", "-w", &std::process::id().to_string()])
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .ok();
+        awake.1 = caffeinate("-i");
     }
     Awake
 }

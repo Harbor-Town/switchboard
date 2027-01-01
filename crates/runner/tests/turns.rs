@@ -66,6 +66,7 @@ fn runner_with_settings(org: &Org, dir: &std::path::Path, settings: Value, flags
         .args(flags)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
+        .env("HARBOR_SETTINGS_POLL_MS", "200")
         .current_dir(std::env::temp_dir())
         .kill_on_drop(true)
         .spawn()
@@ -654,6 +655,52 @@ async fn the_machine_is_kept_awake_while_a_task_runs_and_no_longer() {
         }
     });
     freed.await.expect("and free to sleep after it");
+}
+
+/// Between tasks too, where the settings say so, from when they do until they no longer do or the runner has ended.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_machine_is_kept_awake_between_tasks_as_the_settings_say() {
+    let org = Org::new().await;
+    let dir = folder("awake", &org);
+    let mut runner = runner_with_settings(&org, &dir, json!({"stay_awake": "plugged"}), &[]);
+    let pid = runner.id().unwrap();
+    let until = async |how: &str, kept: bool| {
+        let keeping = || {
+            let asked =
+                std::process::Command::new("pgrep").args(["-f", &format!("caffeinate {how} -w {pid}")]).output();
+            asked.unwrap().status.success()
+        };
+        let seen = tokio::time::timeout(PATIENCE, async {
+            while keeping() != kept {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        seen.await.unwrap_or_else(|_| panic!("{how} is kept: {}", !kept));
+    };
+    until("-s", true).await;
+    // Ended by someone else, it is started again: the one seen after is another.
+    let by = || {
+        let asked = std::process::Command::new("pgrep").args(["-f", &format!("caffeinate -s -w {pid}")]).output();
+        String::from_utf8(asked.unwrap().stdout).unwrap().trim().to_owned()
+    };
+    let first = by();
+    assert!(std::process::Command::new("kill").arg(&first).status().unwrap().success());
+    let again = tokio::time::timeout(PATIENCE, async {
+        while by().is_empty() || by() == first {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    again.await.expect("it is kept awake again");
+    assert!(config(&dir, &["set", "stay_awake", "always"]).status.success());
+    until("-i", true).await;
+    until("-s", false).await;
+    assert!(config(&dir, &["set", "stay_awake", "off"]).status.success());
+    until("-i", false).await;
+    assert!(config(&dir, &["set", "stay_awake", "plugged"]).status.success());
+    until("-s", true).await;
+    runner.start_kill().unwrap();
+    until("-s", false).await;
 }
 
 /// The runner signed in from `.harbor.json` in `dir`, as `runner run` with no flags does.
