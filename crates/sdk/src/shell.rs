@@ -34,6 +34,11 @@ async fn asked(shell: &str, patience: Duration) -> Option<Vec<(String, String)>>
     for secret in SECRETS {
         ask.env_remove(secret);
     }
+    // In a session of its own: an interactive one takes the terminal where there is one, and would end still having it.
+    #[cfg(unix)]
+    unsafe {
+        ask.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
     let mut shell = ask.spawn().ok()?;
     let mut said = shell.stdout.take()?;
     let text = tokio::time::timeout(patience, async {

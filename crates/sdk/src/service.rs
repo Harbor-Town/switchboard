@@ -168,6 +168,8 @@ impl Service {
                 std::thread::sleep(Duration::from_millis(500));
             }
         } else {
+            // Its file may have changed since it was last read.
+            run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
             run(Command::new("systemctl").args(["--user", "enable", "-q", "--now", &self.unit()]))?;
         }
         Ok(())
@@ -253,7 +255,15 @@ fn domain() -> Result<String> {
 /// The path in the service's file.
 fn path_in(text: &str) -> String {
     let path = between(text, PATH_IS.0, PATH_IS.1);
-    if cfg!(target_os = "macos") { path.replace("&amp;", "&") } else { path.replace("%%", "%") }
+    if MAC {
+        return path.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    }
+    let (mut plain, mut rest) = (String::new(), path.chars());
+    while let Some(c) = rest.next() {
+        // Of the two characters `quoted` writes for one, the second says which.
+        plain.push(if matches!(c, '\\' | '%') { rest.next().unwrap_or(c) } else { c });
+    }
+    plain
 }
 
 /// The service's file with this folder first on its path, and nothing else of it changed. None where it is already.
@@ -384,6 +394,8 @@ mod tests {
         assert_eq!(now, text("/a&b 100%/node/bin:/old/node:/bin"));
         assert_eq!(led_by(&now, folder), None);
         assert_eq!(path_in(&now), "/a&b 100%/node/bin:/old/node:/bin");
+        let all = "/a \"b\":/c\\d:/<e>&lt;:/100%%";
+        assert_eq!(path_in(&text(all)), all);
     }
 
     /// A release finds again what the ones before it left on a computer.
