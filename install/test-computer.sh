@@ -68,6 +68,18 @@ install --dry-run >"$out/dry" 2>&1 || fail "a dry run failed" "$out/dry"
 grep -q "${sha%% *}" "$out/dry" || fail "the plan does not name the SHA-256" "$out/dry"
 ok "a dry run prints the plan and changes nothing"
 
+# node_is <version>: what the plan says of Node on a computer that has this one.
+mkdir -p "$out/theirs"
+printf '#!/bin/sh\n' >"$out/theirs/npx"
+node_is() {
+  printf '#!/bin/sh\necho %s\n' "$1" >"$out/theirs/node"
+  chmod +x "$out/theirs/node" "$out/theirs/npx"
+  PATH=$out/theirs:/usr/bin:/bin:/usr/sbin:/sbin sh "$out/computer.sh" --from "$files" --dry-run | sed -n 's/^ *node  *//p'
+}
+case $(node_is v20.19.0) in https://nodejs.org/*) ;; *) fail "a Node too old for the agents' programs is used" ;; esac
+case $(node_is v22.1.0) in yours:*) ;; *) fail "a Node that is new enough is not used" ;; esac
+ok "the Node there is used from 22 on, and one from before is not"
+
 if sh "$out/other.sh" --from "$files" --no-setup --no-path >"$out/other" 2>&1; then fail "a file with another SHA-256 was installed"; fi
 grep -q 'is not the file this installer pins' "$out/other" || fail "it does not say the file is another" "$out/other"
 [ ! -e "$place/bin" ] || fail "a file with another SHA-256 was installed"

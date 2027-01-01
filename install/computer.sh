@@ -7,7 +7,7 @@
 #
 #   1. checks the computer. On Linux the agents' sandbox is bubblewrap: where that is missing or not allowed to start,
 #      this says so and uses sudo for it. Nothing else here needs an administrator;
-#   2. downloads Node, which the harnesses run on, unless you have Node 20 or later;
+#   2. downloads Node, which the harnesses run on, unless you have Node 22 or later;
 #   3. downloads the command harbor and the runner. Each file is kept only if it is the one pinned below;
 #   4. has your shell find harbor, by a line in its settings if it needs one;
 #   5. runs `harbor setup`: you sign in, or sign up, and it finds an agent program here that answers (Claude Code, Codex
@@ -121,10 +121,10 @@ only=$place/only-harbor
   die "this computer has Harbor already, so nothing was changed. Run \`harbor update\`, and then \`harbor try\`"
 if [ "$try" = 1 ] || { [ "$setup" = 0 ] && [ -e "$only" ]; }; then hosts=0; else hosts=1; fi
 
-# The Node there is does if it is new enough and has npx, which starts the harnesses.
+# The Node there is does if it is new enough for the harnesses (Claude's asks for 22) and has npx, which starts them.
 own_node=$(command -v node 2>/dev/null || :)
 major=$(node --version 2>/dev/null | sed -n 's/^v\([0-9]*\)\..*/\1/p' || :)
-if [ -n "$own_node" ] && [ "${major:-0}" -ge 20 ] && command -v npx >/dev/null 2>&1; then need_node=0; else need_node=1; fi
+if [ -n "$own_node" ] && [ "${major:-0}" -ge 22 ] && command -v npx >/dev/null 2>&1; then need_node=0; else need_node=1; fi
 sandbox_starts() { [ "$hosts" = 0 ] || [ "$os" = Darwin ] || bwrap --ro-bind / / --dev /dev --proc /proc true 2>/dev/null; }
 
 step "The plan"
@@ -225,12 +225,22 @@ elif installed "$place/node.sha256" "$node_sha" && "$place/node/bin/node" --vers
   say "already installed"
 else
   fetch "$node_url" "$node_sha" "$work/node.tar.gz"
-  rm -rf "$place/node" "$place/node.sha256"
-  mkdir "$place/node"
-  tar -xzf "$work/node.tar.gz" -C "$place/node" --strip-components 1
-  "$place/node/bin/node" --version >/dev/null || die "this Node does not start on this computer"
-  say "$node_sha" >"$place/node.sha256"
-  say "installed in $place/node"
+  mkdir "$work/node"
+  tar -xzf "$work/node.tar.gz" -C "$work/node" --strip-components 1
+  if "$work/node/bin/node" --version >/dev/null 2>&1; then
+    rm -rf "$place/node" "$place/node.sha256"
+    mv "$work/node" "$place/node"
+    say "$node_sha" >"$place/node.sha256"
+    say "installed in $place/node"
+    # A runner that goes on was started with another Node, or one from before.
+    [ ! -e "$place/bin/runner" ] || [ -e "$only" ] || : >"$place/restart"
+  elif [ -n "$own_node" ] && command -v npx >/dev/null 2>&1; then
+    # nodejs.org's is not for every Linux (an old glibc). What ran here until now goes on, and is updated all the same.
+    say "nodejs.org's does not start on this computer, so yours is used: $(node --version). Claude's program needs 22 or"
+    say "later: install one with this computer's own tools"
+  else
+    die "nodejs.org's Node does not start on this computer. Install Node 22 or later with its own tools, and run this again"
+  fi
 fi
 
 step "3. harbor $version"
