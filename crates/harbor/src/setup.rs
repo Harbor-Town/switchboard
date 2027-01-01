@@ -731,7 +731,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use super::{good_node, keeps, led_by, newer_node, plist, unit};
+    use super::{keeps, led_by, plist, unit};
 
     #[test]
     fn a_unit_says_what_it_is_given_whatever_is_in_it() {
@@ -769,6 +769,8 @@ mod tests {
     #[test]
     fn a_node_is_good_from_22_on_and_with_npx() {
         use std::os::unix::fs::PermissionsExt;
+
+        use super::{good_node, newer_node};
         let all = tempfile::tempdir().unwrap();
         let node = |name: &str, says: &str| {
             let dir = all.path().join(name);
