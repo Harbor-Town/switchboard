@@ -134,7 +134,7 @@ fn main() {
                 let mut answered = None;
                 if last.ends_with("!ask") {
                     send(
-                        json!({"jsonrpc": "2.0", "id": 8000 + turns, "method": "elicitation/create", "params": {"sessionId": session, "mode": "form", "message": "Which one?", "requestedSchema": {"type": "object", "properties": {"question_0": {"type": "string", "oneOf": [{"const": "Red", "title": "Red"}, {"const": "Blue", "title": "Blue"}]}}}}}),
+                        json!({"jsonrpc": "2.0", "id": 8000 + turns, "method": "elicitation/create", "params": {"sessionId": session, "toolCallId": "call-2", "mode": "form", "message": "Which one?", "requestedSchema": {"type": "object", "properties": {"question_0": {"type": "string", "oneOf": [{"const": "Red", "title": "Red"}, {"const": "Blue", "title": "Blue"}]}}}}}),
                     );
                     answered = loop {
                         let line = lines.recv().unwrap_or(Value::Null);

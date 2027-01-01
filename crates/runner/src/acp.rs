@@ -310,7 +310,7 @@ impl Harness {
                 }
                 // A clarifying question has no yes or no, so nobody can answer it for a person: it is passed on whatever the
                 // agent's setting is. Its form goes out and comes back as it is.
-                (Some("elicitation/create"), Some(req)) if self.clarifies && msg["params"]["mode"] == "form" => {
+                (Some("elicitation/create"), Some(req)) if self.clarifies && clarifying(&msg["params"]) => {
                     let id = question_id(req);
                     let until = tokio::time::Instant::now() + answer_wait();
                     let it = Asked { id, request: req.clone(), options: None, until };
@@ -437,6 +437,13 @@ async fn next(answers: &mut Option<UnboundedReceiver<Answer>>) -> Option<Answer>
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// Whether a form is the agent asking its person something, which names the tool call it is asked with. The others are
+/// not passed on: a tool server's, and Claude Code's own (`confirm_`), may ask for leave to do something, which whoever
+/// asked the agent must not be able to give.
+fn clarifying(asked: &Value) -> bool {
+    asked["mode"] == "form" && asked["toolCallId"].as_str().is_some_and(|id| !id.starts_with("confirm_"))
 }
 
 /// What a question is called on the switchboard: the harness's own id for the request, which is its session's alone.
@@ -737,5 +744,14 @@ mod tests {
     #[test]
     fn a_command_line_named_on_the_runners_own_command_line_is_run_as_given() {
         assert_eq!(command("./my-harness --acp  -v"), vec!["./my-harness", "--acp", "-v"]);
+    }
+
+    #[rstest]
+    #[case::the_agents_own(json!({"mode": "form", "toolCallId": "toolu_1"}), true)]
+    #[case::a_tool_servers(json!({"mode": "form"}), false)]
+    #[case::claude_codes_own(json!({"mode": "form", "toolCallId": "confirm_1"}), false)]
+    #[case::a_link(json!({"mode": "url", "toolCallId": "toolu_1"}), false)]
+    fn only_what_an_agent_asks_its_person_is_passed_on(#[case] asked: Value, #[case] passed: bool) {
+        assert_eq!(clarifying(&asked), passed);
     }
 }

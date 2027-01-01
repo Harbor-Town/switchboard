@@ -241,7 +241,8 @@ A harness may also ask a clarifying question, such as which of two designs is wa
 form). It has no yes or no, so it is passed on whatever the agent's setting is, and its form goes out and comes back as
 it is: `{"type": "form", "id", "message", "form"}`, where `form` is ACP's `requestedSchema`. The answer is
 `{"ask", "form"}` to the same address, with the fields by name, or `null` to leave it unanswered. Whoever asked the agent
-may give it, and the owner of its computer. Nobody answering in 20 minutes leaves it unanswered, and the turn goes on. The
+may give it, and the owner of its computer. Nobody answering in 20 minutes leaves it unanswered, and the turn goes on. A
+form that names no tool call is a tool server's, and may ask for leave to do something: it is not passed on. The
 runner tells a harness that it may ask only where the switchboard says `takes_answers`.
 
 ### Stopping
