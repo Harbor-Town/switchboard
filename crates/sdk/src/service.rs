@@ -57,6 +57,10 @@ fn home() -> Result<PathBuf> {
 
 const MAC: bool = cfg!(target_os = "macos");
 
+/// What a runner has to say goodbye to the switchboard and stop its agents' programs, before macOS ends it itself. It gives
+/// 5 seconds unasked, which is too few where the switchboard does not answer.
+const STOPS_IN: Duration = Duration::from_secs(15);
+
 /// What the path is between in the service's file.
 const PATH_IS: (&str, &str) =
     if MAC { ("<key>PATH</key><string>", "</string>") } else { ("Environment=\"PATH=", "\"\n") };
@@ -161,8 +165,18 @@ impl Service {
     pub fn stop(&self) -> Result<()> {
         if MAC {
             let job = format!("{}/{}", domain()?, self.label());
-            if run(Command::new("launchctl").args(["print", &job])).is_ok() {
-                run(Command::new("launchctl").args(["bootout", &job]))?;
+            let is_there = || run(Command::new("launchctl").args(["print", &job])).is_ok();
+            // It may say that it failed where the runner only takes a while to end, so what counts is that it goes.
+            let since = Instant::now();
+            while is_there() {
+                let said = run(Command::new("launchctl").args(["bootout", &job]));
+                if is_there() {
+                    if since.elapsed() > STOPS_IN + Duration::from_secs(5) {
+                        said?;
+                        bail!("macOS would not stop the runner");
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
             }
         } else {
             run(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
@@ -352,12 +366,14 @@ fn plist(label: &str, it: &Starts, log: &Path) -> String {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ExitTimeOut</key><integer>{}</integer>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
 </dict>
 </plist>
-"#
+"#,
+        STOPS_IN.as_secs()
     )
 }
 
