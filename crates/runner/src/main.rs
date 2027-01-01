@@ -965,17 +965,22 @@ async fn turn(
             done => break done,
         }
     };
-    if let Err(e) = started {
-        // The stop came after the check above but before the start: the switchboard refuses to start a task asked to
-        // stop, and it is closed as though the stop had come first.
-        if e.status() == Some(409) && !api.get(&format!("/v1/tasks/{}", job.task)).await?["stop_seq"].is_null() {
-            return Ok((
-                json!({"as": agent, "closes": job.task, "stopped": true, "text": "(Stopped before I started.)"}),
-                "was stopped before answering",
-            ));
+    let started = match started {
+        Ok(started) => started,
+        Err(e) => {
+            // The stop came after the check above but before the start: the switchboard refuses to start a task
+            // asked to stop, and it is closed as though the stop had come first.
+            if e.status() == Some(409) && !api.get(&format!("/v1/tasks/{}", job.task)).await?["stop_seq"].is_null() {
+                return Ok((
+                    json!({"as": agent, "closes": job.task, "stopped": true, "text": "(Stopped before I started.)"}),
+                    "was stopped before answering",
+                ));
+            }
+            return Err(e.into());
         }
-        return Err(e.into());
-    }
+    };
+    // What the agent's extensions add to this turn. A switchboard that has none, or is older, says nothing of it.
+    let before = added(&started);
 
     // The agent was renamed or given new instructions, a new harness or a new model: begin again with those.
     if setup.changed.lock().unwrap().remove(agent) {
@@ -1026,9 +1031,11 @@ async fn turn(
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
             prompt = format!("{text}\n\n");
         }
+        prompt.push_str(&added(&startup));
         *session = Some(Session { harness: h, id, began_with, cmd });
     }
     let Session { harness, id, cmd, .. } = session.as_mut().unwrap();
+    prompt.push_str(&before);
     prompt.push_str(&format!("@{} says: {}", job.from, job.text));
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
@@ -1091,6 +1098,13 @@ fn signed_out(e: anyhow::Error, cmd: Option<&[String]>) -> anyhow::Error {
 
 /// The command for an agent's session: the harness its startup names, looked up among the known ones, or the
 /// runner's own. The name comes from the switchboard, so it is never run as a command.
+/// What the agent's extensions added to a reply of the switchboard's (`context`), as it goes before what the agent
+/// reads next: each text, then an empty line.
+fn added(reply: &Value) -> String {
+    let texts = reply["context"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str());
+    texts.map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("{t}\n\n")).collect()
+}
+
 fn harness(startup: &Value, default: &[String]) -> Result<Vec<String>> {
     match startup["harness"].as_str() {
         Some(name) => acp::known(name).with_context(|| {
@@ -1170,6 +1184,13 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn what_extensions_added_goes_before_the_message_each_with_an_empty_line_after() {
+        let reply = json!({"seq": 4, "context": [{"extension": "a", "text": " one \n"}, {"extension": "b", "text": ""}, {"extension": "c", "text": "two"}]});
+        assert_eq!(added(&reply), "one\n\ntwo\n\n");
+        assert_eq!(added(&json!({"seq": 4})), "", "an older switchboard, or no extension");
+    }
 
     fn args(line: &str) -> Args {
         Args(line.split_whitespace().map(str::to_owned).collect())

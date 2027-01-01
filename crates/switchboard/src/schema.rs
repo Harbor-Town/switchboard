@@ -237,6 +237,8 @@ diesel::table! {
         name -> Text,
         created_at -> Timestamptz,
         removed_at -> Nullable<Timestamptz>,
+        url -> Nullable<Text>,
+        secret -> Nullable<Text>,
     }
 }
 

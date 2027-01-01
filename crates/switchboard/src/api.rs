@@ -63,7 +63,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-use crate::{ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, audit, body, db, hash_token, new_token};
+use crate::{
+    ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, audit, body, db, extend, hash_token, new_token,
+};
 
 mod accounts;
 mod extensions;
@@ -108,6 +110,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task))
         .route("/v1/tasks/{id}/start", post(start_task))
+        .route("/v1/readable", post(extensions::readable))
+        .route("/v1/extensions/{id}/address", post(extensions::set_address))
         .route("/v1/tasks/{id}/steps", post(post_step))
         .route("/v1/tasks/{id}/deltas", post(post_delta))
         .route("/v1/tasks/{id}/stop", post(stop_task))
@@ -695,7 +699,14 @@ async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b)
         idempotency_key: None,
         body: body::json(body::Empty {}),
     };
-    Ok(Json(json!(append(&app, p.org, a).await?)))
+    let mut started = json!(append(&app, p.org, a).await?);
+    // What the agent's extensions add to this turn, for its runner to put before the message. A runner that does
+    // not know of it leaves it unread.
+    let added = extend::ask(&app, p.org, from.id, "before", json!({"task": id})).await;
+    if !added.is_empty() {
+        started["context"] = json!(added);
+    }
+    Ok(Json(started))
 }
 
 /// Ask a task's assignee to stop. The request is stored on the task, so a runner that is away finds it when it returns.
@@ -1350,9 +1361,13 @@ async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, 
 /// with the rendered layers.
 async fn startup(State(app): Ctx, p: Principal, Path(agent): Path<String>) -> Reply {
     let agent = sender(&app, p, Some(&agent)).await?;
-    Ok(Json(
-        json!({"handle": agent.handle, "name": agent.name, "instructions": agent.instructions, "harness": agent.harness, "model": agent.model}),
-    ))
+    let mut startup = json!({"handle": agent.handle, "name": agent.name, "instructions": agent.instructions, "harness": agent.harness, "model": agent.model});
+    // What the agent's extensions add to a new session, after its instructions.
+    let added = extend::ask(&app, p.org, agent.id, "startup", json!({})).await;
+    if !added.is_empty() {
+        startup["context"] = json!(added);
+    }
+    Ok(Json(startup))
 }
 
 #[derive(Deserialize)]

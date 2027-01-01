@@ -4,11 +4,13 @@
 //!   GET  /v1/extensions                      the org's extensions
 //!   POST /v1/extensions                      name one, and be given its first token (an org admin)
 //!   POST /v1/extensions/{id}/tokens          another token for it (an org admin)
+//!   POST /v1/extensions/{id}/address         say where it is asked, or that it is not (an org admin)
 //!   POST /v1/extensions/{id}/remove          remove it: its tokens stop working (an org admin)
 //!   POST /v1/tokens/revoke-all               with `extension`: stop every token of one at once (an org admin)
 //!   GET  /v1/extensions/agents               for the extension itself: the agents it is on for, with their settings
 //!   GET  /v1/agents/{id}/extensions          an agent's switches (its owner)
 //!   POST /v1/agents/{id}/extensions/{name}   switch one on or off for an agent, with settings (its owner)
+//!   POST /v1/readable                        for the extension itself: whether someone may read what it read
 //!
 //! An extension's token (`harbor_s_`) reads as the agents the extension is on for: `/v1/events`, `/v1/stream` and
 //! `/v1/tasks` give it what those agents may read, by the reading rule, and no other conversation or task. It sees
@@ -66,12 +68,24 @@ pub(super) struct NewExtension {
     name: String,
     /// How long its first token lasts.
     days: Option<i64>,
+    /// Where it is asked (src/extend.rs). Without one it only reads.
+    url: Option<String>,
+}
+
+/// What goes with each question to an extension: 256 random bits after a prefix that says what it is.
+fn new_secret() -> String {
+    format!("harbor_x_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn address(app: &App, url: &str) -> Result<String, ApiError> {
+    extend::address(app, url).map_err(|why| ApiError::new(422, why))
 }
 
 pub(super) async fn new_extension(State(app): Ctx, p: Principal, Json(b): Json<NewExtension>) -> Reply {
     admin_only(&app, p).await?;
     let name = extension_name(&b.name)?.to_owned();
     let expires_at = expiry(b.days)?;
+    let url = b.url.as_deref().map(|url| address(&app, url)).transpose()?;
     // The extension and its token are made even if the caller hangs up, so none is left without a token. One that
     // is, because making the token failed, is given one with `POST /v1/extensions/{id}/tokens`.
     audit::spawn(async move {
@@ -81,10 +95,87 @@ pub(super) async fn new_extension(State(app): Ctx, p: Principal, Json(b): Json<N
         let (token, t) = issue(&app, p.org, Who::Service(made.id), "", expires_at, None, Some(&p)).await?;
         let mut v = json!(made);
         v["token"] = issued(token, &t).0;
+        if let Some(url) = url {
+            let secret = new_secret();
+            db::set_extension_address(&app.pool, p.org, made.id, Some((&url, &secret))).await?;
+            (v["url"], v["secret"]) = (json!(url), json!(secret));
+        }
         Ok(Json(v))
     })
     .await
     .map_err(|e| ApiError::new(500, format!("making the extension stopped: {e}")))?
+}
+
+#[derive(Deserialize)]
+pub(super) struct Address {
+    /// Where it is asked, or null: it is asked nothing more.
+    url: Option<String>,
+}
+
+/// Say where an extension is asked. Each time, it is given a new secret, shown here once: the one before stops being
+/// sent.
+pub(super) async fn set_address(
+    State(app): Ctx,
+    p: Principal,
+    Path(extension): Path<String>,
+    Json(b): Json<Address>,
+) -> Reply {
+    admin_only(&app, p).await?;
+    let extension = id(&extension)?;
+    let url = b.url.as_deref().map(|url| address(&app, url)).transpose()?;
+    let secret = url.as_ref().map(|_| new_secret());
+    let set = db::set_extension_address(&app.pool, p.org, extension, url.as_deref().zip(secret.as_deref()))
+        .await?
+        .ok_or(ApiError::new(404, "no such extension"))?;
+    let mut v = json!(set);
+    if let Some(secret) = secret {
+        v["secret"] = json!(secret);
+    }
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Readable {
+    /// Whose reading is asked about: a person or an agent of the org.
+    actor: String,
+    /// What was read: a conversation, and the seq of something in it.
+    events: Vec<Read>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Read {
+    conversation: String,
+    seq: i64,
+}
+
+/// The most that one question to `/v1/readable` asks about.
+const READABLE_MAX: usize = 500;
+
+/// For an extension: whether someone may read what it read, by the reading rule, so that the rule is in one place.
+/// It is told of nothing it may not read itself: for that the answer is false, whoever is asked about.
+pub(super) async fn readable(State(app): Ctx, p: Principal, Json(b): Json<Readable>) -> Reply {
+    if !matches!(p.who, Who::Service(_)) {
+        return Err(ApiError::new(403, "only an extension asks this"));
+    }
+    if b.events.len() > READABLE_MAX {
+        return Err(ApiError::new(422, format!("at most {READABLE_MAX} at a time")));
+    }
+    let actor = id(&b.actor)?;
+    if !app.directory(p.org).await?.by_id.contains_key(&actor) {
+        return Err(no_one(actor));
+    }
+    let mut asked = Vec::with_capacity(b.events.len());
+    for e in &b.events {
+        if e.seq < 1 {
+            return Err(ApiError::new(422, "a seq is 1 or more"));
+        }
+        asked.push((id(&e.conversation)?, e.seq));
+    }
+    let mine = db::scope(&app.pool, p.org, readers(&app, p).await?).await?;
+    let theirs = db::scope(&app.pool, p.org, vec![actor]).await?;
+    let readable: Vec<bool> =
+        asked.into_iter().map(|(c, seq)| mine.reads(Some(c), seq, None) && theirs.reads(Some(c), seq, None)).collect();
+    Ok(Json(json!({"readable": readable})))
 }
 
 #[derive(Deserialize, Default)]

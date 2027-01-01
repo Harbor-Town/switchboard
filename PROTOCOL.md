@@ -480,6 +480,13 @@ of them.
   itself the next one with `POST /v1/tokens`, as any holder does.
 - `POST /v1/tokens/revoke-all {"extension": "<id>"}`, by an org admin: every token of its stops at once, and it
   stays with its switches and settings, for a new token from the route above.
+- `POST /v1/extensions/{id}/address {"url"}`, by an org admin: where the extension is asked (below), or with `null`
+  that it is not. → the extension, with a new `secret` (`harbor_x_…`), shown this once. `POST /v1/extensions` takes
+  `url` too. The address is https, and its origin is one that whoever runs the server listed
+  (`SB_EXTENSION_ORIGINS`); any other is refused with 422.
+- `POST /v1/readable {"actor": "<id>", "events": [{"conversation", "seq"}]}`, by the extension itself →
+  `{"readable": [true, …]}`, one for each, at most 500: whether that person or agent may read what is at that seq
+  of that conversation, by the reading rule. For what the extension may not read itself the answer is false.
 - `POST /v1/extensions/{id}/remove`, by an org admin: every token of its is revoked and it reads nothing more. Its
   name can be given again, to an extension that starts on for nobody.
 - `GET /v1/agents/{id}/extensions`, by the agent's owner → `{"extensions": [{"agent", "extension", "on",
@@ -499,6 +506,20 @@ answers `{"org", "extension", "name", "agents"}`.
 
 Where the server asks an issuer again (Sessions), an extension's token is not held to it, as no person answers for
 it. An org's admin made it, and can revoke it or remove the extension.
+
+**Asking an extension.** An extension with an address is asked two things about an agent it is on for, each a `POST`
+of JSON with `Authorization: Bearer <its secret>`:
+
+- `{url}/v1/before {"org", "agent", "task"}`, when one of the agent's turns starts (`POST /v1/tasks/{id}/start`);
+- `{url}/v1/startup {"org", "agent"}`, when the agent's runner starts it a new session
+  (`GET /v1/agents/{id}/startup`).
+
+It answers `{"text": "…"}`, of at most 32768 bytes, or no text. The reply to the runner then carries
+`"context": [{"extension": "<name>", "text": "…"}]`, by name, and the runner puts each text before what the agent
+reads: after its instructions in a new session, and before the message of a turn. With nothing added there is no
+`context`, and a runner that does not know of it leaves it unread. All of an agent's extensions are asked at once
+and given two seconds together. One that is slow, away, answers anything but 2xx, redirects or answers too much adds
+nothing, and the turn starts as it would without it.
 
 ### Admin
 

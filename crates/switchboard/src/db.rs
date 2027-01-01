@@ -70,6 +70,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0016_only_own_computers", include_str!("../../../migrations/0016_only_own_computers.sql")),
     ("0017_only_own_gaps", include_str!("../../../migrations/0017_only_own_gaps.sql")),
     ("0018_extensions", include_str!("../../../migrations/0018_extensions.sql")),
+    ("0019_extension_address", include_str!("../../../migrations/0019_extension_address.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -579,6 +580,62 @@ pub struct Extension {
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed_at: Option<DateTime<Utc>>,
+    /// Where it is asked, if it is (src/extend.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// What goes with each question. Shown once, to the admin who set the address.
+    #[serde(skip)]
+    pub secret: Option<String>,
+}
+
+/// Say where an extension is asked, with the secret its questions carry, or with None that it is not asked. None if
+/// the org has no such extension that is not removed.
+pub async fn set_extension_address(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+    address: Option<(&str, &str)>,
+) -> Result<Option<Extension>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let set: Option<Extension> = diesel::update(extension::table)
+            .filter(extension::organization_id.eq(org))
+            .filter(extension::id.eq(id))
+            .filter(extension::removed_at.is_null())
+            .set((extension::url.eq(address.map(|a| a.0)), extension::secret.eq(address.map(|a| a.1))))
+            .returning(Extension::as_returning())
+            .get_result(c)
+            .await
+            .optional()?;
+        if let Some(x) = &set {
+            let target = Some(("extension", Some(x.id), x.name.as_str()));
+            let detail = json!({"url": x.url});
+            record(c, Entry { org: Some(org), action: "extension.address_set", target, detail }).await?;
+        }
+        Ok(set)
+    })
+    .await
+}
+
+/// The extensions that are on for an agent and have an address: their names, addresses and secrets, by name.
+pub async fn asked(
+    pool: &Pool,
+    org: Uuid,
+    agent: Uuid,
+) -> Result<Vec<(String, String, String)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let rows: Vec<(String, Option<String>, Option<String>)> = agent_extension::table
+        .inner_join(extension::table.on(extension::id.eq(agent_extension::extension_id)))
+        .filter(agent_extension::organization_id.eq(org))
+        .filter(agent_extension::actor_id.eq(agent))
+        .filter(agent_extension::enabled.eq(true))
+        .filter(extension::removed_at.is_null())
+        .filter(extension::url.is_not_null())
+        .select((extension::name, extension::url, extension::secret))
+        .order(extension::name)
+        .load(&mut c)
+        .await?;
+    Ok(rows.into_iter().filter_map(|(name, url, secret)| Some((name, url?, secret?))).collect())
 }
 
 /// Name an extension in an org. None if one that is not removed already has the name.

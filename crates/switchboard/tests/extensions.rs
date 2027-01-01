@@ -169,3 +169,126 @@ async fn a_removed_extension_reads_nothing_more_and_its_name_is_free() {
     let (again, _) = extension(&org, "notes").await;
     assert_eq!(reads(&again).await, [] as [&str; 0]);
 }
+
+/// What a stand-in for an extension's own server was asked: the question, what came as its bearer, and the body.
+type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
+
+/// A stand-in for an extension's own server, on this machine. It answers each question with "notes for" and the
+/// question, or with a failure while `down` is set. Gives its origin.
+async fn service(asked: Asked, down: std::sync::Arc<std::sync::atomic::AtomicBool>) -> String {
+    use axum::extract::Path;
+    use axum::http::{HeaderMap, StatusCode};
+    let answer = move |Path(what): Path<String>, headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+        let (asked, down) = (asked.clone(), down.clone());
+        async move {
+            let bearer = headers["authorization"].to_str().unwrap().trim_start_matches("Bearer ").to_owned();
+            asked.lock().unwrap().push((what.clone(), bearer, body));
+            if down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            Ok(axum::Json(json!({"text": format!("notes for {what}")})))
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/v1/{what}", axum::routing::post(answer));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+#[tokio::test]
+async fn an_extension_with_an_address_is_asked_as_a_turn_and_a_session_start_and_its_answer_goes_to_the_runner() {
+    let asked = Asked::default();
+    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let origin = service(asked.clone(), down.clone()).await;
+    let org = switchboard::testing::TestServer::asking(&[&origin]).await.org("acme").await;
+    let (ada, bob) = (org.agent("ada").await, org.agent("bob").await);
+
+    // Only at an origin whoever runs the server listed, and never in the clear to another machine.
+    let new = |url: &str| org.me.post("/v1/extensions", json!({"name": "notes", "url": url}));
+    assert!(new("https://elsewhere.example").await.fails(422).contains("SB_EXTENSION_ORIGINS"));
+    assert!(new("http://elsewhere.example").await.fails(422).contains("https"));
+    assert!(new(&format!("{origin}/?a=1")).await.fails(422).contains("query"));
+    let made = new(&format!("{origin}/")).await.ok();
+    let (id, secret) = (made["id"].as_str().unwrap(), made["secret"].as_str().unwrap().to_owned());
+    assert_eq!(made["url"], json!(origin));
+    assert!(secret.starts_with("harbor_x_"));
+    let listed = org.me.get("/v1/extensions").await.ok();
+    assert_eq!((&listed["extensions"][0]["url"], &listed["extensions"][0]["secret"]), (&json!(origin), &Value::Null));
+
+    let start = async |agent: &str| {
+        let task = org.ask(agent, "hello").await;
+        (org.runner.post(&format!("/v1/tasks/{task}/start"), json!({"as": agent})).await.ok(), task)
+    };
+    // On for nobody, it is asked nothing.
+    assert_eq!(start(&ada).await.0.get("context"), None);
+    assert_eq!(asked.lock().unwrap().len(), 0);
+
+    switch(&org, &ada, "notes", json!({"on": true})).await;
+    let (started, task) = start(&ada).await;
+    assert_eq!(started["context"], json!([{"extension": "notes", "text": "notes for before"}]));
+    assert_eq!(started["kind"], json!("task.started"), "and the rest of the reply is as it was");
+    let startup = org.runner.get(&format!("/v1/agents/{ada}/startup")).await.ok();
+    assert_eq!(startup["context"], json!([{"extension": "notes", "text": "notes for startup"}]));
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            ("before".to_owned(), secret.clone(), json!({"org": org.id, "agent": ada, "task": task})),
+            ("startup".to_owned(), secret.clone(), json!({"org": org.id, "agent": ada})),
+        ]
+    );
+    // An agent it is not on for starts as it always did.
+    assert_eq!(start(&bob).await.0.get("context"), None);
+    assert_eq!(org.runner.get(&format!("/v1/agents/{bob}/startup")).await.ok().get("context"), None);
+
+    // An extension that fails adds nothing, and the turn starts.
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (started, _) = start(&ada).await;
+    assert_eq!((started.get("context"), &started["kind"]), (None, &json!("task.started")));
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // A new address is a new secret, and the one before is sent no more. A member does not set it.
+    let (member, member_id) = org.person("cy").await;
+    org.me.put(&format!("/v1/people/{member_id}/role"), json!({"role": "member"})).await.ok();
+    member.post(&format!("/v1/extensions/{id}/address"), json!({"url": origin})).await.fails(403);
+    let moved = org.me.post(&format!("/v1/extensions/{id}/address"), json!({"url": origin})).await.ok();
+    let next = moved["secret"].as_str().unwrap().to_owned();
+    assert_ne!(next, secret);
+    start(&ada).await;
+    assert_eq!(asked.lock().unwrap().last().unwrap().1, next);
+
+    // With no address it is asked nothing more, and still reads.
+    let before = asked.lock().unwrap().len();
+    let cleared = org.me.post(&format!("/v1/extensions/{id}/address"), json!({"url": null})).await.ok();
+    assert_eq!((cleared.get("url"), cleared.get("secret")), (None, None));
+    assert_eq!(start(&ada).await.0.get("context"), None);
+    assert_eq!(asked.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn an_extension_learns_who_may_read_what_it_read_and_nothing_of_what_it_may_not() {
+    let org = Org::new().await;
+    let (ada, bob) = (org.agent("ada").await, org.agent("bob").await);
+    let (notes, _) = extension(&org, "notes").await;
+    switch(&org, &ada, "notes", json!({"on": true})).await;
+    let (cy, cy_id) = org.person("cy").await;
+    let said = |sent: &Value| (sent["conversation"].clone(), sent["seq"].clone());
+    let (to_ada, at_ada) = said(&org.say(&ada, "to ada").await);
+    let (to_bob, at_bob) = said(&org.say(&bob, "to bob").await);
+    assert!(to_ada.is_string() && at_ada.is_i64(), "a post says where it went and its seq");
+
+    let ask = async |actor: &str| {
+        let events = json!([{"conversation": to_ada, "seq": at_ada}, {"conversation": to_bob, "seq": at_bob}]);
+        notes.post("/v1/readable", json!({"actor": actor, "events": events})).await.ok()["readable"].clone()
+    };
+    // `me` wrote both, and the extension reads only ada's: of bob's it is told nothing.
+    assert_eq!(ask(&org.me_id).await, json!([true, false]));
+    assert_eq!(ask(&ada).await, json!([true, false]));
+    // Cy is in neither conversation.
+    assert_eq!(ask(&cy_id).await, json!([false, false]));
+
+    let events = json!([{"conversation": to_ada, "seq": at_ada}]);
+    cy.post("/v1/readable", json!({"actor": cy_id, "events": events})).await.fails(403);
+    let events = json!([{"conversation": to_ada, "seq": 0}]);
+    notes.post("/v1/readable", json!({"actor": cy_id, "events": events})).await.fails(422);
+}
