@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use harbor_sdk::settings::StayAwake;
 
 /// How long a group has to end after it is asked to, before it is killed.
 #[cfg(unix)]
@@ -144,6 +145,49 @@ pub fn only_copy(id: &str) -> Result<std::fs::File> {
     Ok(file)
 }
 
+/// What keeps a Mac from sleeping until it is killed or this runner has ended: on its battery too (`-i`), or only on
+/// mains power (`-s`).
+fn caffeinate(how: &str) -> Option<std::process::Child> {
+    std::process::Command::new("/usr/bin/caffeinate")
+        .args([how, "-w", &std::process::id().to_string()])
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Keeps the machine awake as the settings say, whether or not a turn is running. On a Mac; elsewhere nothing is done.
+#[derive(Default)]
+pub struct Stay(Option<(StayAwake, Option<std::process::Child>)>);
+
+impl Stay {
+    pub fn now(&mut self, how: Option<StayAwake>) {
+        if self.0.as_ref().map(|(how, _)| *how) == how {
+            return;
+        }
+        self.end();
+        self.0 = how.map(|how| {
+            let option = match how {
+                StayAwake::Plugged => "-s",
+                StayAwake::Always => "-i",
+            };
+            (how, cfg!(target_os = "macos").then(|| caffeinate(option)).flatten())
+        });
+    }
+
+    fn end(&mut self) {
+        if let Some((_, Some(mut child))) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Stay {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 /// How many turns are running, and what keeps the machine awake for them.
 static AWAKE: Mutex<(usize, Option<std::process::Child>)> = Mutex::new((0, None));
 
@@ -155,11 +199,7 @@ pub fn awake() -> Awake {
     let mut awake = AWAKE.lock().unwrap();
     awake.0 += 1;
     if awake.0 == 1 && cfg!(target_os = "macos") {
-        awake.1 = std::process::Command::new("/usr/bin/caffeinate")
-            .args(["-i", "-w", &std::process::id().to_string()])
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .ok();
+        awake.1 = caffeinate("-i");
     }
     Awake
 }

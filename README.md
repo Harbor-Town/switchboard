@@ -213,7 +213,8 @@ harbor runner logout                                    # revoke the token and f
 - **Stopping.** A stopped runner (Ctrl-C, SIGTERM, a closed terminal) closes the tasks it was working as failed and
   takes every harness, and whatever those started, with it. Started with `--parent-pipe` it also ends when its
   standard input closes, which is how an app that starts it makes sure it never outlives the app. One copy of a
-  runner runs on a machine at a time. A Mac is kept awake while a task is being worked (`keep_awake`).
+  runner runs on a machine at a time. A Mac is kept awake while a task is being worked (`keep_awake`),
+  and between tasks too where `stay_awake` says so: `plugged` or `always`.
 - `runner --version --json` says the version, the protocol it speaks, where it keeps tokens and which sandbox this
   machine has.
 
