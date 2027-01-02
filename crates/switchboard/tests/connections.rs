@@ -294,6 +294,15 @@ async fn an_connection_learns_who_may_read_what_it_read_and_nothing_of_what_it_m
     assert_eq!(ask(&ada).await, json!([true, false]));
     // Cy is in neither conversation.
     assert_eq!(ask(&cy_id).await, json!([false, false]));
+    // Dee is in a group with ada, and then not in the org: she reads nothing there, old or new.
+    let (dee, dee_id) = org.person("dee").await;
+    let group = json!({"title": "shop", "members": [ada, dee_id]});
+    let group = org.me.post("/v1/conversations", group).await.ok()["conversation"].clone();
+    let sent = dee.post("/v1/messages", json!({"conversation": group, "text": "hello"})).await.ok();
+    let there = json!({"actor": dee_id, "events": [{"conversation": group, "seq": sent["seq"]}]});
+    assert_eq!(notes.post("/v1/readable", there.clone()).await.ok()["readable"], json!([true]));
+    org.me.post(&format!("/v1/people/{dee_id}/remove"), json!({})).await.ok();
+    assert_eq!(notes.post("/v1/readable", there).await.ok()["readable"], json!([false]));
 
     let events = json!([{"conversation": to_ada, "seq": at_ada}]);
     cy.post("/v1/readable", json!({"actor": cy_id, "events": events})).await.fails(403);
@@ -330,6 +339,7 @@ async fn an_agent_whose_owner_is_gone_is_read_by_no_connection_and_an_admin_swit
     org.me.post(&format!("/v1/people/{bob_id}/remove"), json!({})).await.ok();
     assert_eq!(reads(&notes).await, [] as [&str; 0]);
     assert_eq!(notes.get("/v1/me").await.ok()["agents"], json!([]));
+    assert_eq!(notes.get("/v1/connections/agents").await.ok()["agents"], json!([]));
 }
 
 #[tokio::test]
@@ -395,8 +405,11 @@ async fn mcp_server(asked: std::sync::Arc<std::sync::Mutex<Vec<Value>>>) -> Stri
                 }
                 "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
                 "tools/list" if body["params"]["cursor"].is_null() => json!({"nextCursor": "2", "tools": [
-                    {"name": "find_part", "description": "Look a part up", "inputSchema": schema, "_meta": {"x": 1}}]}),
-                "tools/list" => json!({"tools": [{"name": "not a name"}, {"name": "write_off"}]}),
+                    {"name": "find_part", "description": "Look a part up, not \\u0000", "inputSchema": schema, "_meta": {"x": 1}}]}),
+                // Its last page names itself as the next, and has one again.
+                "tools/list" => {
+                    json!({"nextCursor": "2", "tools": [{"name": "not a name"}, {"name": "write_off"}, {"name": "find_part"}]})
+                }
                 _ => json!({"content": [{"type": "text", "text": "12 in stock"}]}),
             };
             asked.lock().unwrap().push(body.clone());
@@ -407,7 +420,7 @@ async fn mcp_server(asked: std::sync::Arc<std::sync::Mutex<Vec<Value>>>) -> Stri
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let app = axum::Router::new().route("/mcp", axum::routing::post(answer));
+    let app = axum::Router::new().route("/mcp/", axum::routing::post(answer));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     origin
 }
@@ -418,7 +431,8 @@ async fn an_extensions_tools_are_called_for_an_agent_it_is_on_for_and_its_key_is
     let origin = mcp_server(asked.clone()).await;
     let org = switchboard::testing::TestServer::asking(&[&origin]).await.org("acme").await;
     let (ada, bob) = (org.agent("ada").await, org.agent("bob").await);
-    let url = format!("{origin}/mcp");
+    // As it was given, to the slash: it answers nowhere else.
+    let url = format!("{origin}/mcp/");
 
     // Looked at first. Nothing is kept of it.
     let look = async |body: Value| org.me.post("/v1/connections/look", body).await;
@@ -431,8 +445,7 @@ async fn an_extensions_tools_are_called_for_an_agent_it_is_on_for_and_its_key_is
     );
     look(json!({"kind": "extension", "url": "https://elsewhere.example/mcp"})).await.fails(422);
     let found = look(json!({"kind": "extension", "url": url, "key": "s3cret"})).await.ok();
-    let tools =
-        json!([{"name": "find_part", "description": "Look a part up"}, {"name": "write_off", "description": ""}]);
+    let tools = json!([{"name": "find_part", "description": "Look a part up, not \\u0000"}, {"name": "write_off", "description": ""}]);
     assert_eq!(found, json!({"title": "Stock room", "asks": [], "tools": tools}));
     assert_eq!(org.me.get("/v1/connections").await.ok()["connections"], json!([]));
 
@@ -462,6 +475,8 @@ async fn an_extensions_tools_are_called_for_an_agent_it_is_on_for_and_its_key_is
     assert_eq!(startup(&bob).await.get("tools"), None);
     let listed = org.me.get("/v1/connections").await.ok();
     assert_eq!(listed["connections"][0]["agents"], json!([ada]));
+    let refresh = format!("/v1/connections/{}/refresh", made["id"].as_str().unwrap());
+    assert_eq!(org.me.post(&refresh, json!({})).await.ok()["agents"], json!([ada]));
     for said in [&made, &offered, &listed] {
         assert!(!said.to_string().contains("s3cret"), "the key is in none of what is answered");
     }

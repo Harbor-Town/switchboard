@@ -526,9 +526,13 @@ impl Scope {
         self.stays.contains_key(&conversation)
     }
 
-    /// Whether any of these actors was ever in a conversation that any of those was in.
+    /// Whether any of these actors was ever in a conversation at the same time as any of those.
     pub fn meets(&self, others: &Self) -> bool {
-        self.stays.keys().any(|c| others.knows(*c))
+        let before = |joined: i64, left: Option<i64>| left.is_none_or(|left| joined < left);
+        self.stays.iter().any(|(c, mine)| {
+            let theirs = others.stays.get(c).into_iter().flatten();
+            theirs.into_iter().any(|(j, l)| mine.iter().any(|(mj, ml)| before(*j, *ml) && before(*mj, *l)))
+        })
     }
 
     /// The reading rule. Something passing has no seq (0) and is read by whoever is in the conversation now.
@@ -824,6 +828,14 @@ pub async fn remove_connection(
             .returning(Connection::as_returning())
             .get_result(c)
             .await?;
+        // What it was asked with goes now: nothing sends it again, and an extension's is a key to somewhere else. A
+        // module has an address and a secret, or neither.
+        let row = diesel::update(connection::table.filter(connection::id.eq(id)));
+        if gone.is_module() {
+            row.set((connection::url.eq(None::<String>), connection::secret.eq(None::<String>))).execute(c).await?;
+        } else {
+            row.set(connection::secret.eq(None::<String>)).execute(c).await?;
+        }
         let revoked = revoke_tokens_of(c, org, Who::Service(id)).await?;
         let target = Some((gone.kind.as_str(), Some(id), gone.name.as_str()));
         let detail = json!({"tokens_revoked": revoked.len()});
@@ -919,7 +931,10 @@ pub async fn switches(
         q = q.filter(agent_connection::actor_id.eq(agent));
     }
     if let Some(of) = of {
-        q = q.filter(agent_connection::connection_id.eq(of)).filter(agent_connection::enabled.eq(true));
+        q = q
+            .filter(agent_connection::connection_id.eq(of))
+            .filter(agent_connection::enabled.eq(true))
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(OWNER_IS_HERE));
     }
     Ok(q.load::<SwitchRow>(&mut c).await?.into_iter().map(switch).collect())
 }

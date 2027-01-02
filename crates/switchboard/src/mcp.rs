@@ -126,10 +126,13 @@ pub async fn look(url: &str, key: Option<&str>) -> Result<(Option<String>, Vec<V
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..PAGES_MAX {
-        let page = s.ask("tools/list", cursor.map_or_else(|| json!({}), |c| json!({"cursor": c}))).await?;
+        let page = s.ask("tools/list", cursor.as_ref().map_or_else(|| json!({}), |c| json!({"cursor": c}))).await?;
         tools.extend(page["tools"].as_array().into_iter().flatten().cloned());
-        cursor = page["nextCursor"].as_str().map(str::to_owned);
-        if cursor.is_none() {
+        let next = page["nextCursor"].as_str().map(str::to_owned);
+        // One that names the same page again has no more.
+        let over = next.is_none() || next == cursor;
+        cursor = next;
+        if over {
             break;
         }
     }

@@ -28,16 +28,6 @@ use super::*;
 /// holds them to twice that as it writes them, with a space after each colon and comma, which this can never reach.
 const SETTINGS_MAX: usize = 32768;
 
-/// Whether a string or a key anywhere in this holds a NUL, which the database cannot keep.
-fn has_nul(v: &Value) -> bool {
-    match v {
-        Value::String(s) => s.contains('\0'),
-        Value::Array(a) => a.iter().any(has_nul),
-        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
-        _ => false,
-    }
-}
-
 fn connection_name(s: &str) -> Result<&str, ApiError> {
     let ok = s.len() <= 32
         && s.starts_with(|c: char| c.is_ascii_lowercase())
@@ -65,6 +55,12 @@ fn listed(c: &db::Connection, on: Vec<Uuid>) -> Value {
     v["tools"] = brief(&c.tools);
     v["agents"] = json!(on);
     v
+}
+
+/// The agents one is on for.
+async fn on_now(app: &App, org: Uuid, connection: Uuid) -> Result<Vec<Uuid>, ApiError> {
+    let all = db::on_for(&app.pool, org).await?;
+    Ok(all.into_iter().filter(|(c, _)| *c == connection).map(|(_, agent)| agent).collect())
 }
 
 fn brief(tools: &Value) -> Value {
@@ -248,7 +244,7 @@ pub(super) async fn refresh(State(app): Ctx, p: Principal, Path(connection): Pat
     let key = c.secret.as_deref().filter(|_| !c.is_module());
     let found = outside::look(&app, &c.kind, url, key).await.map_err(|e| went_wrong(&c.title, e))?;
     let set = db::set_connection_tools(&app.pool, p.org, c.id, &found.tools).await?.ok_or_else(missing)?;
-    Ok(Json(listed(&set, Vec::new())))
+    Ok(Json(listed(&set, on_now(&app, p.org, set.id).await?)))
 }
 
 /// A connection that is on for an agent.
@@ -376,7 +372,7 @@ pub(super) async fn set_address(
     let set = db::set_connection_address(&app.pool, p.org, connection, url.as_deref().zip(secret.as_deref()))
         .await?
         .ok_or(ApiError::new(404, "this org has no such module"))?;
-    let mut v = listed(&set, Vec::new());
+    let mut v = listed(&set, on_now(&app, p.org, set.id).await?);
     if let Some(secret) = secret {
         v["secret"] = json!(secret);
     }
@@ -410,9 +406,9 @@ pub(super) async fn readable(State(app): Ctx, p: Principal, Json(b): Json<Readab
         return Err(ApiError::new(422, format!("at most {READABLE_MAX} at a time")));
     }
     let actor = id(&b.actor)?;
-    if !app.directory(p.org).await?.by_id.contains_key(&actor) {
+    let Some(there) = app.directory(p.org).await?.by_id.get(&actor).map(|a| a.removed_at.is_none()) else {
         return Err(no_one(actor));
-    }
+    };
     let mut asked = Vec::with_capacity(b.events.len());
     for e in &b.events {
         if e.seq < 1 {
@@ -430,7 +426,7 @@ pub(super) async fn readable(State(app): Ctx, p: Principal, Json(b): Json<Readab
         .into_iter()
         .map(|(c, seq)| match posted.get(&seq) {
             Some((Some(at), owner)) if *at == c => {
-                mine.reads(Some(c), seq, *owner) && theirs.reads(Some(c), seq, *owner)
+                there && mine.reads(Some(c), seq, *owner) && theirs.reads(Some(c), seq, *owner)
             }
             _ => false,
         })
@@ -524,7 +520,7 @@ pub(super) async fn set_agent_connection(
     }
     let name = connection_name(&name)?;
     if let Some(settings) = &b.settings
-        && (!settings.is_object() || settings.to_string().len() > SETTINGS_MAX || has_nul(settings))
+        && (!settings.is_object() || settings.to_string().len() > SETTINGS_MAX || crate::has_nul(settings))
     {
         return Err(ApiError::new(
             422,

@@ -73,6 +73,16 @@ pub struct Principal {
     pub good_until: DateTime<Utc>,
 }
 
+/// Whether a string or a key anywhere in this holds a NUL, which the database cannot keep.
+pub(crate) fn has_nul(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => s.contains('\0'),
+        serde_json::Value::Array(a) => a.iter().any(has_nul),
+        serde_json::Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
+}
+
 /// An org's people and agents, by id. Small, read on every post, so it is kept in memory. It is kept until an actor
 /// of the org changes: every change is announced to every instance (see `logged` in db.rs), which then drops it.
 pub struct Directory {

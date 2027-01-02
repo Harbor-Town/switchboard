@@ -5,6 +5,7 @@
 //! program is the only one told it, and it ends with the session.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -23,10 +24,13 @@ pub struct Tools {
     /// The task whose turn is under way, which a call is made for.
     task: Arc<Mutex<Option<String>>>,
     serving: tokio::task::JoinHandle<()>,
+    over: Arc<AtomicBool>,
 }
 
 impl Drop for Tools {
     fn drop(&mut self) {
+        // A connection still open outlives the port, so the word stops counting too.
+        self.over.store(true, Ordering::SeqCst);
         self.serving.abort();
     }
 }
@@ -38,6 +42,7 @@ struct Served {
     /// The tools of each connection, by its name.
     tools: HashMap<String, Value>,
     task: Arc<Mutex<Option<String>>>,
+    over: Arc<AtomicBool>,
 }
 
 impl Tools {
@@ -55,8 +60,15 @@ impl Tools {
         let mut names: Vec<String> = tools.keys().cloned().collect();
         names.sort();
         let (word, task) = (harbor_sdk::secret::word(), Arc::new(Mutex::new(None)));
-        let served =
-            Served { api: api.clone(), agent: agent.to_owned(), word: word.clone(), tools, task: task.clone() };
+        let over = Arc::new(AtomicBool::new(false));
+        let served = Served {
+            api: api.clone(),
+            agent: agent.to_owned(),
+            word: word.clone(),
+            tools,
+            task: task.clone(),
+            over: over.clone(),
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .context("could not open a port for the agent's tools")?;
@@ -65,7 +77,7 @@ impl Tools {
         let serving = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Some(Self { at, word, names, task, serving }))
+        Ok(Some(Self { at, word, names, task, serving, over }))
     }
 
     /// As ACP's `session/new` takes them.
@@ -95,7 +107,7 @@ async fn asked(
     Json(b): Json<Value>,
 ) -> Response {
     let given = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    if given != Some(&s.word) {
+    if given != Some(&s.word) || s.over.load(Ordering::SeqCst) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(tools) = s.tools.get(&connection) else { return StatusCode::NOT_FOUND.into_response() };

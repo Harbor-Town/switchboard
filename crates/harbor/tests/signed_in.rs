@@ -1116,7 +1116,9 @@ async fn outside() -> String {
     let screen = async |Json(b): Json<Value>| {
         let rows = match b["action"].as_str() {
             Some(_) => json!([]),
-            None => json!([{"id": "n1", "title": "Ann likes tea", "actions": [{"id": "forget", "title": "Forget"}]}]),
+            None => {
+                json!([{"id": "n1", "title": "Ann likes tea", "actions": [{"id": "forget", "title": "Forget", "asks": true}]}])
+            }
         };
         let tone = b["settings"]["tone"].as_str().unwrap_or("plain");
         Json(json!({"blocks": [
@@ -1168,8 +1170,14 @@ async fn what_agents_are_given_from_outside_is_added_switched_on_and_used() {
     said(&["connection", "set", "notes", "fox", "tone", "dry"], "", 0).await;
     let screen = said(&["connection", "show", "notes", "fox", "--at", "a b&c"], "", 0).await;
     assert!(screen.contains("Tone: dry") && screen.contains("screen a b&c"), "{screen}");
-    assert!(screen.contains("press notes n1 forget"), "{screen}");
-    let after = said(&["connection", "press", "notes", "fox", "notes", "n1", "forget"], "", 0).await;
+    assert!(screen.contains("Forget (cannot be taken back): press notes n1 forget --at 'a b&c'"), "{screen}");
+    // `true` is a word in a field, and a setting the screen does not have is none.
+    said(&["connection", "set", "notes", "fox", "tone", "true"], "", 0).await;
+    assert!(said(&["connection", "show", "notes", "fox"], "", 0).await.contains("Tone: true"));
+    said(&["connection", "set", "notes", "fox", "tome", "dry"], "", 1).await;
+    let press = ["connection", "press", "notes", "fox", "notes", "n1", "forget"];
+    assert!(said(&press, "", 1).await.contains("nothing was done"));
+    let after = said(&[&press[..], &["--yes"]].concat(), "", 0).await;
     assert!(after.contains("None.") && !after.contains("tea"), "{after}");
 
     said(&["connection", "off", "stock", "fox"], "", 0).await;

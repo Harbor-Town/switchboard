@@ -16,8 +16,8 @@ const CONNECTION: &str = "harbor connection add extension <name> <address> [--ke
      harbor connection refresh|remove <name>\n       \
      harbor connection on|off <name> <agent>\n       \
      harbor connection show <name> <agent> [--at <screen>]         what a module shows about an agent\n       \
-     harbor connection press <name> <agent> <list> <row> <action> [--at <screen>]\n       \
-     harbor connection set <name> <agent> <setting> <value>";
+     harbor connection press <name> <agent> <list> <row> <action> [--at <screen>] [--yes]\n       \
+     harbor connection set <name> <agent> <setting> <value> [--at <screen>]";
 
 /// What a module asks to do, in words.
 fn may(ask: &str) -> &str {
@@ -74,7 +74,8 @@ pub async fn connections(here: bool) -> Result<()> {
 }
 
 /// Print a screen. What can be pressed or set is printed with the ids to do it by.
-fn print(screen: &Value) {
+fn print(screen: &Value, at: Option<&str>) {
+    let at = at.map(|at| format!(" --at '{}'", shown(at).replace('\'', r"'\''"))).unwrap_or_default();
     if let Some(title) = screen["title"].as_str() {
         println!("{}\n", shown(title));
     }
@@ -99,8 +100,9 @@ fn print(screen: &Value) {
                     println!("  {} {}", say(&row, "date"), say(&row, "title"));
                     for a in list(&row, "actions") {
                         println!(
-                            "    {}: press {} {} {}",
+                            "    {}{}: press {} {} {}{at}",
                             say(&a, "title"),
+                            if a["asks"] == true { " (cannot be taken back)" } else { "" },
                             say(&b, "id"),
                             say(&row, "id"),
                             say(&a, "id")
@@ -142,12 +144,7 @@ pub async fn connection(mut args: Vec<String>, here: bool) -> Result<()> {
             if *kind == "module" {
                 println!("It reads only for agents it is switched on for, and what it reads leaves this switchboard.");
                 if !yes {
-                    if !std::io::stdin().is_terminal() {
-                        bail!("nothing was added. --yes agrees to this");
-                    }
-                    if !matches!(seat::ask("Add it? (yes or no)", "no")?.as_str(), "y" | "yes") {
-                        bail!("nothing was added");
-                    }
+                    agreed("Add it?", "nothing was added")?;
                 }
                 (body["asks"], body["server"]) = (found["asks"].clone(), json!(api.url()));
             }
@@ -175,15 +172,22 @@ pub async fn connection(mut args: Vec<String>, here: bool) -> Result<()> {
         }
         ["show", name, agent] => {
             let (org, path) = about(here, name, agent).await?;
-            // As a module named it, so every byte of it is written out.
-            let at = at.map(|at| at.bytes().map(|b| format!("%{b:02X}")).collect::<String>());
-            let at = at.map(|at| format!("?at={at}")).unwrap_or_default();
-            print(&org.api.get(&format!("{path}/screen{at}")).await.map_err(explained)?);
+            print(&screen(&org, &path, at.as_deref()).await?, at.as_deref());
         }
         ["press", name, agent, block, row, action] => {
             let (org, path) = about(here, name, agent).await?;
+            let now = screen(&org, &path, at.as_deref()).await?;
+            let lists = list(&now, "blocks");
+            let rows = lists.iter().filter(|b| b["id"] == *block).flat_map(|b| list(b, "rows"));
+            let mut actions = rows.filter(|r| r["id"] == *row).flat_map(|r| list(&r, "actions"));
+            let Some(it) = actions.find(|a| a["id"] == *action) else {
+                bail!("there is nothing like that on this screen. `harbor connection show` prints what there is");
+            };
+            if it["asks"] == true && !yes {
+                agreed(&format!("{} cannot be taken back. Go on?", shown(text(&it, "title"))), "nothing was done")?;
+            }
             let body = json!({"at": at, "block": block, "row": row, "action": action});
-            print(&org.api.post_once(&format!("{path}/screen"), &body).await.map_err(explained)?);
+            print(&org.api.post_once(&format!("{path}/screen"), &body).await.map_err(explained)?, at.as_deref());
         }
         ["set", name, agent, setting, value] => {
             let (org, path) = about(here, name, agent).await?;
@@ -194,10 +198,15 @@ pub async fn connection(mut args: Vec<String>, here: bool) -> Result<()> {
             let Some(now) = now.filter(|s| s["on"] == true) else { bail!("{name} is not on for that agent") };
             let mut settings = Some(now["settings"].clone()).filter(Value::is_object).unwrap_or(json!({}));
             // A switch is true or false; everything else a screen sets is text.
-            settings[*setting] = match *value {
-                "true" => json!(true),
-                "false" => json!(false),
-                value => json!(value),
+            let blocks = list(&screen(&org, &path, at.as_deref()).await?, "blocks");
+            let Some(block) = blocks.iter().find(|b| b["setting"] == *setting) else {
+                bail!("there is no setting {setting} on this screen. `harbor connection show` prints what there is");
+            };
+            settings[*setting] = match (text(block, "type"), *value) {
+                ("switch", "true" | "on") => json!(true),
+                ("switch", "false" | "off") => json!(false),
+                ("switch", _) => bail!("{setting} is on or off"),
+                (_, value) => json!(value),
             };
             org.api.post(&path, &json!({"on": true, "settings": settings})).await.map_err(explained)?;
             println!("{setting} is set");
@@ -205,6 +214,25 @@ pub async fn connection(mut args: Vec<String>, here: bool) -> Result<()> {
         _ => bail!("{CONNECTION}"),
     }
     Ok(())
+}
+
+/// Ask before something that waits for a yes. A script says it with `--yes`.
+fn agreed(question: &str, otherwise: &str) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!("{otherwise}. --yes agrees to this");
+    }
+    if !matches!(seat::ask(&format!("{question} (yes or no)"), "no")?.as_str(), "y" | "yes") {
+        bail!("{otherwise}");
+    }
+    Ok(())
+}
+
+/// One of a module's screens about an agent: the first, or the one named, as the module named it, so every byte of
+/// that is written out.
+async fn screen(org: &Org, path: &str, at: Option<&str>) -> Result<Value> {
+    let at = at.map(|at| at.bytes().map(|b| format!("%{b:02X}")).collect::<String>());
+    let at = at.map(|at| format!("?at={at}")).unwrap_or_default();
+    org.api.get(&format!("{path}/screen{at}")).await.map_err(explained)
 }
 
 /// The address of a connection as one agent has it.

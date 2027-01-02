@@ -72,6 +72,11 @@ grep -q 'audit log  entries older than 400d are deleted, once sent' "$out/audit"
 grep -q 'both ways: .* that$' "$out/audit" || fail "the plan does not say that both ways can be each entry twice" "$out/audit"
 sh "$installer" --dry-run --database-here --audit-stdout off --audit-webhook none --audit-keep forever >"$out/audit" 2>&1 || fail "a dry run taking the audit options back failed" "$out/audit"
 if grep -q 'audit log' "$out/audit"; then fail "the audit options could not be taken back" "$out/audit"; fi
+refused "a connection origin with a path" --connection-origins https://tools.example.com/mcp
+refused "a connection origin that is not https" --connection-origins https://a.example,http://b.example
+refused "a connection origin with a quote in it" --connection-origins 'https://a.example"'
+sh "$installer" --dry-run --database-here --connection-origins https://a.example,https://b.example:8443 >"$out/outside" 2>&1 || fail "a dry run with --connection-origins failed" "$out/outside"
+grep -q 'connected at https://a.example,https://b.example:8443' "$out/outside" || fail "the plan does not say where connections may be" "$out/outside"
 refused "a word for --telemetry that it does not know" --telemetry yes
 sh "$installer" --dry-run --database-here >"$out/usage" 2>&1 || fail "a dry run failed" "$out/usage"
 if grep -qi 'usage\|telemetry' "$out/usage"; then fail "a usage report is planned that nobody asked for" "$out/usage"; fi

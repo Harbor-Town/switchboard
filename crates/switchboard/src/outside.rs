@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::db::Connection;
-use crate::{App, db, mcp};
+use crate::{App, db, has_nul, mcp};
 
 /// The most a module's answer to one question can add, in bytes.
 pub const TEXT_MAX: usize = 32768;
@@ -51,7 +51,7 @@ pub struct Added {
 }
 
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
+    harbor_sdk::tls::http()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(CALL)
@@ -84,8 +84,14 @@ pub fn address(app: &App, url: &str) -> Result<String, String> {
             "this server calls nothing at {origin}: whoever runs it lists the origins it may (SB_CONNECTION_ORIGINS)"
         ));
     }
-    let kept = parsed.as_str().trim_end_matches('/').to_owned();
+    // An extension may answer at `/mcp/` and not at `/mcp`, so the path stays as it was given.
+    let kept = if parsed.path() == "/" { origin } else { parsed.into() };
     if kept.len() > 512 { Err("a connection's address is at most 512 characters".into()) } else { Ok(kept) }
+}
+
+/// Where a module answers this.
+fn route(url: &str, what: &str) -> String {
+    format!("{}/v1/{what}", url.trim_end_matches('/'))
 }
 
 /// An answer's bytes, if there are no more than this.
@@ -129,7 +135,7 @@ pub async fn look(app: &App, kind: &str, url: &str, key: Option<&str>) -> Result
             .unwrap_or(Err("it did not answer in time".into()))?;
         return Ok(Look { title, asks: Vec::new(), tools: tidy(&tools)? });
     }
-    let about = one(CLIENT.get(format!("{url}/v1/about")), ANSWER_MAX, LOOK).await?;
+    let about = one(CLIENT.get(route(&url, "about")), ANSWER_MAX, LOOK).await?;
     let asks = about["asks"].as_array().ok_or("there is no module at that address")?;
     let asks: Vec<String> = asks.iter().filter_map(|a| a.as_str().map(str::to_owned)).collect();
     if let Some(other) = asks.iter().find(|a| !ASKS.contains(&a.as_str())) {
@@ -144,9 +150,11 @@ fn tidy(tools: &[Value]) -> Result<Value, String> {
     let fits = |n: &str| {
         (1..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     };
+    let mut names = std::collections::HashSet::new();
     let kept: Vec<Value> = tools
         .iter()
-        .filter(|t| t["name"].as_str().is_some_and(fits))
+        // One of a name: a program refuses two.
+        .filter(|t| t["name"].as_str().is_some_and(|n| fits(n) && names.insert(n)))
         .map(|t| {
             let schema = Some(&t["inputSchema"]).filter(|s| s.is_object());
             let mut kept = json!({
@@ -165,12 +173,12 @@ fn tidy(tools: &[Value]) -> Result<Value, String> {
         return Err(format!("it has more tools than fit: at most {TOOLS_MAX}"));
     }
     // The database keeps no NUL.
-    if kept.to_string().contains("\\u0000") { Err("its tools are not text".into()) } else { Ok(kept) }
+    if has_nul(&kept) { Err("its tools are not text".into()) } else { Ok(kept) }
 }
 
 /// Tell a module that it was added. Whether it took it: one that does not is handed its token by a person.
 pub async fn added(url: &str, secret: &str, body: &Value) -> bool {
-    let told = CLIENT.post(format!("{url}/v1/added")).bearer_auth(secret).json(body).timeout(LOOK).send().await;
+    let told = CLIENT.post(route(url, "added")).bearer_auth(secret).json(body).timeout(LOOK).send().await;
     told.is_ok_and(|a| a.status().is_success())
 }
 
@@ -186,7 +194,7 @@ pub async fn ask(app: &App, org: Uuid, agent: Uuid, on: &[Connection], what: &st
         let said = async {
             address(app, url)?;
             // JSON can write a character as six, so an answer within the limit can be this long and no longer.
-            let ask = CLIENT.post(format!("{url}/v1/{what}")).bearer_auth(secret).json(body);
+            let ask = CLIENT.post(route(url, what)).bearer_auth(secret).json(body);
             let answer = one(ask, TEXT_MAX * 6 + 64, WAIT).await?;
             match answer["text"].as_str().map(str::trim) {
                 None | Some("") => Ok(None),
@@ -240,5 +248,5 @@ pub async fn screen(app: &App, c: &Connection, what: &str, body: &Value) -> Resu
 
 async fn question(url: &str, c: &Connection, what: &str, body: &Value, wait: Duration) -> Result<Value, String> {
     let secret = c.secret.as_deref().ok_or("it has no secret")?;
-    one(CLIENT.post(format!("{url}/v1/{what}")).bearer_auth(secret).json(body), ANSWER_MAX, wait).await
+    one(CLIENT.post(route(url, what)).bearer_auth(secret).json(body), ANSWER_MAX, wait).await
 }
