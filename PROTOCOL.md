@@ -660,6 +660,8 @@ it, and keeps nothing of it but the audit log's line that one was sent.
   key under AES-256-GCM with its tag. The AES key is HKDF-SHA256 with no salt over the X25519 secret of the two, its info
   being `harbor sealed 1`, the sender's public half and the lock, one after the other. The nonce is zeros, as no key is
   used twice. The associated data is `key <runner id> <name>`, so what was sealed for one runner and name opens for no other.
+- A runner can be started on a key that is lent to it: `HARBOR_LENT` in its environment names the variables that are, apart
+  by commas. While its owner keeps a key there under one of these names, it starts no harness with any of them.
 - The runner keeps it as if it had been given there and answers with the name it keeps it under, and with `set_there`:
   the harnesses that go on on what the runner was started with, which comes first. The one who sent it is answered only then: 409 if the
   runner is not connected or said no lock, 422 with the runner's `error`, 504 if it says nothing for 15 seconds.

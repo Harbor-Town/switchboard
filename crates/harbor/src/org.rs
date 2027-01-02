@@ -434,36 +434,25 @@ pub async fn key(mut args: Vec<String>, here: bool) -> Result<()> {
         (None, _) => bail!("say which computer with --computer: {}", names()),
     };
     let name = shown(text(it, "name"));
-    // Said before they are asked for a key. A switchboard from before this does not list what to seal one to.
-    let Some(lock) = it.get("lock") else {
-        bail!("this switchboard is too old to pass a key on. On {name} itself: harbor runner key set {called}");
-    };
-    if it["here"] != true {
-        bail!("{name} is not connected. Try again once it is");
-    }
-    let Some(lock) = lock.as_str() else {
-        bail!(
-            "Harbor on {name} is too old to be sent a key. There, run `harbor update`, or: harbor runner key set {called}"
-        );
-    };
-    let sealed = if set {
+    // Said before they are asked for a key.
+    takes_keys(it, called)?;
+    let key = if set {
         let key = harbor_sdk::secret::typed()?;
         if key.is_empty() {
             bail!("no key was given: it is read from standard input, as in `harbor key set {what} < key.txt`");
         }
-        Some(harbor_sdk::sealed::seal(lock, &key, &harbor_sdk::sealed::for_key(text(it, "id"), called))?)
+        Some(key)
     } else {
         None
     };
-    let path = format!("/v1/runners/{}/key", text(it, "id"));
-    let done = org.api.post_once(&path, &json!({"name": called, "sealed": sealed})).await.map_err(explained)?;
+    let done = send_key(&org.api, it, called, key.as_deref()).await?;
     let kept = shown(text(&done, "name"));
     let there: Vec<String> = list(&done, "set_there").iter().filter_map(|h| h.as_str()).map(shown).collect();
     match (set, there.is_empty()) {
         (true, true) => println!("{name} has your {kept}. Its agents take it up at their next task."),
         (false, true) => println!("{name} no longer keeps {kept}. Its agents go without it from their next task."),
         (_, false) => println!(
-            "{name} {} {kept}. But it was started with a key for {}, and goes on using that until it is started without it, as when a trial ends.",
+            "{name} {} {kept}. But it was started with a key for {}, and goes on using that until it is started without it.",
             if set { "has your" } else { "no longer keeps" },
             there.join(" and ")
         ),
@@ -473,6 +462,32 @@ pub async fn key(mut args: Vec<String>, here: bool) -> Result<()> {
         println!("If codex ran on it there, codex keeps a copy of its own: `codex logout` on {name} removes that.");
     }
     Ok(())
+}
+
+/// What a key for this computer, as the switchboard lists it, is sealed to. An error says why it takes none just now.
+pub fn takes_keys<'a>(computer: &'a Value, called: &str) -> Result<&'a str> {
+    let name = shown(text(computer, "name"));
+    // A switchboard from before this does not list what to seal one to.
+    let Some(lock) = computer.get("lock") else {
+        bail!("this switchboard is too old to pass a key on. On {name} itself: harbor runner key set {called}");
+    };
+    if computer["here"] != true {
+        bail!("{name} is not connected. Try again once it is");
+    }
+    lock.as_str().with_context(|| {
+        format!(
+            "Harbor on {name} is too old to be sent a key. There, run `harbor update`, or: harbor runner key set {called}"
+        )
+    })
+}
+
+/// Have a computer of theirs keep `key` under the name `called`, or with none, keep it no longer. Its answer.
+pub async fn send_key(api: &Client, computer: &Value, called: &str, key: Option<&str>) -> Result<Value> {
+    let (lock, id) = (takes_keys(computer, called)?, text(computer, "id"));
+    let sealed =
+        key.map(|key| harbor_sdk::sealed::seal(lock, key, &harbor_sdk::sealed::for_key(id, called))).transpose()?;
+    let sent = json!({"name": called, "sealed": sealed});
+    api.post_once(&format!("/v1/runners/{id}/key"), &sent).await.map_err(explained)
 }
 
 /// Have the site mail an invite the switchboard made. False if that email was mailed one a moment ago.
