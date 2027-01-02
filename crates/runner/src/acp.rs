@@ -148,6 +148,9 @@ impl Harness {
         for secret in SECRETS {
             command.env_remove(secret);
         }
+        for lent in crate::keys::lent_no_more() {
+            command.env_remove(lent);
+        }
         // A harness with a key runs on the key (`keys`), and is handed no plan's sign-in besides.
         if !given.plan {
             for plan in PLAN_TOKENS {

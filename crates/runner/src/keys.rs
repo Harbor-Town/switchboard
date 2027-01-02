@@ -227,8 +227,24 @@ fn marker() -> std::path::PathBuf {
     harbor_sdk::settings::dir().join("keys.changed")
 }
 
-fn in_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+/// What this runner's environment holds under `name`, but for what was lent (`LENT`) once that is over.
+pub fn in_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|_| !lent_no_more().iter().any(|n| n == name))
+}
+
+/// Names of variables this runner was started with that are another's, and only until its owner keeps a key here, of
+/// whatever provider: a trial's computer runs on Harbor's model until then.
+const LENT: &str = "HARBOR_LENT";
+
+/// The names in `LENT` whose time is over. Looked at each time, so that it holds from the next turn, and after a restart.
+pub fn lent_no_more() -> Vec<String> {
+    let lent = std::env::var(LENT).unwrap_or_default();
+    lent_over(&lent, || TITLES.iter().any(|(name, _, _)| matches!(load(name), Ok(Some(_)))))
+}
+
+fn lent_over(lent: &str, keeps_one: impl Fn() -> bool) -> Vec<String> {
+    let names: Vec<String> = lent.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect();
+    if names.is_empty() || !keeps_one() { Vec::new() } else { names }
 }
 
 /// Where the key called `name` is kept on this machine. Always in Harbor's own folder or the keychain, whatever
@@ -330,7 +346,7 @@ pub fn keep(word: &str, key: &str) -> Result<&'static str> {
 }
 
 /// The harnesses that go on on what this runner was started with, whatever it keeps under `name`: the environment comes
-/// first (`decide`). A trial's computer runs on the trial's until that is over.
+/// first (`decide`).
 /// `shared` is as in `decide_shared`, which looks at fewer names and starts no opencode.
 pub fn set_there(name: &str, shared: bool, env: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
     let set = |k: &&str| (!shared || SHARED_KEYS.contains(k)) && env(k).is_some_and(|value| gives_a_key(k, &value));
@@ -443,6 +459,14 @@ mod tests {
 
     fn held<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| set.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+    }
+
+    #[rstest]
+    #[case::nothing_was_lent("", true, &[])]
+    #[case::the_owner_keeps_none_yet("ANTHROPIC_API_KEY", false, &[])]
+    #[case::the_owner_keeps_one("ANTHROPIC_API_KEY, OPENCODE_CONFIG_CONTENT", true, &["ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"])]
+    fn what_was_lent_is_over_with_the_owners_first_key(#[case] lent: &str, #[case] keeps: bool, #[case] over: &[&str]) {
+        assert_eq!(lent_over(lent, || keeps), over);
     }
 
     /// With a key of its own in the environment a harness runs on that, and with none on what it is signed in to.

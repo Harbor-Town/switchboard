@@ -896,7 +896,8 @@ async fn an_account_is_deleted_only_once_its_name_is_typed() {
 }
 
 /// Harbor's site as a trial finds it: the first time no computer is ready, then it runs, and it ends when it is told to.
-async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<String>)>>) {
+/// Gives its address, what it says, and the token of the runner it lends.
+async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<String>)>>, String) {
     type Trial = Arc<Mutex<(Value, Vec<String>)>>;
     let admin = server.admin();
     let org = admin.post("/v1/admin/orgs", json!({"slug": "trial-1", "name": "Harbor trial"})).await.ok();
@@ -941,13 +942,118 @@ async fn trial_site(server: &TestServer) -> (String, Arc<Mutex<(Value, Vec<Strin
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (url, it)
+    (url, it, runner["token"].as_str().unwrap().to_owned())
+}
+
+/// Whoever paid is asked at their terminal for a key of theirs, of the provider they pick. It is not shown, only their
+/// computer can read it, and their agent goes on with what the site says goes with it. They are not asked again then.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn who_paid_for_a_trial_picks_a_provider_and_gives_a_key() {
+    use harbor_sdk::sealed::{Lock, for_key};
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::ptr::null_mut;
+
+    let server = TestServer::with_oidc().await;
+    let (url, site, runner) = trial_site(&server).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let tries = || {
+        let mut c = harbor(dir, &["try", "--no-browser"]);
+        c.env("HARBOR_SITE", &url);
+        c
+    };
+    let (code, said, err) = login(&server, tries(), "new@example.test", "").await;
+    assert_eq!(code, Some(0), "{said}{err}");
+    site.lock().unwrap().0["keys"] = json!({
+        "say": "Whose key?", "later": "Later, then.",
+        "choices": [
+            {"title": "Claude", "key": "ANTHROPIC_API_KEY", "harness": "claude"},
+            {"title": "A later one", "key": "WHO_KNOWS_KEY", "harness": "later"},
+            {"title": "OpenRouter", "key": "OPENROUTER_API_KEY", "harness": "opencode", "model": "openrouter/some/model"},
+        ],
+    });
+    let lock = Lock::new().unwrap();
+    let computer = harbor_sdk::testing::Caller::new(server.url(), &runner);
+    let mut stream = computer.stream_with_lock(&lock).await;
+    let me = harbor_sdk::Client::new(server.url(), &token(dir), None);
+    let agent = async || {
+        let all = me.get("/v1/directory").await.unwrap()["actors"].as_array().unwrap().clone();
+        let a = all.into_iter().find(|a| a["kind"] == "agent").unwrap();
+        (a["harness"].clone(), a["model"].clone())
+    };
+
+    // At a terminal, which is read on a thread of its own.
+    let terminal = || {
+        let (mut ours, mut theirs) = (0, 0);
+        assert_eq!(unsafe { libc::openpty(&mut ours, &mut theirs, null_mut(), null_mut(), null_mut()) }, 0);
+        let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+        let mut c = tries();
+        c.stdin(theirs.try_clone().unwrap()).stderr(theirs.try_clone().unwrap()).stdout(theirs);
+        let child = c.spawn().unwrap();
+        drop(c);
+        let keys = std::fs::File::from(ours);
+        let mut screen = keys.try_clone().unwrap();
+        let (tell, shown) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let mut some = [0; 1024];
+            while let Ok(n @ 1..) = screen.read(&mut some) {
+                let _ = tell.send(String::from_utf8_lossy(&some[..n]).into_owned());
+            }
+        });
+        (child, keys, shown)
+    };
+    async fn until(shown: &mut tokio::sync::mpsc::UnboundedReceiver<String>, said: &mut String, end: &str) {
+        while !said.contains(end) {
+            said.push_str(&shown.recv().await.unwrap_or_else(|| panic!("it ended with no {end:?}: {said}")));
+        }
+    }
+
+    // Later is an answer, and nothing is sent.
+    let (_child, mut keys, mut shown) = terminal();
+    let mut said = String::new();
+    until(&mut shown, &mut said, "Enter for later").await;
+    assert!(said.contains("1  Claude") && said.contains("2  OpenRouter") && !said.contains("A later one"), "{said}");
+    keys.write_all(b"\n").unwrap();
+    until(&mut shown, &mut said, "Later, then.").await;
+    assert_eq!(agent().await, (json!("opencode"), json!("anthropic/claude-haiku-5-5")));
+
+    // So they are asked the next time.
+    let (_child, mut keys, mut shown) = terminal();
+    let mut said = String::new();
+    until(&mut shown, &mut said, "Enter for later").await;
+    keys.write_all(b"7\n").unwrap();
+    until(&mut shown, &mut said, "from 1 to 2").await;
+    keys.write_all(b"2\n").unwrap();
+    until(&mut shown, &mut said, "Paste your OpenRouter API key").await;
+    keys.write_all(b"sk-or-mine\n").unwrap();
+    let e = stream.until(|e| e["kind"] == "runner.key").await;
+    let its = computer.get("/v1/me").await.ok()["runner"].as_str().unwrap().to_owned();
+    let sealed = e["body"]["sealed"].as_str().unwrap();
+    assert_eq!(lock.open(sealed, &for_key(&its, "OPENROUTER_API_KEY")).unwrap(), "sk-or-mine");
+    let path = format!("/v1/runner-keys/{}", e["body"]["id"].as_str().unwrap());
+    computer.post(&path, json!({"name": "OPENROUTER_API_KEY", "set_there": []})).await.ok();
+    until(&mut shown, &mut said, "@harbor runs on OpenRouter from now on").await;
+    assert!(!said.contains("sk-or-mine"), "{said}");
+    assert_eq!(agent().await, (json!("opencode"), json!("openrouter/some/model")));
+
+    // And not any more.
+    let (_child, mut keys, mut shown) = terminal();
+    let mut said = String::new();
+    until(&mut shown, &mut said, "Talking to @harbor").await;
+    until(&mut shown, &mut said, "\n> ").await;
+    keys.write_all(b"\x04").unwrap();
+    while let Some(more) = shown.recv().await {
+        said.push_str(&more);
+    }
+    assert!(!said.contains("Whose key?"), "{said}");
 }
 
 #[tokio::test]
 async fn a_stranger_tries_harbor_and_their_agent_is_there_the_next_time() {
     let server = TestServer::with_oidc().await;
-    let (url, site) = trial_site(&server).await;
+    let (url, site, _) = trial_site(&server).await;
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let tries = || {

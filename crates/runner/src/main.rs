@@ -831,7 +831,7 @@ async fn take_keys(api: Client, lock: Arc<Lock>, mut sent: mpsc::UnboundedReceiv
         let said = match &done {
             Ok(name) => {
                 say!("runner: its owner {} {name}", if set { "gave it" } else { "took away" });
-                json!({"name": name, "set_there": keys::set_there(name, shared, |k| std::env::var(k).ok())})
+                json!({"name": name, "set_there": keys::set_there(name, shared, keys::in_env)})
             }
             Err(e) => {
                 say!("runner: a key its owner sent was not taken: {e:#}");

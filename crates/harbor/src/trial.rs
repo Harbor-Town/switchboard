@@ -3,6 +3,9 @@
 //!
 //! What a trial is, and every word about it, is the site's. It answers with what to do `next` (`wait`, `talk` or `over`),
 //! what to `say`, and in how many seconds to ask `again`. A switchboard has no part in it.
+//!
+//! Once they have paid, the site has `keys` in its answer: the providers whose key the agent can run on from then on, each
+//! with the harness and the model that go with it. They are asked for one here, once each time, until their agent is on it.
 
 use std::time::{Duration, Instant};
 
@@ -11,8 +14,10 @@ use harbor_sdk::signin::{Answer, For, answer, machine, sign_in, who};
 use harbor_sdk::{Client, Error, secret, shown};
 use serde_json::{Value, json};
 
+use crate::org::send_key;
 use crate::person::take_flag;
 use crate::seat;
+use crate::talk::{Interrupts, Lines};
 
 const FOR_TRIAL: For = For {
     what: "To start your free trial",
@@ -186,6 +191,7 @@ pub async fn try_it(mut args: Vec<String>) -> Result<()> {
         ask_at: tokio::time::Instant::now() + pause(trial["again"].as_u64()),
         heard: trial,
         told: String::new(),
+        asked_key: false,
     };
     crate::talk::talk(&api, &id, Some(&mut notices)).await
 }
@@ -228,6 +234,8 @@ pub enum Note {
     Say(String),
     /// It is over, and nothing answers any more.
     Over(String),
+    /// Their agent is to have a key of theirs (`own_key`). With the site's answer.
+    Key(Value),
 }
 
 /// What the site has to say while they talk, asked for now and then.
@@ -241,6 +249,8 @@ pub struct Notices {
     heard: Value,
     /// What was said last: the same is not said twice.
     told: String,
+    /// They were asked for their key.
+    asked_key: bool,
 }
 
 impl Notices {
@@ -249,11 +259,15 @@ impl Notices {
         if self.heard["next"] == "over" {
             return Some(Note::Over(format!("\n{words}")));
         }
-        if words.is_empty() || words == self.told {
-            return None;
+        if !words.is_empty() && words != self.told {
+            self.told.clone_from(&words);
+            return Some(Note::Say(words));
         }
-        self.told.clone_from(&words);
-        Some(Note::Say(words))
+        if !self.asked_key && self.heard["keys"].is_object() {
+            self.asked_key = true;
+            return Some(Note::Key(self.heard.clone()));
+        }
+        None
     }
 
     /// Waits until there is something to say.
@@ -273,4 +287,83 @@ impl Notices {
             self.ask_at = tokio::time::Instant::now() + pause(self.heard["again"].as_u64());
         }
     }
+}
+
+/// Ask for the key their agent runs on from now on: whose it is, and the key itself. It goes to their computer sealed, and
+/// the agent is put on what goes with it. Somebody who wants to do it later is told how.
+pub async fn own_key(
+    api: &Client,
+    agent: &str,
+    trial: &Value,
+    lines: &mut Lines,
+    ctrl_c: &mut Interrupts,
+) -> Result<()> {
+    let keys = &trial["keys"];
+    // One this `harbor` has no name for could not be kept.
+    let choices: Vec<&Value> = keys["choices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["key"].as_str().is_some_and(harbor_sdk::keys::is_one) && c["title"].is_string())
+        .collect();
+    let dir = api.get("/v1/directory").await.map_err(seat::explained)?;
+    let now = dir["actors"].as_array().into_iter().flatten().find(|a| a["id"] == agent);
+    let lent = now.is_some_and(|a| a["harness"] == trial["agent"]["harness"] && a["model"] == trial["agent"]["model"]);
+    // On something else already, which was their own doing, here or elsewhere.
+    if !lent || choices.is_empty() {
+        return Ok(());
+    }
+    let title = |c: &Value| shown(c["title"].as_str().unwrap_or_default());
+    println!("\n{}", shown(keys["say"].as_str().unwrap_or("Whose API key is your agent to run on?")));
+    for (i, c) in choices.iter().enumerate() {
+        println!("  {:>2}  {}", i + 1, title(c));
+    }
+    // What was typed before the question is no answer to it.
+    while lines.try_recv().is_ok() {}
+    let later = || println!("{}", shown(keys["later"].as_str().unwrap_or("`harbor try` asks you again.")));
+    let choice = loop {
+        let Some(line) = answered("Its number, or Enter for later: ", lines, ctrl_c).await? else {
+            later();
+            return Ok(());
+        };
+        match line.parse::<usize>().ok().and_then(|n| choices.get(n.checked_sub(1)?)) {
+            Some(choice) => break *choice,
+            // Not said back: it may be the key already.
+            None => println!("Type a number from 1 to {}.", choices.len()),
+        }
+    };
+    let unseen = secret::Unseen::from_now();
+    let hint = if cfg!(unix) { " (it is not shown)" } else { "" };
+    let key = answered(&format!("Paste your {} API key{hint}: ", title(choice)), lines, ctrl_c).await;
+    drop(unseen);
+    println!();
+    let Some(key) = key? else {
+        later();
+        return Ok(());
+    };
+    let runners = api.get("/v1/runners").await.map_err(seat::explained)?;
+    let computer = runners["runners"].as_array().into_iter().flatten().find(|r| r["id"] == trial["runner"]);
+    let computer = computer.context("your computer is not in your space any more")?;
+    send_key(api, computer, choice["key"].as_str().unwrap_or_default(), Some(&key)).await?;
+    // An empty one is the harness's own choice.
+    let to = json!({"harness": choice["harness"], "model": choice["model"].as_str().unwrap_or_default()});
+    let it = api.post(&format!("/v1/agents/{agent}"), &to).await.map_err(seat::explained)?;
+    println!(
+        "@{} runs on {} from now on, with your key.",
+        shown(it["handle"].as_str().unwrap_or_default()),
+        title(choice)
+    );
+    Ok(())
+}
+
+/// Their answer, or None if they gave none: an empty line, Ctrl-C or Ctrl-D.
+async fn answered(ask: &str, lines: &mut Lines, ctrl_c: &mut Interrupts) -> Result<Option<String>> {
+    use std::io::Write;
+    print!("{ask}");
+    std::io::stdout().flush()?;
+    let line = tokio::select! {
+        line = lines.recv() => line,
+        _ = ctrl_c.recv() => None,
+    };
+    Ok(line.map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()))
 }

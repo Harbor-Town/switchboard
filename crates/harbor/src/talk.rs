@@ -122,9 +122,12 @@ struct Show {
 
 /// Ctrl-C, listened for from when this is called and not only from when it is waited on.
 #[cfg(unix)]
-type Interrupts = tokio::signal::unix::Signal;
+pub type Interrupts = tokio::signal::unix::Signal;
 #[cfg(windows)]
-type Interrupts = tokio::signal::windows::CtrlC;
+pub type Interrupts = tokio::signal::windows::CtrlC;
+
+/// What is typed, line by line.
+pub type Lines = mpsc::UnboundedReceiver<String>;
 
 fn interrupts() -> Result<Interrupts> {
     #[cfg(unix)]
@@ -388,6 +391,13 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
                         }
                     }
                     Note::Over(it) => over(&it, 0, terminal, &mut lines, &mut ctrl_c).await,
+                    Note::Key(trial) => {
+                        if terminal {
+                            own_key(api, &to.id, &trial, &mut lines, &mut ctrl_c).await;
+                            print!("\n> ");
+                            std::io::stdout().flush()?;
+                        }
+                    }
                 },
                 line = lines.recv() => break line,
             }
@@ -408,7 +418,7 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
             continue;
         }
         let said = Said { text: &text, group: None };
-        let mut note_due = None;
+        let (mut note_due, mut key_due) = (None, None);
         let done = {
             let mut turn = std::pin::pin!(turn(api, &to, &said, &show, &mut ctrl_c));
             loop {
@@ -420,6 +430,7 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
                     note = noted(&mut notices) => match note {
                         Note::Say(it) => note_due = Some(it),
                         Note::Over(it) => break Err(it),
+                        Note::Key(trial) => key_due = Some(trial),
                     },
                 }
             }
@@ -442,6 +453,16 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
             Err(e) if terminal => eprintln!("harbor: {}", shown(&format!("{e:#}"))),
             Err(e) => return Err(e),
         }
+        if let Some(trial) = key_due.filter(|_| terminal) {
+            own_key(api, &to.id, &trial, &mut lines, &mut ctrl_c).await;
+        }
+    }
+}
+
+/// Ask for the key their agent is to run on. What goes wrong with that does not end the talk: what they can ask is the same.
+async fn own_key(api: &Client, agent: &str, trial: &Value, lines: &mut Lines, ctrl_c: &mut Interrupts) {
+    if let Err(e) = crate::trial::own_key(api, agent, trial, lines, ctrl_c).await {
+        eprintln!("harbor: {}. `harbor try` asks you for the key again", shown(&format!("{e:#}")));
     }
 }
 
@@ -455,13 +476,7 @@ async fn noted(notices: &mut Option<&mut Notices>) -> Note {
 
 /// It is over, so there is nobody to talk to. At a terminal it waits for Enter: what they were typing would
 /// otherwise be the shell's next command. Not a return: the keyboard's thread may be in the middle of a read.
-async fn over(
-    said: &str,
-    code: i32,
-    terminal: bool,
-    lines: &mut mpsc::UnboundedReceiver<String>,
-    ctrl_c: &mut Interrupts,
-) -> ! {
+async fn over(said: &str, code: i32, terminal: bool, lines: &mut Lines, ctrl_c: &mut Interrupts) -> ! {
     println!("{said}");
     if terminal {
         println!("\nPress Enter to leave.");
