@@ -14,7 +14,7 @@
 //!                          which is this program run as `mock-harness --sign-in`. `mock-key` is offered and is a key
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
-//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, and `!spawn`, which starts a child that outlives the turn and gives its pid.
+//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!mark PATH`, which makes a folder an application on a Mac, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, and `!spawn`, which starts a child that outlives the turn and gives its pid.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -40,6 +40,14 @@ fn act(what: &str, server: &Value) -> Option<String> {
             Ok(()) => format!("took away {path}"),
             Err(e) => format!("could not take away {path}: {:?}", e.kind()),
         },
+        "mark" => {
+            // The bit that makes a folder an application to macOS.
+            let bit = format!("{}20{}", "0".repeat(16), "0".repeat(46));
+            match std::process::Command::new("xattr").args(["-wx", "com.apple.FinderInfo", &bit, path]).status() {
+                Ok(done) if done.success() => format!("marked {path}"),
+                _ => format!("could not mark {path}"),
+            }
+        }
         "spawn" => match std::process::Command::new("sleep").arg("300").spawn() {
             Ok(child) => format!("spawned {}", child.id()),
             Err(e) => format!("could not spawn: {e}"),

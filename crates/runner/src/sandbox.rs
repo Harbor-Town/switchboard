@@ -565,6 +565,12 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
         // Each of those itself stays where it is. What is there when the next session starts is opened to it, and a link put
         // in its place would open whatever that leads to.
         format!("(deny file-write-unlink file-write-create {})", literals(&writable)),
+        // Nor is one marked as an application, or whoever opens the folder starts it, out of here. There are two ways to.
+        format!("(deny file-write-finderinfo {})", literals(&writable)),
+        format!(
+            "(deny file-write-xattr (require-all (require-any {}) (xattr \"com.apple.FinderInfo\")))",
+            literals(&writable)
+        ),
         // Claude Code keeps its settings beside its folder, and replaces them through a copy next to it.
         format!("(allow file-write* (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
         format!("(deny {READ} file-write* {})", subpaths(&secrets())),

@@ -791,6 +791,10 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
             let said = ask(format!("!swap {}", its.display())).await;
             assert!(said.starts_with("could not take away"), "{said}");
         }
+        if cfg!(target_os = "macos") {
+            let said = ask(format!("!mark {}", agents().join(&fox).display())).await;
+            assert!(said.starts_with("could not mark"), "{said}");
+        }
     }
     std::fs::write(&elsewhere, "mine").unwrap();
     let said = ask(format!("!read {}", elsewhere.display())).await;
