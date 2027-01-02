@@ -1330,10 +1330,9 @@ async fn turn(
                 Some(why) if e.is::<acp::NoModel>() => e.context(keys::Told(why)),
                 _ => key_refused(signed_out(e, given.plan.then_some(&cmd[..])), &cmd, h.model.as_deref(), &given),
             })?;
-        let (mut preface, mut afresh) = (String::new(), false);
+        let mut preface = String::new();
         let instructions = startup["instructions"].as_str().unwrap_or_default();
-        if let Some(note) = fits.filter(|_| same) {
-            afresh = note.afresh;
+        let afresh = if let Some(note) = fits.filter(|_| same) {
             preface.push_str(REOPENED);
             match (note.told && note.instructions == instructions, instructions.is_empty()) {
                 (true, _) => {}
@@ -1342,12 +1341,13 @@ async fn turn(
                     preface.push_str(&format!("Your instructions are now these, and no others:\n\n{instructions}\n\n"))
                 }
             }
+            note.afresh
         } else {
             if !instructions.is_empty() {
                 preface = format!("{instructions}\n\n");
             }
-            afresh = h.reopens.is_some() && spoke_before(api, agent, &job.task).await;
-        }
+            h.reopens.is_some() && spoke_before(api, agent, &job.task).await
+        };
         if h.reopens.is_some() {
             let note = Note {
                 session: id.clone(),

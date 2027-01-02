@@ -996,8 +996,12 @@ async fn an_agent_whose_session_is_gone_says_that_it_starts_afresh() {
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    let env = [("MOCK_REMEMBERS", "resume")];
-    let mut first = runner(&org, &[], &env);
+    let dir = folder("afresh", &org);
+    let run = || {
+        let settings = json!({"version": 1, "sandbox": false});
+        runner_with_settings_and(&org, &dir, settings, &[], &[("MOCK_REMEMBERS", "resume")])
+    };
+    let mut first = run();
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     first.kill().await.unwrap();
     for file in std::fs::read_dir(agents().join(&fox)).unwrap().flatten() {
@@ -1005,7 +1009,7 @@ async fn an_agent_whose_session_is_gone_says_that_it_starts_afresh() {
             std::fs::remove_file(file.path()).unwrap();
         }
     }
-    let _again = runner(&org, &[], &env);
+    let _again = run();
     let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
     assert_eq!(
         said["text"],
