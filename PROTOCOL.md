@@ -521,7 +521,7 @@ server with none behaves as one that never heard of them.
 - `POST /v1/connections/look {"kind", "url", "key"?}`, by an org admin → `{"title", "asks", "tools"}`: what is at an
   address. Nothing is kept. 502 with why if there is nothing to be had there.
 - `POST /v1/connections {"kind", "name", "title"?, "url"?, "key"?, "asks"?, "days"?, "server"?}`, by an org admin →
-  the connection. A name is 1 to 32 lower-case letters, digits and hyphens, a letter first; 409 if the org has one of
+  the connection. A name is 1 to 32 lower-case letters, digits and hyphens, a letter first, and not `harbor`; 409 if the org has one of
   that name, of either kind. `key` is an extension's, sent to it as a bearer token and never shown again. `asks` is
   what the admin agreed that a module may do: 409 if the module asks for more by now. A module's answer has `token`,
   its first token as `POST /v1/tokens` answers, and with an address `secret` (`harbor_x_…`), both shown this once. With

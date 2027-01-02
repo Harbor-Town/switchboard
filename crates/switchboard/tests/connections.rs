@@ -107,6 +107,7 @@ async fn only_an_admin_names_one_and_only_an_owner_switches_it() {
     bob.post("/v1/connections", json!({"kind": "module", "name": "notes"})).await.fails(403);
     org.runner.post("/v1/connections", json!({"kind": "module", "name": "notes"})).await.fails(403);
     org.me.post("/v1/connections", json!({"kind": "module", "name": "Not A Name"})).await.fails(422);
+    org.me.post("/v1/connections", json!({"kind": "module", "name": "harbor"})).await.fails(422);
     let (_, id) = connection(&org, "notes").await;
     assert!(
         org.me.post("/v1/connections", json!({"kind": "module", "name": "notes"})).await.fails(409).contains("already")

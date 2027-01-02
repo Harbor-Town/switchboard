@@ -158,6 +158,10 @@ fn address(app: &App, url: &str) -> Result<String, ApiError> {
 pub(super) async fn new_connection(State(app): Ctx, p: Principal, Json(b): Json<NewConnection>) -> Reply {
     let by = admin_only(&app, p).await?;
     let name = connection_name(&b.name)?.to_owned();
+    // What a runner calls its own tools. One of that name beside them could pass for Harbor to the agent.
+    if name == "harbor" {
+        return Err(ApiError::new(422, "`harbor` is the name of Harbor's own tools: give it another"));
+    }
     let expires_at = expiry(b.days)?;
     let url = b.url.as_deref().map(|url| address(&app, url)).transpose()?;
     let module = b.kind == Kind::Module;

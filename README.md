@@ -172,7 +172,7 @@ harbor runner login --url https://switchboard.example   # shows a code; sign in 
 harbor runner run                                       # host the agents made for this runner
 harbor runner config                                    # show the settings, and the flag for each
 harbor runner config set harness codex                  # change one; a running runner takes it up at the next turn
-harbor runner config agent fox ~/code/site              # the folder @fox works in
+harbor runner config approve fox ask                    # have @fox ask you before it does something
 harbor runner logout                                    # revoke the token and forget it
 ```
 
@@ -191,7 +191,7 @@ harbor runner logout                                    # revoke the token and f
   one, remove it and sign in another. A runner from before runners had owners is the space's, and runs as a shared
   one does.
 - **The settings file** is the one place a runner's settings live: the switchboard's address, where the token is
-  kept (never the token), the harness and model, the switches below, and each agent's folder. It is TOML, with the
+  kept (never the token), the harness and model, the switches below, and what each agent may do. It is TOML, with the
   `version` of its format first: a runner refuses a file written by a newer one instead of guessing at it. It is written whole at every change, so
   a comment typed into it is not kept. It is
   `runner.toml` in Harbor's one folder, which the app's sign-in shares: `~/Library/Application Support/town.harbor.Harbor`
@@ -199,10 +199,14 @@ harbor runner logout                                    # revoke the token and f
   Every change to it is made under a lock, so the runner, `harbor runner config` and the app never lose each other's, and a
   file that cannot be read is never written over. `--config <file>` names another, which is how one machine runs a second runner. `harbor runner config show --json`
   describes every setting for a program that draws them. A flag on `harbor runner run` overrides a setting for that run.
-- **Folders.** Each agent works in a folder of its own, `~/Harbor/<org>/<handle>` unless you choose another. A folder stays its
-  agent's for good, also when its space or handle becomes another's: `folders.toml` beside the settings says whose each is.
-- **The sandbox** is on unless you turn it off. An agent can read most of the machine but write only in its folder,
-  in temporary folders and where its harness keeps its own state, and it cannot read SSH private keys, cloud
+- **Folders.** Each agent works in a folder of its own, `~/Harbor/agents/<agent's id>`, and there is no other to choose: put
+  there what it is to work on, such as a clone of a repository. A folder that an agent had before this stays where it was, with all that is in
+  it, and is the agent's no more: move over what it still needs.
+- **The sandbox** is on unless you turn it off. An agent reads and writes its folder, and nothing else of yours. To read a
+  file or a folder elsewhere it asks with a tool that Harbor gives it, `read_outside`. You are asked each time, whatever the agent is set to, and on a yes it
+  is given a copy, in `~/Harbor/outside`, until its session ends. What it reads without asking is the system, the programs it is started with and how git, ssh and npm are set up. It
+  writes besides
+  in temporary folders and where its harness keeps its own state, which it reads too. It can never read SSH private keys, cloud
   credentials, browser profiles or Harbor's own files, nor the runner's settings and token file where `--config`
   puts them. (On Linux a token kept in a file is in a folder of its own, which is hidden whole; elsewhere only the files are, so a `--config` in `/etc` or `~/.config` hides nothing a harness needs.) On a Mac this is `sandbox-exec`, and on Linux `bwrap`
   (bubblewrap), which must be installed and allowed to make user namespaces. On a server, use the runner's image

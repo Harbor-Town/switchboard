@@ -15,7 +15,7 @@
 //!   harbor runner --version [--json]
 //!
 //! A runner goes by its settings file (`harbor_sdk::settings`): which switchboard, where its token is kept, how its
-//! agents run, and the folder each works in. `harbor runner config` shows and edits it, and so does the Harbor app; a
+//! agents run, and what each may do. `harbor runner config` shows and edits it, and so does the Harbor app; a
 //! running runner reads it again when it changes. The flags of `run` override the file for that run and are never
 //! saved. Each agent works in a folder of its own, kept in the file by the agent's id; `--cwd` puts every agent in
 //! one folder for that run instead.
@@ -78,6 +78,7 @@ mod acp;
 mod conf;
 mod keys;
 mod login;
+mod outside;
 mod procs;
 mod sandbox;
 mod signin;
@@ -99,6 +100,7 @@ use tokio::sync::{mpsc, watch};
 
 use acp::{Harness, Update};
 use conf::Conf;
+use outside::{Outside, Reach};
 
 struct Args(Vec<String>);
 impl Args {
@@ -122,6 +124,12 @@ async fn main() -> Result<()> {
     }
     if args.0.first().is_some_and(|a| a == "run") && args.flag("--shell-env") {
         return Err(as_from_a_shell(args.value("--path-first")).await);
+    }
+    // Started by a harness, in its sandbox, as a server of its tools.
+    if let [what, port] = &args.0[..]
+        && what == "outside"
+    {
+        return outside::pass_on(port.parse()?).await;
     }
     // Before anything is read or started: what the runner holds is not for the agents it runs.
     sandbox::close_to_others()?;
@@ -440,7 +448,7 @@ async fn probe(
     );
     let plan = given.plan;
     let asked = plan.then(|| cmd.clone());
-    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, &[], plan)? } else { cmd };
+    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, None, &[], plan)? } else { cmd };
     let t0 = Instant::now();
     let mut h = Harness::spawn(&cmd, cwd, &given)?;
     h.trace = trace;
@@ -584,6 +592,7 @@ async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(),
 struct Job {
     task: String,
     from: String,
+    by: String,
     /// Whether a person asked, and not another agent.
     by_person: bool,
     text: String,
@@ -642,9 +651,12 @@ impl Drop for Answers {
 impl Setup {
     /// Whether this computer's owner reads the conversation this task is in, and so what its turn asks. Where that cannot
     /// be learnt now they are asked: a turn does not fail over it.
-    async fn owner_reads(&self, api: &Client, task: &str) -> bool {
+    async fn owner_reads(&self, api: &Client, job: &Job) -> bool {
         let Some(owner) = self.owner.lock().unwrap().clone() else { return false };
-        let Ok(task) = api.get(&format!("/v1/tasks/{task}")).await else { return true };
+        if job.by == owner {
+            return true;
+        }
+        let Ok(task) = api.get(&format!("/v1/tasks/{}", job.task)).await else { return true };
         let Ok(all) = api.get("/v1/conversations").await else { return true };
         all["conversations"].as_array().into_iter().flatten().any(|c| {
             c["id"] == task["conversation"] && c["members"].as_array().is_some_and(|m| m.contains(&json!(owner)))
@@ -891,8 +903,9 @@ impl Hosted {
     fn actor(&mut self, a: &Value, changed: bool) {
         if let Some((id, jobs)) = self.note(a, changed) {
             let handle = self.setup.name(&id);
-            // Its folder is chosen now, so that it can be seen and changed before its first turn.
-            match self.setup.conf.folder(&id, &handle) {
+            self.setup.conf.note(&id, &handle);
+            // Made now, so that what it is to work on can be put there before its first turn.
+            match self.setup.conf.folder(&id) {
                 Ok(folder) => say!("runner: hosting @{handle} in {}", folder.display()),
                 Err(e) => say!("runner: hosting @{handle}, whose folder is not ready: {e:#}"),
             }
@@ -962,13 +975,15 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             let opened = t["opened_seq"].as_i64().unwrap_or(0);
             let events = api.get(&format!("/v1/events?after={}&limit=1", opened - 1)).await?;
             let e = &events["events"][0];
-            let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
+            let by = e["actor"].as_str().unwrap_or_default().to_owned();
+            let from = hosted.setup.name(&by);
             // Only now that it can be worked: one whose message could not be read is read again at the next connect.
             seen.insert(task.clone());
             let _ = hosted.queues[id].send(Job {
                 task,
                 from,
-                by_person: hosted.setup.people.lock().unwrap().contains(e["actor"].as_str().unwrap_or_default()),
+                by_person: hosted.setup.people.lock().unwrap().contains(&by),
+                by,
                 text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                 interrupted: t["state"] == "running",
             });
@@ -1022,11 +1037,13 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             let (Some(assignee), Some(task)) = (open["assignee"].as_str(), open["task"].as_str()) else { continue };
             let Some(queue) = hosted.queues.get(assignee) else { continue };
             if seen.insert(task.to_owned()) {
-                let from = hosted.setup.name(e["actor"].as_str().unwrap_or_default());
+                let by = e["actor"].as_str().unwrap_or_default().to_owned();
+                let from = hosted.setup.name(&by);
                 let _ = queue.send(Job {
                     task: task.to_owned(),
                     from,
-                    by_person: hosted.setup.people.lock().unwrap().contains(e["actor"].as_str().unwrap_or_default()),
+                    by_person: hosted.setup.people.lock().unwrap().contains(&by),
+                    by,
                     text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                     interrupted: false,
                 });
@@ -1146,7 +1163,7 @@ async fn turn(
     // So do a folder or a setting changed since: the session begins again with what holds now, a moment ago included.
     setup.conf.reload();
     let now = setup.conf.now()?;
-    let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
+    let cwd = &setup.conf.folder(agent)?;
     // And a key kept or removed since, or the key its owner says a command line runs on: a harness holds what it was
     // started with.
     let shared = setup.shared.load(Ordering::Relaxed);
@@ -1170,15 +1187,18 @@ async fn turn(
         let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
         let cmd = harness(&startup, &acp::command(&now.harness))?;
         let given = keys::given(&cmd, whose)?;
+        let hidden = sandbox::own_files(setup.conf.file.as_deref(), &now.token);
+        // First, as it makes the folder for the copies, which the sandbox has to find there.
+        let reach = (now.sandbox && sandbox::keeps_in()).then(|| Reach::of(agent, &cmd, cwd, &hidden)).transpose()?;
+        let copies = reach.as_ref().map(|r| r.to.clone());
         let mut h = Harness::spawn(
-            &if now.sandbox {
-                sandbox::wrap(&cmd, cwd, &sandbox::own_files(setup.conf.file.as_deref(), &now.token), given.plan)?
-            } else {
-                cmd.clone()
-            },
+            &if now.sandbox { sandbox::wrap(&cmd, cwd, copies.as_deref(), &hidden, given.plan)? } else { cmd.clone() },
             cwd,
             &given,
         )?;
+        if let Some(reach) = reach {
+            h.outside = Some(Outside::open(reach).await?);
+        }
         h.clarifies = setup.takes_answers.load(Ordering::Relaxed);
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
         tokio::time::timeout(Duration::from_secs(60), h.initialize())
@@ -1208,6 +1228,9 @@ async fn turn(
             prompt = format!("{text}\n\n");
         }
         prompt.push_str(&added(&startup));
+        if h.outside.is_some() {
+            prompt.push_str(&outside::told(cwd));
+        }
         *session = Some(Session { harness: h, id, began_with, cmd, tools });
     }
     let Session { harness, id, cmd, tools, .. } = session.as_mut().unwrap();
@@ -1217,8 +1240,9 @@ async fn turn(
     // Each turn goes by what holds as it begins.
     harness.approve = now.approve(agent);
     let takes = setup.takes_answers.load(Ordering::Relaxed);
-    harness.owner_reads =
-        (harness.approve == Approve::Ask || !job.by_person) && setup.owner_reads(api, &job.task).await;
+    // Looked up only where something may be asked that the owner alone answers.
+    harness.owner_reads = (harness.approve == Approve::Ask || harness.outside.is_some() || !job.by_person)
+        && setup.owner_reads(api, job).await;
     harness.someone_reads = job.by_person || harness.owner_reads;
     let (_answers, answers) = takes.then(|| Answers::of(&setup.answers, &job.task)).unzip();
     harness.answers = answers;

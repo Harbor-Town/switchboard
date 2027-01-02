@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::outside::{Outside, Wanted};
 use anyhow::{Context, Result, bail};
 use harbor_sdk::settings::Approve;
 use serde_json::{Value, json};
@@ -61,11 +62,17 @@ pub enum Said {
     Nothing,
 }
 
+/// Who waits for an answer: the harness, by its own id for the request, or the tool it reads outside its folder with.
+enum To {
+    Harness(Value),
+    Tool(tokio::sync::oneshot::Sender<bool>),
+}
+
 /// What a harness asked and is waiting to hear.
 struct Asked {
-    /// The step's id for it, and the harness's own for the request.
+    /// The step's id for it.
     id: String,
-    request: Value,
+    to: To,
     /// What a permission request can be answered. None for a clarifying question.
     options: Option<Value>,
     until: tokio::time::Instant,
@@ -112,6 +119,8 @@ pub struct Harness {
     pub answers: Option<UnboundedReceiver<Answer>>,
     /// Tell the harness that it may ask clarifying questions (ACP's `elicitation`, as a form). Set before `initialize`.
     pub clarifies: bool,
+    /// How it reads what is outside its folder (`outside`), where a sandbox keeps it in. Set before `new_session`.
+    pub outside: Option<Outside>,
     /// Print every line in and out, for the probe.
     pub trace: bool,
     /// The ways to give it a key that the harness offered at initialize, and the one used, if any.
@@ -170,6 +179,7 @@ impl Harness {
             owner_reads: false,
             someone_reads: false,
             answers: None,
+            outside: None,
             clarifies: false,
             trace: false,
             auth_methods: Vec::new(),
@@ -200,6 +210,17 @@ impl Harness {
         self.send(json!({"jsonrpc": "2.0", "id": request, "result": result})).await
     }
 
+    async fn tell(&mut self, to: To, told: Value) -> Result<()> {
+        match to {
+            To::Harness(request) => self.answer(&request, told).await,
+            // It may have stopped waiting.
+            To::Tool(said) => {
+                let _ = said.send(told["outcome"]["optionId"] == "yes");
+                Ok(())
+            }
+        }
+    }
+
     /// Send a request and read until its answer, handling whatever the harness sends in between.
     pub async fn request(
         &mut self,
@@ -227,6 +248,7 @@ impl Harness {
         // Set once the harness has been told to cancel.
         let mut give_up: Option<tokio::time::Instant> = None;
         let mut asked: Vec<Asked> = Vec::new();
+        let mut outsides = 0;
         let limit = (method == "session/prompt").then(turn_limit);
         let (mut worked, mut since, mut waited) = (Duration::ZERO, tokio::time::Instant::now(), false);
         loop {
@@ -247,7 +269,7 @@ impl Harness {
                     let told = asked.iter().position(|a| a.id == ask).and_then(|i| Some((i, asked[i].told(&said)?)));
                     if let Some((i, told)) = told {
                         let it = asked.remove(i);
-                        self.answer(&it.request, told).await?;
+                        self.tell(it.to, told).await?;
                     }
                     continue;
                 }
@@ -256,8 +278,33 @@ impl Harness {
                     for it in asked.extract_if(.., |a| a.until <= now).collect::<Vec<_>>() {
                         unanswered(updates, &it.id, "expired");
                         if let Some(told) = it.told(&Said::Nothing) {
-                            self.answer(&it.request, told).await?;
+                            self.tell(it.to, told).await?;
                         }
+                    }
+                    continue;
+                }
+                // Asked of the owner whatever this agent's setting is: that is about what it does in its own folder.
+                Some(wanted) = wants(&mut self.outside), if updates.is_some() => {
+                    outsides += 1;
+                    let id = format!("outside-{id}-{outsides}");
+                    let options = json!([
+                        {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "no", "name": "Don't allow", "kind": "reject_once"},
+                    ]);
+                    let title = match wanted.folder {
+                        true => "Read a copy of this folder, with all that is in it",
+                        false => "Read a copy of this file",
+                    };
+                    let call = json!({"toolCallId": id, "title": title, "kind": "read", "locations": [{"path": wanted.path}]});
+                    if let Some(tx) = updates {
+                        let _ = tx.send(Update::Step(question(&id, &json!({"toolCall": call, "options": options}))));
+                    }
+                    if give_up.is_none() && self.answers.is_some() && self.owner_reads {
+                        let until = tokio::time::Instant::now() + answer_wait();
+                        asked.push(Asked { id, to: To::Tool(wanted.said), options: Some(options), until });
+                    } else {
+                        unanswered(updates, &id, "unreachable");
+                        let _ = wanted.said.send(false);
                     }
                     continue;
                 }
@@ -271,7 +318,8 @@ impl Harness {
                 // ACP: once a turn is cancelled, everything it asks that is still open is answered as cancelled.
                 for it in std::mem::take(&mut asked) {
                     unanswered(updates, &it.id, "cancelled");
-                    self.answer(&it.request, it.cancelled()).await?;
+                    let told = it.cancelled();
+                    self.tell(it.to, told).await?;
                 }
                 give_up = Some(tokio::time::Instant::now() + stop_grace());
                 continue;
@@ -284,6 +332,10 @@ impl Harness {
             }
             match (msg.get("method").and_then(Value::as_str), msg.get("id")) {
                 (None, Some(got)) if got.as_u64() == Some(id) => {
+                    // It did not wait to hear.
+                    for it in &asked {
+                        unanswered(updates, &it.id, "cancelled");
+                    }
                     if let Some(e) = msg.get("error") {
                         return Err(Refused { method: method.to_owned(), error: e.clone() }.into());
                     }
@@ -297,7 +349,12 @@ impl Harness {
                             let id = question_id(req);
                             let _ = tx.send(Update::Step(question(&id, &msg["params"])));
                             let until = tokio::time::Instant::now() + answer_wait();
-                            asked.push(Asked { id, request: req.clone(), options: Some(options.clone()), until });
+                            asked.push(Asked {
+                                id,
+                                to: To::Harness(req.clone()),
+                                options: Some(options.clone()),
+                                until,
+                            });
                             continue;
                         }
                         // Nobody who may answer reads this conversation: it is said and refused.
@@ -316,7 +373,7 @@ impl Harness {
                 (Some("elicitation/create"), Some(req)) if self.clarifies && clarifying(&msg["params"]) => {
                     let id = question_id(req);
                     let until = tokio::time::Instant::now() + answer_wait();
-                    let it = Asked { id, request: req.clone(), options: None, until };
+                    let it = Asked { id, to: To::Harness(req.clone()), options: None, until };
                     match updates {
                         _ if give_up.is_some() => self.answer(req, it.cancelled()).await?,
                         Some(tx) if self.answers.is_some() && self.someone_reads => {
@@ -336,7 +393,7 @@ impl Harness {
                 // It wants to know no more, as when the call it was about was dropped.
                 (Some("$/cancel_request"), None) => {
                     let gone = &msg["params"]["requestId"];
-                    for it in asked.extract_if(.., |a| a.request == *gone) {
+                    for it in asked.extract_if(.., |a| matches!(&a.to, To::Harness(request) if request == gone)) {
                         unanswered(updates, &it.id, "cancelled");
                     }
                 }
@@ -396,6 +453,9 @@ impl Harness {
                 .with_context(|| format!("the harness did not take an API key (`{method}`)"))?;
             self.signed_in_with = Some(method);
         }
+        // Harbor's own first: how it reads what is outside its folder.
+        let own = self.outside.iter().map(|o| &o.server);
+        let servers: Vec<&Value> = own.chain(servers.as_array().into_iter().flatten()).collect();
         let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), None).await?;
         let id = r["sessionId"].as_str().map(str::to_owned).context("session/new gave no sessionId")?;
         if let Some(model) = self.model.clone() {
@@ -445,6 +505,14 @@ impl Harness {
 async fn next(answers: &mut Option<UnboundedReceiver<Answer>>) -> Option<Answer> {
     match answers {
         Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next thing it wants from outside its folder, or never where it has no such tool.
+async fn wants(outside: &mut Option<Outside>) -> Option<Wanted> {
+    match outside {
+        Some(outside) => outside.wanted.recv().await,
         None => std::future::pending().await,
     }
 }

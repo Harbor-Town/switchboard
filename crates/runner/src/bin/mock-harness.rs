@@ -14,9 +14,7 @@
 //!                          which is this program run as `mock-harness --sign-in`. `mock-key` is offered and is a key
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
-//! `!write PATH`, `!read PATH`, `!ask`, which asks a clarifying question, `!spawn`, which starts a child that outlives
-//! the turn and gives its pid, `!tools`, which lists the tools of the MCP servers the session was given, and
-//! `!tool SERVER TOOL JSON`, which calls one.
+//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!mark PATH`, which makes a folder an application on a Mac, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, `!spawn`, which starts a child that outlives the turn and gives its pid, `!tools`, which lists the tools of the MCP servers it was given at an address, and `!tool SERVER TOOL JSON`, which calls one.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -39,7 +37,8 @@ fn mcp(server: &Value, method: &str, params: Value) -> Value {
 
 /// What `!tools` and `!tool` ask of the MCP servers.
 fn with_tools(what: &str, servers: &Value) -> Option<String> {
-    let servers = servers.as_array()?;
+    // Harbor's own is a program and has no address.
+    let servers: Vec<&Value> = servers.as_array()?.iter().filter(|s| s["url"].is_string()).collect();
     if what == "!tools" {
         let all = servers.iter().flat_map(|s| {
             let tools = mcp(s, "tools/list", json!({}))["tools"].as_array().cloned().unwrap_or_default();
@@ -56,7 +55,7 @@ fn with_tools(what: &str, servers: &Value) -> Option<String> {
 }
 
 /// Do what a `!` message asks, and say how it went.
-fn act(what: &str) -> Option<String> {
+fn act(what: &str, servers: &Value) -> Option<String> {
     let (verb, path) = what.strip_prefix('!')?.split_once(' ').unwrap_or((&what[1..], ""));
     Some(match verb {
         "cwd" => format!("cwd {}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()),
@@ -68,12 +67,49 @@ fn act(what: &str) -> Option<String> {
             Ok(_) => format!("read {path}"),
             Err(e) => format!("could not read {path}: {:?}", e.kind()),
         },
+        "outside" => outside(servers.as_array()?.iter().find(|s| s["name"] == "harbor")?, path),
+        "swap" => match std::fs::rename(path, "was").or_else(|_| std::fs::rename(path, "/tmp/was")) {
+            Ok(()) => format!("took away {path}"),
+            Err(e) => format!("could not take away {path}: {:?}", e.kind()),
+        },
+        "mark" => {
+            // The bit that makes a folder an application to macOS.
+            let bit = format!("{}20{}", "0".repeat(16), "0".repeat(46));
+            match std::process::Command::new("xattr").args(["-wx", "com.apple.FinderInfo", &bit, path]).status() {
+                Ok(done) if done.success() => format!("marked {path}"),
+                _ => format!("could not mark {path}"),
+            }
+        }
         "spawn" => match std::process::Command::new("sleep").arg("300").spawn() {
             Ok(child) => format!("spawned {}", child.id()),
             Err(e) => format!("could not spawn: {e}"),
         },
         _ => return None,
     })
+}
+
+/// Start the tool server it was given, and call its one tool.
+fn outside(server: &Value, path: &str) -> String {
+    let word = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    let mut child = std::process::Command::new(word(&server["command"]))
+        .args(server["args"].as_array().into_iter().flatten().map(word))
+        .envs(server["env"].as_array().into_iter().flatten().map(|e| (word(&e["name"]), word(&e["value"]))))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the tool server starts");
+    let (mut to, mut from) =
+        (child.stdin.take().unwrap(), std::io::BufReader::new(child.stdout.take().unwrap()).lines());
+    let mut call = |id: u32, method: &str, params: Value| -> Value {
+        writeln!(to, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        serde_json::from_str(&from.next().expect("an answer").unwrap()).unwrap()
+    };
+    call(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
+    let tool = call(2, "tools/list", json!({}))["result"]["tools"][0]["name"].clone();
+    let said = call(3, "tools/call", json!({"name": tool, "arguments": {"path": path}}));
+    let _ = child.kill();
+    let _ = child.wait();
+    word(&said["result"]["content"][0]["text"])
 }
 
 fn send(v: Value) {
@@ -185,7 +221,7 @@ fn main() {
                     .map(|a| format!("told {}", a.get("result").unwrap_or(&a["error"]["code"])))
                     .or_else(|| {
                         last.split_once(" says: ")
-                            .and_then(|(_, what)| with_tools(what, &servers).or_else(|| act(what)))
+                            .and_then(|(_, what)| with_tools(what, &servers).or_else(|| act(what, &servers)))
                     })
                     .unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
                 'words: for (n, word) in said.split_inclusive(' ').enumerate() {

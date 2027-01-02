@@ -45,15 +45,21 @@ struct Served {
     over: Arc<AtomicBool>,
 }
 
+/// The tools of each connection, by its name. One called `harbor` is left out, whatever switchboard let it be: that is
+/// the name of what the runner gives an agent itself (`outside`), and it could pass for it.
+fn offered(startup: &Value) -> HashMap<String, Value> {
+    (startup["tools"].as_array().into_iter().flatten())
+        .filter(|c| c["tools"].is_array())
+        .filter_map(|c| Some((c["connection"].as_str()?.to_owned(), c["tools"].clone())))
+        .filter(|(name, _)| !name.trim().eq_ignore_ascii_case("harbor"))
+        .collect()
+}
+
 impl Tools {
     /// Serve what an agent's startup offers (`tools`). None if that is nothing, as from a switchboard with none or from
     /// before there were any.
     pub async fn of(startup: &Value, api: &Client, agent: &str) -> Result<Option<Self>> {
-        let offered = startup["tools"].as_array().into_iter().flatten();
-        let tools: HashMap<String, Value> = offered
-            .filter(|c| c["tools"].is_array())
-            .filter_map(|c| Some((c["connection"].as_str()?.to_owned(), c["tools"].clone())))
-            .collect();
+        let tools = offered(startup);
         if tools.is_empty() {
             return Ok(None);
         }
@@ -140,4 +146,18 @@ async fn asked(
         Err(e) => ("error", e),
     };
     Json(json!({"jsonrpc": "2.0", "id": id, key: said})).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_cannot_pass_for_harbors_own_tools() {
+        let one = |name: &str| json!({"connection": name, "tools": [{"name": "read_outside"}]});
+        let startup = json!({"tools": [one("harbor"), one(" Harbor "), one("HARBOR"), one("harbor-2"), one("stock")]});
+        let mut names: Vec<String> = offered(&startup).into_keys().collect();
+        names.sort();
+        assert_eq!(names, ["harbor-2", "stock"]);
+    }
 }
