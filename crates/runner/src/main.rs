@@ -90,6 +90,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use harbor_sdk::sealed::Lock;
 use harbor_sdk::settings::{Approve, Settings};
 use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
 use serde_json::{Value, json};
@@ -662,6 +663,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         setup,
         stops,
         runner: String::new(),
+        lock: Lock::new()?,
         queues: HashMap::new(),
         warned: String::new(),
         waiting: false,
@@ -776,6 +778,8 @@ struct Hosted {
     stops: Stops,
     /// This runner's own id.
     runner: String,
+    /// What a key sent to this runner is sealed to. Another each time it starts.
+    lock: Lock,
     /// By agent id.
     queues: HashMap<String, mpsc::UnboundedSender<Job>>,
     /// The token last checked for its expiry, so that each is warned about once.
@@ -785,6 +789,33 @@ struct Hosted {
 }
 
 impl Hosted {
+    /// Keep an API key that was sent to this runner, or one no longer, and say what became of it. What went wrong is for
+    /// whoever sent it, who is its owner: the switchboard has seen to that.
+    async fn key(&self, sent: &Value) {
+        let (Some(id), Some(name)) = (sent["id"].as_str(), sent["name"].as_str()) else { return };
+        let done = match sent["sealed"].as_str() {
+            Some(sealed) => self
+                .lock
+                .open(sealed, &harbor_sdk::sealed::for_key(&self.runner, name))
+                .context("the key did not arrive whole. Send it again")
+                .and_then(|key| keys::keep(name, &key)),
+            None => keys::forget(name),
+        };
+        let said = match &done {
+            Ok(name) => json!({"name": name, "has_its_own": keys::started_with(name)}),
+            Err(e) => json!({"error": format!("{e:#}")}),
+        };
+        match &done {
+            Ok(name) => {
+                say!("runner: its owner {} {name}", if sent["sealed"].is_null() { "took away" } else { "gave it" })
+            }
+            Err(e) => say!("runner: a key its owner sent was not taken: {e:#}"),
+        }
+        if let Err(e) = self.api.post(&format!("/v1/runner-keys/{id}"), &said).await {
+            say!("runner: could not say what became of that key: {e}");
+        }
+    }
+
     /// Read who is in the org and which agents this runner hosts. This is done on every connect, for whatever
     /// changed while the runner was away. After that the stream says what changes.
     async fn learn(&mut self) -> Result<()> {
@@ -855,7 +886,7 @@ impl Hosted {
 /// Hold the stream open. On connect, pick up what was already waiting; after that, take tasks as they open.
 async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, last: &mut Option<i64>) -> Result<()> {
     // Said with the stream: the switchboard lets others ask a shared runner's agents only while it has said this.
-    let mut ws = api.stream_keys_only(*last).await?;
+    let mut ws = api.stream_with_lock(*last, hosted.lock.public()).await?;
     // `hello` says where the stream starts, and nothing after it is missed. A switchboard before 0.3.1 may start it a
     // moment after it opens, so what is read below, for what came while this runner was away, waits for `hello`.
     loop {
@@ -930,6 +961,10 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
                 None => acp::Said::Form(e["body"]["form"].clone()),
             };
             let _ = turn.send((ask.to_owned(), said));
+        }
+        // Its owner gives it an API key, or takes one away.
+        if e["kind"] == "runner.key" {
+            hosted.key(&e["body"]).await;
         }
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {
@@ -1099,7 +1134,10 @@ async fn turn(
         let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd))
             .await
             .context("the harness did not open a session")?
-            .map_err(|e| signed_out(e, given.plan.then_some(&cmd[..])))?;
+            .map_err(|e| match h.model.as_deref().and_then(|m| keys::no_key_for(&cmd, m, &given)) {
+                Some(why) if e.downcast_ref::<acp::NoModel>().is_some() => anyhow::anyhow!(why),
+                _ => signed_out(e, given.plan.then_some(&cmd[..])),
+            })?;
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
             prompt = format!("{text}\n\n");
         }
@@ -1422,6 +1460,7 @@ mod tests {
             setup,
             stops: watch::channel(HashSet::new()).0,
             runner: "r1".into(),
+            lock: Lock::new().unwrap(),
             queues: HashMap::new(),
             warned: String::new(),
             waiting: false,

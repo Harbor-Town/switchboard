@@ -19,8 +19,6 @@
 //! in PROTOCOL.md) works for everyone in it, and a plan is one person's: there a harness is started on an API key
 //! or not at all (`decide_shared`), and the agent says why not.
 
-use std::io::{IsTerminal, Read};
-
 use anyhow::{Context, Result, bail};
 use harbor_sdk::secret::{Kept, place};
 use harbor_sdk::settings::SHARED_KEYS;
@@ -285,6 +283,8 @@ fn named(word: &str) -> Result<&'static str> {
         .find(|(harness, _)| *harness == word.to_ascii_lowercase())
         .map(|(_, keys)| keys[0])
         .or_else(|| TITLES.iter().map(|(name, _, _)| *name).find(|name| *name == upper))
+        // And by whose it is, as in the name of a model.
+        .or_else(|| PROVIDERS.iter().find(|(whose, _)| *whose == word.to_ascii_lowercase()).map(|(_, names)| names[0]))
         .with_context(|| {
             format!(
                 "there is no key `{word}`; there are {}, and by name {}",
@@ -350,43 +350,62 @@ pub fn describe(env: impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Opt
     json!({"harnesses": harnesses, "keys": keys, "store": if harbor_sdk::secret::has_keychain() { "keychain" } else { "file" }})
 }
 
-/// The key on standard input: its first line that is not empty. A key is never an argument, which everyone on the
-/// machine can see.
-fn read_key() -> Result<String> {
-    if std::io::stdin().is_terminal() {
-        eprintln!("Paste the key and press Enter{}:", if cfg!(unix) { " (it is not shown)" } else { "" });
-        let mut line = String::new();
-        let read = unseen(|| std::io::stdin().read_line(&mut line));
-        eprintln!();
-        read?;
-        return Ok(line.trim().to_owned());
+/// Keep a key on this machine under what a person calls it, and say the name it is kept under.
+pub fn keep(word: &str, key: &str) -> Result<&'static str> {
+    let name = named(word)?;
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("that is not a key: a key is one word");
     }
-    let mut all = String::new();
-    std::io::stdin().take(64 * 1024).read_to_string(&mut all).context("the key on standard input is not text")?;
-    Ok(all.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned())
+    let store = store(name);
+    store.save(key).with_context(|| format!("could not keep the key in {store}"))?;
+    mark();
+    Ok(name)
 }
 
-/// Run `read` with the terminal not showing what is typed, so a pasted key stays out of its scrollback.
-#[cfg(unix)]
-fn unseen<T>(read: impl FnOnce() -> T) -> T {
-    // SAFETY: termios is plain data, and both calls are given a valid file descriptor and a pointer to it.
-    unsafe {
-        let mut was: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDIN_FILENO, &mut was) != 0 {
-            return read();
-        }
-        let mut quiet = was;
-        quiet.c_lflag &= !libc::ECHO;
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet);
-        let out = read();
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &was);
-        out
-    }
+/// Whether this runner was started with a key of this name, which comes before the one it keeps: a trial's computer runs on
+/// the trial's until that is over.
+pub fn started_with(name: &str) -> bool {
+    in_env(name).is_some_and(|v| gives_a_key(name, &v))
 }
 
-#[cfg(not(unix))]
-fn unseen<T>(read: impl FnOnce() -> T) -> T {
-    read()
+/// Keep it no longer.
+pub fn forget(word: &str) -> Result<&'static str> {
+    let name = named(word)?;
+    let store = store(name);
+    store.forget().with_context(|| format!("could not remove the key from {store}"))?;
+    mark();
+    Ok(name)
+}
+
+/// The providers whose models opencode names by these words before a `/`, and the keys it takes for each.
+const PROVIDERS: [(&str, &[&str]); 9] = [
+    ("anthropic", &["ANTHROPIC_API_KEY"]),
+    ("openai", &["OPENAI_API_KEY"]),
+    ("google", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+    ("openrouter", &["OPENROUTER_API_KEY"]),
+    ("groq", &["GROQ_API_KEY"]),
+    ("xai", &["XAI_API_KEY"]),
+    ("deepseek", &["DEEPSEEK_API_KEY"]),
+    ("mistral", &["MISTRAL_API_KEY"]),
+    ("opencode", &["OPENCODE_API_KEY"]),
+];
+
+/// What an agent answers when opencode does not have the model it is set to, because there is no key here for whose it
+/// is. None if that is not why: there is such a key, or it is nobody's this knows.
+pub fn no_key_for(cmd: &[String], model: &str, given: &Given) -> Option<String> {
+    if which(cmd) != Some("opencode") {
+        return None;
+    }
+    let (whose, _) = model.split_once('/')?;
+    let (_, names) = PROVIDERS.iter().find(|(p, _)| *p == whose)?;
+    let has = |name: &&str| started_with(name) || given.keys.iter().any(|(kept, _)| kept == name);
+    if names.iter().any(has) {
+        return None;
+    }
+    let title = TITLES.iter().find(|(name, _, _)| *name == names[0]).map_or(whose, |(_, title, _)| title);
+    Some(format!(
+        "I need an API key before I can go on. I am set to {model}, and this computer has no key for {title}. Whoever owns it can give it one from their own machine: `harbor key set {whose}`. To have me use another provider's model: `harbor set <my name> --model <provider/model>`"
+    ))
 }
 
 /// `harbor runner key [list [--json] | set NAME | remove NAME]`
@@ -423,26 +442,20 @@ pub fn command(words: &[String], json: bool) -> Result<()> {
             }
         }
         ["set", word] => {
-            let name = named(word)?;
-            let key = read_key()?;
+            // Said before they are asked for one.
+            named(word)?;
+            let key = harbor_sdk::secret::typed()?;
             if key.is_empty() {
                 bail!(
                     "no key was given: it is read from standard input, as in `harbor runner key set {word} < key.txt`"
                 );
             }
-            if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                bail!("that is not a key: a key is one word");
-            }
+            let name = keep(word, &key)?;
             let store = store(name);
-            store.save(&key).with_context(|| format!("could not keep the key in {store}"))?;
-            mark();
             println!("{name} is kept in {store}. Agents take it up at their next task.");
         }
         ["remove", word] => {
-            let name = named(word)?;
-            let store = store(name);
-            store.forget().with_context(|| format!("could not remove the key from {store}"))?;
-            mark();
+            let name = forget(word)?;
             println!("{name} is no longer kept on this machine. Agents go without it from their next task.");
         }
         _ => bail!("usage: harbor runner key [list [--json] | set <harness or name> | remove <harness or name>]"),
@@ -707,5 +720,23 @@ mod tests {
         );
         assert_eq!(describe(|_| None, |_| None)["harnesses"][3]["runs_on"], "free models");
         assert!(!d.to_string().contains("secret") && !d.to_string().contains("sk-"), "{d}");
+    }
+
+    #[test]
+    fn a_model_with_no_key_for_it_says_which_key_is_wanted() {
+        let cmd = known("opencode").unwrap();
+        let with = |name: &str| Given { keys: vec![(name.to_owned(), "k".to_owned())], ..Given::default() };
+        let said = no_key_for(&cmd, "xai/grok-5", &with("GROQ_API_KEY")).unwrap();
+        assert!(said.contains("harbor key set xai"), "{said}");
+        assert_eq!(no_key_for(&cmd, "xai/grok-5", &with("XAI_API_KEY")), None, "there is a key, so that is not why");
+        assert_eq!(no_key_for(&cmd, "somebody/else", &Given::default()), None);
+        assert_eq!(no_key_for(&known("claude").unwrap(), "xai/grok-5", &Given::default()), None);
+    }
+
+    #[test]
+    fn every_provider_is_a_word_for_its_key() {
+        for (whose, names) in PROVIDERS {
+            assert!(names.contains(&named(whose).unwrap()), "{whose}");
+        }
     }
 }

@@ -58,6 +58,9 @@ where each harness's key comes from, never the key, and `harbor runner key remov
 Keys screen does the same. opencode runs models of many providers, so it is handed every kept key it has a name
 for: `harbor runner key set openrouter_api_key` keeps one by its name, and `harbor runner key list --json` names them all.
 
+To give a key to a computer of yours that you are not sitting at: `harbor key set claude --computer <name>`, from any machine
+where you are signed in. It is sealed there, and only that computer can open it.
+
 A harness with no key runs on what it is signed in to itself on the machine: a Claude or ChatGPT plan, which is how a
 person's own computer mostly runs, with nothing to set up. Give Gemini a key: Google ended its sign-in for personal
 accounts, Google AI Pro and Ultra included, on June 18, 2026, and [names an API

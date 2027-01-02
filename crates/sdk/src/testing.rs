@@ -398,6 +398,12 @@ impl Caller {
         Self::reading(it.stream_keys_only(after).await.expect("the stream opens")).await
     }
 
+    /// `stream` from now, opened as a runner that says what an API key for it is sealed to.
+    pub async fn stream_with_lock(&self, lock: &crate::sealed::Lock) -> Stream {
+        let it = crate::Client::new(&self.url, &self.token, None);
+        Self::reading(it.stream_with_lock(None, lock.public()).await.expect("the stream opens")).await
+    }
+
     async fn reading(mut ws: crate::Stream) -> Stream {
         let (tx, frames) = tokio::sync::mpsc::unbounded_channel();
         // Read all the while, not only when the test asks for a frame: the socket answers a ping when it is read, and

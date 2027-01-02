@@ -27,6 +27,8 @@ pub struct Frame {
     pub conversation: Option<Uuid>,
     pub task_owner: Option<Uuid>,
     pub about: Option<Uuid>,
+    /// Nobody but this runner is sent it.
+    pub only: Option<Uuid>,
 }
 
 pub struct OrgHub {
@@ -98,7 +100,16 @@ impl Hub {
     /// goes to whoever is in that conversation now, and to the runner of the task's assignee; without one, to the org.
     pub fn passing(&self, org: Uuid, conversation: Option<Uuid>, task_owner: Option<Uuid>, json: String) {
         if let Some(h) = self.orgs.lock().unwrap().get(&org) {
-            let _ = h.tx.send(Frame { seq: 0, json: json.into(), conversation, task_owner, about: None });
+            let _ = h.tx.send(Frame { seq: 0, json: json.into(), conversation, task_owner, about: None, only: None });
+        }
+    }
+
+    /// Push something that is not stored to one runner alone.
+    pub fn to_runner(&self, org: Uuid, runner: Uuid, json: String) {
+        if let Some(h) = self.orgs.lock().unwrap().get(&org) {
+            let only = Some(runner);
+            let _ =
+                h.tx.send(Frame { seq: 0, json: json.into(), conversation: None, task_owner: None, about: None, only });
         }
     }
 }
@@ -122,6 +133,7 @@ async fn tail(pool: Pool, org: Uuid, hub: Arc<OrgHub>, mut cursor: i64) {
                             conversation: t.event.conversation_id,
                             task_owner: t.task_owner,
                             about: t.about(),
+                            only: None,
                         });
                     }
                     if !full {

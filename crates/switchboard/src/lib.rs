@@ -115,6 +115,25 @@ pub struct App {
     /// Counts the directories dropped, so a read that raced a change is not kept.
     dropped: AtomicU64,
     dms: Mutex<HashMap<(Uuid, Uuid), Uuid>>,
+    /// Whoever waits here to hear what became of a key they sent, by its id, and the runner it went to.
+    keys: Mutex<HashMap<Uuid, (Uuid, tokio::sync::oneshot::Sender<db::KeyDone>)>>,
+}
+
+/// See `App::await_key`.
+pub struct KeyAwaited {
+    pub done: tokio::sync::oneshot::Receiver<db::KeyDone>,
+    _over: KeyOver,
+}
+
+struct KeyOver {
+    app: Arc<App>,
+    key: Uuid,
+}
+
+impl Drop for KeyOver {
+    fn drop(&mut self) {
+        self.app.keys.lock().unwrap().remove(&self.key);
+    }
 }
 
 /// How long a token is trusted before it is read again. Revoking one is announced, so this only matters if the
@@ -177,6 +196,24 @@ fn token_shaped(token: &str) -> bool {
 }
 
 impl App {
+    /// Wait for what becomes of a key that is sent to `runner`. Begun before it is sent, so that no answer is missed, and
+    /// over when what is returned is dropped.
+    pub fn await_key(self: &Arc<Self>, key: Uuid, runner: Uuid) -> KeyAwaited {
+        let (tell, done) = tokio::sync::oneshot::channel();
+        self.keys.lock().unwrap().insert(key, (runner, tell));
+        KeyAwaited { done, _over: KeyOver { app: self.clone(), key } }
+    }
+
+    fn key_done(&self, it: db::KeyDone) {
+        let mut keys = self.keys.lock().unwrap();
+        // Any runner can say this of any key: only the one it went to is believed.
+        if keys.get(&it.id).is_some_and(|(runner, _)| *runner == it.runner)
+            && let Some((_, tell)) = keys.remove(&it.id)
+        {
+            let _ = tell.send(it);
+        }
+    }
+
     /// Who holds this token. Each request takes one from its caller's allowance.
     ///
     /// A wrong token is refused and nothing more: failures are not counted against the caller's address. Counting
@@ -543,6 +580,7 @@ impl App {
             directories: Mutex::default(),
             dropped: AtomicU64::new(0),
             dms: Mutex::default(),
+            keys: Mutex::default(),
         }
     }
 }
@@ -623,6 +661,11 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
                     app.hub.forget(org);
                 }
                 Heard::Token(id) => app.forget_token(id),
+                Heard::Key(it) => {
+                    let said = serde_json::json!({"kind": "runner.key", "body": {"id": it.id, "name": it.name, "sealed": it.sealed}});
+                    app.hub.to_runner(it.org, it.runner, said.to_string());
+                }
+                Heard::KeyDone(it) => app.key_done(it),
                 // Anything may have been announced while the connection was down, so nothing kept is trusted.
                 Heard::Listening => {
                     app.metrics.listens.fetch_add(1, Ordering::Relaxed);

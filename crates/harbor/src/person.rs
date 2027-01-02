@@ -229,6 +229,9 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     if cmd == "computer" {
         return crate::org::computer(args, here).await;
     }
+    if cmd == "key" {
+        return crate::org::key(args, here).await;
+    }
     if cmd == "account" {
         return crate::org::account(args).await;
     }

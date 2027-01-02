@@ -9,6 +9,7 @@
 
 pub mod commands;
 pub mod latest;
+pub mod sealed;
 pub mod secret;
 pub mod service;
 pub mod settings;
@@ -254,6 +255,13 @@ impl Client {
     /// (`keys_only` in PROTOCOL.md). Only a runner that does may say so: the switchboard takes its word.
     pub async fn stream_keys_only(&self, after: Option<i64>) -> Result<Stream, Error> {
         self.open(format!("?keys_only=true{}", after.map(|n| format!("&after={n}")).unwrap_or_default())).await
+    }
+
+    /// The same, and say what an API key for this runner is sealed to (`sealed::Lock`). A switchboard from before that
+    /// passes it over.
+    pub async fn stream_with_lock(&self, after: Option<i64>, lock: &str) -> Result<Stream, Error> {
+        let after = after.map(|n| format!("&after={n}")).unwrap_or_default();
+        self.open(format!("?keys_only=true&lock={lock}{after}")).await
     }
 
     async fn open(&self, query: String) -> Result<Stream, Error> {

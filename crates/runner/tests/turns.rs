@@ -1157,3 +1157,39 @@ async fn a_runner_told_to_slow_down_still_answers() {
 fn exe() -> std::path::PathBuf {
     harbor_sdk::testing::under_test("HARBOR_RUNNER", env!("CARGO_BIN_EXE_runner"))
 }
+
+/// Its owner sends a key from somewhere else, sealed: the runner keeps it as if it had been given it there, says so, and
+/// an agent's next turn begins anew with it. One that was sealed to another runner is not taken.
+#[tokio::test]
+async fn a_key_sent_from_elsewhere_is_kept_and_taken_up() {
+    use harbor_sdk::sealed::{for_key, seal};
+    let org = Org::new().await;
+    let dir = folder("sent-key", &org);
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let env = [("HARBOR_HOME", dir.to_str().unwrap()), ("HARBOR_TOKEN_STORE", "file")];
+    let _runner = runner(&org, &[], &env);
+    ask_and_wait(&org, &mut stream, &fox, "one").await;
+
+    let listed = org.me.get("/v1/runners").await.ok();
+    let lock = listed["runners"][0]["lock"].as_str().expect("it says its lock").to_owned();
+    let path = format!("/v1/runners/{}/key", org.runner_id);
+    let to =
+        |runner: &str| json!({"name": "claude", "sealed": seal(&lock, "sk-sent", &for_key(runner, "claude")).unwrap()});
+    assert_eq!(org.me.post(&path, to("another")).await.status, 422);
+    let kept = dir.join("key-ANTHROPIC_API_KEY");
+    let there = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .any(|f| f.unwrap().file_name().to_string_lossy().starts_with("key-ANTHROPIC_API_KEY"))
+    };
+    assert!(!there(), "{kept:?}");
+
+    assert_eq!(org.me.post(&path, to(&org.runner_id)).await.ok()["name"], "ANTHROPIC_API_KEY");
+    assert!(there());
+    let text = ask_and_wait(&org, &mut stream, &fox, "two").await["text"].as_str().unwrap().to_owned();
+    assert!(text.starts_with("Mock turn 1 "), "it began again: {text}");
+
+    org.me.post(&path, json!({"name": "claude"})).await.ok();
+    assert!(!there());
+}
