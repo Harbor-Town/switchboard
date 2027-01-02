@@ -709,7 +709,10 @@ fn the_runner_says_its_version_and_shows_its_settings() {
 
 #[cfg(unix)]
 fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+    // One that ended, and that the runner has not looked at since, is listed still, as a zombie.
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 #[cfg(unix)]
@@ -872,6 +875,53 @@ async fn a_stopped_runner_takes_its_harnesses_and_what_they_started_with_it(
     std::process::Command::new("kill").args([signal, &runner.id().unwrap().to_string()]).status().unwrap();
     assert_eq!(runner.wait().await.unwrap().code(), Some(code));
     assert!(gone(left_running).await, "what the harness started is stopped too");
+}
+
+/// A harness that ended between two turns is started anew for the next one, which does not fail over it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_harness_that_died_between_turns_is_started_again() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let _runner = runner(&org, &[], &[]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "!die").await["text"].as_str().unwrap().to_owned();
+    assert!(gone(said.strip_prefix("dying ").unwrap_or_else(|| panic!("{said}"))).await);
+    let said = ask_and_wait(&org, &mut stream, &fox, "again").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: again");
+}
+
+/// The first run of a harness downloads it, which can take minutes. Whoever asked does not wait for that to stop it.
+#[tokio::test]
+async fn a_turn_is_stopped_while_its_harness_is_still_starting() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let start = Hold::new();
+    let _runner = runner(&org, &[], &[("MOCK_START", start.path().to_str().unwrap())]);
+    let task = org.ask(&fox, "hello").await;
+    stream.until(|e| e["kind"] == "task.started" && e["task"] == task).await;
+    org.me.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.ok();
+    let body = stream.reply_to(&task).await["body"].clone();
+    assert_eq!((&body["stopped"], &body["failed"]), (&json!(true), &Value::Null), "{body}");
+    start.release();
+    let said = ask_and_wait(&org, &mut stream, &fox, "again").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: again");
+}
+
+/// An agent that was moved to another runner leaves nothing running here.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_harness_of_an_agent_moved_to_another_runner_is_stopped() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let _runner = runner(&org, &["--unrestricted"], &[]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "!spawn").await["text"].as_str().unwrap().to_owned();
+    let left_running = said.strip_prefix("spawned ").unwrap_or_else(|| panic!("{said}"));
+    let other = org.me.post("/v1/runners", json!({"name": "elsewhere"})).await.ok();
+    org.me.post(&format!("/v1/agents/{fox}"), json!({"runner": other["id"]})).await.ok();
+    assert!(gone(left_running).await);
 }
 
 /// The app starts its runner with `--parent-pipe` and holds the other end of its standard input. When the app goes,
@@ -1202,7 +1252,7 @@ async fn a_runner_whose_connection_died_unsaid_connects_again() {
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
     let (url, set, _) = line(org.url()).await;
-    let _runner = runner_at(&url, &org, &[], &[("HARBOR_QUIET_MS", "300")]);
+    let _runner = runner_at(&url, &org, &[], &[("HARBOR_QUIET_MS", "2000")]);
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     set.send(Line::Dead).unwrap();
     let said = ask_and_wait(&org, &mut stream, &fox, "two").await;

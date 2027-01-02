@@ -96,7 +96,7 @@ use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-use acp::{Harness, Update};
+use acp::{Harness, STARTS_IN, Update};
 use conf::Conf;
 use outside::{Outside, Reach};
 
@@ -933,6 +933,8 @@ impl Hosted {
             self.setup.people.lock().unwrap().insert(id.to_owned());
         }
         if a["runner"] != self.runner.as_str() {
+            // One that was moved to another runner: its worker ends, and its harness with it, once it is done here.
+            self.queues.remove(id);
             return None;
         }
         if self.queues.contains_key(id) {
@@ -1085,7 +1087,13 @@ async fn worker(
                 // which also closes the task, so they are not left waiting on a turn that will never finish.
                 say!("runner: @{handle} failed a turn: {e:#}");
                 session = None;
-                (json!({"as": agent, "closes": job.task, "failed": true, "text": failed_text(&e)}), "failed a turn for")
+                match stops.borrow().contains(&job.task) {
+                    true => (closing(&agent, &job.task, String::new(), true), "was stopped answering"),
+                    false => (
+                        json!({"as": agent, "closes": job.task, "failed": true, "text": failed_text(&e)}),
+                        "failed a turn for",
+                    ),
+                }
             }
         };
         // The runner is stopping and has closed this task itself.
@@ -1178,7 +1186,7 @@ async fn turn(
         now.model,
         keys::changed()
     );
-    if session.as_ref().is_some_and(|s| s.began_with != began_with) {
+    if session.as_mut().is_some_and(|s| s.began_with != began_with || s.harness.ended()) {
         *session = None;
     }
     let mut prompt = String::new();
@@ -1203,9 +1211,12 @@ async fn turn(
         // The runner's own model goes with its own harness.
         let its_own = keys::same_harness(&cmd, &acp::command(&now.harness));
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone().filter(|_| its_own));
-        tokio::time::timeout(Duration::from_secs(60), h.initialize())
-            .await
-            .context("the harness did not answer initialize")??;
+        tokio::select! {
+            done = tokio::time::timeout(STARTS_IN, h.initialize()) => {
+                done.context("the harness did not answer initialize")??;
+            }
+            _ = asked_to_stop(stops, &job.task) => bail!("it was stopped while its harness was starting"),
+        }
         let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd))
             .await
             .context("the harness did not open a session")?
@@ -1275,14 +1286,8 @@ async fn turn(
         }
         full
     });
-    let (mut asked, task) = (stops.clone(), job.task.clone());
-    let asked = async move {
-        if asked.wait_for(|s| s.contains(&task)).await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
     let awake = now.keep_awake.then(procs::awake);
-    let ended = harness.prompt(id, &prompt, &tx, asked).await;
+    let ended = harness.prompt(id, &prompt, &tx, asked_to_stop(stops, &job.task)).await;
     drop(awake);
     drop(tx);
     let full = relay.await?;
@@ -1300,6 +1305,13 @@ async fn turn(
         }
     };
     Ok((closing(agent, &job.task, full, stopped), if stopped { "was stopped answering" } else { "answered" }))
+}
+
+/// Finishes once someone asks this task to stop.
+async fn asked_to_stop(stops: &watch::Receiver<HashSet<String>>, task: &str) {
+    if stops.clone().wait_for(|s| s.contains(task)).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// What whoever asked is told of a turn that failed. What a harness said is in its own words, and the rest, which is for

@@ -5,6 +5,7 @@
 //!   MOCK_HOLD=FILE         type the first word of a reply, then wait until FILE exists before typing the rest. A
 //!                          test that must do something while a turn is under way holds it open so, and lets it
 //!                          go by making the file; nothing depends on how fast either side runs
+//!   MOCK_START=FILE        answer `initialize` only once FILE exists, like a harness that is still being downloaded
 //!   MOCK_TOOL=0            skip the tool call and the permission request
 //!   MOCK_IGNORE_CANCEL=1   go quiet and never answer when cancelled, like a harness that has hung
 //!   MOCK_SIGNED_OUT=1      refuse a session with ACP's "authentication required", like a harness with no key that
@@ -14,7 +15,7 @@
 //!                          which is this program run as `mock-harness --sign-in`. `mock-key` is offered and is a key
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
-//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!mark PATH`, which makes a folder an application on a Mac, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, and `!spawn`, which starts a child that outlives the turn and gives its pid.
+//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!mark PATH`, which makes a folder an application on a Mac, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, `!spawn`, which starts a child that outlives the turn and gives its pid, and `!die`, which gives its own and ends once the turn has.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -48,6 +49,7 @@ fn act(what: &str, server: &Value) -> Option<String> {
                 _ => format!("could not mark {path}"),
             }
         }
+        "die" => format!("dying {}", std::process::id()),
         "spawn" => match std::process::Command::new("sleep").arg("300").spawn() {
             Ok(child) => format!("spawned {}", child.id()),
             Err(e) => format!("could not spawn: {e}"),
@@ -92,6 +94,7 @@ fn main() {
         std::fs::write(sign_in.expect("MOCK_SIGN_IN"), "by its command").unwrap();
         return;
     }
+    let start = std::env::var_os("MOCK_START").map(std::path::PathBuf::from);
     let hold = std::env::var_os("MOCK_HOLD").map(std::path::PathBuf::from);
     let tool = std::env::var("MOCK_TOOL").map(|v| v != "0").unwrap_or(true);
     let ignore_cancel = std::env::var("MOCK_IGNORE_CANCEL").is_ok_and(|v| v == "1");
@@ -113,6 +116,9 @@ fn main() {
     while let Ok(msg) = lines.recv() {
         let id = msg["id"].clone();
         let reply = |result: Value| send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        while start.as_ref().is_some_and(|file| msg["method"] == "initialize" && !file.exists()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         match msg["method"].as_str() {
             Some("initialize") => reply(json!({
                 "protocolVersion": 1,
@@ -214,6 +220,9 @@ fn main() {
                     std::thread::sleep(Duration::from_secs(3600));
                 }
                 reply(json!({"stopReason": if cancelled { "cancelled" } else { "end_turn" }}));
+                if last.ends_with("!die") {
+                    return;
+                }
             }
             Some(_) if !id.is_null() => {
                 send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}}))
