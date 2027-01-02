@@ -59,8 +59,8 @@
 //!
 //! With `--shell-env` it first takes the variables of the person's login shell, for one that the system starts.
 //!
-//! A turn's reply closes its task, so the runner keeps trying to post it for `CLOSE_FOR`: through a switchboard that
-//! is busy, restarting or out of reach, and through a refused token while a new one may be saved. The reply carries a
+//! A turn's reply closes its task, so the runner keeps trying to post it for ten minutes through a switchboard
+//! that is busy or in trouble, for as long as it takes through one that is out of reach, and through a refused token while a new one may be saved. The reply carries a
 //! `idempotency_key`, so however many times it is sent it is stored once.
 //!
 //! The runner learns who is in the org from the stream. An `actor.changed` event for an agent it hosts starts a
@@ -90,7 +90,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use futures_util::StreamExt;
 use harbor_sdk::sealed::Lock;
 use harbor_sdk::settings::{Approve, Settings};
 use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
@@ -512,8 +511,14 @@ fn settings_poll() -> Duration {
         .map_or(Duration::from_secs(2), Duration::from_millis)
 }
 
-/// How long the runner keeps trying to post the reply that closes a task.
-const CLOSE_FOR: Duration = Duration::from_secs(600);
+/// How long the runner keeps trying to post the reply that closes a task to a switchboard that answers with trouble: ten
+/// minutes, or the milliseconds in HARBOR_CLOSE_FOR_MS, which the tests shorten.
+fn close_for() -> Duration {
+    std::env::var("HARBOR_CLOSE_FOR_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(600), Duration::from_millis)
+}
 
 /// How the runner ends when the switchboard turns its token down and it has no way to a new one: it was revoked or
 /// removed, and starting it again changes nothing. The app knows this number (`REFUSED` in its hosting).
@@ -545,8 +550,8 @@ fn refusal(e: &anyhow::Error) -> Option<&harbor_sdk::Error> {
     e.downcast_ref::<harbor_sdk::Error>().filter(|e| matches!(e, harbor_sdk::Error::Refused(_)))
 }
 
-/// Post the reply that closes a task, and keep trying for `CLOSE_FOR` while it may yet be taken, and for as long as
-/// it takes where the switchboard is only waiting on the issuer's word. The one who asked is waiting on it, and the
+/// Post the reply that closes a task, and keep trying for `patience` while it may yet be taken, and for as long as
+/// it takes where the switchboard is out of reach or only waiting on the issuer's word. The one who asked is waiting on it, and the
 /// turn's work is lost if it is dropped.
 ///
 /// Sending it again is safe: it carries a `idempotency_key`, and the switchboard stores one event for it however many times
@@ -568,8 +573,14 @@ async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(),
             (until, pause) = (Instant::now() + patience, Duration::from_secs(1));
             continue;
         }
+        // Nor is one for a switchboard that is out of reach, or restarting behind what passes requests on to it.
+        if matches!(e, Transport(_) | Status(502..=504, _)) {
+            tokio::time::sleep(pause).await;
+            (until, pause) = (Instant::now() + patience, (pause * 2).min(Duration::from_secs(15)));
+            continue;
+        }
         let worth_another_try = match &e {
-            // Busy, restarting, or out of reach.
+            // In trouble, or out of reach of a runner that is stopping.
             Status(429 | 500..=599, _) | Transport(_) => true,
             // `harbor rotate` may be about to save a new token; `post` reads the file again each time.
             Refused(_) => api.can_renew(),
@@ -943,7 +954,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
     // `hello` says where the stream starts, and nothing after it is missed. A switchboard before 0.3.1 may start it a
     // moment after it opens, so what is read below, for what came while this runner was away, waits for `hello`.
     loop {
-        let frame = ws.next().await.context("the switchboard closed the stream")??;
+        let frame = api.heard(&mut ws).await.map_err(anyhow::Error::msg)?;
         if let Some(refused) = harbor_sdk::refused(&frame) {
             return Err(refused.into());
         }
@@ -990,8 +1001,8 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         }
     }
 
-    while let Some(frame) = ws.next().await {
-        let frame = frame?;
+    loop {
+        let frame = api.heard(&mut ws).await.map_err(anyhow::Error::msg)?;
         // The token was revoked or expired while the stream was open.
         if let Some(refused) = harbor_sdk::refused(&frame) {
             return Err(refused.into());
@@ -1050,7 +1061,6 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             }
         }
     }
-    bail!("the switchboard closed the stream")
 }
 
 /// The ids of the tasks someone has asked to stop.
@@ -1082,7 +1092,7 @@ async fn worker(
         if setup.running.lock().unwrap().remove(&job.task).is_none() {
             continue;
         }
-        match close(&api, reply, CLOSE_FOR).await {
+        match close(&api, reply, close_for()).await {
             Ok(()) => say!("runner: @{handle} {how} @{} in {} ms", job.from, t0.elapsed().as_millis()),
             Err(e) => say!(
                 "runner: @{handle} could not post its reply to @{}, so task {} stays open until this runner is started again: {e}",
