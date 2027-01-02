@@ -55,6 +55,43 @@ async fn an_connection_reads_as_the_agents_it_is_on_for_and_no_others() {
 }
 
 #[tokio::test]
+async fn a_module_is_told_who_its_agents_are_only_with_leave_and_their_owner_always() {
+    let asked = Asked::default();
+    let origin = module(json!(["instructions"]), asked.clone()).await;
+    let org = switchboard::testing::TestServer::asking(&[&origin]).await.org("acme").await;
+    let (ada, bob) = (org.agent("ada").await, org.agent("bob").await);
+    let agent = format!("/v1/agents/{ada}");
+    org.me.post(&agent, json!({"instructions": "Runs the stock room."})).await.ok();
+
+    let new = json!({"kind": "module", "name": "told", "url": origin, "asks": ["instructions"]});
+    let made = org.me.post("/v1/connections", new).await.ok();
+    let told = Client::new(org.url(), made["token"]["token"].as_str().unwrap());
+    let (untold, _) = connection(&org, "untold").await;
+    switch(&org, &ada, "told", json!({"on": true})).await;
+    switch(&org, &ada, "untold", json!({"on": true})).await;
+    let served = async |c: &Client| c.get("/v1/connections/agents").await.ok()["agents"].clone();
+
+    let agents = served(&told).await;
+    assert_eq!(agents.as_array().unwrap().len(), 1, "only the agents it is on for, and not {bob}");
+    assert_eq!(agents[0]["instructions"], "Runs the stock room.");
+    assert_eq!(served(&untold).await[0].get("instructions"), None);
+
+    // Changed, it is told the new ones the next time it asks.
+    org.me.post(&agent, json!({"instructions": "Runs the shop."})).await.ok();
+    assert_eq!(served(&told).await[0]["instructions"], "Runs the shop.");
+
+    // Its owner reads them, and nobody else does: not another admin, not its runner here, not the module.
+    let read = format!("{agent}/instructions");
+    assert_eq!(org.me.get(&read).await.ok(), json!({"instructions": "Runs the shop."}));
+    let (other, other_id) = org.person("cy").await;
+    org.me.put(&format!("/v1/people/{other_id}/role"), json!({"role": "admin"})).await.ok();
+    for who in [&other, &org.runner, &told] {
+        who.get(&read).await.fails(403);
+    }
+    org.me.get(&format!("/v1/agents/{}/instructions", org.me_id)).await.fails(404);
+}
+
+#[tokio::test]
 async fn an_connections_stream_carries_an_agent_from_when_it_is_switched_on() {
     let org = Org::new().await;
     let ada = org.agent("ada").await;

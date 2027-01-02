@@ -25,6 +25,7 @@
 //!   DELETE /v1/conversations/{id}/members/{actor} remove someone from it, or leave it
 //!   PUT  /v1/conversations/{id}/read              say how far I have read
 //!   POST /v1/agents/{id}           change an agent's handle, name, instructions, harness or model (its owner)
+//!   GET  /v1/agents/{id}/instructions  an agent's instructions, to change them (its owner)
 //!   GET  /v1/agents/{id}/startup   what a runner starts that agent's session with
 //!
 //!   GET  /v1/tokens                my tokens; POST makes another, for moving to a new one
@@ -109,6 +110,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/conversations/{id}/read", put(mark_read))
         .route("/v1/agents", post(post_agent))
         .route("/v1/agents/{id}", post(update_agent))
+        .route("/v1/agents/{id}/instructions", get(agent_instructions))
         .route("/v1/agents/{id}/startup", get(startup))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task))
@@ -1486,6 +1488,19 @@ async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, 
             Err(ApiError::new(403, "only the agent's owner can change it"))
         }
         None => Err(ApiError::new(404, format!("no agent here has the id {agent}"))),
+    }
+}
+
+/// An agent's instructions as they are, for its owner to change. An admin of the org is not shown them: they may hold
+/// what its owner told it alone.
+async fn agent_instructions(State(app): Ctx, p: Principal, Path(agent): Path<String>) -> Reply {
+    let agent = id(&agent)?;
+    match app.actor(p.org, agent).await? {
+        Some(a) if a.kind == "agent" && a.removed_at.is_none() => match p.who {
+            Who::Person(person) if a.owner_id == Some(person) => Ok(Json(json!({"instructions": a.instructions}))),
+            _ => Err(ApiError::new(403, "an agent's instructions are shown to the person who owns it")),
+        },
+        _ => Err(ApiError::new(404, format!("no agent here has the id {agent}"))),
     }
 }
 

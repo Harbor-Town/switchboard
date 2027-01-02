@@ -50,6 +50,7 @@ You:
 Your space:
   harbor agent <handle> [--runner <name>]    make an agent on a runner of yours
   harbor set <handle>, rename <old> <new>    change an agent
+  harbor identity <agent> [<text> or -]      who an agent of yours is and what it is for; with text, change it
   harbor groups                              the groups you are in
   harbor group new|add|remove|leave <group>  make one, and change who is in it
   harbor computers                           the computers agents run on

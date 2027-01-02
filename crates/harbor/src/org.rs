@@ -311,6 +311,50 @@ pub async fn stop(mut args: Vec<String>, here: bool) -> Result<()> {
     failed.map_or(Ok(()), |e| Err(explained(e)))
 }
 
+/// `harbor identity <agent>`: who an agent of yours is and what it is for, as it reads it at the start of a session.
+/// With a text, or `-` and a text piped in, it is that from its next turn on.
+pub async fn identity(args: Vec<String>, here: bool) -> Result<()> {
+    const HOW: &str = "harbor identity <agent> [<text> or -]";
+    let (handle, new) = args.split_first().context(HOW)?;
+    // A slip such as `--help` is not who it is, and what was there would be gone.
+    let new = match new {
+        [dashes, text @ ..] if dashes == "--" => text,
+        [first, ..] if first.starts_with('-') && first != "-" => {
+            bail!("there is no {first} here: {HOW}. A text that starts with a dash goes after --")
+        }
+        new => new,
+    };
+    let org = Org::read(here).await?;
+    let agent = org.present(handle)?;
+    if agent["kind"] != "agent" {
+        bail!("{handle} is a person, and has no identity to give");
+    }
+    let path = format!("/v1/agents/{}", text(agent, "id"));
+    if new.is_empty() {
+        let now = org.api.get(&format!("{path}/instructions")).await.map_err(|e| match e {
+            Error::Status(404, _) => anyhow::anyhow!("this switchboard is too old to show it"),
+            e => explained(e),
+        })?;
+        match text(&now, "instructions") {
+            "" => eprintln!("it has none yet. `harbor identity {handle} <text>` gives it one"),
+            it => println!("{}", shown(it)),
+        }
+        return Ok(());
+    }
+    let new = if new == ["-"] {
+        let piped = std::io::read_to_string(std::io::stdin())?;
+        if piped.trim().is_empty() {
+            bail!("nothing was piped in, so it is as it was. `harbor identity {handle} ''` takes it away");
+        }
+        piped
+    } else {
+        new.join(" ")
+    };
+    org.api.post(&path, &json!({"instructions": new.trim_end()})).await.map_err(explained)?;
+    println!("changed. Its next turn starts a new session with it");
+    Ok(())
+}
+
 /// `harbor answer`: pass on an answer to what a turn asks, by the ids its `permission` step gave. For a script: a person
 /// answers in the app.
 pub async fn answer(args: Vec<String>, here: bool) -> Result<()> {

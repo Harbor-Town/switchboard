@@ -217,6 +217,9 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     if cmd == "group" {
         return crate::org::group(args, here).await;
     }
+    if cmd == "identity" {
+        return crate::org::identity(args, here).await;
+    }
     if cmd == "answer" {
         return crate::org::answer(args, here).await;
     }

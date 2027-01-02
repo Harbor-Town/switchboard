@@ -340,6 +340,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
 | `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. 403 unless the caller may put agents on that runner, see Runners and their owners. |
 | `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model`, `runner` | The agent, changed. For its owner. The id stays. `runner` moves it to another runner the caller may put agents on. |
+| `GET /v1/agents/{id}/instructions` | | `{"instructions"}`, for its owner alone, to read before changing them. Not for an org admin. An app calls them the agent's identity. |
 | `GET /v1/agents/{id}/startup` | | `{"handle", "name", "instructions", "harness", "model"}`. For the runner that hosts the agent. |
 | `POST /v1/conversations` | `title`, `members` (ids) | `{"conversation": "<uuid>"}`. The caller is a member too. `422` for a title that breaks the rule above; `409` if a group in the org already has it. |
 | `GET /v1/conversations` | | `{"conversations": [...]}`, oldest first: those the caller is or was in, see Conversations. |
@@ -506,9 +507,9 @@ What an org's agents are given from outside. There are two kinds:
 - an **extension** is an MCP server (streamable HTTP): an address with a list of tools. This server calls them for an
   agent, and tells the extension the tool and its arguments and nothing else;
 - a **module** is a service that works with the org through this API, as far as an org admin gave it leave to. It can
-  ask for three things: to `speak` (add words before an agent's turn), to `read` (what the agents it is on for may
-  read) and to `rest` (go on working while they do not; this one is said to people, and there is nothing to hold it
-  to). It may bring tools too.
+  ask for four things: to `speak` (add words before an agent's turn), to `read` (what the agents it is on for may
+  read), for the `instructions` of those agents, and to `rest` (go on working while they do not; this one is said to
+  people, and there is nothing to hold it to). It may bring tools too.
 
 The server keeps each one's name, address, tools and which agents it is on for, and knows nothing of what it does. A
 server with none behaves as one that never heard of them.
@@ -566,7 +567,8 @@ is heard; what was said before is read with `/v1/events`. It posts nothing: ever
 org's admin made it, and can revoke it or remove the module. `GET /v1/me` answers `{"org", "connection", "name",
 "agents"}`.
 
-- `GET /v1/connections/agents` → `{"agents": [...]}`: the switches that are on for it, with their settings.
+- `GET /v1/connections/agents` → `{"agents": [...]}`: the switches that are on for it, with their settings, and with
+  leave for them each agent's `instructions` as they are now.
 - `POST /v1/readable {"actor": "<id>", "events": [{"conversation", "seq"}]}` → `{"readable": [true, …]}`, one for each,
   at most 500: whether that person or agent may read what is at that seq of that conversation, by the reading rule. For
   what the module may not read itself the answer is false.

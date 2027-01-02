@@ -1247,6 +1247,41 @@ async fn outside() -> String {
     origin
 }
 
+/// `harbor identity`: who an agent is, read and changed by its owner, as in the app.
+#[tokio::test]
+async fn who_an_agent_is_is_read_and_changed() {
+    let org = TestServer::start().await.org("acme").await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let said = async |args: &[&str], typed: &str, code: i32| {
+        let (ran, out, err) = run(harbor(dir.path(), args), typed).await;
+        assert_eq!(ran, Some(code), "{args:?}: {out}{err}");
+        (out, err)
+    };
+    said(&["identity", "fox", "Runs", "the shop."], "", 0).await;
+    assert_eq!(said(&["identity", "@fox"], "", 0).await.0, "Runs the shop.\n");
+    said(&["identity", "fox", "-"], "# Fox\n\nRuns the stock room.\n", 0).await;
+    assert_eq!(said(&["identity", "fox"], "", 0).await.0, "# Fox\n\nRuns the stock room.\n");
+    // Its runner is given the same.
+    let startup = org.runner.get(&format!("/v1/agents/{fox}/startup")).await.ok();
+    assert_eq!(startup["instructions"], "# Fox\n\nRuns the stock room.");
+
+    // A flag is a slip, and no identity, unless it is said to be a text.
+    for slip in ["--help", "--json", "-h"] {
+        said(&["identity", "fox", slip], "", 1).await;
+    }
+    assert!(said(&["identity", "fox"], "", 0).await.0.contains("stock room"));
+    said(&["identity", "fox", "--", "- Is brief.", "Runs the stock room."], "", 0).await;
+    assert_eq!(said(&["identity", "fox"], "", 0).await.0, "- Is brief. Runs the stock room.\n");
+
+    // A pipe with nothing in it is a slip, and an empty text is meant.
+    said(&["identity", "fox", "-"], "", 1).await;
+    assert!(said(&["identity", "fox"], "", 0).await.0.contains("stock room"));
+    said(&["identity", "fox", ""], "", 0).await;
+    assert!(said(&["identity", "fox"], "", 0).await.1.contains("none yet"));
+    said(&["identity", "nobody"], "", 1).await;
+}
+
 /// `harbor connection`: an extension with a key and a module are added, switched on and used, as in the app.
 #[tokio::test]
 async fn what_agents_are_given_from_outside_is_added_switched_on_and_used() {

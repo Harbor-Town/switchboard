@@ -41,7 +41,7 @@ const TOOLS_MAX: usize = 200;
 const TOOLS_BYTES: usize = 512 * 1024;
 
 /// What a module can ask to do. An app says each in its own words, so a module cannot word its own request.
-pub const ASKS: [&str; 3] = ["speak", "read", "rest"];
+pub const ASKS: [&str; 4] = ["speak", "read", "instructions", "rest"];
 
 /// What one module added.
 #[derive(Serialize, Debug)]

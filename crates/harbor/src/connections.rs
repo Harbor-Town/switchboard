@@ -24,6 +24,7 @@ fn may(ask: &str) -> &str {
     match ask {
         "speak" => "add words to what an agent reads, before each of its turns",
         "read" => "read the conversations of the agents it is on for",
+        "instructions" => "read the identity of the agents it is on for",
         "rest" => "go on working on what it has read while the agents rest",
         other => other,
     }

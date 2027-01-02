@@ -475,12 +475,24 @@ pub(super) async fn remove_connection(State(app): Ctx, p: Principal, Path(connec
     Ok(Json(listed(&gone, Vec::new())))
 }
 
-/// For a connection: the agents it is on for, each with the settings its owner gave.
+/// For a connection: the agents it is on for, each with the settings its owner gave, and with its instructions if the
+/// module was given leave to read them.
 pub(super) async fn served(State(app): Ctx, p: Principal) -> Reply {
     let Who::Service(me) = p.who else {
         return Err(ApiError::new(403, "only a module asks which agents it is on for"));
     };
-    Ok(Json(json!({"agents": db::switches(&app.pool, p.org, None, Some(me)).await?})))
+    let on = db::switches(&app.pool, p.org, None, Some(me)).await?;
+    let told =
+        db::connection_by_id(&app.pool, p.org, me).await?.is_some_and(|c| c.asks.iter().any(|a| a == "instructions"));
+    let mut agents = Vec::with_capacity(on.len());
+    for s in on {
+        let mut one = json!(s);
+        if told && let Some(agent) = app.actor(p.org, s.agent).await? {
+            one["instructions"] = json!(agent.instructions);
+        }
+        agents.push(one);
+    }
+    Ok(Json(json!({"agents": agents})))
 }
 
 /// The agent and the person calling, if they own it, or are an admin of the org: an admin sees any agent's switches
