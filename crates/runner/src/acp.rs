@@ -141,7 +141,8 @@ pub struct Harness {
 }
 
 impl Harness {
-    pub fn spawn(cmd: &[String], cwd: &Path, given: &Given) -> Result<Self> {
+    /// With `env` added to its environment.
+    pub fn spawn(cmd: &[String], cwd: &Path, given: &Given, env: &[(String, String)]) -> Result<Self> {
         let mut command = Command::new(program(&cmd[0]));
         command
             .args(&cmd[1..])
@@ -167,7 +168,7 @@ impl Harness {
                 command.env_remove(sign_in);
             }
         }
-        command.envs(given.keys.iter().map(|(name, key)| (name, key)));
+        command.envs(given.keys.iter().chain(env).map(|(name, value)| (name, value)));
         // In the runner's image, a harness is another user than the runner.
         crate::sandbox::run_apart(&mut command)?;
         crate::procs::own_group(&mut command);
@@ -813,9 +814,9 @@ mod tests {
             shared: false,
             ..Default::default()
         };
-        let mut with = Harness::spawn(&cmd, &std::env::temp_dir(), &given).unwrap();
+        let mut with = Harness::spawn(&cmd, &std::env::temp_dir(), &given, &[]).unwrap();
         assert_eq!(with.lines.next_line().await.unwrap().as_deref(), Some("sk-kept"));
-        let mut without = Harness::spawn(&cmd, &std::env::temp_dir(), &Given::default()).unwrap();
+        let mut without = Harness::spawn(&cmd, &std::env::temp_dir(), &Given::default(), &[]).unwrap();
         assert_eq!(without.lines.next_line().await.unwrap().as_deref(), Some(""));
     }
 

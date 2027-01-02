@@ -451,9 +451,9 @@ async fn probe(
     );
     let plan = given.plan;
     let asked = plan.then(|| cmd.clone());
-    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, None, &[], plan)? } else { cmd };
+    let cmd = if sandboxed { sandbox::wrap(&cmd, cwd, None, None, &[], plan)? } else { cmd };
     let t0 = Instant::now();
-    let mut h = Harness::spawn(&cmd, cwd, &given)?;
+    let mut h = Harness::spawn(&cmd, cwd, &given, &[])?;
     h.trace = trace;
     h.model = model.clone();
     let info = tokio::time::timeout(timeout, h.initialize()).await.context("initialize timed out")??;
@@ -1295,14 +1295,17 @@ async fn turn(
         let cmd = harness(&startup, &acp::command(&now.harness))?;
         let given = keys::given(&cmd, whose)?;
         let hidden = sandbox::own_files(setup.conf.file.as_deref(), &now.token);
+        let own = now.sandbox.then(|| sandbox::Own::of(agent, &cmd)).transpose()?.flatten();
         // First, as it makes the folder for the copies, which the sandbox has to find there.
-        let reach = (now.sandbox && sandbox::keeps_in()).then(|| Reach::of(agent, &cmd, cwd, &hidden)).transpose()?;
+        let reach = (now.sandbox && sandbox::keeps_in())
+            .then(|| Reach::of(agent, &cmd, cwd, own.as_ref(), &hidden))
+            .transpose()?;
         let copies = reach.as_ref().map(|r| r.to.clone());
-        let mut h = Harness::spawn(
-            &if now.sandbox { sandbox::wrap(&cmd, cwd, copies.as_deref(), &hidden, given.plan)? } else { cmd.clone() },
-            cwd,
-            &given,
-        )?;
+        let line = match now.sandbox {
+            true => sandbox::wrap(&cmd, cwd, copies.as_deref(), own.as_ref(), &hidden, given.plan)?,
+            false => cmd.clone(),
+        };
+        let mut h = Harness::spawn(&line, cwd, &given, own.as_ref().map_or(&[][..], |own| &own.env))?;
         if let Some(reach) = reach {
             h.outside = Some(Outside::open(reach).await?);
         }
