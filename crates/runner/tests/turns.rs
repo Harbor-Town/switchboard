@@ -970,9 +970,24 @@ async fn an_agent_goes_on_with_its_session_after_its_runner_was_started_again(#[
 
     org.me.post(&format!("/v1/agents/{fox}"), json!({"instructions": "Be brief."})).await.ok();
     let told = ask_and_wait(&org, &mut stream, &fox, "!told").await["text"].as_str().unwrap().to_owned();
-    assert!(told.contains("Your instructions have changed. They are now:\n\nBe brief.\n\n"), "{told}");
+    assert!(told.contains("Your instructions are now these, and no others:\n\nBe brief.\n\n"), "{told}");
     let said = ask_and_wait(&org, &mut stream, &fox, "four").await;
     assert_eq!(said["text"], "Mock turn 4 (tool allowed). You said: @me says: four");
+}
+
+/// One that could not answer until it was signed in has lost nothing, and does not say that it has.
+#[tokio::test]
+async fn an_agent_that_has_only_failed_so_far_has_no_conversation_to_lose() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let remembers = ("MOCK_REMEMBERS", "resume");
+    let mut first = runner(&org, &[], &[remembers, ("MOCK_SIGNED_OUT", "1")]);
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "one").await["failed"], true);
+    first.kill().await.unwrap();
+    let _again = runner(&org, &[], &[remembers]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: two");
 }
 
 /// An agent whose session is gone says so to whoever it had spoken with, once, and answers.

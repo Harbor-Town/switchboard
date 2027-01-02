@@ -1124,7 +1124,8 @@ async fn worker(
     let mut session: Option<Session> = None;
     loop {
         // One that can be taken up again is not kept running for an agent that has nothing to do.
-        let wait = if session.as_ref().is_some_and(|s| s.harness.reopens.is_some()) { idle() } else { Duration::MAX };
+        let rests = memory.sure() && session.as_ref().is_some_and(|s| s.harness.reopens.is_some());
+        let wait = if rests { idle() } else { Duration::MAX };
         let Ok(ask) = tokio::time::timeout(wait, jobs.recv()).await else {
             session = None;
             continue;
@@ -1143,7 +1144,11 @@ async fn worker(
         setup.running.lock().unwrap().insert(job.task.clone(), agent.clone());
         let (reply, how) = match turn(&api, &agent, &job, &mut session, &mut memory, &setup, &stops).await {
             Ok(done) => {
-                memory.went(true);
+                // What the harness took in of a turn that was stopped is not known.
+                match done.0["stopped"] == true {
+                    true => memory.tried = false,
+                    false => memory.went(true),
+                }
                 done
             }
             Err(e) => {
@@ -1151,8 +1156,9 @@ async fn worker(
                 // which also closes the task, so they are not left waiting on a turn that will never finish.
                 say!("runner: @{handle} failed a turn: {e:#}");
                 session = None;
-                // A sign-in or a key that is missing is not the session's doing, and nor is the runner's end.
-                if stops.borrow().contains(&job.task) || e.is::<keys::Told>() || procs::ending() {
+                // A sign-in, a key or a model that is missing is not the session's doing, and nor is the runner's end.
+                let set_wrong = e.is::<keys::Told>() || e.is::<acp::NoModel>();
+                if stops.borrow().contains(&job.task) || set_wrong || procs::ending() {
                     memory.tried = false;
                 }
                 memory.went(false);
@@ -1189,6 +1195,10 @@ struct Session {
     /// The harness's command line, before the sandbox was put around it.
     cmd: Vec<String>,
     given: acp::Given,
+    /// What the agent is told before the next message, until a turn has gone through with it.
+    preface: String,
+    /// It took the place of one that was lost, and the reply says so, until one has gone through.
+    afresh: bool,
 }
 
 /// Work one task. Returns the reply that closes it, and how it went, for the log.
@@ -1270,7 +1280,6 @@ async fn turn(
     if session.as_mut().is_some_and(|s| s.began_with != began_with || s.harness.ended()) {
         *session = None;
     }
-    let (mut prompt, mut lost) = (String::new(), false);
     if session.is_none() {
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = loop {
@@ -1310,46 +1319,56 @@ async fn turn(
         let fits = earlier.as_ref().filter(|note| note.fits(&cmd, cwd, shared));
         memory.tried = fits.is_some();
         let opening = h.open_session(cwd, fits.map(|note| note.session.as_str()));
-        let (id, same) = tokio::time::timeout(Duration::from_secs(60), opening)
-            .await
-            .context("the harness did not open a session")?
-            .map_err(|e| match h.model.as_deref().and_then(|m| keys::no_key_for(&cmd, m, &given)) {
+        let opened = tokio::select! {
+            done = tokio::time::timeout(Duration::from_secs(60), opening) => {
+                done.context("the harness did not open a session")?
+            }
+            _ = asked_to_stop(stops, &job.task) => bail!("it was stopped while its session was opening"),
+        };
+        let (id, same) =
+            opened.map_err(|e| match h.model.as_deref().and_then(|m| keys::no_key_for(&cmd, m, &given)) {
                 Some(why) if e.is::<acp::NoModel>() => e.context(keys::Told(why)),
                 _ => key_refused(signed_out(e, given.plan.then_some(&cmd[..])), &cmd, h.model.as_deref(), &given),
             })?;
+        let (mut preface, mut afresh) = (String::new(), false);
         let instructions = startup["instructions"].as_str().unwrap_or_default();
-        if same {
-            prompt.push_str(REOPENED);
-            let before = earlier.as_ref().map(|note| note.instructions.as_str()).unwrap_or_default();
-            match (before == instructions, instructions.is_empty()) {
+        if let Some(note) = fits.filter(|_| same) {
+            afresh = note.afresh;
+            preface.push_str(REOPENED);
+            match (note.told && note.instructions == instructions, instructions.is_empty()) {
                 (true, _) => {}
-                (_, true) => prompt.push_str("The instructions you were given hold no longer.\n\n"),
-                _ => prompt.push_str(&format!("Your instructions have changed. They are now:\n\n{instructions}\n\n")),
+                (_, true) => preface.push_str("Any instructions you were given before hold no longer.\n\n"),
+                _ => {
+                    preface.push_str(&format!("Your instructions are now these, and no others:\n\n{instructions}\n\n"))
+                }
             }
         } else {
             if !instructions.is_empty() {
-                prompt = format!("{instructions}\n\n");
+                preface = format!("{instructions}\n\n");
             }
-            lost = h.reopens.is_some() && spoke_before(api, agent, &job.task).await;
+            afresh = h.reopens.is_some() && spoke_before(api, agent, &job.task).await;
         }
         if h.reopens.is_some() {
-            memory.keep(&Note {
+            let note = Note {
                 session: id.clone(),
                 cmd: cmd.clone(),
                 folder: cwd.clone(),
                 shared,
                 instructions: instructions.to_owned(),
-                failed: earlier.as_ref().filter(|_| same).map_or(0, |note| note.failed),
-            });
+                told: fits.is_some_and(|note| same && note.told && note.instructions == instructions),
+                afresh,
+                failed: fits.filter(|_| same).map_or(0, |note| note.failed),
+            };
+            memory.opened(note, fits.is_some(), same);
         } else {
             memory.forget();
         }
         if h.outside.is_some() {
-            prompt.push_str(&outside::told(cwd));
+            preface.push_str(&outside::told(cwd));
         }
-        *session = Some(Session { harness: h, id, began_with, cmd, given });
+        *session = Some(Session { harness: h, id, began_with, cmd, given, preface, afresh });
     }
-    let Session { harness, id, cmd, given, .. } = session.as_mut().unwrap();
+    let Session { harness, id, cmd, given, preface, afresh, .. } = session.as_mut().unwrap();
     // Each turn goes by what holds as it begins.
     harness.approve = now.approve(agent);
     let takes = setup.takes_answers.load(Ordering::Relaxed);
@@ -1359,7 +1378,7 @@ async fn turn(
     harness.someone_reads = job.by_person || harness.owner_reads;
     let (_answers, answers) = takes.then(|| Answers::of(&setup.answers, &job.task)).unzip();
     harness.answers = answers;
-    prompt.push_str(&format!("@{} says: {}", job.from, job.text));
+    let prompt = format!("{preface}@{} says: {}", job.from, job.text);
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
     // A step is stored, so one the switchboard is too busy for is sent again. A delta is not: it is only worth
@@ -1403,7 +1422,7 @@ async fn turn(
         }
         full
     });
-    if lost {
+    if *afresh {
         let _ = tx.send(Update::Text(AFRESH.to_owned()));
     }
     memory.tried = true;
@@ -1413,7 +1432,11 @@ async fn turn(
     drop(tx);
     let full = relay.await?;
     let stopped = match ended {
-        Ok(reason) => reason == "cancelled",
+        Ok(reason) if reason == "cancelled" => true,
+        Ok(_) => {
+            (*preface, *afresh) = (String::new(), false);
+            false
+        }
         // The harness was told to stop and did not, or broke while stopping. It is dropped, which kills it, and the
         // task is still closed as stopped.
         Err(_) if stops.borrow().contains(&job.task) => {
@@ -1439,7 +1462,9 @@ async fn spoke_before(api: &Client, agent: &str, task: &str) -> bool {
     };
     let path = format!("/v1/events?conversation={conversation}&before={opened}&limit=60");
     let Ok(events) = api.get(&path).await else { return false };
-    events["events"].as_array().into_iter().flatten().any(|e| e["kind"] == "message" && e["actor"] == agent)
+    // Not what its runner said for it, as that it is not signed in.
+    let said = |e: &Value| e["body"]["failed"] != true && e["body"]["stopped"] != true;
+    events["events"].as_array().into_iter().flatten().any(|e| e["kind"] == "message" && e["actor"] == agent && said(e))
 }
 
 /// Finishes once someone asks this task to stop.

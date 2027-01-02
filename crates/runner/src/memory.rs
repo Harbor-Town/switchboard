@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// After this many turns in a row that failed, a session is taken to be broken and another is begun. Nobody can ask for
-/// that, and it would fail every turn from then on.
+/// After this many turns in a row that failed, another session is tried in place of this one. Nobody can ask for that, and
+/// a broken one would fail every turn from then on. Where the other fails too, it was not the session, and it is kept.
 const BROKEN: u32 = 5;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -21,8 +21,13 @@ pub struct Note {
     pub folder: PathBuf,
     /// Whether others in the space could ask the agent then. What its owner alone said to it is not for them.
     pub shared: bool,
-    /// What the agent was told that it is.
+    /// The agent's instructions, and whether a turn has gone through that gave it them.
     pub instructions: String,
+    #[serde(default)]
+    pub told: bool,
+    /// It took the place of one that was lost, and whoever had spoken with the agent is yet to hear that.
+    #[serde(default)]
+    pub afresh: bool,
     /// The turns that failed since one went well.
     #[serde(default)]
     pub failed: u32,
@@ -43,6 +48,10 @@ pub struct Memory {
     file: PathBuf,
     /// The harness has been handed the session in this turn, so that a turn that fails may be the session's doing.
     pub tried: bool,
+    /// The session tried in place of one that fails every turn, which is noted once a turn goes well in it.
+    instead: Option<Note>,
+    /// Whether the harness can be closed and its session taken up after: not where that has failed before.
+    sure: bool,
 }
 
 /// Where a runner notes them: each its own, since several can run on one computer.
@@ -54,7 +63,12 @@ impl Memory {
     /// The ids are the switchboard's, and a path in place of one is not followed.
     pub fn of(runner: &str, agent: &str) -> Self {
         let plain = |id: &str| id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>();
-        Self { file: folder(&plain(runner)).join(format!("{}.json", plain(agent))), tried: false }
+        Self {
+            file: folder(&plain(runner)).join(format!("{}.json", plain(agent))),
+            tried: false,
+            instead: None,
+            sure: true,
+        }
     }
 
     pub fn note(&self) -> Option<Note> {
@@ -62,10 +76,28 @@ impl Memory {
     }
 
     /// Without it the agent forgets at the next start, and answers all the same.
-    pub fn keep(&self, note: &Note) {
+    fn keep(&mut self, note: &Note) {
         if let Err(e) = harbor_sdk::secret::write_private(&self.file, &json!(note).to_string()) {
             say!("runner: could not note an agent's session in {}: {e}", self.file.display());
+            self.sure = false;
         }
+    }
+
+    /// A session was opened: the one that was `asked` for, if any was, or another.
+    pub fn opened(&mut self, note: Note, asked: bool, same: bool) {
+        if asked {
+            self.sure = same;
+        }
+        self.instead = None;
+        match !same && self.note().is_some_and(|old| old.failed >= BROKEN) {
+            true => self.instead = Some(note),
+            false => self.keep(&note),
+        }
+    }
+
+    /// Whether the agent loses nothing when its harness is closed.
+    pub fn sure(&self) -> bool {
+        self.sure && self.instead.is_none()
     }
 
     pub fn forget(&self) {
@@ -77,11 +109,23 @@ impl Memory {
         if !std::mem::take(&mut self.tried) {
             return;
         }
-        if let Some(mut note) = self.note().filter(|note| !well || note.failed > 0) {
-            note.failed = if well { 0 } else { note.failed + 1 };
-            self.keep(&note);
+        let (instead, kept) = (self.instead.take(), self.note());
+        let failed = match (&instead, &kept) {
+            (None, Some(kept)) if !well => kept.failed + 1,
+            _ => 0,
+        };
+        let Some(mut note) = instead.filter(|_| well).or(kept) else { return };
+        note.failed = failed;
+        if well {
+            (note.told, note.afresh) = (true, false);
         }
+        self.keep(&note);
     }
+}
+
+/// Forget every agent of a runner that is signed out.
+pub fn forget_all(runner: &str) {
+    let _ = std::fs::remove_dir_all(folder(runner));
 }
 
 /// Forget the agents that are not this runner's any more.
@@ -105,7 +149,16 @@ mod tests {
 
     fn note() -> Note {
         let cmd = ["npx", "-y", "@google/gemini-cli@0.1.0", "--acp"].map(str::to_owned).to_vec();
-        Note { session: "s1".into(), cmd, folder: "/a".into(), shared: false, instructions: String::new(), failed: 0 }
+        Note {
+            session: "s1".into(),
+            cmd,
+            folder: "/a".into(),
+            shared: false,
+            instructions: "Be brief.".into(),
+            told: false,
+            afresh: true,
+            failed: 0,
+        }
     }
 
     #[rstest]
@@ -124,22 +177,63 @@ mod tests {
         assert_eq!(note().fits(&cmd, std::path::Path::new(folder), shared), fits);
     }
 
+    /// What is noted, with turns that reached the session and went like this.
+    fn memory(name: &str) -> Memory {
+        let file = std::env::temp_dir().join(format!("harbor-memory-{}-{name}", std::process::id())).join("a1.json");
+        let mut memory = Memory { file, tried: false, instead: None, sure: true };
+        memory.opened(note(), false, false);
+        memory
+    }
+
+    fn turns(memory: &mut Memory, went: &[bool]) -> (String, u32) {
+        for well in went {
+            memory.tried = true;
+            memory.went(*well);
+        }
+        let now = memory.note().unwrap();
+        (now.session, now.failed)
+    }
+
     #[test]
-    fn a_session_that_fails_every_turn_is_given_up_and_one_good_turn_clears_it() {
-        let file = std::env::temp_dir().join(format!("harbor-memory-{}", std::process::id())).join("a1.json");
-        let mut memory = Memory { file, tried: false };
-        memory.keep(&note());
-        let mut turn = |tried: bool, well: bool| {
-            memory.tried = tried;
-            memory.went(well);
-            let now = memory.note().unwrap();
-            now.fits(&now.cmd, &now.folder, false)
-        };
-        let fits: Vec<bool> = (0..BROKEN).map(|n| turn(true, n == 0)).collect();
-        assert!(fits.iter().all(|f| *f), "not broken yet: {fits:?}");
-        assert!(turn(false, false), "a turn that never reached the session says nothing of it");
-        assert!(!turn(true, false));
-        memory.forget();
-        assert!(memory.note().is_none());
+    fn what_an_agent_is_to_be_told_is_noted_once_a_turn_went_well() {
+        let mut m = memory("told");
+        let now = |m: &Memory| m.note().map(|n| (n.told, n.afresh)).unwrap();
+        m.went(true);
+        assert_eq!(now(&m), (false, true), "a turn that never reached the session says nothing of it");
+        turns(&mut m, &[false]);
+        assert_eq!(now(&m), (false, true));
+        turns(&mut m, &[true]);
+        assert_eq!(now(&m), (true, false));
+        m.forget();
+        assert!(m.note().is_none());
+    }
+
+    #[test]
+    fn a_session_that_fails_every_turn_gives_way_to_one_that_does_not() {
+        let mut m = memory("broken");
+        assert_eq!(turns(&mut m, &[false, false, true, false, false, false, false]), ("s1".into(), 4));
+        assert!(m.note().unwrap().fits(&note().cmd, &note().folder, false));
+        assert_eq!(turns(&mut m, &[false]), ("s1".into(), BROKEN));
+        assert!(!m.note().unwrap().fits(&note().cmd, &note().folder, false), "another is tried");
+
+        let other = || Note { session: "s2".into(), ..note() };
+        m.opened(other(), false, false);
+        assert!(!m.sure(), "it is not noted yet");
+        assert_eq!(turns(&mut m, &[false]), ("s1".into(), 0), "the other fails as well, so it was not the session");
+        assert_eq!(turns(&mut m, &[false; BROKEN as usize]), ("s1".into(), BROKEN));
+        m.opened(other(), false, false);
+        assert_eq!(turns(&mut m, &[true]), ("s2".into(), 0));
+        m.forget();
+    }
+
+    #[test]
+    fn a_harness_that_could_not_take_its_session_up_is_not_closed_again() {
+        let mut m = memory("sure");
+        assert!(m.sure());
+        m.opened(note(), true, false);
+        assert!(!m.sure());
+        m.opened(note(), true, true);
+        assert!(m.sure());
+        m.forget();
     }
 }
