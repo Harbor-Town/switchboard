@@ -303,14 +303,21 @@ pub fn keep(word: &str, key: &str) -> Result<&'static str> {
 
 /// The harnesses that go on on what this runner was started with, whatever it keeps under `name`: the environment comes
 /// first (`decide`). A trial's computer runs on the trial's until that is over.
-pub fn set_there(name: &str, env: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
-    let set = |k: &&str| env(k).is_some_and(|value| gives_a_key(k, &value));
+/// `shared` is as in `decide_shared`, which looks at fewer names and starts no opencode.
+pub fn set_there(name: &str, shared: bool, env: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let set = |k: &&str| (!shared || SHARED_KEYS.contains(k)) && env(k).is_some_and(|value| gives_a_key(k, &value));
     harnesses()
-        .filter(|(_, keys)| keys.contains(&name))
+        .filter(|(harness, keys)| keys.contains(&name) && !(shared && *harness == "opencode"))
         // opencode's are each another provider's, so there only the same one counts.
         .filter(|(harness, keys)| if *harness == "opencode" { set(&name) } else { keys.iter().any(set) })
         .map(|(harness, _)| harness)
         .collect()
+}
+
+/// Why a key under `name` would be of no use on a runner shared with the org, if it would be.
+pub fn no_use_shared(name: &str) -> Option<&'static str> {
+    (!SHARED_KEYS.contains(&name))
+        .then_some("this computer is shared with the space, and a shared one runs nothing on that key")
 }
 
 /// Keep it no longer.
@@ -678,9 +685,11 @@ mod tests {
     #[test]
     fn a_harness_started_with_any_key_of_its_own_passes_over_the_kept_one() {
         let env = |set: &'static str| move |name: &str| (name == set).then(|| "1".to_owned());
-        assert_eq!(set_there("ANTHROPIC_API_KEY", env("ANTHROPIC_API_KEY")), ["claude", "opencode"]);
-        assert_eq!(set_there("ANTHROPIC_API_KEY", env("CLAUDE_CODE_USE_BEDROCK")), ["claude"]);
-        assert_eq!(set_there("OPENAI_API_KEY", env("CODEX_API_KEY")), ["codex"]);
-        assert_eq!(set_there("XAI_API_KEY", env("GROQ_API_KEY")), Vec::<&str>::new());
+        assert_eq!(set_there("ANTHROPIC_API_KEY", false, env("ANTHROPIC_API_KEY")), ["claude", "opencode"]);
+        assert_eq!(set_there("ANTHROPIC_API_KEY", false, env("CLAUDE_CODE_USE_BEDROCK")), ["claude"]);
+        assert_eq!(set_there("OPENAI_API_KEY", false, env("CODEX_API_KEY")), ["codex"]);
+        assert_eq!(set_there("XAI_API_KEY", false, env("GROQ_API_KEY")), Vec::<&str>::new());
+        assert_eq!(set_there("ANTHROPIC_API_KEY", true, env("ANTHROPIC_API_KEY")), ["claude"]);
+        assert_eq!(set_there("ANTHROPIC_API_KEY", true, env("ANTHROPIC_AUTH_TOKEN")), Vec::<&str>::new());
     }
 }

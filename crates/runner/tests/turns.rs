@@ -288,6 +288,9 @@ async fn a_shared_runner_takes_the_orgs_asks_and_starts_nothing_without_an_api_k
     let none = [("HARBOR_TOKEN_STORE", "file"), ("CLAUDE_CODE_USE_BEDROCK", "0"), ("CLAUDE_CODE_USE_VERTEX", "0")];
     let _runner = runner(&org, &[], &none);
     stream.until(|e| e["kind"] == "runner.changed" && e["body"]["keys_only"] == true).await;
+    let key = json!({"name": "XAI_API_KEY", "sealed": "any"});
+    let said = org.me.post(&format!("/v1/runners/{}/key", org.runner_id), key).await;
+    assert_eq!(said.status, 422, "no harness there would run on it");
     // Bob's conversations with the agents are his: he reads them on a stream of his own.
     let mut bobs = bob.stream(None).await;
 

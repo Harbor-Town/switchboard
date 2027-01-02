@@ -775,26 +775,51 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     }
 }
 
+/// What a key sent to this runner came with.
+struct SentKey {
+    /// This runner's id.
+    runner: String,
+    body: Value,
+    /// Whether the runner was shared with the org then.
+    shared: bool,
+    at: Instant,
+}
+
+/// How long after it came a key is still taken up. The switchboard tells whoever sent it that it failed soon after, and one
+/// kept later than that could take the place of a newer one.
+const KEY_GOOD_FOR: Duration = Duration::from_secs(12);
+
 /// Keep each API key that is sent to this runner, or one no longer, and say what became of it. What went wrong is for whoever
 /// sent it, who is its owner: the switchboard has seen to that. It is done here, one after the other, and not where the
 /// stream is read: a keychain can wait for somebody to unlock it, and the agents' tasks do not wait with it.
-async fn take_keys(api: Client, lock: Arc<Lock>, mut sent: mpsc::UnboundedReceiver<(String, Value)>) {
-    while let Some((runner, sent)) = sent.recv().await {
-        let (Some(id), Some(name)) = (sent["id"].as_str(), sent["name"].as_str()) else { continue };
-        let gave = sent["sealed"].as_str().map(str::to_owned);
+async fn take_keys(api: Client, lock: Arc<Lock>, mut sent: mpsc::UnboundedReceiver<SentKey>) {
+    while let Some(SentKey { runner, body, shared, at }) = sent.recv().await {
+        let (Some(id), Some(name)) = (body["id"].as_str(), body["name"].as_str()) else { continue };
+        if at.elapsed() > KEY_GOOD_FOR {
+            say!("runner: a key its owner sent was not taken: it waited too long behind another");
+            continue;
+        }
+        let gave = body["sealed"].as_str().map(str::to_owned);
         let (lock, word, set) = (lock.clone(), name.to_owned(), gave.is_some());
-        let done = tokio::task::spawn_blocking(move || match gave {
-            Some(sealed) => lock
-                .open(&sealed, &harbor_sdk::sealed::for_key(&runner, &word))
-                .context("the key did not arrive whole. Send it again")
-                .and_then(|key| keys::keep(&word, &key)),
-            None => keys::forget(&word),
+        let (tell, done) = tokio::sync::oneshot::channel();
+        // A thread of its own, which a runner that stops does not wait for, as it would for one of tokio's.
+        std::thread::spawn(move || {
+            let _ = tell.send(match gave {
+                Some(_) if shared && keys::no_use_shared(&word).is_some() => {
+                    Err(anyhow::anyhow!(keys::no_use_shared(&word).unwrap_or_default()))
+                }
+                Some(sealed) => lock
+                    .open(&sealed, &harbor_sdk::sealed::for_key(&runner, &word))
+                    .context("the key did not arrive whole. Send it again")
+                    .and_then(|key| keys::keep(&word, &key)),
+                None => keys::forget(&word),
+            });
         });
         let done = done.await.unwrap_or_else(|e| Err(e.into()));
         let said = match &done {
             Ok(name) => {
                 say!("runner: its owner {} {name}", if set { "gave it" } else { "took away" });
-                json!({"name": name, "set_there": keys::set_there(name, |k| std::env::var(k).ok())})
+                json!({"name": name, "set_there": keys::set_there(name, shared, |k| std::env::var(k).ok())})
             }
             Err(e) => {
                 say!("runner: a key its owner sent was not taken: {e:#}");
@@ -819,8 +844,8 @@ struct Hosted {
     runner: String,
     /// What a key sent to this runner is sealed to. Another each time it starts.
     lock: Arc<Lock>,
-    /// The keys it is sent, each with this runner's id (`take_keys`).
-    keys: mpsc::UnboundedSender<(String, Value)>,
+    /// The keys it is sent (`take_keys`).
+    keys: mpsc::UnboundedSender<SentKey>,
     /// By agent id.
     queues: HashMap<String, mpsc::UnboundedSender<Job>>,
     /// The token last checked for its expiry, so that each is warned about once.
@@ -978,7 +1003,12 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         }
         // Its owner gives it an API key, or takes one away.
         if e["kind"] == "runner.key" {
-            let _ = hosted.keys.send((hosted.runner.clone(), e["body"].clone()));
+            let _ = hosted.keys.send(SentKey {
+                runner: hosted.runner.clone(),
+                body: e["body"].clone(),
+                shared: hosted.setup.shared.load(Ordering::Relaxed),
+                at: Instant::now(),
+            });
         }
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {

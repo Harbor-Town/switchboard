@@ -436,14 +436,14 @@ pub async fn key(mut args: Vec<String>, here: bool) -> Result<()> {
     let name = shown(text(it, "name"));
     // Said before they are asked for a key. A switchboard from before this does not list what to seal one to.
     let Some(lock) = it.get("lock") else {
-        bail!("this switchboard is too old to pass a key on. On {name} itself: harbor runner key set {what}");
+        bail!("this switchboard is too old to pass a key on. On {name} itself: harbor runner key set {called}");
     };
     if it["here"] != true {
         bail!("{name} is not connected. Try again once it is");
     }
     let Some(lock) = lock.as_str() else {
         bail!(
-            "Harbor on {name} is too old to be sent a key. There, run `harbor update`, or: harbor runner key set {what}"
+            "Harbor on {name} is too old to be sent a key. There, run `harbor update`, or: harbor runner key set {called}"
         );
     };
     let sealed = if set {
