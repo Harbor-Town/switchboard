@@ -1119,7 +1119,6 @@ name = "harbor-acp"
 version = "0.5.0"
 dependencies = [
  "anyhow",
- "futures-util",
  "harbor-sdk",
  "pretty_assertions",
  "rstest",

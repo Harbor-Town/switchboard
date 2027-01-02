@@ -31,7 +31,6 @@ use std::time::Duration;
 const CANCEL_WAIT: Duration = Duration::from_secs(10);
 
 use anyhow::{Context, Result, bail};
-use futures_util::StreamExt;
 use harbor_sdk::{Client, Error};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -258,7 +257,7 @@ async fn follow(
         let mut pause = Duration::from_secs(1);
         match api.stream(last).await {
             Ok(mut ws) => {
-                while let Some(Ok(frame)) = ws.next().await {
+                while let Ok(frame) = api.heard(&mut ws).await {
                     match harbor_sdk::refused(&frame) {
                         Some(Error::Refused(why)) => {
                             refused = Some(why);

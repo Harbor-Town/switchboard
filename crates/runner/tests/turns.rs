@@ -1153,6 +1153,84 @@ async fn watched(url: &str) -> (String, tokio::sync::watch::Receiver<usize>) {
     (here, posts)
 }
 
+/// What a `line` does with what goes through it.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Open,
+    /// Nothing gets through the connections there are, and neither end is told: what is left after a computer slept or
+    /// changed networks. New ones are fine.
+    Dead,
+    /// Every connection is closed, and so is each new one.
+    Cut,
+}
+
+/// Passes connections on to the server at `url`, or does not. Gives the address to use instead, what to set it with, and
+/// how many connections it has closed.
+async fn line(url: &str) -> (String, tokio::sync::watch::Sender<Line>, tokio::sync::watch::Receiver<usize>) {
+    let server = url.strip_prefix("http://").unwrap().to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = format!("http://{}", listener.local_addr().unwrap());
+    let (set, now) = tokio::sync::watch::channel(Line::Open);
+    let (count, closed) = tokio::sync::watch::channel(0);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (server, count, mut now) = (server.clone(), count.clone(), now.clone());
+            tokio::spawn(async move {
+                if *now.borrow_and_update() != Line::Cut {
+                    let mut to = tokio::net::TcpStream::connect(server).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut to) => return,
+                        _ = now.changed() => {}
+                    }
+                    if *now.borrow() == Line::Dead {
+                        // Both ends are held open, and neither is read.
+                        std::future::pending::<()>().await;
+                    }
+                }
+                count.send_modify(|c| *c += 1);
+            });
+        }
+    });
+    (here, set, closed)
+}
+
+/// A connection that died without a word, as they do when a computer sleeps, is given up, and what was asked meanwhile
+/// is answered.
+#[tokio::test]
+async fn a_runner_whose_connection_died_unsaid_connects_again() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let (url, set, _) = line(org.url()).await;
+    let _runner = runner_at(&url, &org, &[], &[("HARBOR_QUIET_MS", "2000")]);
+    ask_and_wait(&org, &mut stream, &fox, "one").await;
+    set.send(Line::Dead).unwrap();
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert!(said["text"].as_str().unwrap().ends_with("You said: @me says: two"), "{said}");
+}
+
+/// A turn that ends while the switchboard is out of reach is answered when it is back, however long that takes.
+#[tokio::test]
+async fn a_reply_waits_for_as_long_as_the_switchboard_is_out_of_reach() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let hold = Hold::new();
+    let [held] = held(&hold);
+    let (url, set, mut closed) = line(org.url()).await;
+    // It is out of reach for longer than a switchboard that answers with trouble is given.
+    let _runner = runner_at(&url, &org, &[], &[held, ("HARBOR_CLOSE_FOR_MS", "1")]);
+    let task = org.ask(&fox, "hello").await;
+    stream.until(|e| e["kind"] == "delta" && e["task"] == task).await;
+    set.send(Line::Cut).unwrap();
+    hold.release();
+    let before = *closed.borrow();
+    tokio::time::timeout(PATIENCE, closed.wait_for(|n| *n > before + 6)).await.expect("it tries again").unwrap();
+    set.send(Line::Open).unwrap();
+    let said = stream.reply_to(&task).await["body"]["text"].clone();
+    assert!(said.as_str().unwrap().ends_with("You said: @me says: hello"), "{said}");
+}
+
 /// An org closed while a turn was under way, with another ask behind it, and was opened again. Nothing asked of the
 /// runner is lost: the reply that was ready goes then, and the next turn is begun.
 #[tokio::test]
