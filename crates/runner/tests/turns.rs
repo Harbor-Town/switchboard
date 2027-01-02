@@ -924,6 +924,54 @@ async fn the_harness_of_an_agent_moved_to_another_runner_is_stopped() {
     assert!(gone(left_running).await);
 }
 
+/// An agent that is moved away and back while it works still takes one turn at a time.
+#[tokio::test]
+async fn an_agent_moved_away_and_back_takes_one_turn_at_a_time() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let hold = Hold::new();
+    let _runner = runner(&org, &[], &held(&hold));
+    let first = org.ask(&fox, "one").await;
+    stream.until(|e| e["kind"] == "delta" && e["task"] == first).await;
+    let other = org.me.post("/v1/runners", json!({"name": "elsewhere"})).await.ok();
+    for to in [other["id"].as_str().unwrap(), &org.runner_id] {
+        org.me.post(&format!("/v1/agents/{fox}"), json!({"runner": to})).await.ok();
+    }
+    let second = org.ask(&fox, "two").await;
+    while let Some(e) = stream.within(std::time::Duration::from_millis(700)).await {
+        assert!(e["kind"] != "task.started" || e["task"] != second, "it began while the first was under way");
+    }
+    hold.release();
+    for (task, said) in [(first, "one"), (second, "two")] {
+        let body = stream.reply_to(&task).await["body"].clone();
+        assert!(body["text"].as_str().unwrap().ends_with(said), "{body}");
+    }
+}
+
+/// What waited behind the turn that a stopped runner cut short is not begun and not failed: it is there at the next start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_runner_that_is_stopping_begins_nothing_more() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let hold = Hold::new();
+    let mut stopped = runner(&org, &[], &held(&hold));
+    let first = org.ask(&fox, "one").await;
+    stream.until(|e| e["kind"] == "delta" && e["task"] == first).await;
+    let second = org.ask(&fox, "two").await;
+    std::process::Command::new("kill").args(["-TERM", &stopped.id().unwrap().to_string()]).status().unwrap();
+    assert!(stopped.wait().await.unwrap().success());
+    assert_eq!(
+        (&org.task(&first).await["state"], &org.task(&second).await["state"]),
+        (&json!("closed"), &json!("open"))
+    );
+    let _again = runner(&org, &[], &[]);
+    let body = stream.reply_to(&second).await["body"].clone();
+    assert!(body["text"].as_str().unwrap().ends_with("You said: @me says: two"), "{body}");
+}
+
 /// The app starts its runner with `--parent-pipe` and holds the other end of its standard input. When the app goes,
 /// however it goes, the runner follows; a turn it was working is closed as failed so no one waits on it.
 #[tokio::test]

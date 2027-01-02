@@ -4,6 +4,7 @@
 //! a runner at a time, and the machine is kept awake while a task is being worked.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -19,6 +20,18 @@ static GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
 /// The groups being stopped now, each by a thread of its own.
 static STOPPING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// The runner is ending: nothing more is begun.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Say that the runner is ending, before what runs is stopped.
+pub fn end() {
+    ENDING.store(true, Ordering::SeqCst);
+}
+
+pub fn ending() -> bool {
+    ENDING.load(Ordering::SeqCst)
+}
 
 /// Start this command in a process group of its own.
 pub fn own_group(cmd: &mut tokio::process::Command) {
@@ -39,7 +52,13 @@ impl Group {
         if id > 0 {
             GROUPS.lock().unwrap().push(id);
         }
-        Self(id)
+        let group = Self(id);
+        // Begun as the runner was ending: `stop_all` may have been by already.
+        #[cfg(unix)]
+        if id > 0 && ending() {
+            unsafe { libc::killpg(id, libc::SIGKILL) };
+        }
+        group
     }
 }
 
