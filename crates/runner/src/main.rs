@@ -218,8 +218,9 @@ async fn main() -> Result<()> {
                     Ok(())
                 }
             };
-            // However it ended, no harness is left behind.
+            // However it ended, no harness is left behind, and no copy of what one was let read.
             procs::stop_all();
+            outside::put_all_away();
             if let Err(e) = &ended
                 && refusal(e).is_some()
             {
@@ -1362,11 +1363,13 @@ fn closing(agent: &str, task: &str, full: String, stopped: bool) -> Value {
 fn log_line(line: std::fmt::Arguments) {
     static STAMPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let journal = || on_journal(std::env::var("JOURNAL_STREAM").ok().as_deref(), stderr_id());
-    if *STAMPED.get_or_init(|| !journal()) {
-        eprintln!("{} {line}", utc(std::time::SystemTime::now()));
-    } else {
-        eprintln!("{line}");
-    }
+    let line = match *STAMPED.get_or_init(|| !journal()) {
+        true => format!("{} {line}\n", utc(std::time::SystemTime::now())),
+        false => format!("{line}\n"),
+    };
+    // When the app that started this runner goes away nobody reads this any more, and `eprintln!` would panic: the runner
+    // has its agents to stop then, and whoever asked them to tell.
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
 }
 
 /// Whether stderr is journald's stream, which times each line itself. `JOURNAL_STREAM` (`device:inode`) names the
