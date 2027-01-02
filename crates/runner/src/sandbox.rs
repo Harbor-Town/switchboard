@@ -4,6 +4,9 @@
 //! state; and it writes there and in temporary folders. It never reads the places keys are kept: SSH private keys, cloud
 //! credentials, browser profiles, and Harbor's own files. The network is left open: a harness talks to its model.
 //!
+//! Docker is left open too, on purpose for now (decided 2027-01-02), so that agents can use it. Where it runs, it is a way
+//! round all of this: an agent can have it start a container that is given any folder of its person's.
+//!
 //! Which sandbox depends on the machine:
 //!
 //!   macOS      `sandbox-exec`, the system's own (Seatbelt)

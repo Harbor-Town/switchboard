@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -157,10 +158,24 @@ pub fn read_saved(file: &Path) -> Value {
     std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
 }
 
+/// How long a stream may be quiet, and a request unanswered: 30 seconds, or the milliseconds in HARBOR_QUIET_MS, which the tests shorten. The
+/// switchboard pings every 10, so one that is quiet for longer is dead, and nobody says so after a computer slept or
+/// changed networks.
+fn quiet() -> Duration {
+    std::env::var("HARBOR_QUIET_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(30), Duration::from_millis)
+}
+
+fn requests() -> reqwest::Client {
+    tls::http().timeout(quiet()).build().expect("an HTTP client with a TLS setting already made")
+}
+
 /// A switchboard, and the token to call it with. Clones share the token, so one that finds a new token gives it to all.
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    http: Arc<Mutex<reqwest::Client>>,
     url: String,
     token: Arc<Mutex<String>>,
     /// The file the token came from and its key there, read again when the token is refused. None when the token
@@ -172,7 +187,7 @@ impl Client {
     /// `saved` is the file the token was read from and its key there (`person_token` or `runner_token`), if it was.
     pub fn new(url: &str, token: &str, saved: Option<(PathBuf, &'static str)>) -> Self {
         Self {
-            http: tls::client(),
+            http: Arc::new(Mutex::new(requests())),
             url: url.trim_end_matches('/').to_owned(),
             token: Arc::new(Mutex::new(token.to_owned())),
             saved,
@@ -181,6 +196,23 @@ impl Client {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    fn http(&self) -> reqwest::Client {
+        self.http.lock().unwrap().clone()
+    }
+
+    /// The next frame of a stream this opened, or why there will be none: another is to be opened then.
+    pub async fn heard(&self, stream: &mut Stream) -> Result<Message, String> {
+        match tokio::time::timeout(quiet(), stream.next()).await {
+            Ok(Some(frame)) => frame.map_err(|e| e.to_string()),
+            Ok(None) => Err("the switchboard closed the stream".into()),
+            Err(_) => {
+                // The connections kept for the next request are as dead as this one.
+                *self.http.lock().unwrap() = requests();
+                Err("the switchboard went quiet".into())
+            }
+        }
     }
 
     pub fn token(&self) -> String {
@@ -227,24 +259,24 @@ impl Client {
     }
 
     pub async fn get(&self, path: &str) -> Result<Value, Error> {
-        self.call(|| self.http.get(format!("{}{path}", self.url)), TRIES).await
+        self.call(|| self.http().get(format!("{}{path}", self.url)), TRIES).await
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value, Error> {
-        self.call(|| self.http.post(format!("{}{path}", self.url)).json(body), TRIES).await
+        self.call(|| self.http().post(format!("{}{path}", self.url)).json(body), TRIES).await
     }
 
     pub async fn put(&self, path: &str, body: &Value) -> Result<Value, Error> {
-        self.call(|| self.http.put(format!("{}{path}", self.url)).json(body), TRIES).await
+        self.call(|| self.http().put(format!("{}{path}", self.url)).json(body), TRIES).await
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value, Error> {
-        self.call(|| self.http.delete(format!("{}{path}", self.url)), TRIES).await
+        self.call(|| self.http().delete(format!("{}{path}", self.url)), TRIES).await
     }
 
     /// Post without trying again after a 429.
     pub async fn post_once(&self, path: &str, body: &Value) -> Result<Value, Error> {
-        self.call(|| self.http.post(format!("{}{path}", self.url)).json(body), 1).await
+        self.call(|| self.http().post(format!("{}{path}", self.url)).json(body), 1).await
     }
 
     /// Open the org's stream, from after this seq, or from now.
@@ -274,7 +306,8 @@ impl Client {
             |e: tungstenite::http::header::InvalidHeaderValue| stream(tungstenite::Error::HttpFormat(e.into())),
         )?;
         req.headers_mut().insert("authorization", bearer);
-        match tls::connect(req).await {
+        let opened = tokio::time::timeout(quiet(), tls::connect(req)).await;
+        match opened.unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())) {
             Ok((ws, _)) => Ok(ws),
             Err(tungstenite::Error::Http(r)) if r.status() == 401 => {
                 let body: Value =

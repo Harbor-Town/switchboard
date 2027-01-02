@@ -709,7 +709,10 @@ fn the_runner_says_its_version_and_shows_its_settings() {
 
 #[cfg(unix)]
 fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+    // One that ended, and that the runner has not looked at since, is listed still, as a zombie.
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    !state.is_empty() && !state.starts_with('Z')
 }
 
 #[cfg(unix)]
@@ -820,7 +823,7 @@ async fn what_is_outside_an_agents_folder_is_read_when_its_owner_says_so(#[case]
     let elsewhere = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("outside-{fox}"));
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::write(elsewhere.join("notes.txt"), "mine").unwrap();
-    let _runner = runner_with_settings(&org, &dir, json!({}), &[]);
+    let mut runner = runner_with_settings(&org, &dir, json!({}), &[]);
 
     let task = org.ask(&fox, &format!("!outside {}", elsewhere.display())).await;
     let asked = turn_until(&mut stream, &task, |e| e["body"]["paths"] == json!([elsewhere])).await.pop().unwrap();
@@ -830,9 +833,8 @@ async fn what_is_outside_an_agents_folder_is_read_when_its_owner_says_so(#[case]
     let all = turn(&mut stream, &task).await;
     let said = all.last().unwrap()["body"]["text"].as_str().unwrap().to_owned();
     assert!(said.starts_with(told), "{said}");
-    if let Some(copy) =
-        said.strip_prefix(told).and_then(|rest| rest.split(". To change").next()).filter(|_| option == "yes")
-    {
+    let copy = said.strip_prefix(told).and_then(|rest| rest.split(". To change").next()).filter(|_| option == "yes");
+    if let Some(copy) = copy {
         let said = ask_and_wait(&org, &mut stream, &fox, &format!("!read {copy}/notes.txt")).await;
         assert!(said["text"].as_str().unwrap().starts_with("read"), "{said}");
     }
@@ -840,6 +842,13 @@ async fn what_is_outside_an_agents_folder_is_read_when_its_owner_says_so(#[case]
     std::fs::write(&secret, "harbor_r_secret").unwrap();
     let said = ask_and_wait(&org, &mut stream, &fox, &format!("!outside {}", secret.display())).await;
     assert!(said["text"].as_str().unwrap().starts_with("That cannot be read, whoever says so"), "{said}");
+
+    // Stopped halfway through a turn, which has the session still open.
+    let task = org.ask(&fox, &format!("!outside {}", elsewhere.display())).await;
+    turn_until(&mut stream, &task, |e| e["body"]["paths"] == json!([elsewhere])).await;
+    std::process::Command::new("kill").args(["-TERM", &runner.id().unwrap().to_string()]).status().unwrap();
+    runner.wait().await.unwrap();
+    assert!(copy.is_none_or(|copy| !std::path::Path::new(copy).exists()), "a copy goes with the runner");
 }
 
 /// A harness runs in a process group of its own, so what it started and left running goes when the runner does.
@@ -868,6 +877,185 @@ async fn a_stopped_runner_takes_its_harnesses_and_what_they_started_with_it(
     assert!(gone(left_running).await, "what the harness started is stopped too");
 }
 
+/// A harness that ended between two turns is started anew for the next one, which does not fail over it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_harness_that_died_between_turns_is_started_again() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let _runner = runner(&org, &[], &[]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "!die").await["text"].as_str().unwrap().to_owned();
+    assert!(gone(said.strip_prefix("dying ").unwrap_or_else(|| panic!("{said}"))).await);
+    let said = ask_and_wait(&org, &mut stream, &fox, "again").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: again");
+}
+
+/// The first run of a harness downloads it, which can take minutes. Whoever asked does not wait for that to stop it.
+#[tokio::test]
+async fn a_turn_is_stopped_while_its_harness_is_still_starting() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let start = Hold::new();
+    let _runner = runner(&org, &[], &[("MOCK_START", start.path().to_str().unwrap())]);
+    let task = org.ask(&fox, "hello").await;
+    stream.until(|e| e["kind"] == "task.started" && e["task"] == task).await;
+    org.me.post(&format!("/v1/tasks/{task}/stop"), json!({})).await.ok();
+    let body = stream.reply_to(&task).await["body"].clone();
+    assert_eq!((&body["stopped"], &body["failed"]), (&json!(true), &Value::Null), "{body}");
+    start.release();
+    let said = ask_and_wait(&org, &mut stream, &fox, "again").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: again");
+}
+
+/// An agent that was moved to another runner leaves nothing running here.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_harness_of_an_agent_moved_to_another_runner_is_stopped() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let _runner = runner(&org, &["--unrestricted"], &[]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "!spawn").await["text"].as_str().unwrap().to_owned();
+    let left_running = said.strip_prefix("spawned ").unwrap_or_else(|| panic!("{said}"));
+    let other = org.me.post("/v1/runners", json!({"name": "elsewhere"})).await.ok();
+    org.me.post(&format!("/v1/agents/{fox}"), json!({"runner": other["id"]})).await.ok();
+    assert!(gone(left_running).await);
+}
+
+/// An agent that is moved away and back while it works still takes one turn at a time.
+#[tokio::test]
+async fn an_agent_moved_away_and_back_takes_one_turn_at_a_time() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let hold = Hold::new();
+    let _runner = runner(&org, &[], &held(&hold));
+    let first = org.ask(&fox, "one").await;
+    stream.until(|e| e["kind"] == "delta" && e["task"] == first).await;
+    let other = org.me.post("/v1/runners", json!({"name": "elsewhere"})).await.ok();
+    for to in [other["id"].as_str().unwrap(), &org.runner_id] {
+        org.me.post(&format!("/v1/agents/{fox}"), json!({"runner": to})).await.ok();
+    }
+    let second = org.ask(&fox, "two").await;
+    while let Some(e) = stream.within(std::time::Duration::from_millis(700)).await {
+        assert!(e["kind"] != "task.started" || e["task"] != second, "it began while the first was under way");
+    }
+    hold.release();
+    for (task, said) in [(first, "one"), (second, "two")] {
+        let body = stream.reply_to(&task).await["body"].clone();
+        assert!(body["text"].as_str().unwrap().ends_with(said), "{body}");
+    }
+}
+
+/// A runner that was started again takes each agent's session up where it was, and what the harness tells of it then is
+/// not said again. What changed about the agent meanwhile is told it.
+#[rstest]
+#[case::resume("resume")]
+#[case::load("load")]
+#[tokio::test]
+async fn an_agent_goes_on_with_its_session_after_its_runner_was_started_again(#[case] how: &str) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let env = [("MOCK_REMEMBERS", how)];
+    let mut first = runner(&org, &[], &env);
+    let said = ask_and_wait(&org, &mut stream, &fox, "one").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: one");
+    first.kill().await.unwrap();
+    let _again = runner(&org, &[], &env);
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(said["text"], "Mock turn 2 (tool allowed). You said: @me says: two");
+
+    org.me.post(&format!("/v1/agents/{fox}"), json!({"instructions": "Be brief."})).await.ok();
+    let told = ask_and_wait(&org, &mut stream, &fox, "!told").await["text"].as_str().unwrap().to_owned();
+    assert!(told.contains("Your instructions are now these, and no others:\n\nBe brief.\n\n"), "{told}");
+    let said = ask_and_wait(&org, &mut stream, &fox, "four").await;
+    assert_eq!(said["text"], "Mock turn 4 (tool allowed). You said: @me says: four");
+}
+
+/// One that could not answer until it was signed in has lost nothing, and does not say that it has.
+#[tokio::test]
+async fn an_agent_that_has_only_failed_so_far_has_no_conversation_to_lose() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let remembers = ("MOCK_REMEMBERS", "resume");
+    let mut first = runner(&org, &[], &[remembers, ("MOCK_SIGNED_OUT", "1")]);
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "one").await["failed"], true);
+    first.kill().await.unwrap();
+    let _again = runner(&org, &[], &[remembers]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: two");
+}
+
+/// An agent whose session is gone says so to whoever it had spoken with, once, and answers.
+#[tokio::test]
+async fn an_agent_whose_session_is_gone_says_that_it_starts_afresh() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let dir = folder("afresh", &org);
+    let run = || {
+        let settings = json!({"version": 1, "sandbox": false});
+        runner_with_settings_and(&org, &dir, settings, &[], &[("MOCK_REMEMBERS", "resume")])
+    };
+    let mut first = run();
+    ask_and_wait(&org, &mut stream, &fox, "one").await;
+    first.kill().await.unwrap();
+    for file in std::fs::read_dir(agents().join(&fox)).unwrap().flatten() {
+        if file.file_name().to_string_lossy().starts_with("mock-session-") {
+            std::fs::remove_file(file.path()).unwrap();
+        }
+    }
+    let _again = run();
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(
+        said["text"],
+        "(I no longer have our earlier conversation, so I am starting afresh.)\n\nMock turn 1 (tool allowed). You said: @me says: two"
+    );
+    let said = ask_and_wait(&org, &mut stream, &fox, "three").await;
+    assert_eq!(said["text"], "Mock turn 2 (tool allowed). You said: @me says: three");
+}
+
+/// The harness of an agent with nothing to do is closed, with what it left running, and is there again when asked.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_with_nothing_to_do_has_its_harness_closed_and_goes_on_when_asked() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let _runner = runner(&org, &["--unrestricted"], &[("MOCK_REMEMBERS", "resume"), ("HARBOR_IDLE_MS", "200")]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "!spawn").await["text"].as_str().unwrap().to_owned();
+    assert!(gone(said.strip_prefix("spawned ").unwrap_or_else(|| panic!("{said}"))).await);
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(said["text"], "Mock turn 2 (tool allowed). You said: @me says: two");
+}
+
+/// What waited behind the turn that a stopped runner cut short is not begun and not failed: it is there at the next start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_runner_that_is_stopping_begins_nothing_more() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let hold = Hold::new();
+    let mut stopped = runner(&org, &[], &held(&hold));
+    let first = org.ask(&fox, "one").await;
+    stream.until(|e| e["kind"] == "delta" && e["task"] == first).await;
+    let second = org.ask(&fox, "two").await;
+    std::process::Command::new("kill").args(["-TERM", &stopped.id().unwrap().to_string()]).status().unwrap();
+    assert!(stopped.wait().await.unwrap().success());
+    assert_eq!(
+        (&org.task(&first).await["state"], &org.task(&second).await["state"]),
+        (&json!("closed"), &json!("open"))
+    );
+    let _again = runner(&org, &[], &[]);
+    let body = stream.reply_to(&second).await["body"].clone();
+    assert!(body["text"].as_str().unwrap().ends_with("You said: @me says: two"), "{body}");
+}
+
 /// The app starts its runner with `--parent-pipe` and holds the other end of its standard input. When the app goes,
 /// however it goes, the runner follows; a turn it was working is closed as failed so no one waits on it.
 #[tokio::test]
@@ -885,6 +1073,7 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
         .envs(held(&hold))
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -895,7 +1084,8 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
             break;
         }
     }
-    drop(runner.stdin.take());
+    // Nobody reads what it says any more either.
+    drop((runner.stdin.take(), runner.stderr.take()));
     let body = stream.reply_to(&task).await["body"].clone();
     assert_eq!(
         (&body["failed"], body["text"].as_str().unwrap().starts_with("My runner was stopped")),
@@ -1145,6 +1335,84 @@ async fn watched(url: &str) -> (String, tokio::sync::watch::Receiver<usize>) {
     (here, posts)
 }
 
+/// What a `line` does with what goes through it.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Open,
+    /// Nothing gets through the connections there are, and neither end is told: what is left after a computer slept or
+    /// changed networks. New ones are fine.
+    Dead,
+    /// Every connection is closed, and so is each new one.
+    Cut,
+}
+
+/// Passes connections on to the server at `url`, or does not. Gives the address to use instead, what to set it with, and
+/// how many connections it has closed.
+async fn line(url: &str) -> (String, tokio::sync::watch::Sender<Line>, tokio::sync::watch::Receiver<usize>) {
+    let server = url.strip_prefix("http://").unwrap().to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = format!("http://{}", listener.local_addr().unwrap());
+    let (set, now) = tokio::sync::watch::channel(Line::Open);
+    let (count, closed) = tokio::sync::watch::channel(0);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (server, count, mut now) = (server.clone(), count.clone(), now.clone());
+            tokio::spawn(async move {
+                if *now.borrow_and_update() != Line::Cut {
+                    let mut to = tokio::net::TcpStream::connect(server).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut to) => return,
+                        _ = now.changed() => {}
+                    }
+                    if *now.borrow() == Line::Dead {
+                        // Both ends are held open, and neither is read.
+                        std::future::pending::<()>().await;
+                    }
+                }
+                count.send_modify(|c| *c += 1);
+            });
+        }
+    });
+    (here, set, closed)
+}
+
+/// A connection that died without a word, as they do when a computer sleeps, is given up, and what was asked meanwhile
+/// is answered.
+#[tokio::test]
+async fn a_runner_whose_connection_died_unsaid_connects_again() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let (url, set, _) = line(org.url()).await;
+    let _runner = runner_at(&url, &org, &[], &[("HARBOR_QUIET_MS", "2000")]);
+    ask_and_wait(&org, &mut stream, &fox, "one").await;
+    set.send(Line::Dead).unwrap();
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert!(said["text"].as_str().unwrap().ends_with("You said: @me says: two"), "{said}");
+}
+
+/// A turn that ends while the switchboard is out of reach is answered when it is back, however long that takes.
+#[tokio::test]
+async fn a_reply_waits_for_as_long_as_the_switchboard_is_out_of_reach() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let hold = Hold::new();
+    let [held] = held(&hold);
+    let (url, set, mut closed) = line(org.url()).await;
+    // It is out of reach for longer than a switchboard that answers with trouble is given.
+    let _runner = runner_at(&url, &org, &[], &[held, ("HARBOR_CLOSE_FOR_MS", "1")]);
+    let task = org.ask(&fox, "hello").await;
+    stream.until(|e| e["kind"] == "delta" && e["task"] == task).await;
+    set.send(Line::Cut).unwrap();
+    hold.release();
+    let before = *closed.borrow();
+    tokio::time::timeout(PATIENCE, closed.wait_for(|n| *n > before + 6)).await.expect("it tries again").unwrap();
+    set.send(Line::Open).unwrap();
+    let said = stream.reply_to(&task).await["body"]["text"].clone();
+    assert!(said.as_str().unwrap().ends_with("You said: @me says: hello"), "{said}");
+}
+
 /// An org closed while a turn was under way, with another ask behind it, and was opened again. Nothing asked of the
 /// runner is lost: the reply that was ready goes then, and the next turn is begun.
 #[tokio::test]
@@ -1294,6 +1562,34 @@ async fn an_agent_is_handed_the_tools_of_an_extension_that_is_on_for_it_and_call
     org.me.post(&switch, json!({"on": false})).await.ok();
     assert_eq!(said(&mut stream, "!tools").await, "tools: ");
     drop(runner);
+}
+
+/// Switching a connection on does not cost an agent its conversation, and a session taken up by a runner that was
+/// started again is handed the tools where they are now.
+#[tokio::test]
+async fn a_session_that_is_taken_up_again_has_the_tools_of_now() {
+    let origin = stock_room().await;
+    let org = TestServer::calling(&origin).await.org("acme").await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let dir = folder("tools-again", &org);
+    let run = || runner_with_settings_and(&org, &dir, json!({}), NO_SANDBOX, &[("MOCK_REMEMBERS", "resume")]);
+    let said = async |stream: &mut Stream, text: &str| {
+        ask_and_wait(&org, stream, &fox, text).await["text"].as_str().unwrap().to_owned()
+    };
+    let mut first = run();
+    assert!(said(&mut stream, "one").await.starts_with("Mock turn 1 "));
+
+    let new = json!({"kind": "extension", "name": "stock-room", "url": format!("{origin}/mcp")});
+    org.me.post("/v1/connections", new).await.ok();
+    org.me.post(&format!("/v1/agents/{fox}/connections/stock-room"), json!({"on": true})).await.ok();
+    assert_eq!(said(&mut stream, "!tools").await, "tools: stock-room.find_part");
+    assert!(said(&mut stream, "three").await.starts_with("Mock turn 3 "), "the conversation it had");
+
+    first.kill().await.unwrap();
+    let _again = run();
+    assert_eq!(said(&mut stream, r#"!tool stock-room find_part {"name":"chain"}"#).await, "it said 12 of chain");
+    assert!(said(&mut stream, "five").await.starts_with("Mock turn 5 "));
 }
 
 /// Its owner sends a key from somewhere else, sealed: the runner keeps it as if it had been given it there, says so, and

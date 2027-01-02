@@ -220,6 +220,7 @@ pub async fn logout(file: &Path) -> Result<()> {
             revoked = api.post(&format!("/v1/tokens/{token_id}/revoke"), &json!({})).await.is_ok();
         }
     }
+    crate::memory::forget_all(&id);
     settings.token.forget().with_context(|| format!("could not remove the token from {}", settings.token))?;
     let name = settings.name.take().unwrap_or("?".into());
     Settings::change(file, false, |s| {

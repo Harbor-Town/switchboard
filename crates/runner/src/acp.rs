@@ -48,6 +48,9 @@ fn turn_limit() -> Duration {
         .map_or(Duration::from_secs(30 * 60), Duration::from_millis)
 }
 
+/// How long a harness has to start and answer `initialize`: the first run of one downloads it.
+pub const STARTS_IN: Duration = Duration::from_secs(180);
+
 /// An answer to what a harness asked: the id its step gave it, and what was said.
 pub type Answer = (String, Said);
 
@@ -105,7 +108,7 @@ impl Asked {
 pub struct Harness {
     /// Dropped with the harness, which stops it and everything it started.
     _group: crate::procs::Group,
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next: u64,
@@ -121,6 +124,9 @@ pub struct Harness {
     pub clarifies: bool,
     /// How it reads what is outside its folder (`outside`), where a sandbox keeps it in. Set before `new_session`.
     pub outside: Option<Outside>,
+    /// The tools of its agent's connections, served for as long as it runs. Set before `open_session`, and only where
+    /// it takes MCP servers at an address (`takes_servers`).
+    pub tools: Option<crate::tools::Tools>,
     /// Print every line in and out, for the probe.
     pub trace: bool,
     /// The ways to give it a key that the harness offered at initialize, and the one used, if any.
@@ -130,6 +136,8 @@ pub struct Harness {
     pub signed_in_with: Option<String>,
     /// It was started with no key (`Given::plan`): it is asked to take none, and runs on what it is signed in to.
     plan: bool,
+    /// How it takes up a session of before, if it can.
+    pub reopens: Option<&'static str>,
     /// The model to ask the harness for once a session is open. None leaves the harness's own default.
     pub model: Option<String>,
     /// It is started to be signed in (`signin`): it is told that a login command of its own can be run for it, so
@@ -174,7 +182,7 @@ impl Harness {
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         Ok(Self {
             _group: group,
-            _child: child,
+            child,
             stdin,
             lines,
             next: 0,
@@ -183,15 +191,22 @@ impl Harness {
             someone_reads: false,
             answers: None,
             outside: None,
+            tools: None,
             clarifies: false,
             trace: false,
             auth_methods: Vec::new(),
             takes_servers: false,
+            reopens: None,
             signed_in_with: None,
             plan: given.plan,
             model: None,
             signs_in: false,
         })
+    }
+
+    /// Whether it ended by itself since it was last asked something.
+    pub fn ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {
@@ -438,17 +453,24 @@ impl Harness {
             .flatten()
             .filter_map(|m| m["id"].as_str().map(str::to_owned))
             .collect();
+        let can = &info["agentCapabilities"];
+        // The second also tells all that was said, which nobody here needs again.
+        self.reopens = match (can["sessionCapabilities"]["resume"].is_object(), can["loadSession"] == true) {
+            (true, _) => Some("session/resume"),
+            (_, true) => Some("session/load"),
+            _ => None,
+        };
         Ok(info)
     }
 
-    /// Open a session, giving the harness its API key first when it offers a method for one. The key itself comes
+    /// Open a session, or take up `earlier` where the harness still has it. Gives its id, and whether it is that one.
+    ///
+    /// The harness is given its API key first when it offers a method for one. The key itself comes
     /// from the harness's own environment variable. A harness that will not take its key does not go on to run on
     /// whatever else is signed in on the machine: some (Gemini CLI) open a session without a key and then hang on
     /// the first prompt, so this cannot wait for session/new to fail. One started with no key (`Given::plan`) is
     /// asked for none, and opens its session on what it is signed in to.
-    ///
-    /// `servers` are MCP servers to give it, as ACP takes them: an array.
-    pub async fn new_session(&mut self, cwd: &Path, servers: Value) -> Result<String> {
+    pub async fn open_session(&mut self, cwd: &Path, earlier: Option<&str>) -> Result<(String, bool)> {
         let method = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned();
         if let Some(method) = method.filter(|_| !self.plan) {
             self.request("authenticate", json!({"methodId": method}), None)
@@ -456,11 +478,32 @@ impl Harness {
                 .with_context(|| format!("the harness did not take an API key (`{method}`)"))?;
             self.signed_in_with = Some(method);
         }
-        // Harbor's own first: how it reads what is outside its folder.
+        // Harbor's own first, then its connections'. A session taken up again is given them anew: their addresses
+        // are not the ones it had.
+        let tools = self.tools.as_ref().map_or_else(|| json!([]), crate::tools::Tools::servers);
         let own = self.outside.iter().map(|o| &o.server);
-        let servers: Vec<&Value> = own.chain(servers.as_array().into_iter().flatten()).collect();
-        let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), None).await?;
-        let id = r["sessionId"].as_str().map(str::to_owned).context("session/new gave no sessionId")?;
+        let servers: Vec<&Value> = own.chain(tools.as_array().into_iter().flatten()).collect();
+        let servers = json!(servers);
+        let mut reopened = None;
+        if let (Some(method), Some(id)) = (self.reopens, earlier) {
+            let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": servers});
+            match self.request(method, params, None).await {
+                Ok(_) => reopened = Some(id.to_owned()),
+                // It has it no more, or cannot read it.
+                Err(e) if e.downcast_ref::<Refused>().is_some_and(|r| !r.not_signed_in()) => {
+                    say!("runner: a session could not be taken up again: {e:#}");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let same = reopened.is_some();
+        let id = match reopened {
+            Some(id) => id,
+            None => {
+                let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), None).await?;
+                r["sessionId"].as_str().map(str::to_owned).context("session/new gave no sessionId")?
+            }
+        };
         if let Some(model) = self.model.clone() {
             // The config option is the current way to choose a model; set_model is the older, unstable one.
             let set = self
@@ -487,7 +530,7 @@ impl Harness {
                 }
             }
         }
-        Ok(id)
+        Ok((id, same))
     }
 
     /// One turn. Returns why the harness stopped, which is `cancelled` when `stop` finished first and the harness
