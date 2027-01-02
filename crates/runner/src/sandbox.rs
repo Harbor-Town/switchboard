@@ -1,6 +1,7 @@
-//! The sandbox a harness runs in, unless the runner's settings turn it off. Inside it an agent can read most of the
-//! machine, as the tools it runs need to, but it can write only in its own folder, in temporary folders and where
-//! its harness keeps its own state, and it cannot read the places keys are kept: SSH private keys, cloud
+//! The sandbox a harness runs in, unless the runner's settings turn it off. Inside it an agent reads and writes its own
+//! folder, and nothing else that is a person's (`closed`): to read more it asks (`outside`). Of the rest it reads the
+//! system, and under the home folder the programs it is started with (`TOOLS`) and where the harnesses keep their
+//! state; and it writes there and in temporary folders. It never reads the places keys are kept: SSH private keys, cloud
 //! credentials, browser profiles, and Harbor's own files. The network is left open: a harness talks to its model.
 //!
 //! Which sandbox depends on the machine:
@@ -224,7 +225,7 @@ fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     real(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")))
 }
 
@@ -266,6 +267,86 @@ fn make_state(cmd: &[String], home: &Path) {
             say!("runner: could not make {}, which the harness may keep its state in: {e}", folder.display());
         }
     }
+}
+
+/// Under the home folder: what an agent may read and not change. The programs that harnesses and their tools are, where
+/// people put them, and how git, ssh and npm are set up. Kept short: what is not here is asked for.
+const TOOLS: &[&str] = &[
+    ".local/bin",
+    ".local/lib",
+    ".local/share/claude",
+    ".local/share/fnm",
+    ".local/share/mise",
+    ".local/share/pnpm",
+    ".local/share/uv",
+    ".asdf",
+    ".bun",
+    ".cargo/bin",
+    ".cargo/registry",
+    ".deno",
+    ".nvm",
+    ".pyenv",
+    ".rbenv",
+    ".rustup",
+    ".volta",
+    "go",
+    "Library/pnpm",
+    ".gitconfig",
+    ".config/git",
+    ".npmrc",
+    ".ssh",
+    "Library/Keychains",
+];
+
+/// Where people keep what is theirs: their homes, other disks, and where agents' folders are. Closed to an agent but for
+/// what is opened to it. None is in another.
+pub fn closed() -> Vec<PathBuf> {
+    let others: &[&str] =
+        if cfg!(target_os = "macos") { &["/Users", "/Volumes"] } else { &["/home", "/mnt", "/media", "/run/media"] };
+    let all: Vec<PathBuf> = others
+        .iter()
+        .map(PathBuf::from)
+        .chain([home(), real(&harbor_sdk::settings::place())])
+        // A service may have no home but `/`, and that is the system.
+        .filter(|dir| dir.parent().is_some() && dir.is_dir())
+        .collect();
+    let mut all: Vec<_> =
+        all.iter().filter(|dir| !all.iter().any(|d| d != *dir && dir.starts_with(d))).cloned().collect();
+    all.dedup();
+    all
+}
+
+/// What of `closed` an agent reads besides its own folder.
+#[derive(Debug, Default)]
+pub struct Opened {
+    /// Its tools, its harness's state, and what its person let it read.
+    pub reads: Vec<PathBuf>,
+    /// The program it is started with, this one (`outside`), and the Node that is found first. They are opened after what
+    /// is hidden, as Harbor's own Node may be in Harbor's folder.
+    pub programs: Vec<PathBuf>,
+}
+
+impl Opened {
+    /// For a harness started with `cmd`, whose person lets it read the `copies`.
+    pub fn of(cmd: &[String], copies: Option<&Path>) -> Self {
+        let home = home();
+        let there = |all: Vec<PathBuf>| all.iter().map(|p| real(p)).filter(|p| p.exists()).collect();
+        let mut reads: Vec<PathBuf> = TOOLS.iter().map(|t| home.join(t)).chain(state(&home)).collect();
+        // Windows' own Linux keeps how names are looked up here.
+        reads.extend(cfg!(target_os = "linux").then(|| PathBuf::from("/mnt/wsl")));
+        reads.extend(copies.map(Path::to_owned));
+        let program = cmd.first().and_then(|p| if p.contains('/') { Some(p.into()) } else { on_path(p) });
+        let node = on_path("node").and_then(|n| Some(real(&n).parent()?.parent()?.to_owned()));
+        let node = node.into_iter().flat_map(|n| [n.join("bin"), n.join("lib")]);
+        let programs = program.into_iter().chain(std::env::current_exe().ok()).chain(node).collect();
+        Self { reads: there(reads), programs: there(programs) }
+    }
+}
+
+/// What no agent reads, whoever says so: where keys are kept, Harbor's own files, and what other agents work on.
+pub fn never(hidden: &[PathBuf]) -> Vec<PathBuf> {
+    let harbors = real(&harbor_sdk::settings::place());
+    secrets().into_iter().chain([home().join(".ssh"), harbors]).chain(hidden.iter().cloned()).collect()
 }
 
 /// Under the home folder: what a harness that runs on its owner's plan writes besides, to stay signed in. Only a
@@ -328,19 +409,31 @@ fn beside(file: &Path) -> (PathBuf, String) {
     (file.with_extension("lock"), format!("{}\\.tmp[0-9]+$", pattern(&file.with_extension(""))))
 }
 
+/// Whether the sandbox here keeps an agent to its folder by closing the rest. A container has nothing else in it.
+pub fn keeps_in() -> bool {
+    matches!(kind(), Kind::Seatbelt | Kind::Bubblewrap)
+}
+
 /// The command that runs `cmd` in this machine's sandbox, writing only under `folder` and reading none of `hidden`
-/// (from `own_files`). `plan` is `acp::Given::plan`: the harness runs on what it is signed in to on this computer,
+/// (from `own_files`). It reads the `copies` its person let it have besides. `plan` is `acp::Given::plan`: the harness runs on what it is signed in to on this computer,
 /// and may keep that sign-in up to date. The folders the harness keeps its state in are made, if they are not there.
-pub fn wrap(cmd: &[String], folder: &Path, hidden: &[PathBuf], plan: bool) -> Result<Vec<String>> {
-    if matches!(kind(), Kind::Seatbelt | Kind::Bubblewrap) {
+pub fn wrap(
+    cmd: &[String],
+    folder: &Path,
+    copies: Option<&Path>,
+    hidden: &[PathBuf],
+    plan: bool,
+) -> Result<Vec<String>> {
+    if keeps_in() {
         make_state(cmd, &home());
     }
+    let opened = &Opened::of(cmd, copies);
     let wrapped = match kind() {
         Kind::Container => return Ok(cmd.to_vec()),
         Kind::Seatbelt => {
-            vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder, hidden, plan)]
+            vec!["/usr/bin/sandbox-exec".to_owned(), "-p".to_owned(), seatbelt(folder, hidden, plan, opened)]
         }
-        Kind::Bubblewrap => bubblewrap(folder, hidden),
+        Kind::Bubblewrap => bubblewrap(folder, hidden, opened),
         Kind::None => bail!(
             "this machine has no sandbox the runner can use (on Linux, install bubblewrap or use the runner's Docker image). To let agents run without one, turn it off: `harbor runner config set sandbox off`, or start the runner with --unrestricted"
         ),
@@ -365,8 +458,14 @@ fn pattern(path: &Path) -> String {
     out
 }
 
+/// Reading what is in a file or a folder, and not what it is.
+const LOOK: &str = "file-read-data file-read-xattr";
+
+/// All of reading, with those two by name: Seatbelt holds a rule for one of them over a later one for `file-read*`.
+const READ: &str = "file-read* file-read-data file-read-xattr";
+
 /// The Seatbelt profile. A later rule wins over an earlier one.
-fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool) -> String {
+fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> String {
     let home = home();
     let subpaths =
         |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<Vec<_>>().join(" ");
@@ -384,7 +483,7 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool) -> String {
     let own = hidden.iter().map(|file| {
         let (lock, copies) = beside(file);
         format!(
-            "(deny file-read* file-write* (literal {}) (literal {}) (regex #\"{copies}\"))",
+            "(deny {READ} file-write* (literal {}) (literal {}) (regex #\"{copies}\"))",
             quoted(file),
             quoted(&lock)
         )
@@ -392,33 +491,49 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool) -> String {
     [
         "(version 1)".to_owned(),
         "(allow default)".to_owned(),
+        // To look at what a path is stays open everywhere: programs follow a path from its top. So names can be guessed,
+        // and nothing listed or read. What is `literal` is for a file, which `subpath` takes too.
+        format!("(deny {LOOK} {})", subpaths(&closed())),
+        format!("(allow {LOOK} {} {})", subpaths(&writable), subpaths(&opened.reads)),
+        format!("(allow {LOOK} (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
+        // No other program reads or opens for it what it cannot: the Finder and the rest, which run outside this.
+        "(deny appleevent-send lsopen)".to_owned(),
         "(deny file-write*)".to_owned(),
         format!("(allow file-write* {})", subpaths(&writable)),
         // Claude Code keeps its settings beside its folder, and replaces them through a copy next to it.
         format!("(allow file-write* (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
-        format!("(deny file-read* file-write* {})", subpaths(&secrets())),
+        format!("(deny {READ} file-write* {})", subpaths(&secrets())),
         // How a runner started in here knows where it is, and reads no kept key (`inside`).
-        format!("(deny file-read* (literal {}))", quoted(Path::new(INSIDE))),
+        format!("(deny {READ} (literal {}))", quoted(Path::new(INSIDE))),
         // SSH private keys, by their usual names. The config, the known hosts and the public halves stay readable,
         // and the agent holding the keys can still be asked to sign with them.
-        format!("(deny file-read* file-write* (regex #\"{ssh}/id_[^/]*$\"))"),
-        format!("(allow file-read* (regex #\"{ssh}/id_[^/]*\\.pub$\"))"),
+        format!("(deny {READ} file-write* (regex #\"{ssh}/id_[^/]*$\"))"),
+        format!("(allow {READ} (regex #\"{ssh}/id_[^/]*\\.pub$\"))"),
     ]
     .into_iter()
     // Last, so that they are hidden even in a folder the agent may write.
     .chain(own)
+    // With nothing to name, the rule would be for everything.
+    .chain((!opened.programs.is_empty()).then(|| format!("(allow {LOOK} {})", subpaths(&opened.programs))))
     .collect::<Vec<_>>()
     .join("\n")
 }
 
 /// The bubblewrap command line, up to the command it runs.
-fn bubblewrap(folder: &Path, hidden: &[PathBuf]) -> Vec<String> {
+fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String> {
     let home = home();
     let text = |p: &Path| p.to_string_lossy().into_owned();
     let mut args: Vec<String> = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
         .map(str::to_owned)
         .to_vec();
     let folder = real(folder);
+    let closed = closed();
+    for dir in &closed {
+        args.extend(["--tmpfs".to_owned(), text(dir)]);
+    }
+    for open in &opened.reads {
+        args.extend(["--ro-bind-try".to_owned(), text(open), text(open)]);
+    }
     args.extend(["--bind".to_owned(), text(&folder), text(&folder)]);
     for state in state(&home).chain([home.join(".claude.json")]) {
         args.extend(["--bind-try".to_owned(), text(&state), text(&state)]);
@@ -456,6 +571,14 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf]) -> Vec<String> {
             args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), text(&secret)]);
         }
     }
+    // After what is hidden, as Harbor's own Node may be in there.
+    for open in &opened.programs {
+        args.extend(["--ro-bind".to_owned(), text(open), text(open)]);
+    }
+    // What is closed is empty and stays so: what an agent wrote there would be lost with it.
+    for dir in closed {
+        args.extend(["--remount-ro".to_owned(), text(&dir)]);
+    }
     // Its own process ids, so that nothing inside can signal what is outside, and ended with the runner.
     args.extend(["--unshare-pid", "--die-with-parent", "--chdir"].map(str::to_owned));
     args.push(text(&folder));
@@ -489,10 +612,19 @@ mod tests {
 
     #[test]
     fn the_seatbelt_profile_lets_an_agent_write_its_folder_and_hides_the_keys() {
-        let profile = seatbelt(Path::new("/work/fox \"quoted\""), &[], false);
+        let profile = seatbelt(Path::new("/work/fox \"quoted\""), &[], false, &Opened::default());
         let home = home();
-        assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/work/fox \\\"quoted\\\"\")"), "{profile}");
-        let deny = profile.lines().find(|l| l.starts_with("(deny file-read* file-write* (subpath")).unwrap();
+        let at = |rule: &str| profile.find(rule).unwrap_or_else(|| panic!("{rule} is not in {profile}"));
+        for (closed, opened) in [
+            ("(deny file-read-data file-read-xattr (subpath", "(allow file-read-data file-read-xattr (subpath"),
+            ("(deny file-write*)", "(allow file-write* (subpath"),
+        ] {
+            assert!(at(closed) < at(&format!("{opened} \"/work/fox \\\"quoted\\\"\")")));
+        }
+        let deny = profile
+            .lines()
+            .find(|l| l.starts_with("(deny file-read* file-read-data file-read-xattr file-write* (subpath"))
+            .unwrap();
         for hidden in [home.join(".aws"), home.join(".gnupg"), real(&harbor_sdk::settings::dir())] {
             assert!(deny.contains(&quoted(&hidden)), "{deny}");
         }
@@ -506,7 +638,7 @@ mod tests {
     #[test]
     fn a_program_in_the_seatbelt_sandbox_is_refused_the_path_that_says_so() {
         assert!(!harbor_sdk::secret::inside());
-        let profile = seatbelt(Path::new("/work"), &[], false);
+        let profile = seatbelt(Path::new("/work"), &[], false, &Opened::default());
         let out = std::process::Command::new("/usr/bin/sandbox-exec")
             .args(["-p", &profile, "/bin/ls", INSIDE])
             .output()
@@ -520,7 +652,7 @@ mod tests {
     fn the_seatbelt_profile_opens_the_keychain_only_to_a_harness_on_its_owners_plan() {
         let keychains = quoted(&home().join("Library/Keychains"));
         let writable = |plan| {
-            let profile = seatbelt(Path::new("/work"), &[], plan);
+            let profile = seatbelt(Path::new("/work"), &[], plan, &Opened::default());
             profile.lines().find(|l| l.starts_with("(allow file-write* (subpath")).unwrap().contains(&keychains)
         };
         assert_eq!((writable(false), writable(true)), (false, true));
@@ -529,16 +661,17 @@ mod tests {
     #[test]
     fn the_seatbelt_profile_hides_the_runners_own_files_last() {
         let token = PathBuf::from("/conf/runner-r1.token");
-        let profile = seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.toml"), token], false);
+        let profile =
+            seatbelt(Path::new("/conf"), &[PathBuf::from("/conf/runner.toml"), token], false, &Opened::default());
         let lines: Vec<&str> = profile.lines().collect();
         let n = lines.len();
         assert_eq!(
             lines[n - 2],
-            "(deny file-read* file-write* (literal \"/conf/runner.toml\") (literal \"/conf/runner.lock\") (regex #\"^/conf/runner\\.tmp[0-9]+$\"))"
+            "(deny file-read* file-read-data file-read-xattr file-write* (literal \"/conf/runner.toml\") (literal \"/conf/runner.lock\") (regex #\"^/conf/runner\\.tmp[0-9]+$\"))"
         );
         assert!(lines[n - 1].contains("(literal \"/conf/runner-r1.token\")"), "{profile}");
         assert!(lines[n - 1].contains("^/conf/runner-r1\\.tmp[0-9]+$"), "{profile}");
-        assert!(seatbelt(Path::new("/work"), &[], false).lines().last().unwrap().contains(".pub$"));
+        assert!(seatbelt(Path::new("/work"), &[], false, &Opened::default()).lines().last().unwrap().contains(".pub$"));
     }
 
     #[test]
@@ -572,12 +705,12 @@ mod tests {
         let token = tokens.join("runner-r1");
         std::fs::write(&conf, "").unwrap();
         std::fs::write(&token, "secret").unwrap();
-        let args = bubblewrap(Path::new("/elsewhere"), &[conf.clone(), token.clone()]).join(" ");
+        let args = bubblewrap(Path::new("/elsewhere"), &[conf.clone(), token.clone()], &Opened::default()).join(" ");
         assert!(args.contains(&format!("--tmpfs {} ", tokens.display())), "{args}");
         // Not the folder the settings are in, which may be /etc or ~/.config: only the file.
         assert!(args.contains(&format!("--ro-bind /dev/null {} ", conf.display())), "{args}");
         assert!(!args.contains(&format!("--tmpfs {} ", dir.display())), "{args}");
-        let within = bubblewrap(&tokens.join("x"), std::slice::from_ref(&token)).join(" ");
+        let within = bubblewrap(&tokens.join("x"), std::slice::from_ref(&token), &Opened::default()).join(" ");
         assert!(!within.contains(&format!("--tmpfs {} ", tokens.display())), "{within}");
         assert!(within.contains(&format!("--ro-bind /dev/null {} ", token.display())), "{within}");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -590,12 +723,14 @@ mod tests {
 
     #[test]
     fn bubblewrap_binds_the_folder_for_writing_and_the_rest_for_reading() {
-        let args = bubblewrap(Path::new("/work/fox"), &[]);
+        let args = bubblewrap(Path::new("/work/fox"), &[], &Opened::default());
         let line = args.join(" ");
-        assert!(
-            line.starts_with("bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind /work/fox /work/fox "),
-            "{line}"
-        );
+        assert!(line.starts_with("bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp "), "{line}");
+        let at = |arg: &str| line.find(arg).unwrap_or_else(|| panic!("{arg} is not in {line}"));
+        for dir in closed() {
+            let (empty, kept) = (format!("--tmpfs {} ", dir.display()), format!("--remount-ro {} ", dir.display()));
+            assert!(at(&empty) < at("--bind /work/fox /work/fox ") && at("--bind /work/fox /work/fox ") < at(&kept));
+        }
         assert!(line.ends_with("--unshare-pid --die-with-parent --chdir /work/fox --"), "{line}");
     }
 

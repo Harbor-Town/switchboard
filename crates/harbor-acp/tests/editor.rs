@@ -20,6 +20,7 @@ async fn runner(org: &Org, hold: Option<&Hold>) -> Child {
         // A Mac always has a sandbox. Elsewhere there may be none, and a runner with none runs no turn until told it may.
         .args(if cfg!(target_os = "macos") { &[][..] } else { &["--unrestricted"][..] })
         .env("HARBOR_HOME", std::env::temp_dir().join(format!("harbor-acp-home-{}", std::process::id())))
+        .env("HARBOR_AGENTS", std::env::temp_dir().join(format!("harbor-acp-place-{}", std::process::id())))
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .current_dir(std::env::temp_dir())
         .envs(hold.map(|h| ("MOCK_HOLD", h.path())))
