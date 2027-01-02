@@ -158,10 +158,7 @@ pub fn read_saved(file: &Path) -> Value {
     std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
 }
 
-/// How long a request may take before its connection is taken to be dead.
-const ANSWERS_IN: Duration = Duration::from_secs(60);
-
-/// How long a stream may be quiet: 30 seconds, or the milliseconds in HARBOR_QUIET_MS, which the tests shorten. The
+/// How long a stream may be quiet, and a request unanswered: 30 seconds, or the milliseconds in HARBOR_QUIET_MS, which the tests shorten. The
 /// switchboard pings every 10, so one that is quiet for longer is dead, and nobody says so after a computer slept or
 /// changed networks.
 fn quiet() -> Duration {
@@ -172,7 +169,7 @@ fn quiet() -> Duration {
 }
 
 fn requests() -> reqwest::Client {
-    tls::http().timeout(ANSWERS_IN).build().expect("an HTTP client with a TLS setting already made")
+    tls::http().timeout(quiet()).build().expect("an HTTP client with a TLS setting already made")
 }
 
 /// A switchboard, and the token to call it with. Clones share the token, so one that finds a new token gives it to all.
@@ -309,7 +306,7 @@ impl Client {
             |e: tungstenite::http::header::InvalidHeaderValue| stream(tungstenite::Error::HttpFormat(e.into())),
         )?;
         req.headers_mut().insert("authorization", bearer);
-        let opened = tokio::time::timeout(ANSWERS_IN, tls::connect(req)).await;
+        let opened = tokio::time::timeout(quiet(), tls::connect(req)).await;
         match opened.unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())) {
             Ok((ws, _)) => Ok(ws),
             Err(tungstenite::Error::Http(r)) if r.status() == 401 => {

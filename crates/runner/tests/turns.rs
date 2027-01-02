@@ -1202,7 +1202,7 @@ async fn a_runner_whose_connection_died_unsaid_connects_again() {
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
     let (url, set, _) = line(org.url()).await;
-    let _runner = runner_at(&url, &org, &[], &[("HARBOR_QUIET_MS", "300")]);
+    let _runner = runner_at(&url, &org, &[], &[("HARBOR_QUIET_MS", "2000")]);
     ask_and_wait(&org, &mut stream, &fox, "one").await;
     set.send(Line::Dead).unwrap();
     let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
