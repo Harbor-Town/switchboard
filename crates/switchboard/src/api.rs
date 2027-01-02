@@ -2,6 +2,7 @@
 //!
 //!   POST /v1/messages              say something; opens a task for each agent addressed, or closes one as its reply
 //!   POST /v1/tasks/{id}/start      the assignee's harness began the turn
+//!   POST /v1/tasks/{id}/answer     answer what its turn asks before it goes on (the owner of the computer it runs on)
 //!   POST /v1/tasks/{id}/steps      one step of the turn (stored)
 //!   POST /v1/tasks/{id}/deltas     a piece of the reply as it is typed (pushed, never stored)
 //!   POST /v1/tasks/{id}/stop       ask the assignee to stop the turn; anyone in the org can
@@ -58,17 +59,17 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::{
-    ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, audit, body, db, extend, hash_token, new_token,
+    ApiError, App, Principal, TOKEN_DAYS, TOKEN_DAYS_MAX, Who, audit, body, db, hash_token, new_token, outside,
 };
 
 mod accounts;
-mod extensions;
+mod connections;
 pub(crate) use accounts::email;
 
 type Ctx = State<Arc<App>>;
@@ -110,11 +111,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task))
         .route("/v1/tasks/{id}/start", post(start_task))
-        .route("/v1/readable", post(extensions::readable))
-        .route("/v1/extensions/{id}/address", post(extensions::set_address))
+        .route("/v1/readable", post(connections::readable))
+        .route("/v1/connections/{id}/address", post(connections::set_address))
         .route("/v1/tasks/{id}/steps", post(post_step))
         .route("/v1/tasks/{id}/deltas", post(post_delta))
         .route("/v1/tasks/{id}/stop", post(stop_task))
+        .route("/v1/tasks/{id}/answer", post(answer_task))
         .route("/v1/events", get(events))
         .route("/v1/stream", get(stream))
         .route("/v1/admin/orgs", post(admin_org))
@@ -126,12 +128,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/orgs/{id}/people", get(admin_people).post(admin_person))
         .route("/v1/admin/orgs/{id}/people/{person}/name", post(admin_name_person))
         .route("/v1/admin/orgs/{id}/runners", post(admin_runner))
-        .route("/v1/extensions", get(extensions::extensions).post(extensions::new_extension))
-        .route("/v1/extensions/agents", get(extensions::served))
-        .route("/v1/extensions/{id}/tokens", post(extensions::new_extension_token))
-        .route("/v1/extensions/{id}/remove", post(extensions::remove_extension))
-        .route("/v1/agents/{id}/extensions", get(extensions::agent_extensions))
-        .route("/v1/agents/{id}/extensions/{name}", post(extensions::set_agent_extension))
+        .route("/v1/connections", get(connections::connections).post(connections::new_connection))
+        .route("/v1/connections/look", post(connections::look))
+        .route("/v1/connections/{id}/refresh", post(connections::refresh))
+        .route("/v1/agents/{id}/connections/{name}/call", post(connections::call))
+        .route("/v1/agents/{id}/connections/{name}/screen", get(connections::screen).post(connections::act))
+        .route("/v1/connections/agents", get(connections::served))
+        .route("/v1/connections/{id}/tokens", post(connections::new_module_token))
+        .route("/v1/connections/{id}/remove", post(connections::remove_connection))
+        .route("/v1/agents/{id}/connections", get(connections::agent_connections))
+        .route("/v1/agents/{id}/connections/{name}", post(connections::set_agent_connection))
         .route("/v1/tokens", get(my_tokens).post(new_my_token))
         .route("/v1/tokens/{id}/revoke", post(revoke_my_token))
         .route("/v1/tokens/revoke-all", post(revoke_all_my_tokens))
@@ -394,7 +400,7 @@ fn instructions(s: &str) -> Result<&str, ApiError> {
     }
 }
 
-/// Whose eyes the caller reads with: a person's own, for a runner those of the agents it hosts, and for an extension
+/// Whose eyes the caller reads with: a person's own, for a runner those of the agents it hosts, and for a module
 /// those of the agents it is on for.
 async fn readers(app: &App, p: Principal) -> Result<Vec<Uuid>, ApiError> {
     Ok(match p.who {
@@ -429,7 +435,7 @@ async fn sender(app: &App, p: Principal, as_: Option<&str>) -> Result<Arc<db::Ac
             .filter(|a| a.removed_at.is_none())
             .ok_or(ApiError::new(401, "that person is gone")),
         (Who::Person(_), Some(_)) => Err(ApiError::new(403, "a person posts as themself")),
-        (Who::Service(_), _) => Err(ApiError::new(403, "an extension reads, and posts nothing")),
+        (Who::Service(_), _) => Err(ApiError::new(403, "a module reads, and posts nothing")),
         (Who::Runner(_), None) => Err(ApiError::new(422, "a runner must say which agent it posts as")),
         (Who::Runner(r), Some(agent)) => {
             let agent = id(agent)?;
@@ -700,9 +706,10 @@ async fn start_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b)
         body: body::json(body::Empty {}),
     };
     let mut started = json!(append(&app, p.org, a).await?);
-    // What the agent's extensions add to this turn, for its runner to put before the message. A runner that does
-    // not know of it leaves it unread.
-    let added = extend::ask(&app, p.org, from.id, "before", json!({"task": id})).await;
+    // What the agent's modules add to this turn, for its runner to put before the message. A runner that does not
+    // know of it leaves it unread.
+    let on = outside::on(&app, p.org, from.id).await;
+    let added = outside::ask(&app, p.org, from.id, &on, "before", json!({"task": id})).await;
     if !added.is_empty() {
         started["context"] = json!(added);
     }
@@ -725,6 +732,46 @@ async fn stop_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b):
         body: body::json(body::Empty {}),
     };
     Ok(Json(json!(append(&app, p.org, a).await?)))
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    /// The `id` of the step that asked.
+    ask: String,
+    /// To a `permission` step: the `id` of one of its options.
+    option: Option<String>,
+    /// To a `form` step: the form filled in, or null to leave it unanswered.
+    #[serde(default)]
+    form: Option<Map<String, Value>>,
+}
+
+/// Answer what a turn asks before it goes on. What an agent does, it does to the computer it runs on, so leave to do it
+/// (`option`) is that computer's owner's alone to give: never an agent's, nor anyone else's who can read the conversation.
+/// A clarifying question (`form`) gives no leave: whoever asked the agent answers it too.
+async fn answer_task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>, Json(b): Json<Answer>) -> Reply {
+    if b.ask.len() > 200 || b.option.as_ref().is_some_and(|o| o.len() > 200) {
+        return Err(ApiError::new(422, "`ask` and `option` are ids, of 200 bytes at most"));
+    }
+    if b.option.is_some() && b.form.is_some() {
+        return Err(ApiError::new(422, "an answer has an `option` or a `form`, not both"));
+    }
+    let Who::Person(me) = p.who else { return Err(ApiError::new(403, "a person answers what an agent asks")) };
+    let none = || ApiError::new(404, "no such task");
+    let task = db::task_by_id(&app.pool, p.org, id).await?.ok_or_else(none)?;
+    let agent = app.actor(p.org, task.assignee_id).await?.ok_or_else(none)?;
+    let owner = match agent.runner_id {
+        Some(runner) => db::runner_asks(&app.pool, p.org, &[runner]).await?.first().and_then(|r| r.1),
+        None => None,
+    };
+    let asked = b.option.is_none() && task.waiter_id == me;
+    if owner != Some(me) && !asked {
+        return Err(ApiError::new(403, "only the owner of the computer an agent runs on answers what it asks"));
+    }
+    let body =
+        body::json(body::Answer { ask: b.ask, answer: b.option.map_or(body::Said::Form(b.form), body::Said::Option) });
+    let event = db::answer(&app.pool, p.org, me, id, body).await?;
+    app.hub.poke(p.org);
+    Ok(Json(json!(event)))
 }
 
 #[derive(Deserialize)]
@@ -795,7 +842,7 @@ async fn tasks(State(app): Ctx, p: Principal, Query(q): Query<TasksQuery>) -> Re
 
 async fn task(State(app): Ctx, p: Principal, Path(id): Path<Uuid>) -> Reply {
     let t = db::task_by_id(&app.pool, p.org, id).await?.ok_or(ApiError::new(404, "no such task"))?;
-    // An extension knows of a task only as the agents it is on for do: one of theirs, or one opened where they read.
+    // A module knows of a task only as the agents it is on for do: one of theirs, or one opened where they read.
     if let Who::Service(_) = p.who {
         let scope = db::scope(&app.pool, p.org, readers(&app, p).await?).await?;
         if !scope.reads(Some(t.conversation_id), t.opened_seq, Some(t.assignee_id)) {
@@ -866,11 +913,13 @@ async fn me(State(app): Ctx, p: Principal) -> Reply {
             json!({"org": p.org, "runner": id, "name": it.as_ref().map(|r| &r.name), "owner": it.as_ref().and_then(|r| r.owner_id), "open_to_org": it.as_ref().is_some_and(|r| r.open_to_org), "keys_only": it.as_ref().is_some_and(|r| r.keys_only), "agents": agents})
         }
         Who::Service(id) => {
-            let it = db::extension_by_id(&app.pool, p.org, id).await?;
+            let it = db::connection_by_id(&app.pool, p.org, id).await?;
             let agents = db::served(&app.pool, p.org, id).await?;
-            json!({"org": p.org, "extension": id, "name": it.map(|x| x.name), "agents": agents})
+            json!({"org": p.org, "connection": id, "name": it.map(|x| x.name), "agents": agents})
         }
     };
+    // Without it a runner asks nobody, and an app offers no asking: the switchboard is from before `POST /v1/tasks/{id}/answer`.
+    me["takes_answers"] = json!(true);
     me["org_slug"] = json!(org_slug);
     me["org_name"] = json!(org_name);
     me["org_ends_at"] = json!(limits.ends_at);
@@ -1362,10 +1411,18 @@ async fn update_agent(State(app): Ctx, p: Principal, Path(agent): Path<String>, 
 async fn startup(State(app): Ctx, p: Principal, Path(agent): Path<String>) -> Reply {
     let agent = sender(&app, p, Some(&agent)).await?;
     let mut startup = json!({"handle": agent.handle, "name": agent.name, "instructions": agent.instructions, "harness": agent.harness, "model": agent.model});
-    // What the agent's extensions add to a new session, after its instructions.
-    let added = extend::ask(&app, p.org, agent.id, "startup", json!({})).await;
+    // What the agent's modules add to a new session, after its instructions.
+    let on = outside::on(&app, p.org, agent.id).await;
+    let added = outside::ask(&app, p.org, agent.id, &on, "startup", json!({})).await;
     if !added.is_empty() {
         startup["context"] = json!(added);
+    }
+    // The tools of its connections. The runner hands them to the agent's program and brings each call back here
+    // (`connections::call`), so neither is told an address or a key.
+    let with_tools = on.iter().filter(|c| c.url.is_some() && c.tools.as_array().is_some_and(|t| !t.is_empty()));
+    let tools: Vec<_> = with_tools.map(|c| json!({"connection": c.name, "title": c.title, "tools": c.tools})).collect();
+    if !tools.is_empty() {
+        startup["tools"] = json!(tools);
     }
     Ok(Json(startup))
 }
@@ -1749,11 +1806,11 @@ async fn issue(
     let whose = match who {
         Who::Person(_) => "that person",
         Who::Runner(_) => "that runner",
-        Who::Service(_) => "that extension",
+        Who::Service(_) => "that module",
     };
     match t {
         db::Stored::Made(t) => Ok((token, t)),
-        db::Stored::Removed if matches!(who, Who::Service(_)) => Err(ApiError::new(403, "that extension was removed")),
+        db::Stored::Removed if matches!(who, Who::Service(_)) => Err(ApiError::new(403, "that module was removed")),
         // Removed between the look above and the writing: the removal has revoked every token, and this is not one more.
         db::Stored::Removed if matches!(who, Who::Runner(_)) => Err(ApiError::new(403, "that runner was removed")),
         db::Stored::Removed => Err(ApiError::new(403, "that person was removed from the space")),
@@ -1875,20 +1932,20 @@ async fn revoke_my_token(State(app): Ctx, p: Principal, Path(token): Path<String
 #[derive(Deserialize, Default)]
 struct Whose {
     /// Someone else's: a person's id (for an org admin), a runner's (for its owner, or an org admin), or an
-    /// extension's (for an org admin).
+    /// connection's (for an org admin).
     person: Option<String>,
     runner: Option<String>,
-    extension: Option<String>,
+    connection: Option<String>,
 }
 
 /// Whose tokens `b` names, in this org: nobody (None), or one person or one runner.
 fn named(b: &Whose) -> Result<Option<Who>, ApiError> {
-    match (b.person.as_deref(), b.runner.as_deref(), b.extension.as_deref()) {
+    match (b.person.as_deref(), b.runner.as_deref(), b.connection.as_deref()) {
         (None, None, None) => Ok(None),
         (Some(person), None, None) => Ok(Some(Who::Person(id(person)?))),
         (None, Some(runner), None) => Ok(Some(Who::Runner(id(runner)?))),
-        (None, None, Some(extension)) => Ok(Some(Who::Service(id(extension)?))),
-        _ => Err(ApiError::new(422, "say whose tokens: a person's id, a runner's or an extension's, and only one")),
+        (None, None, Some(connection)) => Ok(Some(Who::Service(id(connection)?))),
+        _ => Err(ApiError::new(422, "say whose tokens: a person's id, a runner's or a module's, and only one")),
     }
 }
 
@@ -1930,7 +1987,7 @@ async fn revoke_all_my_tokens(State(app): Ctx, p: Principal, b: Option<Json<Whos
 }
 
 async fn admin_revoke_all_tokens(State(app): Ctx, _: Admin, Path(org): Path<String>, Json(b): Json<Whose>) -> Reply {
-    let who = named(&b)?.ok_or(ApiError::new(422, "say whose tokens: a person's id, a runner's or an extension's"))?;
+    let who = named(&b)?.ok_or(ApiError::new(422, "say whose tokens: a person's id, a runner's or a module's"))?;
     revoke_all_of(&app, id(&org)?, who).await
 }
 
@@ -2122,7 +2179,7 @@ async fn pump(
                             if f.seq > 0 {
                                 last = f.seq;
                             }
-                            // One of the caller's actors was added or removed, or a runner may host a new agent, or an extension
+                            // One of the caller's actors was added or removed, or a runner may host a new agent, or a connection
                             // may be on for one more or one fewer.
                             let moved = f.about.is_some_and(|a| scope.actors.contains(&a) || (f.conversation.is_none() && matches!(p.who, Who::Runner(_) | Who::Service(_))));
                             let stranger = f.conversation.is_some_and(|c| !scope.knows(c) && !strangers.contains(&c));

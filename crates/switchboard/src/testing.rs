@@ -100,7 +100,7 @@ struct Accounts {
     origins: Vec<String>,
     audit: crate::audit_out::Out,
     telemetry: crate::telemetry::Usage,
-    extensions: Vec<String>,
+    connections: Vec<String>,
 }
 
 /// One running switchboard: how to stop it, and the thread its runtime is on.
@@ -151,7 +151,7 @@ fn instance(database_url: &str, limits: crate::limit::Limits, accounts: Accounts
         metrics: Some(metrics),
         audit: accounts.audit,
         telemetry: accounts.telemetry,
-        extension_origins: accounts.extensions,
+        connection_origins: accounts.connections,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let thread = std::thread::spawn(move || {
@@ -209,10 +209,10 @@ impl TestServer {
         Self::with(crate::limit::Limits::off(), Accounts { audit, ..Accounts::default() }).await
     }
 
-    /// A server that may ask an extension at these origins.
+    /// A server that may ask a connection at these origins.
     pub async fn asking(origins: &[&str]) -> Self {
-        let extensions = origins.iter().map(|o| (*o).into()).collect();
-        Self::with(crate::limit::Limits::off(), Accounts { extensions, ..Accounts::default() }).await
+        let connections = origins.iter().map(|o| (*o).into()).collect();
+        Self::with(crate::limit::Limits::off(), Accounts { connections, ..Accounts::default() }).await
     }
 
     /// A server that sends usage reports as this says.

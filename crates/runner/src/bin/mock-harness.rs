@@ -14,13 +14,46 @@
 //!                          which is this program run as `mock-harness --sign-in`. `mock-key` is offered and is a key
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
-//! `!write PATH`, `!read PATH`, and `!spawn`, which starts a child that outlives the turn and gives its pid.
+//! `!write PATH`, `!read PATH`, `!ask`, which asks a clarifying question, `!spawn`, which starts a child that outlives
+//! the turn and gives its pid, `!tools`, which lists the tools of the MCP servers the session was given, and
+//! `!tool SERVER TOOL JSON`, which calls one.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+
+/// Ask one of the session's MCP servers.
+fn mcp(server: &Value, method: &str, params: Value) -> Value {
+    let asked = async {
+        let mut ask = reqwest::Client::new().post(server["url"].as_str().unwrap());
+        for h in server["headers"].as_array().into_iter().flatten() {
+            ask = ask.header(h["name"].as_str().unwrap(), h["value"].as_str().unwrap());
+        }
+        let said = ask.json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).send().await;
+        said.unwrap().json::<Value>().await.unwrap()
+    };
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(asked)["result"].clone()
+}
+
+/// What `!tools` and `!tool` ask of the MCP servers.
+fn with_tools(what: &str, servers: &Value) -> Option<String> {
+    let servers = servers.as_array()?;
+    if what == "!tools" {
+        let all = servers.iter().flat_map(|s| {
+            let tools = mcp(s, "tools/list", json!({}))["tools"].as_array().cloned().unwrap_or_default();
+            tools.into_iter().map(|t| format!("{}.{}", s["name"].as_str().unwrap(), t["name"].as_str().unwrap()))
+        });
+        return Some(format!("tools: {}", all.collect::<Vec<_>>().join(" ")));
+    }
+    let mut words = what.strip_prefix("!tool ")?.splitn(3, ' ');
+    let (server, tool, arguments) = (words.next()?, words.next()?, words.next().unwrap_or("{}"));
+    let server = servers.iter().find(|s| s["name"] == server)?;
+    let arguments: Value = serde_json::from_str(arguments).ok()?;
+    let said = mcp(server, "tools/call", json!({"name": tool, "arguments": arguments}));
+    Some(format!("it said {}", said["content"][0]["text"].as_str()?))
+}
 
 /// Do what a `!` message asks, and say how it went.
 fn act(what: &str) -> Option<String> {
@@ -72,13 +105,14 @@ fn main() {
         }
     });
     let mut turns = 0;
+    let mut servers = json!([]);
     while let Ok(msg) = lines.recv() {
         let id = msg["id"].clone();
         let reply = |result: Value| send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
         match msg["method"].as_str() {
             Some("initialize") => reply(json!({
                 "protocolVersion": 1,
-                "agentCapabilities": {"loadSession": false},
+                "agentCapabilities": {"loadSession": false, "mcpCapabilities": {"http": true}},
                 "agentInfo": {"name": "mock-harness", "title": "Mock harness", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": if sign_in.is_some() { json!([
                     {"id": "mock-login", "name": "Mock account", "description": "Sign in with a mock account"},
@@ -97,7 +131,10 @@ fn main() {
             Some("session/new") if signed_out || sign_in.as_ref().is_some_and(|file| !file.exists()) => send(
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Authentication required"}}),
             ),
-            Some("session/new") => reply(json!({"sessionId": "mock-session"})),
+            Some("session/new") => {
+                servers = msg["params"]["mcpServers"].clone();
+                reply(json!({"sessionId": "mock-session"}));
+            }
             Some("session/prompt") => {
                 turns += 1;
                 let session = &msg["params"]["sessionId"];
@@ -108,28 +145,53 @@ fn main() {
                 };
                 let text = msg["params"]["prompt"][0]["text"].as_str().unwrap_or("");
                 let mut allowed = "skipped";
+                let mut cancelled = false;
                 if tool {
                     update(
                         json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Look around", "kind": "read", "status": "pending"}),
                     );
                     let options = json!([{"optionId": "yes", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]);
                     send(
-                        json!({"jsonrpc": "2.0", "id": 9000 + turns, "method": "session/request_permission", "params": {"sessionId": session, "toolCall": {"toolCallId": "call-1"}, "options": options}}),
+                        json!({"jsonrpc": "2.0", "id": 9000 + turns, "method": "session/request_permission", "params": {"sessionId": session, "toolCall": {"toolCallId": "call-1", "title": "Look around", "kind": "read", "locations": [{"path": "/work/notes"}]}, "options": options}}),
                     );
-                    // The next line in is the answer to the permission request.
-                    let answer = lines.recv().unwrap_or(Value::Null);
+                    // A cancel that comes first is kept for the reply; the answer comes after it.
+                    let answer = loop {
+                        let line = lines.recv().unwrap_or(Value::Null);
+                        if line["method"] != "session/cancel" {
+                            break line;
+                        }
+                        cancelled = true;
+                    };
                     allowed = if answer["result"]["outcome"]["optionId"] == "yes" { "allowed" } else { "refused" };
                     update(
                         json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": if allowed == "allowed" { "completed" } else { "failed" }}),
                     );
                 }
                 let last = text.lines().last().unwrap_or("");
-                let mut cancelled = false;
-                let said = last
-                    .split_once(" says: ")
-                    .and_then(|(_, what)| act(what))
+                let mut answered = None;
+                if last.ends_with("!ask") {
+                    send(
+                        json!({"jsonrpc": "2.0", "id": 8000 + turns, "method": "elicitation/create", "params": {"sessionId": session, "toolCallId": "call-2", "mode": "form", "message": "Which one?", "requestedSchema": {"type": "object", "properties": {"question_0": {"type": "string", "oneOf": [{"const": "Red", "title": "Red"}, {"const": "Blue", "title": "Blue"}]}}}}}),
+                    );
+                    answered = loop {
+                        let line = lines.recv().unwrap_or(Value::Null);
+                        if line["method"] != "session/cancel" {
+                            break Some(line);
+                        }
+                        cancelled = true;
+                    };
+                }
+                let said = answered
+                    .map(|a| format!("told {}", a.get("result").unwrap_or(&a["error"]["code"])))
+                    .or_else(|| {
+                        last.split_once(" says: ")
+                            .and_then(|(_, what)| with_tools(what, &servers).or_else(|| act(what)))
+                    })
                     .unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
                 'words: for (n, word) in said.split_inclusive(' ').enumerate() {
+                    if cancelled {
+                        break;
+                    }
                     // A cancel is heard before each word. Before the second, a held turn waits to be let go, and
                     // listens while it does.
                     loop {

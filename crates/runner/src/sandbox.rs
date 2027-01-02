@@ -228,24 +228,10 @@ fn home() -> PathBuf {
     real(&std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/")))
 }
 
-/// Under the home folder: where the harnesses, and the package managers that start them, keep their own state
-/// (sessions, settings, caches). A harness that cannot write these does not start.
-const STATE: &[&str] = &[
-    ".claude",
-    ".codex",
-    ".gemini",
-    ".config/opencode",
-    ".local/share/opencode",
-    ".local/state",
-    ".cache",
-    ".npm",
-    "Library/Caches",
-    "Library/Logs",
-];
-
-/// Those of `STATE` a harness writes, by its name in `acp::HARNESSES`. They are made before it is started
-/// (`make_state`): inside the sandbox it could not make them itself, and would end without saying why. One whose
-/// folders are not all here does not start on a computer it was never used on.
+/// Under the home folder: where each harness keeps its own state (sessions, settings), by its name in
+/// `acp::HARNESSES`. Any agent may write them all. A harness's own are made before it is started (`make_state`): inside
+/// the sandbox it could not make them itself, and would end without saying why. One whose folders are not all here does
+/// not start on a computer it was never used on.
 const KEEPS: &[(&str, &[&str])] = &[
     ("claude", &[".claude"]),
     ("codex", &[".codex"]),
@@ -256,6 +242,14 @@ const KEEPS: &[(&str, &[&str])] = &[
 
 /// What any harness is given: the caches of the package managers that start them.
 const CACHES: &[&str] = &[".cache", ".npm"];
+
+/// What a Mac's programs write besides. It is there already, and is not made.
+const LIBRARY: &[&str] = &["Library/Caches", "Library/Logs"];
+
+/// Every folder under `home` that an agent may write besides its own.
+fn state(home: &Path) -> impl Iterator<Item = PathBuf> {
+    KEEPS.iter().flat_map(|(_, its)| *its).chain(CACHES).chain(LIBRARY).map(move |folder| home.join(folder))
+}
 
 /// Make what the harness `cmd` starts keeps its state in, under `home`. Only that harness's: another's folder would be
 /// a sign that it is used here, which is what `harbor setup` goes by. One that cannot be made is said and no more: a
@@ -383,7 +377,7 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool) -> String {
         real(&std::env::temp_dir()),
         PathBuf::from("/dev"),
     ];
-    writable.extend(STATE.iter().map(|s| home.join(s)));
+    writable.extend(state(&home));
     // On a Mac a harness keeps its plan's sign-in in the login keychain, and renews it there.
     writable.extend(plan.then(|| home.join(PLAN_STATE)));
     let ssh = pattern(&home.join(".ssh"));
@@ -426,7 +420,7 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf]) -> Vec<String> {
         .to_vec();
     let folder = real(folder);
     args.extend(["--bind".to_owned(), text(&folder), text(&folder)]);
-    for state in STATE.iter().map(|s| home.join(s)).chain([home.join(".claude.json")]) {
+    for state in state(&home).chain([home.join(".claude.json")]) {
         args.extend(["--bind-try".to_owned(), text(&state), text(&state)]);
     }
     let mut keys: Vec<PathBuf> =
@@ -486,11 +480,9 @@ mod tests {
             let home = std::env::temp_dir().join(format!("harbor-state-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&home).unwrap();
             make_state(&cmd, &home);
-            let made: Vec<_> = STATE.iter().filter(|f| home.join(f).is_dir()).copied().collect();
+            let made: Vec<_> = state(&home).filter(|folder| folder.is_dir()).collect();
             std::fs::remove_dir_all(&home).unwrap();
-            // Each of them one the sandbox lets it write.
-            let mut want: Vec<_> = its.iter().chain(CACHES).copied().collect();
-            want.sort_by_key(|f| STATE.iter().position(|s| s == f));
+            let want: Vec<_> = its.iter().chain(CACHES).map(|folder| home.join(folder)).collect();
             assert_eq!(made, want, "{name}");
         }
     }

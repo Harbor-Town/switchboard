@@ -192,6 +192,13 @@ async fn turn(api: &Client, to: &Agent, said: &Said<'_>, show: &Show, ctrl_c: &m
                 let title = shown(e["body"]["title"].as_str().unwrap_or("working"));
                 eprintln!("  · {}", title.lines().next().unwrap_or_default());
             }
+            // Said whatever else is shown: the turn waits for it.
+            Some("step") if e["body"]["type"] == "permission" || e["body"]["type"] == "form" => {
+                if std::mem::take(&mut mid_line) {
+                    println!();
+                }
+                eprintln!("  · @{} asks something before it goes on. Answer in the Harbor app.", to.handle);
+            }
             Some("delta") if show.typing => {
                 let piece = shown(e["body"]["text"].as_str().unwrap_or_default());
                 print!("{piece}");

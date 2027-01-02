@@ -50,7 +50,7 @@
 //!                     (default: off). `switchboard telemetry show` prints the report; docs/telemetry.md
 //!   SB_TELEMETRY_URL  where usage reports are posted (default: https://telemetry.harbor.town/v1/report)
 //!   SB_ALLOWED_ORIGINS  web origins whose pages may call this server from a browser, separated by commas (default: none)
-//!   SB_EXTENSION_ORIGINS  origins an extension may be asked at, separated by commas (default: none, and none is asked)
+//!   SB_CONNECTION_ORIGINS  origins a connection may be asked at, separated by commas (default: none, and none is asked)
 
 use switchboard::limit::{Limits, Net, Rate};
 
@@ -119,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
             .map(|o| o.trim().trim_end_matches('/').to_owned())
             .filter(|o| !o.is_empty())
             .collect(),
-        extension_origins: env("SB_EXTENSION_ORIGINS", "")
+        connection_origins: env("SB_CONNECTION_ORIGINS", "")
             .split(',')
             .map(|o| o.trim().trim_end_matches('/').to_owned())
             .filter(|o| !o.is_empty())

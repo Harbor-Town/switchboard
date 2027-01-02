@@ -54,7 +54,8 @@
 //! waiting. Only one copy of a runner runs on a machine, and on a Mac the machine is kept awake while a task runs.
 //!
 //! A runner whose sign-in is refused for good ends with code 77, so that whoever keeps it up stops trying. launchd can
-//! tell only a clean end from another, so for it `--refused-is-done` makes that one clean.
+//! tell only a clean end from another, so for it `--refused-is-done` makes that one clean, and 143 the end of one that was
+//! asked to stop.
 //!
 //! With `--shell-env` it first takes the variables of the person's login shell, for one that the system starts.
 //!
@@ -80,6 +81,7 @@ mod login;
 mod procs;
 mod sandbox;
 mod signin;
+mod tools;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -89,7 +91,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use harbor_sdk::settings::Settings;
+use harbor_sdk::settings::{Approve, Settings};
 use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -192,13 +194,19 @@ async fn main() -> Result<()> {
                 changed: Arc::default(),
                 shared: Arc::default(),
                 names: Arc::default(),
+                answers: Arc::default(),
+                owner: Arc::default(),
+                takes_answers: Arc::default(),
+                people: Arc::default(),
                 running: Arc::default(),
             };
+            let mut asked = false;
             let ended = tokio::select! {
                 ended = run(api.clone(), setup.clone()) => ended,
                 why = procs::quit(parent_pipe) => {
                     say!("runner: stopping, because {why}");
                     interrupt(&api, &setup).await;
+                    asked = true;
                     Ok(())
                 }
             };
@@ -210,6 +218,11 @@ async fn main() -> Result<()> {
                 // Said apart from every other ending, so that whoever keeps this runner up (the app) stops trying.
                 say!("runner: {e:#}");
                 std::process::exit(if refused_is_done { 0 } else { REFUSED });
+            }
+            // A clean end says there that it was refused. Whoever ends this by hand has it started again, and launchd does
+            // not do so with one it was told to stop.
+            if asked && refused_is_done {
+                std::process::exit(STOPPED);
             }
             ended
         }
@@ -445,7 +458,7 @@ async fn probe(
         return Ok(());
     }
     let t1 = Instant::now();
-    let session = tokio::time::timeout(timeout, h.new_session(cwd))
+    let session = tokio::time::timeout(timeout, h.new_session(cwd, json!([])))
         .await
         .context("session/new timed out")?
         .map_err(|e| signed_out(e, asked.as_deref()))?;
@@ -496,6 +509,9 @@ const CLOSE_FOR: Duration = Duration::from_secs(600);
 /// How the runner ends when the switchboard turns its token down and it has no way to a new one: it was revoked or
 /// removed, and starting it again changes nothing. The app knows this number (`REFUSED` in its hosting).
 const REFUSED: i32 = 77;
+/// How one that was asked to stop ends where a clean end says that it was refused (`--refused-is-done`): as a shell says it
+/// of a program that SIGTERM ended.
+const STOPPED: i32 = 143;
 
 /// How long the runner waits before it asks again, when the switchboard is waiting on the issuer's word for the
 /// runner's owner: 15 seconds, or the milliseconds in HARBOR_PROOF_WAIT_MS, which the tests shorten. The owner's app
@@ -567,6 +583,8 @@ async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(),
 struct Job {
     task: String,
     from: String,
+    /// Whether a person asked, and not another agent.
+    by_person: bool,
     text: String,
     /// The task was already running when this runner started: an earlier run of the runner was working it and ended.
     interrupted: bool,
@@ -588,11 +606,50 @@ struct Setup {
     shared: Arc<AtomicBool>,
     /// The turns under way, task to agent, for closing them if the runner is stopped.
     running: Arc<Mutex<HashMap<String, String>>>,
+    /// The person whose computer this is, who answers what its agents ask. None for a runner that is the org's, and where
+    /// the switchboard is from before it took answers.
+    owner: Arc<Mutex<Option<String>>>,
+    /// Where the answers to what a turn asks go, by its task.
+    answers: Waiting,
+    /// Whether the switchboard takes them: one from before it did does not say so.
+    takes_answers: Arc<AtomicBool>,
+    /// Those in `names` who are people, by id.
+    people: Arc<Mutex<HashSet<String>>>,
     /// Everyone in the org, id to handle, as the stream last gave them. For telling an agent who wrote to it.
     names: Arc<Mutex<HashMap<String, String>>>,
 }
 
+type Waiting = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<acp::Answer>>>>;
+
+/// The place of one turn among those that may be answered, given up when the turn ends.
+struct Answers(Waiting, String);
+
+impl Answers {
+    fn of(waiting: &Waiting, task: &str) -> (Self, mpsc::UnboundedReceiver<acp::Answer>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        waiting.lock().unwrap().insert(task.to_owned(), tx);
+        (Self(waiting.clone(), task.to_owned()), rx)
+    }
+}
+
+impl Drop for Answers {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
 impl Setup {
+    /// Whether this computer's owner reads the conversation this task is in, and so what its turn asks. Where that cannot
+    /// be learnt now they are asked: a turn does not fail over it.
+    async fn owner_reads(&self, api: &Client, task: &str) -> bool {
+        let Some(owner) = self.owner.lock().unwrap().clone() else { return false };
+        let Ok(task) = api.get(&format!("/v1/tasks/{task}")).await else { return true };
+        let Ok(all) = api.get("/v1/conversations").await else { return true };
+        all["conversations"].as_array().into_iter().flatten().any(|c| {
+            c["id"] == task["conversation"] && c["members"].as_array().is_some_and(|m| m.contains(&json!(owner)))
+        })
+    }
+
     fn name(&self, id: &str) -> String {
         self.names.lock().unwrap().get(id).cloned().unwrap_or("someone".into())
     }
@@ -734,6 +791,9 @@ impl Hosted {
     async fn learn(&mut self) -> Result<()> {
         let me = self.api.get("/v1/me").await?;
         self.runner = me["runner"].as_str().context("that token is not a runner's")?.to_owned();
+        *self.setup.owner.lock().unwrap() =
+            me["owner"].as_str().filter(|_| me["takes_answers"] == true).map(str::to_owned);
+        self.setup.takes_answers.store(me["takes_answers"] == true, Ordering::Relaxed);
         self.setup.shared.store(me["owner"].is_null() || me["open_to_org"] == true, Ordering::Relaxed);
         let renewed = self.setup.renews
             && login::renew(&self.api, &self.setup.conf, &me).await.unwrap_or_else(|e| {
@@ -775,6 +835,9 @@ impl Hosted {
     fn note(&mut self, a: &Value, changed: bool) -> Option<(String, mpsc::UnboundedReceiver<Job>)> {
         let (id, handle) = (a["id"].as_str()?, a["handle"].as_str()?);
         self.setup.names.lock().unwrap().insert(id.to_owned(), handle.to_owned());
+        if a["kind"] == "person" {
+            self.setup.people.lock().unwrap().insert(id.to_owned());
+        }
         if a["runner"] != self.runner.as_str() {
             return None;
         }
@@ -835,6 +898,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             let _ = hosted.queues[id].send(Job {
                 task,
                 from,
+                by_person: hosted.setup.people.lock().unwrap().contains(e["actor"].as_str().unwrap_or_default()),
                 text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                 interrupted: t["state"] == "running",
             });
@@ -857,6 +921,17 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         {
             stops.send_modify(|s| _ = s.insert(task.to_owned()));
         }
+        // The switchboard has seen to who may give it.
+        if e["kind"] == "task.answer"
+            && let (Some(task), Some(ask)) = (e["task"].as_str(), e["body"]["ask"].as_str())
+            && let Some(turn) = hosted.setup.answers.lock().unwrap().get(task)
+        {
+            let said = match e["body"]["option"].as_str() {
+                Some(option) => acp::Said::Option(option.to_owned()),
+                None => acp::Said::Form(e["body"]["form"].clone()),
+            };
+            let _ = turn.send((ask.to_owned(), said));
+        }
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {
             hosted.actor(&e["body"], true);
@@ -872,6 +947,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
                 let _ = queue.send(Job {
                     task: task.to_owned(),
                     from,
+                    by_person: hosted.setup.people.lock().unwrap().contains(e["actor"].as_str().unwrap_or_default()),
                     text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                     interrupted: false,
                 });
@@ -932,6 +1008,8 @@ struct Session {
     began_with: String,
     /// The harness's command line, before the sandbox was put around it.
     cmd: Vec<String>,
+    /// The tools of its agent's connections, served for as long as the session lasts.
+    tools: Option<tools::Tools>,
 }
 
 /// Work one task. Returns the reply that closes it, and how it went, for the log.
@@ -979,14 +1057,15 @@ async fn turn(
             return Err(e.into());
         }
     };
-    // What the agent's extensions add to this turn. A switchboard that has none, or is older, says nothing of it.
+    // What the agent's modules add to this turn. A switchboard that has none, or is older, says nothing of it.
     let before = added(&started);
 
     // The agent was renamed or given new instructions, a new harness or a new model: begin again with those.
     if setup.changed.lock().unwrap().remove(agent) {
         *session = None;
     }
-    // So do a folder or a setting changed since: the session begins again with what holds now.
+    // So do a folder or a setting changed since: the session begins again with what holds now, a moment ago included.
+    setup.conf.reload();
     let now = setup.conf.now()?;
     let cwd = &setup.conf.folder(agent, &setup.name(agent))?;
     // And a key kept or removed since, or the key its owner says a command line runs on: a harness holds what it was
@@ -994,9 +1073,11 @@ async fn turn(
     let shared = setup.shared.load(Ordering::Relaxed);
     let whose = keys::Shared { shared, stated: now.harness_key.as_deref().filter(|_| shared) };
     let began_with = format!(
-        "{cwd:?} {} {} {} {:?} {:?} {whose:?}",
+        "{cwd:?} {} {} {:?} {} {:?} {:?} {whose:?}",
         now.sandbox,
         now.tools,
+        // A harness keeps what it was always allowed for as long as its session lasts.
+        now.approve(agent),
         now.harness,
         now.model,
         keys::changed()
@@ -1019,12 +1100,25 @@ async fn turn(
             cwd,
             &given,
         )?;
-        h.allow_tools = now.tools;
+        h.clarifies = setup.takes_answers.load(Ordering::Relaxed);
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
         tokio::time::timeout(Duration::from_secs(60), h.initialize())
             .await
             .context("the harness did not answer initialize")??;
-        let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd))
+        // The tools of the agent's connections, where its runner allows it tools at all.
+        let tools = if now.tools { tools::Tools::of(&startup, api, agent).await? } else { None };
+        let tools = tools.filter(|t| {
+            if !h.takes_servers {
+                say!(
+                    "runner: @{}'s program takes no MCP server at an address, so it goes without the tools of {}",
+                    setup.name(agent),
+                    t.names()
+                );
+            }
+            h.takes_servers
+        });
+        let servers = tools.as_ref().map_or_else(|| json!([]), tools::Tools::servers);
+        let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd, servers))
             .await
             .context("the harness did not open a session")?
             .map_err(|e| signed_out(e, given.plan.then_some(&cmd[..])))?;
@@ -1032,9 +1126,20 @@ async fn turn(
             prompt = format!("{text}\n\n");
         }
         prompt.push_str(&added(&startup));
-        *session = Some(Session { harness: h, id, began_with, cmd });
+        *session = Some(Session { harness: h, id, began_with, cmd, tools });
     }
-    let Session { harness, id, cmd, .. } = session.as_mut().unwrap();
+    let Session { harness, id, cmd, tools, .. } = session.as_mut().unwrap();
+    if let Some(tools) = tools {
+        tools.turn(&job.task);
+    }
+    // Each turn goes by what holds as it begins.
+    harness.approve = now.approve(agent);
+    let takes = setup.takes_answers.load(Ordering::Relaxed);
+    harness.owner_reads =
+        (harness.approve == Approve::Ask || !job.by_person) && setup.owner_reads(api, &job.task).await;
+    harness.someone_reads = job.by_person || harness.owner_reads;
+    let (_answers, answers) = takes.then(|| Answers::of(&setup.answers, &job.task)).unzip();
+    harness.answers = answers;
     prompt.push_str(&before);
     prompt.push_str(&format!("@{} says: {}", job.from, job.text));
 
@@ -1043,6 +1148,7 @@ async fn turn(
     // showing now, and the reply carries the whole text anyway.
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (api2, agent2, task) = (api.clone(), agent.to_owned(), job.task.clone());
+    let unasked = setup.answers.lock().unwrap().get(&job.task).cloned();
     let relay = tokio::spawn(async move {
         let (mut full, mut pending) = (String::new(), String::new());
         let mut tick = tokio::time::interval(Duration::from_millis(80));
@@ -1050,6 +1156,25 @@ async fn turn(
             tokio::select! {
                 u = rx.recv() => match u {
                     Some(Update::Text(t)) => { full.push_str(&t); pending.push_str(&t); }
+                    // The turn waits on a question, so one that does not get through is sent again while the turn lasts, and so is
+                    // word that one stands no longer. After two minutes nobody is going to be asked, and the harness is told no.
+                    Some(Update::Step(step)) if ["permission", "form", "permission_update"].iter().any(|t| step["type"] == *t) => {
+                        let (path, started) = (format!("/v1/tasks/{task}/steps"), Instant::now());
+                        while let Err(e) = api2.post(&path, &json!({"as": agent2, "step": step})).await {
+                            let refused = !matches!(e, harbor_sdk::Error::Waiting(_))
+                                && e.status().is_some_and(|s| (400..500).contains(&s) && s != 429);
+                            if refused || started.elapsed() > Duration::from_secs(120) {
+                                if let (Some(turn), Some(ask)) = (&unasked, step["id"].as_str()) {
+                                    let _ = turn.send((ask.to_owned(), acp::Said::Nothing));
+                                }
+                                break;
+                            }
+                            if rx.is_closed() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
                     Some(Update::Step(step)) => { let _ = api2.post(&format!("/v1/tasks/{task}/steps"), &json!({"as": agent2, "step": step})).await; }
                     None => break,
                 },
@@ -1067,9 +1192,7 @@ async fn turn(
         }
     };
     let awake = now.keep_awake.then(procs::awake);
-    let ended = tokio::time::timeout(Duration::from_secs(1800), harness.prompt(id, &prompt, &tx, asked))
-        .await
-        .context("the turn ran past 30 minutes")?;
+    let ended = harness.prompt(id, &prompt, &tx, asked).await;
     drop(awake);
     drop(tx);
     let full = relay.await?;
@@ -1096,15 +1219,15 @@ fn signed_out(e: anyhow::Error, cmd: Option<&[String]>) -> anyhow::Error {
     }
 }
 
-/// The command for an agent's session: the harness its startup names, looked up among the known ones, or the
-/// runner's own. The name comes from the switchboard, so it is never run as a command.
-/// What the agent's extensions added to a reply of the switchboard's (`context`), as it goes before what the agent
+/// What the agent's modules added to a reply of the switchboard's (`context`), as it goes before what the agent
 /// reads next: each text, then an empty line.
 fn added(reply: &Value) -> String {
     let texts = reply["context"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str());
     texts.map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("{t}\n\n")).collect()
 }
 
+/// The command for an agent's session: the harness its startup names, looked up among the known ones, or the
+/// runner's own. The name comes from the switchboard, so it is never run as a command.
 fn harness(startup: &Value, default: &[String]) -> Result<Vec<String>> {
     match startup["harness"].as_str() {
         Some(name) => acp::known(name).with_context(|| {
@@ -1186,10 +1309,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_extensions_added_goes_before_the_message_each_with_an_empty_line_after() {
-        let reply = json!({"seq": 4, "context": [{"extension": "a", "text": " one \n"}, {"extension": "b", "text": ""}, {"extension": "c", "text": "two"}]});
+    fn what_connections_added_goes_before_the_message_each_with_an_empty_line_after() {
+        let reply = json!({"seq": 4, "context": [{"connection": "a", "text": " one \n"}, {"connection": "b", "text": ""}, {"connection": "c", "text": "two"}]});
         assert_eq!(added(&reply), "one\n\ntwo\n\n");
-        assert_eq!(added(&json!({"seq": 4})), "", "an older switchboard, or no extension");
+        assert_eq!(added(&json!({"seq": 4})), "", "an older switchboard, or no connection");
     }
 
     fn args(line: &str) -> Args {
@@ -1329,6 +1452,10 @@ mod tests {
             changed: Arc::default(),
             shared: Arc::default(),
             names: Arc::default(),
+            answers: Arc::default(),
+            owner: Arc::default(),
+            takes_answers: Arc::default(),
+            people: Arc::default(),
             running: Arc::default(),
         };
         Hosted {

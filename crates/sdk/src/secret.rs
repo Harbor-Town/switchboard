@@ -16,6 +16,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// 256 random bits, in hex: a word that whoever is not told it cannot guess.
+pub fn word() -> String {
+    let mut bits = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut bits).expect("the system gives random numbers");
+    bits.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// What every Harbor item in a keychain is filed under.
 pub const SERVICE: &str = "town.harbor.Harbor";
 

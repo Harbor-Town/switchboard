@@ -6,15 +6,17 @@ pub mod audit_out;
 pub mod body;
 pub mod commands;
 pub mod db;
-pub mod extend;
 pub mod hub;
 #[cfg(feature = "testing")]
 pub mod issuer;
 pub mod limit;
+pub mod mcp;
 pub mod metrics;
 pub mod oidc;
+pub mod outside;
 pub mod postgres;
 pub mod schema;
+pub mod screen;
 pub mod telemetry;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -53,8 +55,8 @@ pub struct Config {
     pub audit: audit_out::Out,
     /// Whether a usage report goes to the server's makers once a day (src/telemetry.rs). Off by default.
     pub telemetry: telemetry::Usage,
-    /// The origins an extension may be asked at (src/extend.rs). None by default: no extension is ever called.
-    pub extension_origins: Vec<String>,
+    /// The origins a connection may be asked at (src/outside.rs). None by default: no connection is ever called.
+    pub connection_origins: Vec<String>,
 }
 
 /// Who is calling. A token belongs to one org, and to either a person or a runner.
@@ -85,8 +87,8 @@ pub struct App {
     /// The issuer this server trusts, if it is set to trust one.
     pub oidc: Option<oidc::Oidc>,
     pub allowed_origins: Vec<String>,
-    /// The origins whoever runs this server lets it ask an extension at (src/extend.rs).
-    pub extension_origins: Vec<String>,
+    /// The origins whoever runs this server lets it ask a connection at (src/outside.rs).
+    pub connection_origins: Vec<String>,
     /// Whether this server sends usage reports (src/telemetry.rs). Anyone may ask: `GET /v1/version` says.
     pub telemetry: bool,
     /// What is counted for whoever runs this server (src/metrics.rs).
@@ -162,7 +164,7 @@ pub fn hash_token(token: &str) -> [u8; 32] {
 }
 
 /// A new token for this holder: 256 random bits after a prefix that says whose it is, `harbor_p_` for a person,
-/// `harbor_r_` for a runner and `harbor_s_` for an extension, which is a service. The prefix is for whoever finds one, a person or a secret scanner, to know what it is.
+/// `harbor_r_` for a runner and `harbor_s_` for a connection, which is a service. The prefix is for whoever finds one, a person or a secret scanner, to know what it is.
 /// The server never reads it: who a token is for is what was stored with its hash.
 pub fn new_token(who: Who) -> String {
     let prefix = match who {
@@ -309,8 +311,8 @@ impl App {
             Some(at) => good_until = good_until.min(at),
             None => {}
         }
-        // An extension's token is not held to the issuer's word: no person answers for it. An org's admin made it,
-        // and can revoke it or remove the extension.
+        // A connection's token is not held to the issuer's word: no person answers for it. An org's admin made it,
+        // and can revoke it or remove the connection.
         if let Some(sessions) = self.oidc.as_ref().and_then(|o| o.cfg.sessions)
             && !matches!(who, Who::Service(_))
         {
@@ -537,7 +539,7 @@ impl App {
             admin_token,
             oidc: None,
             allowed_origins: Vec::new(),
-            extension_origins: Vec::new(),
+            connection_origins: Vec::new(),
             telemetry: false,
             metrics: metrics::Metrics::default(),
             tokens: Mutex::default(),
@@ -589,7 +591,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     let mut app = App::new(pool, cfg.pool, cfg.admin_token, cfg.limits);
     app.oidc = cfg.oidc.map(oidc::Oidc::new);
     app.allowed_origins = cfg.allowed_origins;
-    app.extension_origins = cfg.extension_origins;
+    app.connection_origins = cfg.connection_origins;
     app.telemetry = cfg.telemetry.on;
     app.metrics.database = Some((cfg.database_url.clone(), cfg.database_tls.clone()));
     let app = Arc::new(app);

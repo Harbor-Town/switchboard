@@ -13,6 +13,8 @@ tokio.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+# The tools of an agent's connections, served to its program on this machine (src/tools.rs).
+axum.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

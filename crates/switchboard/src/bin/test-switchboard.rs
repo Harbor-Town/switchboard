@@ -6,6 +6,7 @@
 //! A line `lapse` on that input makes it as if the issuer last vouched for everyone two days ago.
 //!
 //! `--runner-rate <per second>/<burst>` holds each runner to that rate; there are no limits otherwise.
+//! `--calls <origin>` lets it call connections there.
 //!
 //! `--oidc` also starts the test issuer (`issuer::Issuer`) and has the switchboard trust it, for the app ID
 //! `issuer::AUDIENCE`. The line then names it too, as `"issuer"`. Its codes are made as `issuer::code` makes them, and
@@ -25,7 +26,7 @@ use switchboard::testing::TestServer;
 
 #[tokio::main]
 async fn main() {
-    let (mut oidc, mut sessions, mut limits) = (false, None, Limits::off());
+    let (mut oidc, mut sessions, mut limits, mut calls) = (false, None, Limits::off(), None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -38,7 +39,13 @@ async fn main() {
                 Some(Ok(rate @ Some(_))) => limits.runner = rate,
                 _ => fail("--runner-rate takes <per second>/<burst>, such as 2/8"),
             },
-            other => fail(&format!("unknown argument {other} (there are --oidc, --sessions and --runner-rate)")),
+            "--calls" => match args.next() {
+                Some(origin) => calls = Some(origin),
+                None => fail("--calls takes an origin, such as http://127.0.0.1:4700"),
+            },
+            other => {
+                fail(&format!("unknown argument {other} (there are --oidc, --sessions, --runner-rate and --calls)"))
+            }
         }
     }
     let issuer = oidc.then(Issuer::start);
@@ -54,7 +61,10 @@ async fn main() {
             };
             TestServer::trusting(oidc, &[]).await
         }
-        None => TestServer::with_limits(limits).await,
+        None => match &calls {
+            Some(origin) => TestServer::asking(&[origin]).await,
+            None => TestServer::with_limits(limits).await,
+        },
     };
     let mut said = serde_json::json!({"url": server.url(), "admin_token": switchboard::testing::ADMIN_TOKEN});
     if let Some(issuer) = &issuer {

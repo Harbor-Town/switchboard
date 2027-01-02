@@ -144,6 +144,11 @@ impl TestServer {
         Self::with(&["--runner-rate", rate])
     }
 
+    /// A server that may call connections at this origin.
+    pub async fn calling(origin: &str) -> Self {
+        Self::with(&["--calls", origin])
+    }
+
     fn with(args: &[&str]) -> Self {
         let mut child = Command::new(program())
             .args(args)

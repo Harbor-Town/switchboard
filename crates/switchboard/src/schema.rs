@@ -21,6 +21,18 @@ diesel::table! {
 }
 
 diesel::table! {
+    agent_connection (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        connection_id -> Uuid,
+        actor_id -> Uuid,
+        enabled -> Bool,
+        settings -> Jsonb,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     allowed_email (id) {
         id -> Uuid,
         organization_id -> Uuid,
@@ -66,6 +78,23 @@ diesel::table! {
         organization_id -> Uuid,
         sink -> Text,
         seq -> Int8,
+    }
+}
+
+diesel::table! {
+    connection (id) {
+        id -> Uuid,
+        organization_id -> Uuid,
+        kind -> Text,
+        name -> Text,
+        title -> Text,
+        url -> Nullable<Text>,
+        secret -> Nullable<Text>,
+        asks -> Array<Text>,
+        tools -> Jsonb,
+        added_by -> Nullable<Uuid>,
+        created_at -> Timestamptz,
+        removed_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -221,36 +250,12 @@ diesel::table! {
         organization_id -> Uuid,
         person_id -> Nullable<Uuid>,
         runner_id -> Nullable<Uuid>,
-        extension_id -> Nullable<Uuid>,
+        connection_id -> Nullable<Uuid>,
         label -> Text,
         last_six -> Nullable<Text>,
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
-    }
-}
-
-diesel::table! {
-    extension (id) {
-        id -> Uuid,
-        organization_id -> Uuid,
-        name -> Text,
-        created_at -> Timestamptz,
-        removed_at -> Nullable<Timestamptz>,
-        url -> Nullable<Text>,
-        secret -> Nullable<Text>,
-    }
-}
-
-diesel::table! {
-    agent_extension (id) {
-        id -> Uuid,
-        organization_id -> Uuid,
-        extension_id -> Uuid,
-        actor_id -> Uuid,
-        enabled -> Bool,
-        settings -> Jsonb,
-        updated_at -> Timestamptz,
     }
 }
 
@@ -267,16 +272,16 @@ diesel::joinable!(token -> organization (organization_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
     actor,
-    agent_extension,
+    agent_connection,
     allowed_email,
     audit,
     audit_head,
     audit_sent,
+    connection,
     conversation,
     conversation_member,
     enrolment,
     event,
-    extension,
     invite,
     organization,
     proof,
