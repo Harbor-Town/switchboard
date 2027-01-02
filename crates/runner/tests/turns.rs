@@ -1282,16 +1282,16 @@ async fn a_key_sent_from_elsewhere_is_kept_and_taken_up() {
     assert!(!there());
 }
 
-/// What a runner was lent is used until its owner keeps a key there, whosever that is, and then no more: not from the next
-/// turn on, and not when the runner is started with it again.
+/// What a runner was lent gives way to its owner's own key of the same name, from the next turn on and when it is started
+/// with it again. A key of another provider's takes it from nobody.
 #[tokio::test]
-async fn what_was_lent_is_gone_once_the_owner_gives_a_key() {
+async fn what_was_lent_gives_way_to_the_owners_own_key() {
     use harbor_sdk::sealed::{for_key, seal};
     let org = Org::new().await;
     let dir = folder("lent", &org);
     let fox = org.agent("fox").await;
     let mut stream = org.me.stream(None).await;
-    // Stands for a lent key: with it the mock harness calls no tool.
+    // Stands for what goes with a lent key: with it the mock harness calls no tool.
     let env = [
         ("HARBOR_HOME", dir.to_str().unwrap()),
         ("HARBOR_TOKEN_STORE", "file"),
@@ -1300,24 +1300,22 @@ async fn what_was_lent_is_gone_once_the_owner_gives_a_key() {
         ("MOCK_TOOL", "0"),
     ];
     let running = runner(&org, &[], &env);
-    let uses_tools = async |stream: &mut Stream| {
-        ask_and_wait(&org, stream, &fox, "go").await["text"].as_str().unwrap().contains("tool allowed")
+    let on_the_lent = async |stream: &mut Stream| {
+        !ask_and_wait(&org, stream, &fox, "go").await["text"].as_str().unwrap().contains("tool allowed")
     };
-    assert!(!uses_tools(&mut stream).await);
+    assert!(on_the_lent(&mut stream).await);
 
     let listed = org.me.get("/v1/runners").await.ok();
     let lock = listed["runners"][0]["lock"].as_str().unwrap();
-    let sealed = seal(lock, "sk-or-mine", &for_key(&org.runner_id, "OPENROUTER_API_KEY")).unwrap();
-    let sent = json!({"name": "OPENROUTER_API_KEY", "sealed": sealed});
-    let said = org.me.post(&format!("/v1/runners/{}/key", org.runner_id), sent).await.ok();
-    assert_eq!(said["set_there"], json!([]));
-    assert!(uses_tools(&mut stream).await);
+    let path = format!("/v1/runners/{}/key", org.runner_id);
+    for (name, lent) in [("OPENAI_API_KEY", true), ("ANTHROPIC_API_KEY", false)] {
+        let sealed = seal(lock, "sk-mine", &for_key(&org.runner_id, name)).unwrap();
+        let said = org.me.post(&path, json!({"name": name, "sealed": sealed})).await.ok();
+        assert_eq!(said["set_there"], json!([]), "{name}");
+        assert_eq!(on_the_lent(&mut stream).await, lent, "{name}");
+    }
 
-    // Nor does it come back once that key is removed.
-    let sent = json!({"name": "OPENROUTER_API_KEY"});
-    org.me.post(&format!("/v1/runners/{}/key", org.runner_id), sent).await.ok();
-    assert!(uses_tools(&mut stream).await);
     drop(running);
     let _again = runner(&org, &[], &env);
-    assert!(uses_tools(&mut stream).await);
+    assert!(!on_the_lent(&mut stream).await);
 }

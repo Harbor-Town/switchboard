@@ -663,7 +663,7 @@ pub struct Given {
     pub keys: Vec<(String, String)>,
     /// It has no key: it runs on what it is signed in to itself on this machine.
     pub plan: bool,
-    /// Variables of the runner's that were lent to it, and are its harnesses' no more.
+    /// Variables of the runner's that were lent to it, and give way to its owner's own key: the harness gets none of them.
     pub lent: Vec<String>,
     /// It is started on a runner shared with the org (`keys::decide_shared`): it is handed nothing that stands for
     /// one person's sign-in (`SIGN_INS`), whatever the runner's environment holds.

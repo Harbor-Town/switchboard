@@ -255,7 +255,7 @@ fn marker() -> std::path::PathBuf {
     harbor_sdk::settings::dir().join("keys.changed")
 }
 
-/// What this runner's environment holds under `name`, but for what was lent (`LENT`) once that is over.
+/// What this runner's environment holds under `name`, but for what was lent (`LENT`) once the owner has their own.
 pub fn in_env(name: &str) -> Option<String> {
     in_env_but(name, &lent_no_more())
 }
@@ -264,46 +264,22 @@ fn in_env_but(name: &str, gone: &[String]) -> Option<String> {
     std::env::var(name).ok().filter(|_| !gone.iter().any(|n| n == name))
 }
 
-/// Names of variables this runner was started with that are another's, and only until its owner keeps a key here, of
-/// whatever provider: a trial's computer runs on Harbor's model until then.
+/// Names of variables this runner was started with that are another's: a trial's computer runs on Harbor's model. Its owner's
+/// own key under one of these names comes before all of them, where it would otherwise come after what is in the environment.
 const LENT: &str = "HARBOR_LENT";
 
-/// The names in `LENT` whose time is over, which it stays: also once the owner's keys are removed, and after a restart.
+/// The names in `LENT`, where the owner keeps a key of their own under one of them. Another provider's key changes nothing
+/// for an agent that is still on what was lent.
 pub fn lent_no_more() -> Vec<String> {
     let lent = std::env::var(LENT).unwrap_or_default();
-    lent_over(&lent, || {
-        let ended = lent_ended();
-        if ended.exists() {
-            return true;
-        }
-        let mut unread = false;
-        for (name, _, _) in TITLES {
-            match load(name) {
-                Ok(None) => {}
-                // Wherever it was kept from: this runner is what sees it.
-                Ok(Some(_)) => {
-                    let made = ended.parent().map_or(Ok(()), std::fs::create_dir_all);
-                    if let Err(e) = made.and_then(|()| std::fs::write(&ended, b"")) {
-                        say!("runner: could not write {}: {e}", ended.display());
-                    }
-                    return true;
-                }
-                // It may be there all the same.
-                Err(_) => unread = true,
-            }
-        }
-        unread
-    })
+    // One that cannot be read is there all the same.
+    lent_over(&lent, |name| !matches!(load(name), Ok(None)))
 }
 
-/// A file that is there once what was lent is over.
-fn lent_ended() -> std::path::PathBuf {
-    harbor_sdk::settings::dir().join("lent.over")
-}
-
-fn lent_over(lent: &str, keeps_one: impl Fn() -> bool) -> Vec<String> {
-    let names: Vec<String> = lent.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect();
-    if names.is_empty() || !keeps_one() { Vec::new() } else { names }
+fn lent_over(lent: &str, keeps: impl Fn(&str) -> bool) -> Vec<String> {
+    let names = || lent.split(',').map(str::trim).filter(|n| !n.is_empty());
+    let over = names().any(|n| TITLES.iter().any(|(name, _, _)| *name == n) && keeps(n));
+    names().filter(|_| over).map(str::to_owned).collect()
 }
 
 /// Where the key called `name` is kept on this machine. Always in Harbor's own folder or the keychain, whatever
@@ -400,7 +376,6 @@ pub fn keep(word: &str, key: &str) -> Result<&'static str> {
     }
     let store = store(name);
     store.save(key).with_context(|| format!("could not keep the key in {store}"))?;
-    lent_no_more();
     mark();
     Ok(name)
 }
@@ -532,11 +507,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::nothing_was_lent("", true, &[])]
-    #[case::the_owner_keeps_none_yet("ANTHROPIC_API_KEY", false, &[])]
-    #[case::the_owner_keeps_one("ANTHROPIC_API_KEY, OPENCODE_CONFIG_CONTENT", true, &["ANTHROPIC_API_KEY", "OPENCODE_CONFIG_CONTENT"])]
-    fn what_was_lent_is_over_with_the_owners_first_key(#[case] lent: &str, #[case] keeps: bool, #[case] over: &[&str]) {
-        assert_eq!(lent_over(lent, || keeps), over);
+    #[case::nothing_was_lent("", "ANTHROPIC_API_KEY", &[])]
+    #[case::the_owner_keeps_none("ANTHROPIC_API_KEY", "", &[])]
+    #[case::the_owner_keeps_another_providers("ANTHROPIC_API_KEY", "OPENAI_API_KEY", &[])]
+    #[case::the_owner_keeps_the_same("ANTHROPIC_API_KEY, A_SETTING", "ANTHROPIC_API_KEY", &["ANTHROPIC_API_KEY", "A_SETTING"])]
+    fn what_was_lent_gives_way_to_the_owners_own(#[case] lent: &str, #[case] kept: &str, #[case] over: &[&str]) {
+        assert_eq!(lent_over(lent, |name| name == kept), over);
     }
 
     /// With a key of its own in the environment a harness runs on that, and with none on what it is signed in to.

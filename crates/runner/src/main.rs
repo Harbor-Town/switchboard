@@ -1189,8 +1189,8 @@ async fn turn(
             h.outside = Some(Outside::open(reach).await?);
         }
         h.clarifies = setup.takes_answers.load(Ordering::Relaxed);
-        // The runner's own model goes with its own harness, and with what it was lent.
-        let its_own = given.lent.is_empty() && keys::same_harness(&cmd, &acp::command(&now.harness));
+        // The runner's own model goes with its own harness.
+        let its_own = keys::same_harness(&cmd, &acp::command(&now.harness));
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone().filter(|_| its_own));
         tokio::time::timeout(Duration::from_secs(60), h.initialize())
             .await

@@ -366,7 +366,7 @@ pub async fn own_key(
         };
         match sent.await {
             Ok(there) => break there,
-            // It may have it all the same, and then runs nothing on the lent one: the agent is moved over either way.
+            // It may have it all the same, so the agent is moved over either way.
             Err(e) if unanswered(&e) => {
                 println!(
                     "Your computer did not say whether the key arrived. If your agent has none: harbor key set {name}"
@@ -376,7 +376,7 @@ pub async fn own_key(
             Err(e) => println!("It did not arrive: {}. Try once more, or Enter for later.", shown(&format!("{e:#}"))),
         }
     };
-    // The computer has the key, so the agent has to go with it, or it answers nothing. An empty model is the harness's own.
+    // The computer has the key, so the agent goes with it. An empty model is the harness's own.
     let (to, path) = (json!({"harness": harness, "model": model}), format!("/v1/agents/{agent}"));
     let mut it = api.post(&path, &to).await;
     for _ in 0..3 {
@@ -390,7 +390,7 @@ pub async fn own_key(
     if let Err(e) = it {
         let model = if model.is_empty() { "\"\"" } else { model };
         bail!(
-            "your computer has the key, but @{handle} is not on {} yet, and answers nothing until it is ({}). To put it there: harbor set {handle} --harness {} --model {}",
+            "your computer has the key, but @{handle} is not on {} yet ({}). To put it there: harbor set {handle} --harness {} --model {}",
             title(choice),
             seat::explained(e),
             shown(harness),
