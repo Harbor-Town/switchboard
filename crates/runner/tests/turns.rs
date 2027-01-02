@@ -820,7 +820,7 @@ async fn what_is_outside_an_agents_folder_is_read_when_its_owner_says_so(#[case]
     let elsewhere = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("outside-{fox}"));
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::write(elsewhere.join("notes.txt"), "mine").unwrap();
-    let _runner = runner_with_settings(&org, &dir, json!({}), &[]);
+    let mut runner = runner_with_settings(&org, &dir, json!({}), &[]);
 
     let task = org.ask(&fox, &format!("!outside {}", elsewhere.display())).await;
     let asked = turn_until(&mut stream, &task, |e| e["body"]["paths"] == json!([elsewhere])).await.pop().unwrap();
@@ -830,9 +830,8 @@ async fn what_is_outside_an_agents_folder_is_read_when_its_owner_says_so(#[case]
     let all = turn(&mut stream, &task).await;
     let said = all.last().unwrap()["body"]["text"].as_str().unwrap().to_owned();
     assert!(said.starts_with(told), "{said}");
-    if let Some(copy) =
-        said.strip_prefix(told).and_then(|rest| rest.split(". To change").next()).filter(|_| option == "yes")
-    {
+    let copy = said.strip_prefix(told).and_then(|rest| rest.split(". To change").next()).filter(|_| option == "yes");
+    if let Some(copy) = copy {
         let said = ask_and_wait(&org, &mut stream, &fox, &format!("!read {copy}/notes.txt")).await;
         assert!(said["text"].as_str().unwrap().starts_with("read"), "{said}");
     }
@@ -840,6 +839,13 @@ async fn what_is_outside_an_agents_folder_is_read_when_its_owner_says_so(#[case]
     std::fs::write(&secret, "harbor_r_secret").unwrap();
     let said = ask_and_wait(&org, &mut stream, &fox, &format!("!outside {}", secret.display())).await;
     assert!(said["text"].as_str().unwrap().starts_with("That cannot be read, whoever says so"), "{said}");
+
+    // Stopped halfway through a turn, which has the session still open.
+    let task = org.ask(&fox, &format!("!outside {}", elsewhere.display())).await;
+    turn_until(&mut stream, &task, |e| e["body"]["paths"] == json!([elsewhere])).await;
+    std::process::Command::new("kill").args(["-TERM", &runner.id().unwrap().to_string()]).status().unwrap();
+    runner.wait().await.unwrap();
+    assert!(copy.is_none_or(|copy| !std::path::Path::new(copy).exists()), "a copy goes with the runner");
 }
 
 /// A harness runs in a process group of its own, so what it started and left running goes when the runner does.
@@ -885,6 +891,7 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
         .envs(held(&hold))
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -895,7 +902,8 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
             break;
         }
     }
-    drop(runner.stdin.take());
+    // Nobody reads what it says any more either.
+    drop((runner.stdin.take(), runner.stderr.take()));
     let body = stream.reply_to(&task).await["body"].clone();
     assert_eq!(
         (&body["failed"], body["text"].as_str().unwrap().starts_with("My runner was stopped")),
