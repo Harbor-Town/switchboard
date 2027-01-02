@@ -1,14 +1,13 @@
 //! A runner's settings file: the one place that says which switchboard it signs in to, where its token is kept, how
-//! its agents run, and which folder each works in. The runner reads it, and so does whatever sits on top of the
+//! its agents run, and what each may do. The runner reads it, and so does whatever sits on top of the
 //! runner (its own `harbor runner config` commands, the Harbor app's settings screen): both write the same file, and a
 //! running runner picks up a change within a few seconds.
 //!
 //! `OPTIONS` describes every setting a person can change, so a screen can draw them all without knowing them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,15 +32,12 @@ pub const TRIES_BUBBLEWRAP: [&str; 8] = ["--ro-bind", "/", "/", "--dev", "/dev",
 
 /// The settings file's format, written in every file as `version`. It goes up when a file written by this program
 /// could be misread by an older one, and a file that says a later one is refused instead of being guessed at.
-pub const VERSION: u32 = 1;
+/// 3 says no more where an agent works: that is always `agent_folder`. A release up to 0.5.0-rc.14 needs it said, and
+/// would let an agent read everything.
+pub const VERSION: u32 = 3;
 
-/// The format of a file in which an agent asks first or is refused (`Agent::approve`). A release up to 0.5.0-rc.11 would
-/// pass over that and let the agent do anything, so a file that says it is one that they refuse. All others go on
-/// being written as `VERSION`.
-const WITH_APPROVE: u32 = 2;
-
-fn this_version() -> u32 {
-    VERSION
+fn first_version() -> u32 {
+    1
 }
 
 fn no(yes: &bool) -> bool {
@@ -51,7 +47,7 @@ fn no(yes: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// The format of this file: see `VERSION`.
-    #[serde(default = "this_version")]
+    #[serde(default = "first_version")]
     pub version: u32,
     /// The switchboard.
     #[serde(default)]
@@ -88,9 +84,6 @@ pub struct Settings {
     /// to 0.5.0 does not know of it, and leaves it out of a file that it writes.
     #[serde(default)]
     pub stay_awake: StayAwake,
-    /// Where a new agent's folder is made. None is `~/Harbor/<org>`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folder: Option<PathBuf>,
     /// The API key a command line of the owner's own runs on, by its name (one of `SHARED_KEYS`). A runner shared
     /// with the org starts such a command line only once this is said; one that is a person's own does not read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,18 +92,16 @@ pub struct Settings {
     /// stopped until they start it again. `harbor runner run` is the person starting it, and does not read this.
     #[serde(default, skip_serializing_if = "no")]
     pub stopped: bool,
-    /// By agent id, so that an agent keeps its folder when it is renamed.
+    /// The agents this runner has seen, by id.
     #[serde(default)]
     pub agents: BTreeMap<String, Agent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Agent {
     /// The agent's handle when it was last seen: only so that a person reading the file knows who this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
-    /// The folder the agent works in.
-    pub folder: PathBuf,
     /// What is answered when its program asks before it does something.
     #[serde(default, skip_serializing_if = "Approve::is_allow")]
     pub approve: Approve,
@@ -166,7 +157,6 @@ impl Default for Settings {
             tools: true,
             keep_awake: true,
             stay_awake: StayAwake::Off,
-            folder: None,
             harness_key: None,
             stopped: false,
             agents: BTreeMap::new(),
@@ -174,160 +164,28 @@ impl Default for Settings {
     }
 }
 
-/// Which agent each folder on this computer is, whatever space it is in: `folders.toml` in Harbor's folder. Folders are
-/// named for people to find, by an org's short name and an agent's handle, and both can become another's. What a runner's
-/// own settings say is not enough, as they are gone once it is forgotten and the folder stays.
-///
-/// Releases up to 0.5.0 write no such file and do not read it, so what every runner's settings here say counts too.
-pub struct Folders {
-    dir: PathBuf,
-    /// What every runner's settings here say was written down since this program started.
-    gathered: AtomicBool,
+/// Harbor's one place on a computer for what agents work on and read: `~/Harbor`. `HARBOR_AGENTS` is for a machine set up
+/// for the purpose, such as the runner's container image.
+pub fn place() -> PathBuf {
+    std::env::var_os("HARBOR_AGENTS").filter(|d| !d.is_empty()).map_or_else(|| home().join("Harbor"), PathBuf::from)
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct Owners {
-    #[serde(default = "this_version")]
-    version: u32,
-    /// The folder each agent last worked in, by `one_agent`.
-    #[serde(default)]
-    agents: BTreeMap<String, PathBuf>,
-    /// The agent each folder is, by `one_name`: also one it worked in before.
-    #[serde(default)]
-    folders: BTreeMap<String, String>,
+/// The folder agent `id` works in, and the only one: nobody chooses another. It is named by the id, which never changes
+/// and is never another's.
+pub fn agent_folder(id: &str) -> io::Result<PathBuf> {
+    of(id, "agents")
 }
 
-/// One name for a folder, however it is written: links in it followed as far as it is there, and in small letters where
-/// the system takes those for the same.
-fn one_name(folder: &Path) -> String {
-    let there = folder.ancestors().find_map(|up| Some((up, up.canonicalize().ok()?)));
-    let whole = match there {
-        Some((up, real)) => real.join(folder.strip_prefix(up).unwrap_or(Path::new(""))),
-        None => folder.to_owned(),
-    };
-    // Put together from its parts, as `a//b` and, on Windows, `a/b` are written otherwise.
-    let name = whole.components().collect::<PathBuf>().to_string_lossy().into_owned();
-    if cfg!(any(target_os = "macos", windows)) { name.to_lowercase() } else { name }
+/// Where agent `id` finds what a person let it read from elsewhere, as copies that it cannot change.
+pub fn outside_folder(id: &str) -> io::Result<PathBuf> {
+    of(id, "outside")
 }
 
-/// One name for an agent: its id, and the switchboard that gave it. One that runs on a copy of another's database has
-/// agents of the same ids, and none of them is the other's.
-fn one_agent(url: &str, id: &str) -> String {
-    format!("{id} {}", url.trim_end_matches('/').to_lowercase())
-}
-
-/// Whether a handle or an org's short name is no more than a name, as every switchboard holds them to: a path in its
-/// place would have an agent write anywhere.
-fn only_a_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-impl Owners {
-    /// Say that an agent works in a folder. Two that share one from before this was kept, or by hand, go on sharing it:
-    /// it is the first's. Gives whether anything of it is new.
-    fn add(&mut self, agent: &str, folder: &Path) -> bool {
-        let name = one_name(folder);
-        if self.agents.get(agent).is_some_and(|f| f == folder) && self.folders.contains_key(&name) {
-            return false;
-        }
-        self.folders.entry(name).or_insert_with(|| agent.to_owned());
-        self.agents.insert(agent.to_owned(), folder.to_owned());
-        true
-    }
-}
-
-impl Folders {
-    /// Those kept in `dir`, Harbor's folder (`dir()`).
-    pub fn of(dir: PathBuf) -> Self {
-        Self { dir, gathered: AtomicBool::new(false) }
-    }
-
-    /// The folder agent `id` is to work in, by `settings`: the one they have for it, or else the one it last had here,
-    /// or else a new one named for its handle, and never one that is another agent's. It is written down as the agent's;
-    /// why that could not be done comes with it, as where Harbor's folder can only be read. Whose the folders are not
-    /// being known is an error, and no folder is given.
-    pub fn give(&self, settings: &Settings, id: &str, handle: &str) -> io::Result<(PathBuf, io::Result<()>)> {
-        let file = self.dir.join("folders.toml");
-        let held = lock(&file);
-        let unread = |why: String| bad(format!("{} cannot be read: {why}", file.display()));
-        let mut owners: Owners = match std::fs::read_to_string(&file) {
-            Ok(text) => toml::from_str(&text).map_err(|e| unread(e.to_string()))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Owners { version: VERSION, ..Owners::default() },
-            Err(e) => return Err(unread(e.to_string())),
-        };
-        if owners.version > VERSION {
-            return Err(unread("it was written by a newer Harbor. Update this one".into()));
-        }
-        let me = one_agent(&settings.url, id);
-        let mut new = false;
-        let gather = !settings.agents.contains_key(id) || !self.gathered.load(Ordering::Relaxed);
-        let in_settings = if gather { self.in_settings()? } else { Vec::new() };
-        // Kept from now on, as the settings of a runner that is forgotten go, and its agents' folders stay.
-        for (agent, folder) in &in_settings {
-            if !owners.agents.contains_key(agent) {
-                new |= owners.add(agent, folder);
-            }
-        }
-        let folder = match settings.agents.get(id) {
-            Some(agent) => agent.folder.clone(),
-            None => {
-                if !only_a_name(handle) {
-                    return Err(bad(format!("`{handle}` is not a handle")));
-                }
-                let here = settings.agents.iter().map(|(id, a)| (one_agent(&settings.url, id), &a.folder));
-                let there = in_settings.iter().map(|(agent, folder)| (agent.clone(), folder));
-                let last = owners.agents.iter().map(|(agent, folder)| (agent.clone(), folder));
-                // Named anew each time, as a link may have come in the way of one since.
-                let others = here.chain(there).chain(last).map(|(agent, folder)| (agent, one_name(folder)));
-                let before = owners.folders.iter().map(|(name, agent)| (agent.clone(), name.clone()));
-                let taken: BTreeSet<String> =
-                    others.chain(before).filter(|(agent, _)| *agent != me).map(|(_, name)| name).collect();
-                let base = settings.base();
-                let names = std::iter::once(handle.to_owned()).chain((2..).map(|n| format!("{handle}-{n}")));
-                let last = owners.agents.get(&me).filter(|folder| folder.is_dir()).cloned();
-                let mut all = last.into_iter().chain(names.map(|name| base.join(name)));
-                all.find(|folder| !taken.contains(&one_name(folder))).expect("there is always another name")
-            }
-        };
-        new |= owners.add(&me, &folder);
-        let kept = match new {
-            true => {
-                held.and_then(|_held| write_private(&file, &toml::to_string(&owners).map_err(|e| bad(e.to_string()))?))
-            }
-            false => Ok(()),
-        };
-        if gather && kept.is_ok() {
-            self.gathered.store(true, Ordering::Relaxed);
-        }
-        Ok((folder, kept))
-    }
-
-    /// Every agent that a runner's settings here name, with its folder: the settings of `default_file`, and those the
-    /// app keeps, each in a folder of its own a few down. Any that are there and cannot be read are an error.
-    fn in_settings(&self) -> io::Result<Vec<(String, PathBuf)>> {
-        fn look(dir: &Path, deep: u8, found: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
-            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    if deep > 0 {
-                        look(&path, deep - 1, found)?;
-                    }
-                } else if entry.file_name() == "runner.toml" || entry.file_name() == "settings.toml" {
-                    match Settings::load(&path) {
-                        Ok(s) => {
-                            found.extend(s.agents.into_iter().map(|(id, a)| (one_agent(&s.url, &id), a.folder)));
-                        }
-                        // Forgotten this moment.
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(bad(format!("{}: {e}", path.display()))),
-                    }
-                }
-            }
-            Ok(())
-        }
-        let mut found = Vec::new();
-        look(&self.dir, 3, &mut found)?;
-        Ok(found)
+fn of(id: &str, kind: &str) -> io::Result<PathBuf> {
+    // The switchboard gives the id, and a path in its place would have an agent work anywhere.
+    match !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        true => Ok(place().join(kind).join(id)),
+        false => Err(bad(format!("`{id}` is not an agent's id"))),
     }
 }
 
@@ -350,7 +208,7 @@ pub struct Opt {
     pub key: &'static str,
     /// The flag of `harbor runner run` that overrides it for one run, if there is one.
     pub flag: Option<&'static str>,
-    /// `switch`, `text`, `choice` or `folder`: how a screen should draw it.
+    /// `switch`, `text` or `choice`: how a screen should draw it.
     pub kind: &'static str,
     pub choices: &'static [&'static str],
     pub title: &'static str,
@@ -372,7 +230,7 @@ pub const OPTIONS: &[Opt] = &[
         kind: "switch",
         choices: &[],
         title: "Sandbox",
-        help: "Agents run inside this machine's sandbox: they can write only in their own folder and cannot read your keys. Off is unrestricted: an agent can do anything you can.",
+        help: "Agents run inside this machine's sandbox: they work in a folder of their own, and read your other files only when you say yes. Off is unrestricted: an agent can do anything you can.",
     },
     Opt {
         key: "tools",
@@ -397,14 +255,6 @@ pub const OPTIONS: &[Opt] = &[
         choices: &[],
         title: "Default model",
         help: "The model for an agent that names none. Empty leaves it to the agent program.",
-    },
-    Opt {
-        key: "folder",
-        flag: None,
-        kind: "folder",
-        choices: &[],
-        title: "Agents folder",
-        help: "Where a new agent's folder is made. Each agent gets its own folder inside it.",
     },
     Opt {
         key: "keep_awake",
@@ -512,13 +362,13 @@ impl Settings {
         // The version is read on its own first: a later format may not read as this one's settings at all.
         #[derive(Deserialize)]
         struct Versioned {
-            #[serde(default = "this_version")]
+            #[serde(default = "first_version")]
             version: u32,
         }
         let Versioned { version } = toml::from_str(&text).map_err(not_settings)?;
-        if version > WITH_APPROVE {
+        if version > VERSION {
             return Err(bad(format!(
-                "{} was written by a newer Harbor (its settings are version {version}, and this one reads up to {WITH_APPROVE}): update this one",
+                "{} was written by a newer Harbor (its settings are version {version}, and this one reads up to {VERSION}): update this one",
                 file.display()
             )));
         }
@@ -543,22 +393,7 @@ impl Settings {
 
     /// Write the file whole, readable by its owner alone. Anything that may run beside another writer uses `change`.
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        let version = if self.agents.values().all(|a| a.approve == Approve::Allow) { VERSION } else { WITH_APPROVE };
-        let written = Self { version, ..self.clone() };
-        write_private(
-            file,
-            &toml::to_string(&written).map_err(|e| bad(format!("these settings cannot be written: {e}")))?,
-        )
-    }
-
-    /// Where new agents' folders are made.
-    pub fn base(&self) -> PathBuf {
-        // `HARBOR_AGENTS` is for a machine set up for the purpose, such as the runner's container image.
-        let set_up = || std::env::var_os("HARBOR_AGENTS").filter(|d| !d.is_empty()).map(PathBuf::from);
-        self.folder.clone().or_else(set_up).unwrap_or_else(|| {
-            let org = self.org.as_deref().filter(|org| only_a_name(org));
-            home().join("Harbor").join(org.unwrap_or("agents"))
-        })
+        write_private(file, &toml::to_string(self).map_err(|e| bad(format!("these settings cannot be written: {e}")))?)
     }
 
     /// What agent `id` is answered when it asks. Where tools are off, every agent is refused.
@@ -593,7 +428,6 @@ impl Settings {
             }
             "harness" => self.harness = text().ok_or_else(|| bad("name an agent program"))?,
             "model" => self.model = text(),
-            "folder" => self.folder = text().map(PathBuf::from),
             "harness_key" => {
                 let name = text().map(|name| name.to_ascii_uppercase());
                 if let Some(name) = name.as_deref().filter(|name| !SHARED_KEYS.contains(name)) {
@@ -619,9 +453,11 @@ impl Settings {
         let now = serde_json::to_value(self).expect("settings are JSON");
         let defaults = serde_json::to_value(Settings::default()).expect("settings are JSON");
         let options: Vec<Value> = OPTIONS.iter().map(|o| json!({"key": o.key, "flag": o.flag, "kind": o.kind, "choices": o.choices, "title": o.title, "help": o.help, "value": now[o.key], "default": defaults[o.key]})).collect();
-        let mut out = json!({"options": options, "agents": now["agents"], "url": self.url, "runner": self.runner, "name": self.name, "org": self.org, "org_id": self.org_id, "token": now["token"]});
-        out["options"][5]["default"] = json!(Settings { org: self.org.clone(), ..Settings::default() }.base());
-        out
+        let mut agents = now["agents"].clone();
+        for (id, agent) in agents.as_object_mut().into_iter().flatten() {
+            agent["folder"] = json!(agent_folder(id).ok());
+        }
+        json!({"options": options, "agents": agents, "url": self.url, "runner": self.runner, "name": self.name, "org": self.org, "org_id": self.org_id, "token": now["token"]})
     }
 }
 
@@ -635,7 +471,7 @@ mod tests {
     #[test]
     fn a_file_with_only_an_address_is_sandboxed_with_tools_allowed() {
         let s: Settings = toml::from_str(r#"url = "https://switchboard.example""#).unwrap();
-        assert_eq!(s, Settings { url: "https://switchboard.example".into(), ..Settings::default() });
+        assert_eq!(s, Settings { version: 1, url: "https://switchboard.example".into(), ..Settings::default() });
         assert_eq!(
             (s.sandbox, s.tools, s.keep_awake, s.harness.as_str(), s.token),
             (true, true, true, "claude", Kept::Env)
@@ -652,10 +488,7 @@ mod tests {
             sandbox: false,
             ..Settings::default()
         };
-        s.agents.insert(
-            "a1".into(),
-            Agent { handle: Some("fox".into()), folder: "/work/fox".into(), approve: Approve::Allow },
-        );
+        s.agents.insert("a1".into(), Agent { handle: Some("fox".into()), approve: Approve::Allow });
         s.save(&file).unwrap();
         assert_eq!(Settings::load(&file).unwrap(), s);
         assert_eq!(Settings::load(&file.with_file_name("none.toml")).unwrap_err().kind(), io::ErrorKind::NotFound);
@@ -671,13 +504,10 @@ mod tests {
             stopped: true,
             ..Settings::default()
         };
-        s.agents.insert(
-            "a1".into(),
-            Agent { handle: Some("fox".into()), folder: "/work/fox".into(), approve: Approve::Allow },
-        );
+        s.agents.insert("a1".into(), Agent { handle: Some("fox".into()), approve: Approve::Allow });
         assert_eq!(
             toml::to_string(&s).unwrap(),
-            r#"version = 1
+            r#"version = 3
 url = "http://here"
 runner = "r1"
 harness = "claude"
@@ -693,7 +523,6 @@ item = "runner-r1"
 
 [agents.a1]
 handle = "fox"
-folder = "/work/fox"
 "#
         );
     }
@@ -703,7 +532,7 @@ folder = "/work/fox"
         let file = std::env::temp_dir().join(format!("harbor-settings-{}-newer/runner.toml", std::process::id()));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         // Its `token` is no longer what this program reads: it is still told to update, not that the file is broken.
-        let newer = format!("version = {}\nurl = \"http://here\"\ntoken = \"keychain\"\n", WITH_APPROVE + 1);
+        let newer = format!("version = {}\nurl = \"http://here\"\ntoken = \"keychain\"\n", VERSION + 1);
         std::fs::write(&file, &newer).unwrap();
         let e = Settings::load(&file).unwrap_err().to_string();
         assert!(e.contains("written by a newer Harbor"), "{e}");
@@ -715,25 +544,13 @@ folder = "/work/fox"
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
-    /// An older release passes over what it does not know, and would let an agent that asks do anything.
     #[test]
-    fn a_file_in_which_an_agent_asks_is_one_an_older_release_refuses() {
-        let dir = std::env::temp_dir().join(format!("harbor-approve-{}", std::process::id()));
-        let file = dir.join("runner.toml");
+    fn what_an_agent_is_answered_is_as_it_is_set_and_no_without_tools() {
         let mut s = Settings::default();
-        let fox = |approve| Agent { handle: None, folder: "/work/fox".into(), approve };
-        for (approve, version) in [(Approve::Allow, 1), (Approve::Ask, 2), (Approve::Deny, 2), (Approve::Allow, 1)] {
-            s.agents.insert("a1".into(), fox(approve));
-            s.save(&file).unwrap();
-            let text = std::fs::read_to_string(&file).unwrap();
-            assert!(text.starts_with(&format!("version = {version}\n")), "{text}");
-            assert_eq!(Settings::load(&file).unwrap(), s);
-            assert_eq!((s.approve("a1"), s.approve("another")), (approve, Approve::Allow));
-        }
-        s.agents.insert("a1".into(), fox(Approve::Ask));
+        s.agents.insert("a1".into(), Agent { handle: None, approve: Approve::Ask });
+        assert_eq!((s.approve("a1"), s.approve("another")), (Approve::Ask, Approve::Allow));
         s.tools = false;
-        assert_eq!(s.approve("a1"), Approve::Deny, "no tools is no for every agent");
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(s.approve("another"), Approve::Deny, "no tools is no for every agent");
     }
 
     #[test]
@@ -756,158 +573,13 @@ folder = "/work/fox"
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
-    /// A computer with nothing of Harbor's on it: where its files go, and settings of a runner whose agents are in `acme`.
-    fn a_computer(name: &str) -> (PathBuf, Folders, Settings) {
-        let dir = std::env::temp_dir().join(format!("harbor-folders-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("acme")).unwrap();
-        let settings = Settings { folder: Some(dir.join("acme")), ..Settings::default() };
-        (dir.clone(), Folders::of(dir.join("harbor")), settings)
-    }
-
-    fn has(settings: &Settings, id: &str, folder: &Path) -> Settings {
-        let mut settings = settings.clone();
-        settings.agents.insert(id.into(), Agent { handle: None, folder: folder.to_owned(), approve: Approve::Allow });
-        settings
-    }
-
-    /// The folder given, written down, and made as a runner makes it.
-    fn given(folders: &Folders, settings: &Settings, id: &str, handle: &str) -> PathBuf {
-        let (folder, kept) = folders.give(settings, id, handle).unwrap();
-        kept.unwrap();
-        std::fs::create_dir_all(&folder).unwrap();
-        folder
-    }
-
     #[test]
-    fn an_agent_keeps_its_folder_and_no_other_is_given_it_in_any_space() {
-        let (dir, folders, new) = a_computer("spaces");
-        let fox = given(&folders, &new, "a1", "fox");
-        assert_eq!(fox, dir.join("acme/fox"));
-        let acme = has(&new, "a1", &fox);
-        assert_eq!(given(&folders, &acme, "a1", "vixen"), fox, "renamed");
-        assert_eq!(given(&folders, &acme, "a2", "fox"), dir.join("acme/fox-2"));
-        // Another space that has the short name now: nothing in its settings says that the folder is taken.
-        assert_eq!(given(&folders, &new, "b1", "fox"), dir.join("acme/fox-3"));
-        // The first again, set up anew.
-        assert_eq!(given(&folders, &new, "a1", "renamed"), fox);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn an_agent_that_was_moved_comes_back_to_where_it_was_last_and_never_to_anothers() {
-        let (dir, folders, new) = a_computer("moved");
-        let (fox, site) = (given(&folders, &new, "a1", "fox"), dir.join("site"));
-        assert_eq!(given(&folders, &has(&new, "a1", &site), "a1", "fox"), site);
-        assert_eq!(given(&folders, &new, "a1", "fox"), site);
-        // Its first one is not another's for that. But one that a person gave to another since is.
-        assert_eq!(given(&folders, &new, "b1", "fox"), dir.join("acme/fox-2"));
-        has(&new, "b2", &site).save(&dir.join("harbor/runner.toml")).unwrap();
-        assert_eq!(given(&folders, &new, "a1", "fox"), fox);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_folder_that_an_older_release_gave_out_is_known_from_that_runners_settings() {
-        let (dir, folders, new) = a_computer("older");
-        let file = dir.join("harbor/hosted/switchboard.example/r1/settings.toml");
-        has(&new, "a1", &dir.join("acme/fox")).save(&file).unwrap();
-        assert_eq!(given(&folders, &new, "b1", "fox"), dir.join("acme/fox-2"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn the_folders_of_a_runner_that_was_forgotten_since_are_still_its_agents() {
-        let (dir, folders, new) = a_computer("forgotten");
-        let (theirs, owl) = (dir.join("harbor/hosted/a/r1/settings.toml"), has(&new, "b1", &dir.join("acme/owl")));
-        has(&new, "a1", &dir.join("acme/fox")).save(&theirs).unwrap();
-        given(&folders, &owl, "b1", "owl");
-        std::fs::remove_file(&theirs).unwrap();
-        assert_eq!(given(&folders, &owl, "b2", "fox"), dir.join("acme/fox-2"));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn an_agent_of_the_same_id_on_another_switchboard_is_another_agent() {
-        let (dir, folders, new) = a_computer("copy");
-        let at = |url: &str| Settings { url: url.into(), ..new.clone() };
-        let fox = given(&folders, &at("https://one.example"), "a1", "fox");
-        assert_eq!(given(&folders, &at("https://two.example"), "a1", "fox"), dir.join("acme/fox-2"));
-        assert_eq!(given(&folders, &at("https://one.example"), "a1", "fox"), fox);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_path_in_place_of_a_name_is_not_followed() {
-        let (dir, folders, new) = a_computer("path");
-        for handle in ["../../code", "/code", "", ".."] {
-            assert!(folders.give(&new, "a1", handle).is_err(), "{handle}");
+    fn an_agents_folder_is_named_by_its_id_and_a_path_in_its_place_is_not_followed() {
+        let (fox, outside) = (agent_folder("0190a0c8-1111").unwrap(), outside_folder("0190a0c8-1111").unwrap());
+        assert!(fox.ends_with("agents/0190a0c8-1111") && outside.ends_with("outside/0190a0c8-1111"), "{fox:?}");
+        for id in ["../../code", "/code", "", ".."] {
+            assert!(agent_folder(id).is_err(), "{id}");
         }
-        let base = Settings { org: Some("../../code".into()), ..Settings::default() }.base();
-        assert!(base.ends_with("Harbor/agents"), "{base:?}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_folder_written_in_another_way_is_the_same_folder() {
-        let (dir, folders, new) = a_computer("names");
-        given(&folders, &new, "a1", "fox");
-        let mut ways = vec![format!("{}//acme/", dir.display())];
-        if cfg!(any(target_os = "macos", windows)) {
-            ways.push(dir.join("ACME").display().to_string());
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(dir.join("acme"), dir.join("link")).unwrap();
-            ways.push(dir.join("link").display().to_string());
-        }
-        for way in ways {
-            let other = Settings { folder: Some(way.clone().into()), ..Settings::default() };
-            assert!(folders.give(&other, "b1", "fox").unwrap().0.ends_with("fox-2"), "{way}");
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn with_a_list_that_cannot_be_read_no_folder_is_given_and_it_is_not_written_over() {
-        let (dir, folders, new) = a_computer("unread");
-        let file = dir.join("harbor/folders.toml");
-        std::fs::create_dir_all(dir.join("harbor")).unwrap();
-        // Another runner's settings say as much of whose a folder is.
-        for file in [file, dir.join("harbor/runner.toml")] {
-            for text in [format!("version = {}\n", WITH_APPROVE + 1), "not a list".into()] {
-                std::fs::write(&file, &text).unwrap();
-                assert!(folders.give(&new, "a1", "fox").is_err());
-                assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-            }
-            std::fs::remove_file(&file).unwrap();
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_list_that_can_only_be_read_still_says_whose_a_folder_is() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, folders, new) = a_computer("read-only");
-        given(&folders, &new, "a1", "fox");
-        let may = |mode| std::fs::set_permissions(dir.join("harbor"), PermissionsExt::from_mode(mode)).unwrap();
-        std::fs::remove_file(dir.join("harbor/folders.lock")).unwrap();
-        may(0o500);
-        let (folder, kept) = folders.give(&new, "b1", "fox").unwrap();
-        may(0o700);
-        assert_eq!(folder, dir.join("acme/fox-2"));
-        // Root may write all the same.
-        if let Err(e) = kept {
-            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn without_a_folder_set_agents_live_under_the_orgs_name() {
-        let s = Settings { org: Some("acme".into()), ..Settings::default() };
-        assert!(s.base().ends_with("Harbor/acme"), "{:?}", s.base());
     }
 
     #[rstest]
@@ -918,7 +590,6 @@ folder = "/work/fox"
     #[case("stay_awake", "off", |s: &Settings| s.stay_awake == StayAwake::Off)]
     #[case("harness", "codex", |s: &Settings| s.harness == "codex")]
     #[case("model", " opus ", |s: &Settings| s.model.as_deref() == Some("opus"))]
-    #[case("folder", "/work", |s: &Settings| s.folder.as_deref() == Some(Path::new("/work")))]
     #[case("url", "http://here/", |s: &Settings| s.url == "http://here")]
     #[case("harness_key", "openai_api_key", |s: &Settings| s.harness_key.as_deref() == Some("OPENAI_API_KEY"))]
     fn a_setting_is_changed_from_its_written_form(
@@ -950,16 +621,15 @@ folder = "/work/fox"
         let keys: Vec<&str> = d["options"].as_array().unwrap().iter().map(|o| o["key"].as_str().unwrap()).collect();
         assert_eq!(
             keys,
-            vec!["url", "sandbox", "tools", "harness", "model", "folder", "keep_awake", "stay_awake", "harness_key"]
+            vec!["url", "sandbox", "tools", "harness", "model", "keep_awake", "stay_awake", "harness_key"]
         );
         assert_eq!(
             (&d["options"][1]["value"], &d["options"][1]["default"], &d["options"][1]["flag"]),
             (&json!(false), &json!(true), &json!("--unrestricted"))
         );
-        assert!(Path::new(d["options"][5]["default"].as_str().unwrap()).ends_with("Harbor/acme"));
         // Every option can be set from what `describe` says of it.
         for o in OPTIONS {
-            assert!(matches!(o.kind, "switch" | "text" | "choice" | "folder"), "{}", o.key);
+            assert!(matches!(o.kind, "switch" | "text" | "choice"), "{}", o.key);
         }
     }
 }

@@ -42,10 +42,9 @@ fn a_runners_settings_from_every_release_are_read_and_kept_through_a_change() {
         assert_eq!((s.name.as_deref(), s.org.as_deref()), (Some("laptop"), Some("acme")));
         assert_eq!((s.harness.as_str(), s.model.as_deref()), ("opencode", Some("opencode/big-pickle")));
         assert_eq!((s.sandbox, s.tools, s.keep_awake, s.stopped), (true, false, false, true));
-        assert_eq!(s.folder.as_deref(), Some(Path::new("/home/ann/Harbor/acme")));
         assert_eq!(s.harness_key.as_deref(), Some("OPENAI_API_KEY"));
         let fox = &s.agents["0199f0aa-0000-7000-8000-0000000000a1"];
-        assert_eq!((fox.handle.as_deref(), &*fox.folder), (Some("fox"), Path::new("/home/ann/Harbor/acme/fox")));
+        assert_eq!(fox.handle.as_deref(), Some("fox"));
         assert_eq!(token(&release, &s.token), "harbor_r_made_up");
     }
 }

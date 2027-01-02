@@ -21,6 +21,7 @@ fn runner_at(url: &str, org: &Org, flags: &[&str], env: &[(&str, &str)]) -> Chil
         .args(NO_SANDBOX)
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
+        .env("HARBOR_AGENTS", place())
         // The mock harness is on no key, whatever the one running the tests keeps in their environment for real ones.
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("OPENAI_API_KEY")
@@ -45,6 +46,24 @@ fn home() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("harbor-home-{}", std::process::id()))
 }
 
+/// What these runners have instead of `~/Harbor`.
+fn place() -> std::path::PathBuf {
+    let place = std::env::temp_dir().join(format!("harbor-place-{}", std::process::id()));
+    std::fs::create_dir_all(&place).unwrap();
+    dunce::canonicalize(place).unwrap()
+}
+
+/// Where their agents work.
+fn agents() -> std::path::PathBuf {
+    place().join("agents")
+}
+
+/// Whether this machine has one. Where it has none nothing is closed, and nothing asked for. GitHub's all have.
+#[cfg(unix)]
+fn has_sandbox() -> bool {
+    ["/usr/bin/sandbox-exec", "/usr/bin/bwrap"].iter().any(|program| std::path::Path::new(program).exists())
+}
+
 /// A new folder for one test.
 fn folder(name: &str, org: &Org) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("harbor-{name}-{}", org.runner_id));
@@ -67,7 +86,8 @@ fn runner_with_settings_and(
     flags: &[&str],
     env: &[(&str, &str)],
 ) -> Child {
-    let mut all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock", "folder": dir.join("agents")});
+    let mut all =
+        json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "mock"});
     all.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
     std::fs::write(dir.join("runner.toml"), toml::to_string(&all).unwrap()).unwrap();
     std::fs::write(dir.join("runner.token"), format!("{} {}", org.runner.token, org.url())).unwrap();
@@ -77,6 +97,7 @@ fn runner_with_settings_and(
         .args(flags)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
+        .env("HARBOR_AGENTS", place())
         .env("HARBOR_SETTINGS_POLL_MS", "200")
         .envs(env.iter().copied())
         .current_dir(std::env::temp_dir())
@@ -206,7 +227,7 @@ async fn a_runner_the_system_starts_has_what_the_persons_shell_has() {
         ),
     );
     program("my-harness", "#!/bin/sh\nexec \"$MINE\"\n");
-    let all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "my-harness", "harness_key": "none", "sandbox": false, "folder": dir.join("agents")});
+    let all = json!({"url": org.url(), "token": {"in": "file", "path": dir.join("runner.token")}, "harness": "my-harness", "harness_key": "none", "sandbox": false});
     std::fs::write(dir.join("runner.toml"), toml::to_string(&all).unwrap()).unwrap();
     std::fs::write(dir.join("runner.token"), format!("{} {}", org.runner.token, org.url())).unwrap();
     let _runner = Command::new(exe())
@@ -323,6 +344,7 @@ async fn sign_in(file: &std::path::Path, words: &[&str]) -> (bool, String) {
         .args(words)
         .env("MOCK_SIGN_IN", file)
         .env("HARBOR_HOME", home())
+        .env("HARBOR_AGENTS", place())
         .stdin(std::process::Stdio::null())
         .output()
         .await
@@ -462,35 +484,21 @@ async fn a_task_stopped_before_its_turn_comes_is_closed_without_running() {
     assert!(!org.log().await.iter().any(|e| e["kind"] == "task.started" && e["task"] == second), "it never started");
 }
 
-/// A runner that goes by a settings file gives each agent a folder of its own, and keeps it in the file by the
-/// agent's id. A folder changed in the file, as `runner config` or the app does, is where the next turn runs.
+/// Each agent works in a folder of its own, named by its id. A file from before has its folder in it, which is passed over.
 #[tokio::test]
-async fn each_agent_works_in_its_own_folder_and_a_changed_one_takes_effect_at_the_next_turn() {
+async fn each_agent_works_in_the_one_folder_named_by_its_id() {
     let org = Org::new().await;
     let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
     let dir = folder("settings", &org);
     let mut stream = org.me.stream(None).await;
-    let _runner = runner_with_settings(&org, &dir, json!({"sandbox": false}), &[]);
-
-    assert_eq!(
-        ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents").join("fox").display())
-    );
-    assert_eq!(
-        ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents").join("owl").display())
-    );
+    let old = json!({"version": 1, "sandbox": false, "folder": dir, "agents": {&fox: {"handle": "fox", "folder": dir.join("fox")}}});
+    let _runner = runner_with_settings(&org, &dir, old, &[]);
+    for agent in [&fox, &owl] {
+        let said = ask_and_wait(&org, &mut stream, agent, "!cwd").await["text"].as_str().unwrap().to_owned();
+        assert_eq!(said, format!("cwd {}", agents().join(agent).display()));
+    }
     let saved: Value = toml::from_str(&std::fs::read_to_string(dir.join("runner.toml")).unwrap()).unwrap();
-    assert_eq!(saved["agents"][&fox], json!({"handle": "fox", "folder": dir.join("agents").join("fox")}));
-
-    let elsewhere = dir.join("elsewhere");
-    assert!(config(&dir, &["agent", "fox", elsewhere.to_str().unwrap()]).status.success());
-    // The runner reads its file again at each turn, so the next one is there.
-    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "!cwd").await["text"], format!("cwd {}", elsewhere.display()));
-    assert_eq!(
-        ask_and_wait(&org, &mut stream, &owl, "!cwd").await["text"],
-        format!("cwd {}", dir.join("agents").join("owl").display())
-    );
+    assert_eq!(saved["agents"], json!({&fox: {"handle": "fox"}, &owl: {"handle": "owl"}}));
 }
 
 /// The settings say whether tools are allowed, and a run's flag overrides them without changing the file.
@@ -538,8 +546,7 @@ async fn an_agent_set_to_ask_waits_for_its_owner(
     let fox = org.agent("fox").await;
     let dir = folder(&format!("ask-{tool}-{}", option.is_some()), &org);
     let mut stream = org.me.stream(None).await;
-    let settings =
-        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let settings = json!({"version": 2, "sandbox": false, "agents": {&fox: {"approve": "ask"}}});
     let wait = if option.is_some() { "60000" } else { "300" };
     let _runner = runner_with_settings_and(&org, &dir, settings, &[], &[("HARBOR_ANSWER_WAIT_MS", wait)]);
     let task = org.ask(&fox, "hello").await;
@@ -597,8 +604,7 @@ async fn a_clarifying_question_is_passed_on_and_its_answer_back(#[case] form: Op
     let fox = org.agent("fox").await;
     let dir = folder("clarify", &org);
     let mut stream = org.me.stream(None).await;
-    let settings =
-        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "deny"}}});
+    let settings = json!({"version": 2, "sandbox": false, "agents": {&fox: {"approve": "deny"}}});
     let wait = if form.is_some() { "60000" } else { "300" };
     let env = [("HARBOR_ANSWER_WAIT_MS", wait), ("MOCK_TOOL", "0")];
     let _runner = runner_with_settings_and(&org, &dir, settings, &[], &env);
@@ -623,8 +629,7 @@ async fn a_question_the_owner_cannot_read_is_refused_at_once() {
     let (fox, owl) = (org.agent("fox").await, org.agent("owl").await);
     let dir = folder("ask-unread", &org);
     let mut heard = org.runner.stream(None).await;
-    let settings =
-        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let settings = json!({"version": 2, "sandbox": false, "agents": {&fox: {"approve": "ask"}}});
     let _runner = runner_with_settings(&org, &dir, settings, &[]);
     // From one agent to another, in a conversation of their own.
     let sent = org.runner.post("/v1/messages", json!({"as": owl, "to": [fox], "text": "hello"})).await.ok();
@@ -644,8 +649,7 @@ async fn waiting_for_an_answer_does_not_count_towards_a_turn() {
     let fox = org.agent("fox").await;
     let dir = folder("ask-long", &org);
     let mut stream = org.me.stream(None).await;
-    let settings =
-        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let settings = json!({"version": 2, "sandbox": false, "agents": {&fox: {"approve": "ask"}}});
     let env = [("HARBOR_ANSWER_WAIT_MS", "3000"), ("HARBOR_TURN_LIMIT_MS", "1500")];
     let _runner = runner_with_settings_and(&org, &dir, settings, &[], &env);
     let task = org.ask(&fox, "hello").await;
@@ -660,8 +664,7 @@ async fn a_turn_that_asks_is_stopped_while_it_waits() {
     let fox = org.agent("fox").await;
     let dir = folder("ask-stop", &org);
     let mut stream = org.me.stream(None).await;
-    let settings =
-        json!({"version": 2, "sandbox": false, "agents": {&fox: {"folder": dir.join("fox"), "approve": "ask"}}});
+    let settings = json!({"version": 2, "sandbox": false, "agents": {&fox: {"approve": "ask"}}});
     let _runner = runner_with_settings(&org, &dir, settings, &[]);
     let task = org.ask(&fox, "hello").await;
     turn_until(&mut stream, &task, |e| e["body"]["type"] == "permission").await;
@@ -722,7 +725,7 @@ async fn gone(pid: &str) -> bool {
 
 /// In the sandbox an agent writes in its own folder and nowhere else of its person's, and cannot read where keys
 /// are kept. Unrestricted, it can do what the person who started the runner can.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[rstest]
 #[case::sandboxed(json!({}), "could not write", "could not read")]
 #[case::unrestricted(json!({"sandbox": false}), "wrote", "read")]
@@ -732,6 +735,9 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
     #[case] outside: &str,
     #[case] secret: &str,
 ) {
+    if outside != "wrote" && !has_sandbox() {
+        return;
+    }
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let dir = folder("sandbox", &org);
@@ -741,21 +747,99 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
     std::fs::create_dir_all(home()).unwrap();
     std::fs::write(home().join("some.token"), "harbor_r_secret").unwrap();
     let token = dunce::canonicalize(home()).unwrap().join("some.token");
-    let _runner = runner_with_settings(&org, &dir, settings, &[]);
+    // A person's home folder, with keys in it, and links as some people have them.
+    let person = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("person-{fox}"));
+    std::fs::create_dir_all(person.join("dotfiles/ssh")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/ssh", person.join(".ssh")).unwrap();
+    for file in [
+        ".ssh/id_ed25519",
+        ".ssh/id_ed25519.pub",
+        ".ssh/work.pem",
+        ".aws/credentials",
+        "notes.txt",
+        "dotfiles/gitconfig",
+    ] {
+        std::fs::create_dir_all(person.join(file).parent().unwrap()).unwrap();
+        std::fs::write(person.join(file), "a file").unwrap();
+    }
+    std::os::unix::fs::symlink(person.join("dotfiles/gitconfig"), person.join(".gitconfig")).unwrap();
+    let _runner = runner_with_settings_and(&org, &dir, settings, &[], &[("HOME", person.to_str().unwrap())]);
     let mut ask =
         async |text: String| ask_and_wait(&org, &mut stream, &fox, &text).await["text"].as_str().unwrap().to_owned();
 
-    let inside = dir.join("agents/fox/made.txt");
+    let inside = agents().join(&fox).join("made.txt");
     assert_eq!(ask(format!("!write {}", inside.display())).await, format!("wrote {}", inside.display()));
     let said = ask(format!("!write {}", elsewhere.display())).await;
     assert!(said.starts_with(outside), "{said}");
     let said = ask(format!("!read {}", token.display())).await;
     assert!(said.starts_with(secret), "{said}");
-    assert_eq!(
-        ask("!read /etc/hosts".into()).await,
-        "read /etc/hosts",
-        "the rest of the machine can be read either way"
-    );
+    for (file, want) in [
+        (".ssh/id_ed25519", secret),
+        ("dotfiles/ssh/id_ed25519", secret),
+        (".ssh/work.pem", secret),
+        (".ssh/id_ed25519.pub", "read"),
+        (".aws/credentials", secret),
+        ("notes.txt", secret),
+        (".gitconfig", "read"),
+    ] {
+        let said = ask(format!("!read {}", person.join(file).display())).await;
+        assert!(said.starts_with(want), "{said}");
+    }
+    // What is opened to it stays what it is, or a link in its place would open more at the next session.
+    if outside != "wrote" {
+        for its in [person.join(".cache"), person.join(".claude"), agents().join(&fox)] {
+            let said = ask(format!("!swap {}", its.display())).await;
+            assert!(said.starts_with("could not take away"), "{said}");
+        }
+        if cfg!(target_os = "macos") {
+            let said = ask(format!("!mark {}", agents().join(&fox).display())).await;
+            assert!(said.starts_with("could not mark"), "{said}");
+        }
+    }
+    std::fs::write(&elsewhere, "mine").unwrap();
+    let said = ask(format!("!read {}", elsewhere.display())).await;
+    assert!(said.starts_with(secret), "{said}");
+    assert_eq!(ask("!read /etc/hosts".into()).await, "read /etc/hosts", "the system can be read either way");
+}
+
+/// What is outside an agent's folder is read only with the yes of the computer's owner, whatever the agent is set to, and
+/// as a copy. Nobody is asked about what holds keys.
+#[cfg(unix)]
+#[rstest]
+#[case::yes("yes", "Yes. A copy is at ")]
+#[case::no("no", "No: ")]
+#[tokio::test]
+async fn what_is_outside_an_agents_folder_is_read_when_its_owner_says_so(#[case] option: &str, #[case] told: &str) {
+    if !has_sandbox() {
+        return;
+    }
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let dir = folder(&format!("outside-{option}"), &org);
+    let mut stream = org.me.stream(None).await;
+    let elsewhere = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("outside-{fox}"));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("notes.txt"), "mine").unwrap();
+    let _runner = runner_with_settings(&org, &dir, json!({}), &[]);
+
+    let task = org.ask(&fox, &format!("!outside {}", elsewhere.display())).await;
+    let asked = turn_until(&mut stream, &task, |e| e["body"]["paths"] == json!([elsewhere])).await.pop().unwrap();
+    assert_eq!(asked["body"]["type"], "permission");
+    let answer = json!({"ask": asked["body"]["id"], "option": option});
+    org.me.post(&format!("/v1/tasks/{task}/answer"), answer).await.ok();
+    let all = turn(&mut stream, &task).await;
+    let said = all.last().unwrap()["body"]["text"].as_str().unwrap().to_owned();
+    assert!(said.starts_with(told), "{said}");
+    if let Some(copy) =
+        said.strip_prefix(told).and_then(|rest| rest.split(". To change").next()).filter(|_| option == "yes")
+    {
+        let said = ask_and_wait(&org, &mut stream, &fox, &format!("!read {copy}/notes.txt")).await;
+        assert!(said["text"].as_str().unwrap().starts_with("read"), "{said}");
+    }
+    let secret = dunce::canonicalize(home()).unwrap().join("outside-secret");
+    std::fs::write(&secret, "harbor_r_secret").unwrap();
+    let said = ask_and_wait(&org, &mut stream, &fox, &format!("!outside {}", secret.display())).await;
+    assert!(said["text"].as_str().unwrap().starts_with("That cannot be read, whoever says so"), "{said}");
 }
 
 /// A harness runs in a process group of its own, so what it started and left running goes when the runner does.
@@ -796,6 +880,7 @@ async fn a_runner_ends_when_the_program_that_started_it_goes_away() {
         .args(["run", "--url", org.url(), "--unrestricted", "--parent-pipe"])
         .env("HARBOR_RUNNER_TOKEN", &org.runner.token)
         .env("HARBOR_HOME", home())
+        .env("HARBOR_AGENTS", place())
         // Held for good: the turn is still under way when the runner goes.
         .envs(held(&hold))
         .current_dir(std::env::temp_dir())
@@ -923,6 +1008,7 @@ fn runner_from_file(dir: &std::path::Path) -> Child {
         .current_dir(dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
+        .env("HARBOR_AGENTS", place())
         .kill_on_drop(true)
         .spawn()
         .expect("the runner starts")
@@ -1109,6 +1195,7 @@ async fn a_turn_whose_token_is_revoked_midway_is_answered_once_a_new_one_is_save
         .current_dir(&dir)
         .env_remove("HARBOR_RUNNER_TOKEN")
         .env("HARBOR_HOME", home())
+        .env("HARBOR_AGENTS", place())
         .envs(held(&hold))
         .kill_on_drop(true)
         .spawn()
