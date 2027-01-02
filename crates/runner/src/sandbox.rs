@@ -296,6 +296,8 @@ const TOOLS: &[&str] = &[
     "go",
     "Library/pnpm",
     ".gitconfig",
+    ".gitconfig.local",
+    ".gitignore_global",
     ".config/git/attributes",
     ".config/git/config",
     ".config/git/ignore",
@@ -304,6 +306,9 @@ const TOOLS: &[&str] = &[
     ".ssh/config",
     ".ssh/config.d",
     ".ssh/known_hosts",
+    // What those two programs add to the config of ssh, which does not start without it.
+    ".colima/ssh_config",
+    ".orbstack/ssh/config",
     "Library/Keychains",
 ];
 
@@ -352,6 +357,13 @@ impl Opened {
         // Homebrew, and where Windows' own Linux keeps how names are looked up.
         reads.extend(["/home/linuxbrew/.linuxbrew", "/mnt/wsl"].map(PathBuf::from));
         reads.extend(copies.map(Path::to_owned));
+        // Not from where an agent may write: it would say there what the next session is to open.
+        let agents_own: Vec<PathBuf> = state(&home).flat_map(|p| [real(&p), p]).collect();
+        let on_path = |program: &str| {
+            let paths = std::env::var_os("PATH")?;
+            let mut dirs = std::env::split_paths(&paths).filter(|d| !agents_own.iter().any(|own| d.starts_with(own)));
+            dirs.find(|dir| dir.join(program).is_file()).map(|dir| dir.join(program))
+        };
         let mut programs: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
         if let Some(node) = on_path("node").and_then(|n| Some(real(&n).parent()?.parent()?.to_owned())) {
             programs.extend([node.join("bin"), node.join("lib")]);
@@ -364,6 +376,14 @@ impl Opened {
             programs.extend(package(&file));
             programs.push(file);
         }
+        // Opened after what is hidden, so never anything of that, but for the Node that Harbor brings.
+        let harbors = real(&harbor_sdk::settings::dir());
+        let hidden = secrets();
+        programs.retain(|p| {
+            let p = real(p);
+            let brought = p.strip_prefix(&harbors).is_ok_and(|rest| rest.iter().any(|name| name == "node"));
+            brought || !hidden.iter().any(|secret| p.starts_with(secret))
+        });
         Self { reads: there(reads), programs: there(programs) }
     }
 }
@@ -383,6 +403,9 @@ pub fn never(hidden: &[PathBuf]) -> Vec<PathBuf> {
     let harbors = real(&harbor_sdk::settings::place());
     secrets().into_iter().chain([home().join(".ssh"), harbors]).chain(hidden.iter().cloned()).collect()
 }
+
+/// Under the home folder, where an agent may write but not here: fnm puts on a shell's path what it finds in these.
+const SHELLS: &[&str] = &["Library/Caches/fnm_multishells", ".local/state/fnm_multishells", ".cache/fnm_multishells"];
 
 /// Under the home folder: what a harness that runs on its owner's plan writes besides, to stay signed in. Only a
 /// harness started that way may (`wrap`).
@@ -538,6 +561,7 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
         "(deny appleevent-send lsopen)".to_owned(),
         "(deny file-write*)".to_owned(),
         format!("(allow file-write* {})", subpaths(&writable)),
+        format!("(deny file-write* {})", subpaths(&SHELLS.iter().map(|s| home.join(s)).collect::<Vec<_>>())),
         // Each of those itself stays where it is. What is there when the next session starts is opened to it, and a link put
         // in its place would open whatever that leads to.
         format!("(deny file-write-unlink file-write-create {})", literals(&writable)),
@@ -579,7 +603,14 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String>
     }
     args.extend(["--bind".to_owned(), text(&folder), text(&folder)]);
     for state in state(&home).chain([home.join(".claude.json")]) {
+        let at = real(&state);
         args.extend(["--bind-try".to_owned(), text(&state), text(&state)]);
+        if at != state {
+            args.extend(["--bind-try".to_owned(), text(&at), text(&at)]);
+        }
+    }
+    for shells in SHELLS.iter().map(|s| home.join(s)) {
+        args.extend(["--ro-bind-try".to_owned(), text(&shells), text(&shells)]);
     }
     let mut keys: Vec<PathBuf> =
         std::fs::read_dir(real(&home.join(".ssh"))).into_iter().flatten().flatten().map(|e| e.path()).collect();
@@ -615,7 +646,11 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String>
         }
     }
     // After what is hidden, as Harbor's own Node may be in there.
-    let away = |p: &&PathBuf| closed.iter().chain(&secrets).any(|dir| p.starts_with(dir));
+    // What is in a folder that was opened is there with it, and its links are as they are.
+    let seen: Vec<PathBuf> = opened.reads.iter().cloned().chain(state(&home)).collect();
+    let away = |p: &&PathBuf| {
+        closed.iter().chain(&secrets).any(|dir| p.starts_with(dir)) && !seen.iter().any(|dir| p.starts_with(dir))
+    };
     for open in opened.programs.iter().filter(away) {
         args.extend(["--ro-bind".to_owned(), text(open), text(open)]);
     }
@@ -690,6 +725,20 @@ mod tests {
             .unwrap();
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(said.contains("Operation not permitted"), "{said}");
+    }
+
+    /// What is opened last is never what is hidden before it.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_a_link_to_a_secret_is_not_opened() {
+        let dir = std::env::temp_dir().join(format!("harbor-program-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (secret, program) = (harbor_sdk::settings::dir(), dir.join("program"));
+        let _ = std::fs::remove_file(&program);
+        std::os::unix::fs::symlink(&secret, &program).unwrap();
+        let opened = Opened::of(&[program.to_string_lossy().into_owned()], None);
+        assert!(!opened.programs.iter().any(|p| real(p).starts_with(real(&secret))), "{opened:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Only a harness that runs on its owner's plan may write the login keychain, where that sign-in is kept.
