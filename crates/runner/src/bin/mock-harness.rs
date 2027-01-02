@@ -6,6 +6,8 @@
 //!                          test that must do something while a turn is under way holds it open so, and lets it
 //!                          go by making the file; nothing depends on how fast either side runs
 //!   MOCK_START=FILE        answer `initialize` only once FILE exists, like a harness that is still being downloaded
+//!   MOCK_REMEMBERS=HOW     keep each session, as how many turns it had, in a file `mock-session-ID` where it runs, and take
+//!                          one up again by `resume` or by `load`, which also tells what was said
 //!   MOCK_TOOL=0            skip the tool call and the permission request
 //!   MOCK_IGNORE_CANCEL=1   go quiet and never answer when cancelled, like a harness that has hung
 //!   MOCK_SIGNED_OUT=1      refuse a session with ACP's "authentication required", like a harness with no key that
@@ -15,7 +17,7 @@
 //!                          which is this program run as `mock-harness --sign-in`. `mock-key` is offered and is a key
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
-//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!mark PATH`, which makes a folder an application on a Mac, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, `!spawn`, which starts a child that outlives the turn and gives its pid, and `!die`, which gives its own and ends once the turn has.
+//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!mark PATH`, which makes a folder an application on a Mac, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, `!spawn`, which starts a child that outlives the turn and gives its pid, `!told`, which repeats all it was told, and `!die`, which gives its own and ends once the turn has.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -111,6 +113,8 @@ fn main() {
             }
         }
     });
+    let remembers = std::env::var("MOCK_REMEMBERS").unwrap_or_default();
+    let kept = |id: &Value| format!("mock-session-{}", id.as_str().unwrap_or_default());
     let mut turns = 0;
     let mut server = Value::Null;
     while let Ok(msg) = lines.recv() {
@@ -122,7 +126,10 @@ fn main() {
         match msg["method"].as_str() {
             Some("initialize") => reply(json!({
                 "protocolVersion": 1,
-                "agentCapabilities": {"loadSession": false},
+                "agentCapabilities": {
+                    "loadSession": remembers == "load",
+                    "sessionCapabilities": if remembers == "resume" { json!({"resume": {}}) } else { json!({}) },
+                },
                 "agentInfo": {"name": "mock-harness", "title": "Mock harness", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": if sign_in.is_some() { json!([
                     {"id": "mock-login", "name": "Mock account", "description": "Sign in with a mock account"},
@@ -143,11 +150,37 @@ fn main() {
             ),
             Some("session/new") => {
                 server = msg["params"]["mcpServers"][0].clone();
-                reply(json!({"sessionId": "mock-session"}));
+                let session = json!(format!("mock-{}", std::process::id()));
+                if !remembers.is_empty() {
+                    std::fs::write(kept(&session), "0").unwrap();
+                }
+                reply(json!({"sessionId": session}));
+            }
+            Some(how @ ("session/resume" | "session/load")) if how.ends_with(&remembers) && !remembers.is_empty() => {
+                let session = &msg["params"]["sessionId"];
+                match std::fs::read_to_string(kept(session)) {
+                    Ok(had) => {
+                        turns = had.parse().unwrap();
+                        server = msg["params"]["mcpServers"][0].clone();
+                        if how == "session/load" {
+                            send(
+                                json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update":
+                                {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Said before. "}}}}),
+                            );
+                        }
+                        reply(json!({}));
+                    }
+                    Err(_) => send(
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32002, "message": "Resource not found"}}),
+                    ),
+                }
             }
             Some("session/prompt") => {
                 turns += 1;
                 let session = &msg["params"]["sessionId"];
+                if !remembers.is_empty() {
+                    std::fs::write(kept(session), turns.to_string()).unwrap();
+                }
                 let update = |u: Value| {
                     send(
                         json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": u}}),
@@ -193,6 +226,7 @@ fn main() {
                 }
                 let said = answered
                     .map(|a| format!("told {}", a.get("result").unwrap_or(&a["error"]["code"])))
+                    .or_else(|| last.ends_with("!told").then(|| text.to_owned()))
                     .or_else(|| last.split_once(" says: ").and_then(|(_, what)| act(what, &server)))
                     .unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
                 'words: for (n, word) in said.split_inclusive(' ').enumerate() {

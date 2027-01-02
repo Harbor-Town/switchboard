@@ -131,6 +131,8 @@ pub struct Harness {
     pub signed_in_with: Option<String>,
     /// It was started with no key (`Given::plan`): it is asked to take none, and runs on what it is signed in to.
     plan: bool,
+    /// How it takes up a session of before, if it can.
+    pub reopens: Option<&'static str>,
     /// The model to ask the harness for once a session is open. None leaves the harness's own default.
     pub model: Option<String>,
     /// It is started to be signed in (`signin`): it is told that a login command of its own can be run for it, so
@@ -187,6 +189,7 @@ impl Harness {
             clarifies: false,
             trace: false,
             auth_methods: Vec::new(),
+            reopens: None,
             signed_in_with: None,
             plan: given.plan,
             model: None,
@@ -442,15 +445,24 @@ impl Harness {
             .flatten()
             .filter_map(|m| m["id"].as_str().map(str::to_owned))
             .collect();
+        let can = &info["agentCapabilities"];
+        // The second also tells all that was said, which nobody here needs again.
+        self.reopens = match (can["sessionCapabilities"]["resume"].is_object(), can["loadSession"] == true) {
+            (true, _) => Some("session/resume"),
+            (_, true) => Some("session/load"),
+            _ => None,
+        };
         Ok(info)
     }
 
-    /// Open a session, giving the harness its API key first when it offers a method for one. The key itself comes
+    /// Open a session, or take up `earlier` where the harness still has it. Gives its id, and whether it is that one.
+    ///
+    /// The harness is given its API key first when it offers a method for one. The key itself comes
     /// from the harness's own environment variable. A harness that will not take its key does not go on to run on
     /// whatever else is signed in on the machine: some (Gemini CLI) open a session without a key and then hang on
     /// the first prompt, so this cannot wait for session/new to fail. One started with no key (`Given::plan`) is
     /// asked for none, and opens its session on what it is signed in to.
-    pub async fn new_session(&mut self, cwd: &Path) -> Result<String> {
+    pub async fn open_session(&mut self, cwd: &Path, earlier: Option<&str>) -> Result<(String, bool)> {
         let method = self.auth_methods.iter().find(|m| m.contains("api-key") || m.contains("api_key")).cloned();
         if let Some(method) = method.filter(|_| !self.plan) {
             self.request("authenticate", json!({"methodId": method}), None)
@@ -459,8 +471,27 @@ impl Harness {
             self.signed_in_with = Some(method);
         }
         let servers: Vec<&Value> = self.outside.iter().map(|o| &o.server).collect();
-        let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), None).await?;
-        let id = r["sessionId"].as_str().map(str::to_owned).context("session/new gave no sessionId")?;
+        let servers = json!(servers);
+        let mut reopened = None;
+        if let (Some(method), Some(id)) = (self.reopens, earlier) {
+            let params = json!({"sessionId": id, "cwd": cwd, "mcpServers": servers});
+            match self.request(method, params, None).await {
+                Ok(_) => reopened = Some(id.to_owned()),
+                // It has it no more, or cannot read it.
+                Err(e) if e.downcast_ref::<Refused>().is_some_and(|r| !r.not_signed_in()) => {
+                    say!("runner: a session could not be taken up again: {e:#}");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let same = reopened.is_some();
+        let id = match reopened {
+            Some(id) => id,
+            None => {
+                let r = self.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), None).await?;
+                r["sessionId"].as_str().map(str::to_owned).context("session/new gave no sessionId")?
+            }
+        };
         if let Some(model) = self.model.clone() {
             // The config option is the current way to choose a model; set_model is the older, unstable one.
             let set = self
@@ -487,7 +518,7 @@ impl Harness {
                 }
             }
         }
-        Ok(id)
+        Ok((id, same))
     }
 
     /// One turn. Returns why the harness stopped, which is `cancelled` when `stop` finished first and the harness
