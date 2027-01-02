@@ -308,7 +308,7 @@ pub fn set_there(name: &str, env: impl Fn(&str) -> Option<String>) -> Vec<&'stat
     harnesses()
         .filter(|(_, keys)| keys.contains(&name))
         // opencode's are each another provider's, so there only the same one counts.
-        .filter(|(harness, keys)| if *harness == "opencode" { set(&name) } else { keys.iter().any(|k| set(k)) })
+        .filter(|(harness, keys)| if *harness == "opencode" { set(&name) } else { keys.iter().any(set) })
         .map(|(harness, _)| harness)
         .collect()
 }
