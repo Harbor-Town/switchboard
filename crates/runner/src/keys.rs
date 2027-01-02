@@ -154,6 +154,25 @@ impl std::fmt::Display for Told {
 
 impl std::error::Error for Told {}
 
+/// Whether the harness `cmd` was started with a key at all: one it was `given`, or one in this runner's environment.
+/// `Given::plan` does not say so of opencode, which has free models.
+pub fn has_key(cmd: &[String], given: &Given) -> bool {
+    has_key_in(cmd, given, |name| in_env_but(name, &given.lent))
+}
+
+fn has_key_in(cmd: &[String], given: &Given, env: impl Fn(&str) -> Option<String>) -> bool {
+    let of_a_provider = || {
+        let mut names = PROVIDERS.iter().flat_map(|(_, names)| names.iter());
+        names.any(|name| env(name).is_some_and(|v| gives_a_key(name, &v)))
+    };
+    !given.keys.is_empty() || (!given.plan && (which(cmd) != Some("opencode") || of_a_provider()))
+}
+
+/// Whether two command lines start the same harness, also at two versions of it.
+pub fn same_harness(a: &[String], b: &[String]) -> bool {
+    a == b || which(a).is_some_and(|name| which(b) == Some(name))
+}
+
 /// What an agent says when its model's provider would not take the API key its harness `cmd` was `given`.
 pub fn refused_key(cmd: &[String], model: Option<&str>, given: &Given) -> String {
     let whose = model.and_then(|m| m.split_once('/')).map(|(whose, _)| whose);
@@ -250,10 +269,31 @@ fn in_env_but(name: &str, gone: &[String]) -> Option<String> {
 const LENT: &str = "HARBOR_LENT";
 
 /// The names in `LENT` whose time is over, which it stays: also once the owner's keys are removed, and after a restart.
-fn lent_no_more() -> Vec<String> {
+pub fn lent_no_more() -> Vec<String> {
     let lent = std::env::var(LENT).unwrap_or_default();
-    // One that cannot be read is there all the same.
-    lent_over(&lent, || lent_ended().exists() || TITLES.iter().any(|(name, _, _)| !matches!(load(name), Ok(None))))
+    lent_over(&lent, || {
+        let ended = lent_ended();
+        if ended.exists() {
+            return true;
+        }
+        let mut unread = false;
+        for (name, _, _) in TITLES {
+            match load(name) {
+                Ok(None) => {}
+                // Wherever it was kept from: this runner is what sees it.
+                Ok(Some(_)) => {
+                    let made = ended.parent().map_or(Ok(()), std::fs::create_dir_all);
+                    if let Err(e) = made.and_then(|()| std::fs::write(&ended, b"")) {
+                        say!("runner: could not write {}: {e}", ended.display());
+                    }
+                    return true;
+                }
+                // It may be there all the same.
+                Err(_) => unread = true,
+            }
+        }
+        unread
+    })
 }
 
 /// A file that is there once what was lent is over.
@@ -360,10 +400,7 @@ pub fn keep(word: &str, key: &str) -> Result<&'static str> {
     }
     let store = store(name);
     store.save(key).with_context(|| format!("could not keep the key in {store}"))?;
-    if std::env::var_os(LENT).is_some() {
-        let ended = lent_ended();
-        std::fs::write(&ended, b"").with_context(|| format!("could not write {}", ended.display()))?;
-    }
+    lent_no_more();
     mark();
     Ok(name)
 }
@@ -482,6 +519,16 @@ mod tests {
 
     fn held<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| set.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+    }
+
+    #[test]
+    fn opencode_has_a_key_only_where_there_is_one() {
+        let (opencode, claude) = (known("opencode").unwrap(), known("claude").unwrap());
+        let in_env = |name: &str| (name == "ANTHROPIC_API_KEY").then(|| "k".to_owned());
+        assert!(!has_key_in(&opencode, &Given::default(), |_| None), "it is on its free models");
+        assert!(has_key_in(&opencode, &Given::default(), in_env));
+        assert!(has_key_in(&claude, &Given::default(), in_env));
+        assert!(!has_key_in(&claude, &Given { plan: true, ..Default::default() }, |_| None));
     }
 
     #[rstest]

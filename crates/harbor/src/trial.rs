@@ -289,15 +289,22 @@ impl Notices {
     }
 }
 
+/// Whether what was sent may have been done all the same: no answer to it came back.
+fn unanswered(e: &anyhow::Error) -> bool {
+    use harbor_sdk::Error::{Status, Transport};
+    matches!(e.downcast_ref(), Some(Transport(_) | Status(502..=504, _)))
+}
+
 /// Ask for the key their agent runs on from now on: whose it is, and the key itself. It goes to their computer sealed, and
-/// the agent is put on what goes with it. Somebody who wants to do it later is told how.
+/// the agent is put on what goes with it. Somebody who wants to do it later is told how. False if they were typing something
+/// else, and are to be asked after that.
 pub async fn own_key(
     api: &Client,
     agent: &str,
     trial: &Value,
     lines: &mut Lines,
     ctrl_c: &mut Interrupts,
-) -> Result<()> {
+) -> Result<bool> {
     let keys = &trial["keys"];
     // One this `harbor` has no name for could not be kept.
     let choices: Vec<&Value> = keys["choices"]
@@ -316,7 +323,11 @@ pub async fn own_key(
     });
     // On something else already, which was their own doing, here or elsewhere.
     if !lent || choices.is_empty() {
-        return Ok(());
+        return Ok(true);
+    }
+    // What they typed meanwhile is for the agent, and no answer to this.
+    if !lines.is_empty() {
+        return Ok(false);
     }
     let title = |c: &Value| shown(c["title"].as_str().unwrap_or_default());
     println!("\n{}", shown(keys["say"].as_str().unwrap_or("Whose API key is your agent to run on?")));
@@ -327,7 +338,7 @@ pub async fn own_key(
     let choice = loop {
         let Some(line) = answered("Its number, or Enter for later: ", lines, ctrl_c).await? else {
             later();
-            return Ok(());
+            return Ok(true);
         };
         match line.parse::<usize>().ok().and_then(|n| choices.get(n.checked_sub(1)?)) {
             Some(choice) => break *choice,
@@ -346,7 +357,7 @@ pub async fn own_key(
         println!();
         let Some(key) = key? else {
             later();
-            return Ok(());
+            return Ok(true);
         };
         let sent = async {
             let runners = api.get("/v1/runners").await.map_err(seat::explained)?;
@@ -355,6 +366,13 @@ pub async fn own_key(
         };
         match sent.await {
             Ok(there) => break there,
+            // It may have it all the same, and then runs nothing on the lent one: the agent is moved over either way.
+            Err(e) if unanswered(&e) => {
+                println!(
+                    "Your computer did not say whether the key arrived. If your agent has none: harbor key set {name}"
+                );
+                break Value::Null;
+            }
             Err(e) => println!("It did not arrive: {}. Try once more, or Enter for later.", shown(&format!("{e:#}"))),
         }
     };
@@ -387,7 +405,7 @@ pub async fn own_key(
     } else {
         println!("@{handle} runs on {} from now on, with your key.", title(choice));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Their answer, or None if they gave none: an empty line, Ctrl-C or Ctrl-D.

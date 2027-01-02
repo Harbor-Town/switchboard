@@ -1190,7 +1190,7 @@ async fn turn(
         }
         h.clarifies = setup.takes_answers.load(Ordering::Relaxed);
         // The runner's own model goes with its own harness, and with what it was lent.
-        let its_own = given.lent.is_empty() && cmd == acp::command(&now.harness);
+        let its_own = given.lent.is_empty() && keys::same_harness(&cmd, &acp::command(&now.harness));
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone().filter(|_| its_own));
         tokio::time::timeout(Duration::from_secs(60), h.initialize())
             .await
@@ -1312,7 +1312,8 @@ fn failed_text(e: &anyhow::Error) -> String {
 /// A provider's refusal of the API key as what the agent says of it. Any other error is passed on as it is.
 fn key_refused(e: anyhow::Error, cmd: &[String], model: Option<&str>, given: &acp::Given) -> anyhow::Error {
     // With a key, "authentication required" is about that. With none, what was refused is a sign-in.
-    let of_the_key = |r: &acp::Refused| !given.plan && (r.of_the_key() || r.not_signed_in());
+    let of_the_key =
+        |r: &acp::Refused| !given.plan && (r.of_the_key() || (r.not_signed_in() && keys::has_key(cmd, given)));
     if !e.downcast_ref::<acp::Refused>().is_some_and(of_the_key) {
         return e;
     }
