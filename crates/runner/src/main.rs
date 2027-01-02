@@ -536,8 +536,9 @@ fn idle() -> Duration {
 /// What an agent says first where it has lost what was said before.
 const AFRESH: &str = "(I no longer have our earlier conversation, so I am starting afresh.)\n\n";
 
-/// What an agent is told, and the person is not, where its session goes on in a harness started anew.
-const REOPENED: &str = "(From Harbor, and not worth mentioning unless it matters: your program was started again since your last turn. Anything you had running has ended, and copies you were given of files outside your folder are gone.)\n\n";
+/// What an agent is told, and the person is not, where its session goes on in a harness started anew. It begins with what
+/// has not changed: a small model that read only that its program was started again said that it remembered nothing.
+const REOPENED: &str = "(From Harbor, with no need to mention it: this is the same conversation, and you still have everything said in it above. Only what you had running has ended, and copies you were given of files outside your folder are gone.)\n\n";
 
 /// How the runner ends when the switchboard turns its token down and it has no way to a new one: it was revoked or
 /// removed, and starting it again changes nothing. The app knows this number (`REFUSED` in its hosting).
@@ -1358,6 +1359,7 @@ async fn turn(
                 told: fits.is_some_and(|note| same && note.told && note.instructions == instructions),
                 afresh,
                 failed: fits.filter(|_| same).map_or(0, |note| note.failed),
+                failed_at: fits.filter(|_| same).map_or(0, |note| note.failed_at),
             };
             memory.opened(note, fits.is_some(), same);
         } else {
@@ -1432,7 +1434,11 @@ async fn turn(
     drop(tx);
     let full = relay.await?;
     let stopped = match ended {
-        Ok(reason) if reason == "cancelled" => true,
+        Ok(reason) if reason == "cancelled" => {
+            // The reply says it already.
+            *afresh = false;
+            true
+        }
         Ok(_) => {
             (*preface, *afresh) = (String::new(), false);
             false

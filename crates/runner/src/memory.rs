@@ -11,6 +11,15 @@ use serde_json::json;
 /// a broken one would fail every turn from then on. Where the other fails too, it was not the session, and it is kept.
 const BROKEN: u32 = 5;
 
+/// A session that failed that often is tried once more when this has passed since: a usage limit ran out meanwhile, or a
+/// provider is back. Failing then too, it gives way.
+const AGAIN_AFTER: u64 = 10 * 60;
+
+/// Seconds since 1970.
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Note {
     /// The harness's id of it.
@@ -31,12 +40,15 @@ pub struct Note {
     /// The turns that failed since one went well.
     #[serde(default)]
     pub failed: u32,
+    /// When the last of them did, in seconds since 1970.
+    #[serde(default)]
+    pub failed_at: u64,
 }
 
 impl Note {
     /// Whether the session can be taken up by what is started now.
     pub fn fits(&self, cmd: &[String], folder: &std::path::Path, shared: bool) -> bool {
-        self.failed < BROKEN
+        (self.failed < BROKEN || (self.failed == BROKEN && now().saturating_sub(self.failed_at) > AGAIN_AFTER))
             && crate::keys::same_harness(&self.cmd, cmd)
             && self.folder == folder
             && (self.shared || !shared)
@@ -54,21 +66,22 @@ pub struct Memory {
     sure: bool,
 }
 
+/// An id as the name of a file. The ids are the switchboard's, and a path in place of one is not followed.
+fn plain(id: &str) -> String {
+    match id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>() {
+        none if none.is_empty() => "none".into(),
+        id => id,
+    }
+}
+
 /// Where a runner notes them: each its own, since several can run on one computer.
 fn folder(runner: &str) -> PathBuf {
-    harbor_sdk::settings::dir().join("sessions").join(runner)
+    harbor_sdk::settings::dir().join("sessions").join(plain(runner))
 }
 
 impl Memory {
-    /// The ids are the switchboard's, and a path in place of one is not followed.
     pub fn of(runner: &str, agent: &str) -> Self {
-        let plain = |id: &str| id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>();
-        Self {
-            file: folder(&plain(runner)).join(format!("{}.json", plain(agent))),
-            tried: false,
-            instead: None,
-            sure: true,
-        }
+        Self { file: folder(runner).join(format!("{}.json", plain(agent))), tried: false, instead: None, sure: true }
     }
 
     pub fn note(&self) -> Option<Note> {
@@ -100,7 +113,8 @@ impl Memory {
         self.sure && self.instead.is_none()
     }
 
-    pub fn forget(&self) {
+    pub fn forget(&mut self) {
+        self.instead = None;
         let _ = std::fs::remove_file(&self.file);
     }
 
@@ -116,6 +130,7 @@ impl Memory {
         };
         let Some(mut note) = instead.filter(|_| well).or(kept) else { return };
         note.failed = failed;
+        note.failed_at = if failed > 0 { now() } else { 0 };
         if well {
             (note.told, note.afresh) = (true, false);
         }
@@ -158,6 +173,7 @@ mod tests {
             told: false,
             afresh: true,
             failed: 0,
+            failed_at: 0,
         }
     }
 
@@ -216,6 +232,11 @@ mod tests {
         assert_eq!(turns(&mut m, &[false]), ("s1".into(), BROKEN));
         assert!(!m.note().unwrap().fits(&note().cmd, &note().folder, false), "another is tried");
 
+        let later = Note { failed_at: now() - AGAIN_AFTER - 1, ..m.note().unwrap() };
+        assert!(later.fits(&later.cmd, &later.folder, false), "what was wrong may be over by now");
+        let once_more = Note { failed: BROKEN + 1, ..later };
+        assert!(!once_more.fits(&once_more.cmd, &once_more.folder, false), "and is tried once");
+
         let other = || Note { session: "s2".into(), ..note() };
         m.opened(other(), false, false);
         assert!(!m.sure(), "it is not noted yet");
@@ -224,6 +245,16 @@ mod tests {
         m.opened(other(), false, false);
         assert_eq!(turns(&mut m, &[true]), ("s2".into(), 0));
         m.forget();
+    }
+
+    #[rstest]
+    #[case::up("../../..")]
+    #[case::from_the_root("/Users/me/Documents")]
+    #[case::nothing("")]
+    fn what_a_switchboard_gives_for_an_id_leads_nowhere_else(#[case] id: &str) {
+        let all = harbor_sdk::settings::dir().join("sessions");
+        assert_eq!(folder(id).parent(), Some(all.as_path()));
+        assert_eq!(Memory::of("r1", id).file.parent(), Some(all.join("r1").as_path()));
     }
 
     #[test]
