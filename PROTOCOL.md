@@ -89,6 +89,7 @@ A person's token posts as that person. A runner's token must say which of its ag
 | `member.changed` | yes | | `{"added": "<actor id>"}` or `{"removed": "<actor id>"}`, see Conversations. Its `actor` is whoever made the change. |
 | `delta` | no | the task | `{"text": "..."}`. It carries `conversation` and `actor` (the agent typing) as an event does. |
 | `runner.changed` | no | | a runner as `GET /v1/runners` shows it, pushed when it arrives, leaves, is removed, or says on connecting whether it keeps to API keys, see below |
+| `runner.key` | no | | `{"id", "name", "sealed"}`: an API key on its way to this runner, or with `sealed` null one it is to forget. Pushed to that runner alone, see Keys sent to a runner |
 | `hello` | no | | first frame on a stream: `{"kind": "hello", "seq": N, "protocol": 1, "version": "..."}` (see Versions) |
 
 A `delta` is a piece of a reply as it is typed. It has no `seq`, is pushed to whoever is connected and may read the conversation, and is never
@@ -317,7 +318,7 @@ A tool's output is never in a step. It stays on the runner's machine.
 | --- | --- |
 | `GET /v1/events?after=N&limit=L` | `{"events": [...]}`: those the caller may read with `seq` above `N`, in order. `limit` defaults to 200, at most 1000. |
 | `GET /v1/events?conversation=<id>&before=N&limit=L` | One conversation's events, in order: the newest `L` with `seq` below `N`. Without `before`, those above `after` as for the whole log. |
-| `GET /v1/stream?after=N` | WebSocket. `hello`, then every stored event above `N` that the caller may read, then those as they happen. A runner adds `keys_only=true` to say what it keeps to while shared, see Runners and their owners. |
+| `GET /v1/stream?after=N` | WebSocket. `hello`, then every stored event above `N` that the caller may read, then those as they happen. A runner adds `keys_only=true` to say what it keeps to while shared, see Runners and their owners, and `lock=<its lock>` to be sent keys, see Keys sent to a runner. |
 
 Without `after`, a stream starts from now, which is settled before the server answers that it is open (from 0.3.1; before, a moment later). `hello.seq` is the org's latest `seq` at connect. The server pings every
 10 seconds and closes a stream that has answered nothing for 25 seconds, not even a ping. A WebSocket library answers
@@ -345,7 +346,9 @@ conversation listing again, as is an event in a conversation it does not know.
 | `POST /v1/conversations/{id}/members` | `actor` (its id) | The `member.changed` event. For a person in the group. 409 if they are in it already. |
 | `DELETE /v1/conversations/{id}/members/{actor}` | | The `member.changed` event. For a person in the group. 404 if they are not in it. |
 | `PUT /v1/conversations/{id}/read` | `seq` | `{"last_read_seq": N}`. For a person in the conversation. It only moves forward, and never past the org's newest `seq`. |
-| `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `open_to_org`, `keys_only`, `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
+| `GET /v1/runners` | | `{"runners": [...]}` by name, each with `id`, `name`, `owner` (a person's id, or null), `open_to_org`, `keys_only`, `lock` (what a key for it is sealed to, or null), `last_seen_at` (null until it first connects) and `here`. Removed runners are not listed. |
+| `POST /v1/runners/{id}/key` | `name`, optionally `sealed` | `{"runner", "name", "set_there"}` once the runner has kept the key, or without `sealed` forgotten it. For the runner's owner. See Keys sent to a runner. |
+| `POST /v1/runner-keys/{id}` | `name` and `set_there`, or `error` | `{}`. A runner says what became of the key it was sent with this `id`. |
 | `POST /v1/runners` | `name`, optionally `open_to_org`, `days` | `{"id", "name", "owner", "open_to_org", "token", "expires_at"}`: a runner the caller, a person, owns, and its first token, shown this once. `open_to_org` is false unless asked for: true makes it shared with the org, see Runners and their owners. 409 when they have as many as the server allows, or the org has a runner of that name. |
 | `POST /v1/enrolments` | `name`, optionally `open_to_org`, `minutes` | `{"id", "name", "owner", "open_to_org", "created_at", "expires_at", "code"}`: a code for adding a machine as a runner of the caller's, a person, shown this once. See Adding a machine. `open_to_org` is false unless asked for, and the runner the code makes is as the code says. 409 when the org has a runner of that name, or the caller has as many codes waiting as the server allows. A code of the caller's still waiting for that name is withdrawn, and not counted: the new one takes its place. |
 | `GET /v1/enrolments` | | `{"enrolments": [...]}`, newest first: the caller's codes that are still waiting, without the codes. |
@@ -643,6 +646,26 @@ token and tries again later. A person's is refused with 403, and their streams c
 as one that waits on the issuer's word is, with a 401 that has `"needs": "proof"` and `4002`: a runner keeps its asks and
 its finished replies through that, and sends them once it is let in. `GET /v1/me` has the time as `org_ends_at`, null if
 there is none.
+
+### Keys sent to a runner
+
+A person can give a runner of theirs an API key from another machine. The switchboard passes it on sealed, cannot read
+it, and keeps nothing of it but the audit log's line that one was sent.
+
+- A runner makes a new X25519 key pair each time it starts, and says the public half, in URL-safe base64 without
+  padding, as `lock` when it opens its stream. `GET /v1/runners` shows it. A runner that said none has `lock: null`.
+- `name` is the name the key is kept under, such as `ANTHROPIC_API_KEY` (crates/sdk/src/keys.rs). Any other is refused with a 422 and
+  written nowhere, as it may be the key itself.
+- `sealed` is URL-safe base64 without padding of: the public half of a key pair made for this one key (32 bytes), then the
+  key under AES-256-GCM with its tag. The AES key is HKDF-SHA256 with no salt over the X25519 secret of the two, its info
+  being `harbor sealed 1`, the sender's public half and the lock, one after the other. The nonce is zeros, as no key is
+  used twice. The associated data is `key <runner id> <name>`, so what was sealed for one runner and name opens for no other.
+- The runner keeps it as if it had been given there and answers with the name it keeps it under, and with `set_there`:
+  the harnesses that go on on what the runner was started with, which comes first. The one who sent it is answered only then: 409 if the
+  runner is not connected or said no lock, 422 with the runner's `error`, 504 if it says nothing for 15 seconds.
+
+This keeps a key from whoever can read the server's database, logs or traffic. It does not protect against a server that
+was taken over: that could show a lock of its own.
 
 ## Accounts
 
@@ -948,6 +971,7 @@ The actions a server writes now. A reader must expect others: new ones are added
 | `token.made`, `token.revoked` | | `for`, `expires_at`. A token revoked as it was made, because its person's account was reset at that moment, has `for` and `by: "account_reset"`. |
 | `tokens.revoked_all` | every token of a holder is revoked at once | `tokens_revoked`, `enrolments_withdrawn` |
 | `runner.added`, `runner.removed` | | `owner`, `open_to_org`; `tokens_revoked`, or `with_owner` for one that went with its owner |
+| `runner.key_set`, `runner.key_removed` | its owner sends a runner an API key, or has it forget one; written as it is sent, before the runner has answered | `key` (the name it was sent under, never the key) |
 | `enrolment.made`, `enrolment.used`, `enrolment.withdrawn` | a code for adding a machine | `open_to_org`, `expires_at`, `replaced_one_waiting`; `runner`, `owner` |
 | `agent.made`, `agent.changed` | | `owner`, `runner`, `harness`, `model`; `changed` (which fields, never the instructions) and `runner` |
 | `conversation.member_added`, `conversation.member_removed` | who is in a group changes; the target is the actor | `conversation` |

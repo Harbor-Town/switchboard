@@ -91,6 +91,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use harbor_sdk::sealed::Lock;
 use harbor_sdk::settings::{Approve, Settings};
 use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
 use serde_json::{Value, json};
@@ -658,11 +659,16 @@ impl Setup {
 async fn run(api: Client, setup: Setup) -> Result<()> {
     // The tasks someone has asked to stop. Every worker watches it.
     let stops: Stops = watch::channel(HashSet::new()).0;
+    let lock = Arc::new(Lock::new()?);
+    let (keys, sent) = mpsc::unbounded_channel();
+    tokio::spawn(take_keys(api.clone(), lock.clone(), sent));
     let mut hosted = Hosted {
         api: api.clone(),
         setup,
         stops,
         runner: String::new(),
+        lock,
+        keys,
         queues: HashMap::new(),
         warned: String::new(),
         waiting: false,
@@ -770,6 +776,66 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     }
 }
 
+/// What a key sent to this runner came with.
+struct SentKey {
+    /// This runner's id.
+    runner: String,
+    body: Value,
+    /// Whether the runner was shared with the org then.
+    shared: bool,
+    at: Instant,
+}
+
+/// How long after it came a key is still taken up. The switchboard tells whoever sent it that it failed soon after, and one
+/// kept later than that could take the place of a newer one.
+const KEY_GOOD_FOR: Duration = Duration::from_secs(12);
+
+/// Keep each API key that is sent to this runner, or one no longer, and say what became of it. What went wrong is for whoever
+/// sent it, who is its owner: the switchboard has seen to that. It is done here, one after the other, and not where the
+/// stream is read: a keychain can wait for somebody to unlock it, and the agents' tasks do not wait with it.
+async fn take_keys(api: Client, lock: Arc<Lock>, mut sent: mpsc::UnboundedReceiver<SentKey>) {
+    while let Some(SentKey { runner, body, shared, at }) = sent.recv().await {
+        let (Some(id), Some(name)) = (body["id"].as_str(), body["name"].as_str()) else { continue };
+        if at.elapsed() > KEY_GOOD_FOR {
+            say!("runner: a key its owner sent was not taken: it waited too long behind another");
+            continue;
+        }
+        let gave = body["sealed"].as_str().map(str::to_owned);
+        let (lock, word, set) = (lock.clone(), name.to_owned(), gave.is_some());
+        let (tell, done) = tokio::sync::oneshot::channel();
+        // A thread of its own, which a runner that stops does not wait for, as it would for one of tokio's.
+        std::thread::spawn(move || {
+            let _ = tell.send(match gave {
+                Some(_) if shared && keys::no_use_shared(&word).is_some() => {
+                    Err(anyhow::anyhow!(keys::no_use_shared(&word).unwrap_or_default()))
+                }
+                Some(sealed) => lock
+                    .open(&sealed, &harbor_sdk::sealed::for_key(&runner, &word))
+                    .context("the key did not arrive whole. Send it again")
+                    .and_then(|key| keys::keep(&word, &key)),
+                None => keys::forget(&word),
+            });
+        });
+        let done = done.await.unwrap_or_else(|e| Err(e.into()));
+        let said = match &done {
+            Ok(name) => {
+                say!("runner: its owner {} {name}", if set { "gave it" } else { "took away" });
+                json!({"name": name, "set_there": keys::set_there(name, shared, |k| std::env::var(k).ok())})
+            }
+            Err(e) => {
+                say!("runner: a key its owner sent was not taken: {e:#}");
+                json!({"error": format!("{e:#}")})
+            }
+        };
+        let path = format!("/v1/runner-keys/{id}");
+        // Nobody waits for it much longer than this.
+        let told = tokio::time::timeout(Duration::from_secs(15), api.post(&path, &said)).await;
+        if let Some(why) = told.map_or(Some("it took too long".to_owned()), |r| r.err().map(|e| e.to_string())) {
+            say!("runner: could not say what became of that key: {why}");
+        }
+    }
+}
+
 /// The agents this runner hosts. Each has its own queue and its own harness session, and takes one turn at a time.
 struct Hosted {
     api: Client,
@@ -777,6 +843,10 @@ struct Hosted {
     stops: Stops,
     /// This runner's own id.
     runner: String,
+    /// What a key sent to this runner is sealed to. Another each time it starts.
+    lock: Arc<Lock>,
+    /// The keys it is sent (`take_keys`).
+    keys: mpsc::UnboundedSender<SentKey>,
     /// By agent id.
     queues: HashMap<String, mpsc::UnboundedSender<Job>>,
     /// The token last checked for its expiry, so that each is warned about once.
@@ -856,7 +926,7 @@ impl Hosted {
 /// Hold the stream open. On connect, pick up what was already waiting; after that, take tasks as they open.
 async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, last: &mut Option<i64>) -> Result<()> {
     // Said with the stream: the switchboard lets others ask a shared runner's agents only while it has said this.
-    let mut ws = api.stream_keys_only(*last).await?;
+    let mut ws = api.stream_with_lock(*last, hosted.lock.public()).await?;
     // `hello` says where the stream starts, and nothing after it is missed. A switchboard before 0.3.1 may start it a
     // moment after it opens, so what is read below, for what came while this runner was away, waits for `hello`.
     loop {
@@ -931,6 +1001,15 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
                 None => acp::Said::Form(e["body"]["form"].clone()),
             };
             let _ = turn.send((ask.to_owned(), said));
+        }
+        // Its owner gives it an API key, or takes one away.
+        if e["kind"] == "runner.key" {
+            let _ = hosted.keys.send(SentKey {
+                runner: hosted.runner.clone(),
+                body: e["body"].clone(),
+                shared: hosted.setup.shared.load(Ordering::Relaxed),
+                at: Instant::now(),
+            });
         }
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {
@@ -1121,7 +1200,10 @@ async fn turn(
         let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd, servers))
             .await
             .context("the harness did not open a session")?
-            .map_err(|e| signed_out(e, given.plan.then_some(&cmd[..])))?;
+            .map_err(|e| match h.model.as_deref().and_then(|m| keys::no_key_for(&cmd, m, &given)) {
+                Some(why) if e.is::<acp::NoModel>() => e.context(why),
+                _ => signed_out(e, given.plan.then_some(&cmd[..])),
+            })?;
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
             prompt = format!("{text}\n\n");
         }
@@ -1463,6 +1545,8 @@ mod tests {
             setup,
             stops: watch::channel(HashSet::new()).0,
             runner: "r1".into(),
+            lock: Arc::new(Lock::new().unwrap()),
+            keys: mpsc::unbounded_channel().0,
             queues: HashMap::new(),
             warned: String::new(),
             waiting: false,

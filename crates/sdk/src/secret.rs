@@ -80,6 +80,46 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// The key on standard input: its first line that is not empty. A key is never an argument, which everyone on the
+/// machine can see.
+pub fn typed() -> io::Result<String> {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        eprintln!("Paste the key and press Enter{}:", if cfg!(unix) { " (it is not shown)" } else { "" });
+        let mut line = String::new();
+        let read = unseen(|| std::io::stdin().read_line(&mut line));
+        eprintln!();
+        read?;
+        return Ok(line.trim().to_owned());
+    }
+    let mut all = String::new();
+    std::io::stdin().take(64 * 1024).read_to_string(&mut all)?;
+    Ok(all.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned())
+}
+
+/// Run `read` with the terminal not showing what is typed, so a pasted key stays out of its scrollback.
+#[cfg(unix)]
+fn unseen<T>(read: impl FnOnce() -> T) -> T {
+    // SAFETY: termios is plain data, and both calls are given a valid file descriptor and a pointer to it.
+    unsafe {
+        let mut was: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut was) != 0 {
+            return read();
+        }
+        let mut quiet = was;
+        quiet.c_lflag &= !libc::ECHO;
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet);
+        let out = read();
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &was);
+        out
+    }
+}
+
+#[cfg(not(unix))]
+fn unseen<T>(read: impl FnOnce() -> T) -> T {
+    read()
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod keychain {
     use super::*;

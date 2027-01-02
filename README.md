@@ -58,6 +58,9 @@ where each harness's key comes from, never the key, and `harbor runner key remov
 Keys screen does the same. opencode runs models of many providers, so it is handed every kept key it has a name
 for: `harbor runner key set openrouter_api_key` keeps one by its name, and `harbor runner key list --json` names them all.
 
+To give a key to a computer of yours that you are not sitting at: `harbor key set claude --computer <name>`, from any machine
+where you are signed in. It is sealed there, and only that computer can open it.
+
 A harness with no key runs on what it is signed in to itself on the machine: a Claude or ChatGPT plan, which is how a
 person's own computer mostly runs, with nothing to set up. Give Gemini a key: Google ended its sign-in for personal
 accounts, Google AI Pro and Ultra included, on June 18, 2026, and [names an API
@@ -138,6 +141,7 @@ git diff | harbor ask fox "review this"       # what is piped in goes with the q
 harbor ask --json fox "..."                   # the reply as the switchboard has it; --no-wait prints the task's id
 harbor chat fox                               # one thing after another; Ctrl-C stops the agent, Ctrl-D leaves
 harbor group new launch fox bob               # a group; `say launch "@fox look?"` asks those it names, `log launch` reads it
+harbor connection add extension bookings https://tools.example/mcp   # tools for agents; `connection on bookings fox`
 harbor computer add shed                      # the line to run on another computer to make it yours
 harbor invite bob@example.com                 # on hosted Harbor they are mailed how to join
 ```

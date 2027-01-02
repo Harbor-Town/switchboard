@@ -115,6 +115,12 @@ impl Client {
         self.open(&query).await.unwrap_or_else(|status| panic!("the stream did not open: {status}"))
     }
 
+    /// `stream` from now, opened as a runner that says what an API key for it is sealed to.
+    pub async fn stream_with_lock(&self, lock: &str) -> Stream {
+        let query = format!("?lock={lock}");
+        self.open(&query).await.unwrap_or_else(|status| panic!("the stream did not open: {status}"))
+    }
+
     /// The stream, or the status it was refused with.
     pub async fn try_stream(&self, after: Option<i64>) -> Result<Stream, u16> {
         self.open(&after.map(|n| format!("?after={n}")).unwrap_or_default()).await

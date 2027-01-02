@@ -1045,3 +1045,135 @@ async fn a_trial_is_for_someone_new_and_only_where_it_is_open() {
     std::fs::write(&file, saved.to_string()).unwrap();
     already().await;
 }
+
+/// `harbor key set`: what is typed reaches the one computer that can read it, and only its answer makes the command say so.
+#[tokio::test]
+async fn a_key_is_sent_to_a_computer_sealed() {
+    use harbor_sdk::sealed::{Lock, for_key};
+    let org = Org::new().await;
+    let dir = signed_in(&org);
+    let set = ["key", "set", "claude"];
+    let (code, _, err) = run(harbor(dir.path(), &set), "sk-mine\n").await;
+    assert_eq!(code, Some(1));
+    assert!(err.contains("local is not connected"), "{err}");
+
+    let lock = Lock::new().unwrap();
+    let mut stream = org.runner.stream_with_lock(&lock).await;
+    let (_, _, err) = run(harbor(dir.path(), &set), "\n").await;
+    assert!(err.contains("no key was given"), "{err}");
+    for (answer, code, said) in [
+        (json!({"name": "ANTHROPIC_API_KEY"}), 0, "take it up at their next task"),
+        (
+            json!({"name": "ANTHROPIC_API_KEY", "set_there": ["claude", "opencode"]}),
+            0,
+            "started with a key for claude and opencode",
+        ),
+        (json!({"error": "my disk is full"}), 1, "my disk is full"),
+    ] {
+        let (ran, ()) = tokio::join!(run(harbor(dir.path(), &set), "sk-mine\n"), async {
+            let e = stream.until(|e| e["kind"] == "runner.key").await;
+            assert!(!e.to_string().contains("sk-mine"), "{e}");
+            let sealed = e["body"]["sealed"].as_str().unwrap();
+            assert_eq!(lock.open(sealed, &for_key(&org.runner_id, "ANTHROPIC_API_KEY")).unwrap(), "sk-mine");
+            let path = format!("/v1/runner-keys/{}", e["body"]["id"].as_str().unwrap());
+            org.runner.post(&path, answer.clone()).await.ok();
+        });
+        assert_eq!(ran.0, Some(code), "{ran:?}");
+        assert!(format!("{}{}", ran.1, ran.2).contains(said), "{ran:?}");
+        assert!(!format!("{}{}", ran.1, ran.2).contains("sk-mine"));
+    }
+
+    // A key typed where its name belongs goes nowhere, and is not said back.
+    for words in [["key", "set", "gsk_secret"], ["key", "remove", "gsk_secret"]] {
+        let (code, out, err) = run(harbor(dir.path(), &words), "\n").await;
+        assert_eq!(code, Some(1));
+        assert!(err.contains("not the name of a key") && !format!("{out}{err}").contains("gsk_secret"), "{err}");
+    }
+
+    drop(stream);
+    let _old = org.runner.stream(None).await;
+    let (_, _, err) = run(harbor(dir.path(), &set), "sk-mine\n").await;
+    assert!(err.contains("too old to be sent a key"), "{err}");
+}
+
+/// A module that is an extension too: at `/mcp` it has a tool, for whoever has the key. It takes no token, and its one
+/// setting and one row are on its screen.
+async fn outside() -> String {
+    let mcp = async |headers: axum::http::HeaderMap, Json(b): Json<Value>| {
+        if headers.get("authorization").is_none_or(|a| a != "Bearer sk-mine") {
+            return Err(axum::http::StatusCode::UNAUTHORIZED);
+        }
+        let result = match b["method"].as_str().unwrap() {
+            "initialize" => json!({"protocolVersion": "2025-06-18", "serverInfo": {"name": "Stock room"}}),
+            "tools/list" => {
+                json!({"tools": [{"name": "find_part", "description": "Find a part.\nMore.", "inputSchema": {"type": "object"}}]})
+            }
+            _ => Value::Null,
+        };
+        Ok(Json(json!({"jsonrpc": "2.0", "id": b["id"], "result": result})))
+    };
+    let about = async || Json(json!({"title": "Notes", "asks": ["speak", "read"]}));
+    let screen = async |Json(b): Json<Value>| {
+        let rows = match b["action"].as_str() {
+            Some(_) => json!([]),
+            None => json!([{"id": "n1", "title": "Ann likes tea", "actions": [{"id": "forget", "title": "Forget"}]}]),
+        };
+        let tone = b["settings"]["tone"].as_str().unwrap_or("plain");
+        Json(json!({"blocks": [
+            {"type": "field", "setting": "tone", "title": "Tone", "value": tone},
+            {"type": "text", "text": format!("screen {}", b["at"].as_str().unwrap_or("one"))},
+            {"type": "list", "id": "notes", "title": "Notes", "empty": "None.", "rows": rows},
+        ]}))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/mcp", post(mcp))
+        .route("/v1/about", get(about))
+        .route("/v1/added", post(async || axum::http::StatusCode::FORBIDDEN))
+        .route("/v1/screen", post(screen))
+        .route("/v1/act", post(screen));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+/// `harbor connection`: an extension with a key and a module are added, switched on and used, as in the app.
+#[tokio::test]
+async fn what_agents_are_given_from_outside_is_added_switched_on_and_used() {
+    let origin = outside().await;
+    let org = TestServer::calling(&origin).await.org("acme").await;
+    org.agent("fox").await;
+    let dir = signed_in(&org);
+    let said = async |args: &[&str], typed: &str, code: i32| {
+        let (ran, out, err) = run(harbor(dir.path(), args), typed).await;
+        assert_eq!(ran, Some(code), "{args:?}: {out}{err}");
+        assert!(!format!("{out}{err}").contains("sk-mine"), "{args:?}: {out}{err}");
+        format!("{out}{err}")
+    };
+    let mcp = format!("{origin}/mcp");
+    assert!(said(&["connections"], "", 0).await.contains("There are none here yet"));
+    said(&["connection", "add", "extension", "stock", &mcp], "", 1).await;
+    let added = said(&["connection", "add", "extension", "stock", &mcp, "--key"], "sk-mine\n", 0).await;
+    assert!(added.contains("find_part  Find a part.\n") && added.contains("added stock"), "{added}");
+
+    let add = ["connection", "add", "module", "notes", &origin];
+    assert!(said(&add, "", 1).await.contains("--yes agrees"), "nobody was asked");
+    let added = said(&[&add[..], &["--yes"]].concat(), "", 0).await;
+    assert!(added.contains("may read the conversations") && added.contains("harbor_s_"), "{added}");
+
+    said(&["connection", "on", "stock", "@fox"], "", 0).await;
+    said(&["connection", "on", "notes", "fox"], "", 0).await;
+    let all = said(&["connections"], "", 0).await;
+    assert!(all.contains("stock  extension  Stock room  on for @fox"), "{all}");
+    said(&["connection", "set", "notes", "fox", "tone", "dry"], "", 0).await;
+    let screen = said(&["connection", "show", "notes", "fox", "--at", "a b&c"], "", 0).await;
+    assert!(screen.contains("Tone: dry") && screen.contains("screen a b&c"), "{screen}");
+    assert!(screen.contains("press notes n1 forget"), "{screen}");
+    let after = said(&["connection", "press", "notes", "fox", "notes", "n1", "forget"], "", 0).await;
+    assert!(after.contains("None.") && !after.contains("tea"), "{after}");
+
+    said(&["connection", "off", "stock", "fox"], "", 0).await;
+    said(&["connection", "refresh", "notes"], "", 0).await;
+    said(&["connection", "remove", "stock"], "", 0).await;
+    assert!(!said(&["connections"], "", 0).await.contains("stock"));
+}

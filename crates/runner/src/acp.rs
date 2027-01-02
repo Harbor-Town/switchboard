@@ -408,9 +408,13 @@ impl Harness {
                 )
                 .await;
             if let Err(e) = set {
-                self.request("session/set_model", json!({"sessionId": id, "modelId": model}), None)
-                    .await
-                    .with_context(|| format!("{e:#}; the harness would not use model `{model}`"))?;
+                let older = self.request("session/set_model", json!({"sessionId": id, "modelId": model}), None).await;
+                if let Err(older) = older {
+                    // A harness that broke has not said anything of the model.
+                    let refused = older.is::<Refused>();
+                    let both = older.context(format!("{e:#}"));
+                    return Err(if refused { both.context(NoModel(model)) } else { both });
+                }
             }
         }
         Ok(id)
@@ -546,6 +550,16 @@ const PLAN_TOKENS: [&str; 2] = ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TO
 /// What a harness on a runner shared with the org is not handed besides: a bearer token is somebody's sign-in to
 /// whatever stands behind it, and is not on the list of what a shared runner runs on (`settings::SHARED_KEYS`).
 const SIGN_INS: [&str; 1] = ["ANTHROPIC_AUTH_TOKEN"];
+
+/// The harness would not take the model its agent is set to. What it said itself is the cause.
+#[derive(Debug)]
+pub struct NoModel(pub String);
+
+impl std::fmt::Display for NoModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the harness would not use model `{}`", self.0)
+    }
+}
 
 /// What a harness is started with, as `keys::decide` settled it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

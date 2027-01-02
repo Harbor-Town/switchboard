@@ -75,7 +75,8 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0016_only_own_computers", include_str!("../../../migrations/0016_only_own_computers.sql")),
     ("0017_only_own_gaps", include_str!("../../../migrations/0017_only_own_gaps.sql")),
     ("0018_task_answer", include_str!("../../../migrations/0018_task_answer.sql")),
-    ("0019_connections", include_str!("../../../migrations/0019_connections.sql")),
+    ("0019_runner_lock", include_str!("../../../migrations/0019_runner_lock.sql")),
+    ("0020_connections", include_str!("../../../migrations/0020_connections.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -2619,6 +2620,8 @@ pub struct Runner {
     /// Whether the runner said, when it last opened its stream, that while it is open to the org it starts a harness
     /// on an API key alone. An open runner that has not said so still takes asks from its owner alone.
     pub keys_only: bool,
+    /// What an API key for it is sealed to (`harbor_sdk::sealed`), if it said so when it last opened its stream.
+    pub lock: Option<String>,
     pub here: bool,
 }
 
@@ -2631,6 +2634,7 @@ type RunnerColumns = (
     runner::deleted_at,
     runner::open_to_org,
     runner::keys_only,
+    runner::lock,
     diesel::expression::SqlLiteral<st::Bool>,
 );
 
@@ -2650,6 +2654,7 @@ fn runner_columns(silent: std::time::Duration) -> RunnerColumns {
         runner::deleted_at,
         runner::open_to_org,
         runner::keys_only,
+        runner::lock,
         here,
     )
 }
@@ -3145,14 +3150,77 @@ async fn announce_runner(c: &mut AsyncPgConnection, id: Uuid) -> Result<(), dies
 }
 
 /// The runner opened `stream`, which is now the one that says it is here. `keys_only` is what it said of itself as
-/// it did: that open to the org it starts a harness on an API key alone. It holds until the runner next connects.
-pub async fn runner_opened(pool: &Pool, id: Uuid, stream: Uuid, keys_only: bool) -> Result<(), diesel::result::Error> {
+/// it did: that open to the org it starts a harness on an API key alone. `lock` is what a key for it is sealed to. Both
+/// hold until the runner next connects.
+pub async fn runner_opened(
+    pool: &Pool,
+    id: Uuid,
+    stream: Uuid,
+    keys_only: bool,
+    lock: Option<&str>,
+) -> Result<(), diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
     diesel::update(runner::table.find(id).filter(runner::deleted_at.is_null()))
-        .set((runner::stream.eq(stream), runner::last_seen_at.eq(diesel::dsl::now), runner::keys_only.eq(keys_only)))
+        .set((
+            runner::stream.eq(stream),
+            runner::last_seen_at.eq(diesel::dsl::now),
+            runner::keys_only.eq(keys_only),
+            runner::lock.eq(lock),
+        ))
         .execute(&mut c)
         .await?;
     announce_runner(&mut c, id).await
+}
+
+/// Tell every instance of a key on its way to a runner, so that the one its stream is on passes it there. It is sealed, and
+/// kept nowhere: what is written down is that it was sent, by whom, and under which name.
+pub async fn send_key(pool: &Pool, org: Uuid, runner: &Runner, sent: &KeySent) -> Result<(), diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let action = if sent.sealed.is_some() { "runner.key_set" } else { "runner.key_removed" };
+        let target = Some(("runner", Some(runner.id), runner.name.as_str()));
+        record(c, Entry { org: Some(org), action, target, detail: json!({"key": sent.name}) }).await?;
+        notify(c, "sb_key", sent).await
+    })
+    .await
+}
+
+/// Tell every instance what became of it, for the one where whoever sent it waits.
+pub async fn key_done(pool: &Pool, done: &KeyDone) -> Result<(), diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    notify(&mut c, "sb_key_done", done).await
+}
+
+async fn notify(c: &mut AsyncPgConnection, channel: &str, what: &impl Serialize) -> Result<(), diesel::result::Error> {
+    let said = serde_json::to_string(what).expect("it is always JSON");
+    diesel::sql_query("SELECT pg_notify($1, $2)")
+        .bind::<st::Text, _>(channel)
+        .bind::<st::Text, _>(said)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// A key on its way to a runner. Without `sealed`, the one kept under that name is to go.
+#[derive(Serialize, serde::Deserialize, Clone, Debug)]
+pub struct KeySent {
+    pub id: Uuid,
+    pub org: Uuid,
+    pub runner: Uuid,
+    pub name: String,
+    pub sealed: Option<String>,
+}
+
+/// What became of it, in the runner's own words if it could not be done.
+#[derive(Serialize, serde::Deserialize, Clone, Debug)]
+pub struct KeyDone {
+    pub id: Uuid,
+    pub runner: Uuid,
+    /// The name it is kept under there.
+    pub name: Option<String>,
+    /// The harnesses that go on on what the runner was started with, before any it keeps.
+    pub set_there: Vec<String>,
+    pub error: Option<String>,
 }
 
 /// The runner answered on `stream`. Nothing changes if it has opened a newer one since.
@@ -3867,6 +3935,10 @@ pub enum Heard {
     Token(Uuid),
     /// This org was deleted.
     Gone(Uuid),
+    /// A key is on its way to a runner, which may have its stream here.
+    Key(KeySent),
+    /// And what became of it: whoever sent it may wait here.
+    KeyDone(KeyDone),
 }
 
 /// One connection that only listens for what every instance announces, and reports each announcement.
@@ -3885,7 +3957,8 @@ pub async fn listen(
     use futures_util::StreamExt;
     let mut c = postgres::connect(&url, &tls).await?;
     c.batch_execute(
-        "LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner; LISTEN sb_gone; LISTEN sb_probe",
+        "LISTEN sb_event; LISTEN sb_directory; LISTEN sb_token; LISTEN sb_runner; LISTEN sb_gone; LISTEN sb_probe; LISTEN sb_key; \
+         LISTEN sb_key_done",
     )
     .await?;
     up.send_replace(true);
@@ -3902,6 +3975,14 @@ pub async fn listen(
             waiting.store(false, Ordering::Relaxed);
             (probe.heard)();
             if note.channel == "sb_probe" {
+                continue;
+            }
+            if note.channel == "sb_key" {
+                let _ = serde_json::from_str(&note.payload).map(|it| heard.send(Heard::Key(it)));
+                continue;
+            }
+            if note.channel == "sb_key_done" {
+                let _ = serde_json::from_str(&note.payload).map(|it| heard.send(Heard::KeyDone(it)));
                 continue;
             }
             if let Ok(id) = note.payload.parse() {

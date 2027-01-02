@@ -19,67 +19,15 @@
 //! in PROTOCOL.md) works for everyone in it, and a plan is one person's: there a harness is started on an API key
 //! or not at all (`decide_shared`), and the agent says why not.
 
-use std::io::{IsTerminal, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use harbor_sdk::keys::{KEYS, OPENCODE, PROVIDERS, SWITCHES, TITLES, harnesses};
 use harbor_sdk::secret::{Kept, place};
 use harbor_sdk::settings::SHARED_KEYS;
 use serde_json::{Value, json};
 
 use crate::acp::{Given, known};
-
-/// What each harness takes its API key from: any one of these is enough. The last two of Claude's are switches
-/// (`SWITCHES`), which say the key is a cloud provider's own. opencode has its own list (`OPENCODE`), and a harness
-/// in neither is a command line of the runner's own, which is its owner's to set up.
-const KEYS: [(&str, &[&str]); 3] = [
-    ("claude", &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]),
-    ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
-    // Not GOOGLE_API_KEY: gemini takes that one for Vertex alone, which the runner does not sign it in to.
-    ("gemini", &["GEMINI_API_KEY"]),
-];
-
-/// The keys opencode reads, one for each provider whose models it can run: the names opencode itself takes them
-/// from (models.dev's `env` of each provider). The first is opencode's own, for OpenCode Zen. None is needed: with
-/// no key it runs its free models.
-const OPENCODE: [&str; 10] = [
-    "OPENCODE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GROQ_API_KEY",
-    "XAI_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "MISTRAL_API_KEY",
-];
-
-/// What a person calls each key that can be kept, and whether a screen offers it: the others are second names for
-/// the same provider, kept only by whoever asks for one by name.
-const TITLES: [(&str, &str, bool); 12] = [
-    ("ANTHROPIC_API_KEY", "Anthropic", true),
-    ("ANTHROPIC_AUTH_TOKEN", "Anthropic auth token", false),
-    ("OPENAI_API_KEY", "OpenAI", true),
-    ("CODEX_API_KEY", "Codex", false),
-    ("GEMINI_API_KEY", "Google Gemini", true),
-    ("GOOGLE_API_KEY", "Google", false),
-    ("OPENCODE_API_KEY", "OpenCode Zen", true),
-    ("OPENROUTER_API_KEY", "OpenRouter", true),
-    ("GROQ_API_KEY", "Groq", true),
-    ("XAI_API_KEY", "xAI", true),
-    ("DEEPSEEK_API_KEY", "DeepSeek", true),
-    ("MISTRAL_API_KEY", "Mistral", true),
-];
-
-/// The harnesses that take keys, each with the names it takes them under.
-fn harnesses() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    KEYS.iter().copied().chain([("opencode", &OPENCODE[..])])
-}
-
-/// The names in `KEYS` that turn something on, and hold no key. One set to `0` or `false` is off, which is how the
-/// harness itself reads it, and so is not a key. They are read from the environment alone: there is nothing in one
-/// to keep.
-const SWITCHES: [&str; 2] = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"];
 
 /// Whether `value`, what an environment variable in `KEYS` holds, gives the harness a key.
 fn gives_a_key(name: &str, value: &str) -> bool {
@@ -240,9 +188,12 @@ fn which(cmd: &[String]) -> Option<&'static str> {
 }
 
 /// When the kept keys last changed, for a runner to start its harnesses again with what is kept now.
-pub fn changed() -> Option<std::time::SystemTime> {
-    std::fs::metadata(marker()).and_then(|m| m.modified()).ok()
+pub fn changed() -> (Option<std::time::SystemTime>, u64) {
+    (std::fs::metadata(marker()).and_then(|m| m.modified()).ok(), HERE.load(Ordering::Relaxed))
 }
+
+/// How often they were changed by this very process, which takes that up even where the marker cannot be written.
+static HERE: AtomicU64 = AtomicU64::new(0);
 
 fn marker() -> std::path::PathBuf {
     harbor_sdk::settings::dir().join("keys.changed")
@@ -267,6 +218,7 @@ fn load(name: &str) -> Result<Option<String>> {
 
 /// Say that the kept keys changed (`changed`). A key is kept or gone by now, so failing to say so is only told.
 fn mark() {
+    HERE.fetch_add(1, Ordering::Relaxed);
     let marker = marker();
     let made = marker.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&marker, b""));
     if let Err(e) = made {
@@ -275,23 +227,6 @@ fn mark() {
             marker.display()
         );
     }
-}
-
-/// The name a key is kept under, from what a person wrote: a harness (`claude`, which is its first name) or the
-/// name itself, in either case.
-fn named(word: &str) -> Result<&'static str> {
-    let upper = word.to_ascii_uppercase();
-    harnesses()
-        .find(|(harness, _)| *harness == word.to_ascii_lowercase())
-        .map(|(_, keys)| keys[0])
-        .or_else(|| TITLES.iter().map(|(name, _, _)| *name).find(|name| *name == upper))
-        .with_context(|| {
-            format!(
-                "there is no key `{word}`; there are {}, and by name {}",
-                harnesses().map(|(harness, keys)| format!("{harness} ({})", keys[0])).collect::<Vec<_>>().join(", "),
-                TITLES.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", ")
-            )
-        })
 }
 
 /// Every harness that runs on a key, with where its key comes from, and every key that can be kept, and never a
@@ -350,43 +285,69 @@ pub fn describe(env: impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Opt
     json!({"harnesses": harnesses, "keys": keys, "store": if harbor_sdk::secret::has_keychain() { "keychain" } else { "file" }})
 }
 
-/// The key on standard input: its first line that is not empty. A key is never an argument, which everyone on the
-/// machine can see.
-fn read_key() -> Result<String> {
-    if std::io::stdin().is_terminal() {
-        eprintln!("Paste the key and press Enter{}:", if cfg!(unix) { " (it is not shown)" } else { "" });
-        let mut line = String::new();
-        let read = unseen(|| std::io::stdin().read_line(&mut line));
-        eprintln!();
-        read?;
-        return Ok(line.trim().to_owned());
-    }
-    let mut all = String::new();
-    std::io::stdin().take(64 * 1024).read_to_string(&mut all).context("the key on standard input is not text")?;
-    Ok(all.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned())
+fn named(word: &str) -> Result<&'static str> {
+    harbor_sdk::keys::named(word).map_err(anyhow::Error::msg)
 }
 
-/// Run `read` with the terminal not showing what is typed, so a pasted key stays out of its scrollback.
-#[cfg(unix)]
-fn unseen<T>(read: impl FnOnce() -> T) -> T {
-    // SAFETY: termios is plain data, and both calls are given a valid file descriptor and a pointer to it.
-    unsafe {
-        let mut was: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDIN_FILENO, &mut was) != 0 {
-            return read();
-        }
-        let mut quiet = was;
-        quiet.c_lflag &= !libc::ECHO;
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet);
-        let out = read();
-        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &was);
-        out
+/// Keep a key on this machine under what a person calls it, and say the name it is kept under.
+pub fn keep(word: &str, key: &str) -> Result<&'static str> {
+    let name = named(word)?;
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("that is not a key: a key is one word");
     }
+    let store = store(name);
+    store.save(key).with_context(|| format!("could not keep the key in {store}"))?;
+    mark();
+    Ok(name)
 }
 
-#[cfg(not(unix))]
-fn unseen<T>(read: impl FnOnce() -> T) -> T {
-    read()
+/// The harnesses that go on on what this runner was started with, whatever it keeps under `name`: the environment comes
+/// first (`decide`). A trial's computer runs on the trial's until that is over.
+/// `shared` is as in `decide_shared`, which looks at fewer names and starts no opencode.
+pub fn set_there(name: &str, shared: bool, env: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let set = |k: &&str| (!shared || SHARED_KEYS.contains(k)) && env(k).is_some_and(|value| gives_a_key(k, &value));
+    harnesses()
+        .filter(|(harness, keys)| keys.contains(&name) && !(shared && *harness == "opencode"))
+        // opencode's are each another provider's, so there only the same one counts.
+        .filter(|(harness, keys)| if *harness == "opencode" { set(&name) } else { keys.iter().any(set) })
+        .map(|(harness, _)| harness)
+        .collect()
+}
+
+/// Why a key under `name` would be of no use on a runner shared with the org, if it would be.
+pub fn no_use_shared(name: &str) -> Option<&'static str> {
+    (!SHARED_KEYS.contains(&name))
+        .then_some("this computer is shared with the space, and a shared one runs nothing on that key")
+}
+
+/// Keep it no longer.
+pub fn forget(word: &str) -> Result<&'static str> {
+    let name = named(word)?;
+    let store = store(name);
+    store.forget().with_context(|| format!("could not remove the key from {store}"))?;
+    mark();
+    Ok(name)
+}
+
+/// What an agent says before opencode's own words when it would not take the model the agent is set to, and there is no key
+/// here for whose it is. It may still be for another reason: opencode can be signed in to a provider itself. None where
+/// there is such a key, or it is nobody's this knows, or opencode's own, some of which are free.
+pub fn no_key_for(cmd: &[String], model: &str, given: &Given) -> Option<String> {
+    if which(cmd) != Some("opencode") {
+        return None;
+    }
+    let (whose, _) = model.split_once('/')?;
+    let (_, names) = PROVIDERS.iter().find(|(p, _)| *p == whose && whose != "opencode")?;
+    let has = |name: &&str| {
+        in_env(name).is_some_and(|v| gives_a_key(name, &v)) || given.keys.iter().any(|(kept, _)| kept == name)
+    };
+    if names.iter().any(has) {
+        return None;
+    }
+    let title = TITLES.iter().find(|(name, _, _)| *name == names[0]).map_or(whose, |(_, title, _)| title);
+    Some(format!(
+        "I could not use {model}, the model I am set to. Harbor has no key for {title} on this computer, which is likely why. Its owner can give it one from their own machine with `harbor key set {whose}`, or have me use another provider's model with `harbor set <my name> --model <provider/model>`. What my harness said"
+    ))
 }
 
 /// `harbor runner key [list [--json] | set NAME | remove NAME]`
@@ -423,26 +384,20 @@ pub fn command(words: &[String], json: bool) -> Result<()> {
             }
         }
         ["set", word] => {
-            let name = named(word)?;
-            let key = read_key()?;
+            // Said before they are asked for one.
+            named(word)?;
+            let key = harbor_sdk::secret::typed()?;
             if key.is_empty() {
                 bail!(
                     "no key was given: it is read from standard input, as in `harbor runner key set {word} < key.txt`"
                 );
             }
-            if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                bail!("that is not a key: a key is one word");
-            }
+            let name = keep(word, &key)?;
             let store = store(name);
-            store.save(&key).with_context(|| format!("could not keep the key in {store}"))?;
-            mark();
             println!("{name} is kept in {store}. Agents take it up at their next task.");
         }
         ["remove", word] => {
-            let name = named(word)?;
-            let store = store(name);
-            store.forget().with_context(|| format!("could not remove the key from {store}"))?;
-            mark();
+            let name = forget(word)?;
             println!("{name} is no longer kept on this machine. Agents go without it from their next task.");
         }
         _ => bail!("usage: harbor runner key [list [--json] | set <harness or name> | remove <harness or name>]"),
@@ -707,5 +662,34 @@ mod tests {
         );
         assert_eq!(describe(|_| None, |_| None)["harnesses"][3]["runs_on"], "free models");
         assert!(!d.to_string().contains("secret") && !d.to_string().contains("sk-"), "{d}");
+    }
+
+    #[test]
+    fn a_model_with_no_key_for_it_says_which_key_is_wanted() {
+        let cmd = known("opencode").unwrap();
+        let with = |name: &str| Given { keys: vec![(name.to_owned(), "k".to_owned())], ..Given::default() };
+        let said = no_key_for(&cmd, "xai/grok-5", &with("GROQ_API_KEY")).unwrap();
+        assert!(said.contains("harbor key set xai"), "{said}");
+        assert_eq!(no_key_for(&cmd, "xai/grok-5", &with("XAI_API_KEY")), None, "there is a key, so that is not why");
+        assert_eq!(no_key_for(&cmd, "somebody/else", &Given::default()), None);
+        assert_eq!(no_key_for(&known("claude").unwrap(), "xai/grok-5", &Given::default()), None);
+    }
+
+    #[test]
+    fn every_provider_is_a_word_for_its_key() {
+        for (whose, names) in PROVIDERS {
+            assert!(names.contains(&named(whose).unwrap()), "{whose}");
+        }
+    }
+
+    #[test]
+    fn a_harness_started_with_any_key_of_its_own_passes_over_the_kept_one() {
+        let env = |set: &'static str| move |name: &str| (name == set).then(|| "1".to_owned());
+        assert_eq!(set_there("ANTHROPIC_API_KEY", false, env("ANTHROPIC_API_KEY")), ["claude", "opencode"]);
+        assert_eq!(set_there("ANTHROPIC_API_KEY", false, env("CLAUDE_CODE_USE_BEDROCK")), ["claude"]);
+        assert_eq!(set_there("OPENAI_API_KEY", false, env("CODEX_API_KEY")), ["codex"]);
+        assert_eq!(set_there("XAI_API_KEY", false, env("GROQ_API_KEY")), Vec::<&str>::new());
+        assert_eq!(set_there("ANTHROPIC_API_KEY", true, env("ANTHROPIC_API_KEY")), ["claude"]);
+        assert_eq!(set_there("ANTHROPIC_API_KEY", true, env("ANTHROPIC_AUTH_TOKEN")), Vec::<&str>::new());
     }
 }
