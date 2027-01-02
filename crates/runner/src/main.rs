@@ -78,6 +78,7 @@ mod acp;
 mod conf;
 mod keys;
 mod login;
+mod memory;
 mod outside;
 mod procs;
 mod sandbox;
@@ -98,6 +99,7 @@ use tokio::sync::{mpsc, watch};
 
 use acp::{Harness, STARTS_IN, Update};
 use conf::Conf;
+use memory::{Memory, Note};
 use outside::{Outside, Reach};
 
 struct Args(Vec<String>);
@@ -468,7 +470,7 @@ async fn probe(
         return Ok(());
     }
     let t1 = Instant::now();
-    let session = tokio::time::timeout(timeout, h.new_session(cwd))
+    let (session, _) = tokio::time::timeout(timeout, h.open_session(cwd, None))
         .await
         .context("session/new timed out")?
         .map_err(|e| signed_out(e, asked.as_deref()))?;
@@ -521,6 +523,22 @@ fn close_for() -> Duration {
         .and_then(|ms| ms.parse().ok())
         .map_or(Duration::from_secs(600), Duration::from_millis)
 }
+
+/// How long an agent's harness runs on with nothing to do: fifteen minutes, or the milliseconds in HARBOR_IDLE_MS, which the
+/// tests shorten.
+fn idle() -> Duration {
+    std::env::var("HARBOR_IDLE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(Duration::from_secs(15 * 60), Duration::from_millis)
+}
+
+/// What an agent says first where it has lost what was said before.
+const AFRESH: &str = "(I no longer have our earlier conversation, so I am starting afresh.)\n\n";
+
+/// What an agent is told, and the person is not, where its session goes on in a harness started anew. It begins with what
+/// has not changed: a small model that read only that its program was started again said that it remembered nothing.
+const REOPENED: &str = "(From Harbor, with no need to mention it: this is the same conversation, and you still have everything said in it above. Only what you had running has ended, and copies you were given of files outside your folder are gone.)\n\n";
 
 /// How the runner ends when the switchboard turns its token down and it has no way to a new one: it was revoked or
 /// removed, and starting it again changes nothing. The app knows this number (`REFUSED` in its hosting).
@@ -923,6 +941,10 @@ impl Hosted {
         for a in dir["actors"].as_array().into_iter().flatten() {
             self.actor(a, false);
         }
+        let mine = |id: &str| {
+            dir["actors"].as_array().into_iter().flatten().any(|a| a["id"] == id && a["runner"] == self.runner.as_str())
+        };
+        memory::keep_only(&self.runner, mine);
         Ok(())
     }
 
@@ -936,7 +958,8 @@ impl Hosted {
                 Ok(folder) => say!("runner: hosting @{handle} in {}", folder.display()),
                 Err(e) => say!("runner: hosting @{handle}, whose folder is not ready: {e:#}"),
             }
-            tokio::spawn(worker(self.api.clone(), id, jobs, self.setup.clone(), self.stops.subscribe()));
+            let memory = Memory::of(&self.runner, &id);
+            tokio::spawn(worker(self.api.clone(), id, memory, jobs, self.setup.clone(), self.stops.subscribe()));
         }
     }
 
@@ -1094,29 +1117,52 @@ type Stops = watch::Sender<HashSet<String>>;
 async fn worker(
     api: Client,
     agent: String,
+    mut memory: Memory,
     mut jobs: mpsc::UnboundedReceiver<Ask>,
     setup: Setup,
     stops: watch::Receiver<HashSet<String>>,
 ) {
     let mut session: Option<Session> = None;
-    while let Some(ask) = jobs.recv().await {
+    loop {
+        // One that can be taken up again is not kept running for an agent that has nothing to do.
+        let rests = memory.sure() && session.as_ref().is_some_and(|s| s.harness.reopens.is_some());
+        let wait = if rests { idle() } else { Duration::MAX };
+        let Ok(ask) = tokio::time::timeout(wait, jobs.recv()).await else {
+            session = None;
+            continue;
+        };
+        let Some(ask) = ask else { return };
         // What was asked and not begun is worked when this runner is started again.
         if procs::ending() {
             return;
         }
         let Ask::Work(job) = ask else {
             session = None;
+            memory.forget();
             continue;
         };
         let (t0, handle) = (Instant::now(), setup.name(&agent));
         setup.running.lock().unwrap().insert(job.task.clone(), agent.clone());
-        let (reply, how) = match turn(&api, &agent, &job, &mut session, &setup, &stops).await {
-            Ok(done) => done,
+        let (reply, how) = match turn(&api, &agent, &job, &mut session, &mut memory, &setup, &stops).await {
+            Ok(done) => {
+                // What the harness took in of a turn that was stopped is not known.
+                match done.0["stopped"] == true {
+                    true => memory.tried = false,
+                    false => memory.went(true),
+                }
+                done
+            }
             Err(e) => {
                 // The harness may be in any state now, so the next turn starts a new one. The one who asked is told,
                 // which also closes the task, so they are not left waiting on a turn that will never finish.
                 say!("runner: @{handle} failed a turn: {e:#}");
                 session = None;
+                // A sign-in, a key or a model that is missing is not the session's doing, and nor is the runner's end.
+                let set_wrong = e.is::<keys::Told>() || e.is::<acp::NoModel>();
+                if stops.borrow().contains(&job.task) || set_wrong || procs::ending() {
+                    memory.tried = false;
+                }
+                memory.went(false);
                 match stops.borrow().contains(&job.task) {
                     true => (closing(&agent, &job.task, String::new(), true), "was stopped answering"),
                     false => (
@@ -1150,6 +1196,10 @@ struct Session {
     /// The harness's command line, before the sandbox was put around it.
     cmd: Vec<String>,
     given: acp::Given,
+    /// What the agent is told before the next message, until a turn has gone through with it.
+    preface: String,
+    /// It took the place of one that was lost, and the reply says so, until one has gone through.
+    afresh: bool,
 }
 
 /// Work one task. Returns the reply that closes it, and how it went, for the log.
@@ -1158,6 +1208,7 @@ async fn turn(
     agent: &str,
     job: &Job,
     session: &mut Option<Session>,
+    memory: &mut Memory,
     setup: &Setup,
     stops: &watch::Receiver<HashSet<String>>,
 ) -> Result<(Value, &'static str)> {
@@ -1230,7 +1281,6 @@ async fn turn(
     if session.as_mut().is_some_and(|s| s.began_with != began_with || s.harness.ended()) {
         *session = None;
     }
-    let mut prompt = String::new();
     if session.is_none() {
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = loop {
@@ -1266,22 +1316,61 @@ async fn turn(
             }
             _ = asked_to_stop(stops, &job.task) => bail!("it was stopped while its harness was starting"),
         }
-        let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd))
-            .await
-            .context("the harness did not open a session")?
-            .map_err(|e| match h.model.as_deref().and_then(|m| keys::no_key_for(&cmd, m, &given)) {
+        let earlier = memory.note().filter(|_| h.reopens.is_some());
+        let fits = earlier.as_ref().filter(|note| note.fits(&cmd, cwd, shared));
+        memory.tried = fits.is_some();
+        let opening = h.open_session(cwd, fits.map(|note| note.session.as_str()));
+        let opened = tokio::select! {
+            done = tokio::time::timeout(Duration::from_secs(60), opening) => {
+                done.context("the harness did not open a session")?
+            }
+            _ = asked_to_stop(stops, &job.task) => bail!("it was stopped while its session was opening"),
+        };
+        let (id, same) =
+            opened.map_err(|e| match h.model.as_deref().and_then(|m| keys::no_key_for(&cmd, m, &given)) {
                 Some(why) if e.is::<acp::NoModel>() => e.context(keys::Told(why)),
                 _ => key_refused(signed_out(e, given.plan.then_some(&cmd[..])), &cmd, h.model.as_deref(), &given),
             })?;
-        if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
-            prompt = format!("{text}\n\n");
+        let mut preface = String::new();
+        let instructions = startup["instructions"].as_str().unwrap_or_default();
+        let afresh = if let Some(note) = fits.filter(|_| same) {
+            preface.push_str(REOPENED);
+            match (note.told && note.instructions == instructions, instructions.is_empty()) {
+                (true, _) => {}
+                (_, true) => preface.push_str("Any instructions you were given before hold no longer.\n\n"),
+                _ => {
+                    preface.push_str(&format!("Your instructions are now these, and no others:\n\n{instructions}\n\n"))
+                }
+            }
+            note.afresh
+        } else {
+            if !instructions.is_empty() {
+                preface = format!("{instructions}\n\n");
+            }
+            h.reopens.is_some() && spoke_before(api, agent, &job.task).await
+        };
+        if h.reopens.is_some() {
+            let note = Note {
+                session: id.clone(),
+                cmd: cmd.clone(),
+                folder: cwd.clone(),
+                shared,
+                instructions: instructions.to_owned(),
+                told: fits.is_some_and(|note| same && note.told && note.instructions == instructions),
+                afresh,
+                failed: fits.filter(|_| same).map_or(0, |note| note.failed),
+                failed_at: fits.filter(|_| same).map_or(0, |note| note.failed_at),
+            };
+            memory.opened(note, fits.is_some(), same);
+        } else {
+            memory.forget();
         }
         if h.outside.is_some() {
-            prompt.push_str(&outside::told(cwd));
+            preface.push_str(&outside::told(cwd));
         }
-        *session = Some(Session { harness: h, id, began_with, cmd, given });
+        *session = Some(Session { harness: h, id, began_with, cmd, given, preface, afresh });
     }
-    let Session { harness, id, cmd, given, .. } = session.as_mut().unwrap();
+    let Session { harness, id, cmd, given, preface, afresh, .. } = session.as_mut().unwrap();
     // Each turn goes by what holds as it begins.
     harness.approve = now.approve(agent);
     let takes = setup.takes_answers.load(Ordering::Relaxed);
@@ -1291,7 +1380,7 @@ async fn turn(
     harness.someone_reads = job.by_person || harness.owner_reads;
     let (_answers, answers) = takes.then(|| Answers::of(&setup.answers, &job.task)).unzip();
     harness.answers = answers;
-    prompt.push_str(&format!("@{} says: {}", job.from, job.text));
+    let prompt = format!("{preface}@{} says: {}", job.from, job.text);
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
     // A step is stored, so one the switchboard is too busy for is sent again. A delta is not: it is only worth
@@ -1335,17 +1424,31 @@ async fn turn(
         }
         full
     });
+    if *afresh {
+        let _ = tx.send(Update::Text(AFRESH.to_owned()));
+    }
+    memory.tried = true;
     let awake = now.keep_awake.then(procs::awake);
     let ended = harness.prompt(id, &prompt, &tx, asked_to_stop(stops, &job.task)).await;
     drop(awake);
     drop(tx);
     let full = relay.await?;
     let stopped = match ended {
-        Ok(reason) => reason == "cancelled",
+        Ok(reason) if reason == "cancelled" => {
+            // The reply says it already.
+            *afresh = false;
+            true
+        }
+        Ok(_) => {
+            (*preface, *afresh) = (String::new(), false);
+            false
+        }
         // The harness was told to stop and did not, or broke while stopping. It is dropped, which kills it, and the
         // task is still closed as stopped.
         Err(_) if stops.borrow().contains(&job.task) => {
             *session = None;
+            // Nobody has another way out of a session that hangs at every turn.
+            memory.went(false);
             true
         }
         Err(e) => {
@@ -1354,6 +1457,20 @@ async fn turn(
         }
     };
     Ok((closing(agent, &job.task, full, stopped), if stopped { "was stopped answering" } else { "answered" }))
+}
+
+/// Whether this agent has said something before in the conversation of this task: on another computer, or before this
+/// runner noted sessions. Where that cannot be learnt, nothing is said of it.
+async fn spoke_before(api: &Client, agent: &str, task: &str) -> bool {
+    let Ok(task) = api.get(&format!("/v1/tasks/{task}")).await else { return false };
+    let (Some(conversation), Some(opened)) = (task["conversation"].as_str(), task["opened_seq"].as_i64()) else {
+        return false;
+    };
+    let path = format!("/v1/events?conversation={conversation}&before={opened}&limit=60");
+    let Ok(events) = api.get(&path).await else { return false };
+    // Not what its runner said for it, as that it is not signed in.
+    let said = |e: &Value| e["body"]["failed"] != true && e["body"]["stopped"] != true;
+    events["events"].as_array().into_iter().flatten().any(|e| e["kind"] == "message" && e["actor"] == agent && said(e))
 }
 
 /// Finishes once someone asks this task to stop.

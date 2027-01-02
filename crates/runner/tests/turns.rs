@@ -949,6 +949,90 @@ async fn an_agent_moved_away_and_back_takes_one_turn_at_a_time() {
     }
 }
 
+/// A runner that was started again takes each agent's session up where it was, and what the harness tells of it then is
+/// not said again. What changed about the agent meanwhile is told it.
+#[rstest]
+#[case::resume("resume")]
+#[case::load("load")]
+#[tokio::test]
+async fn an_agent_goes_on_with_its_session_after_its_runner_was_started_again(#[case] how: &str) {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let env = [("MOCK_REMEMBERS", how)];
+    let mut first = runner(&org, &[], &env);
+    let said = ask_and_wait(&org, &mut stream, &fox, "one").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: one");
+    first.kill().await.unwrap();
+    let _again = runner(&org, &[], &env);
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(said["text"], "Mock turn 2 (tool allowed). You said: @me says: two");
+
+    org.me.post(&format!("/v1/agents/{fox}"), json!({"instructions": "Be brief."})).await.ok();
+    let told = ask_and_wait(&org, &mut stream, &fox, "!told").await["text"].as_str().unwrap().to_owned();
+    assert!(told.contains("Your instructions are now these, and no others:\n\nBe brief.\n\n"), "{told}");
+    let said = ask_and_wait(&org, &mut stream, &fox, "four").await;
+    assert_eq!(said["text"], "Mock turn 4 (tool allowed). You said: @me says: four");
+}
+
+/// One that could not answer until it was signed in has lost nothing, and does not say that it has.
+#[tokio::test]
+async fn an_agent_that_has_only_failed_so_far_has_no_conversation_to_lose() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let remembers = ("MOCK_REMEMBERS", "resume");
+    let mut first = runner(&org, &[], &[remembers, ("MOCK_SIGNED_OUT", "1")]);
+    assert_eq!(ask_and_wait(&org, &mut stream, &fox, "one").await["failed"], true);
+    first.kill().await.unwrap();
+    let _again = runner(&org, &[], &[remembers]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(said["text"], "Mock turn 1 (tool allowed). You said: @me says: two");
+}
+
+/// An agent whose session is gone says so to whoever it had spoken with, once, and answers.
+#[tokio::test]
+async fn an_agent_whose_session_is_gone_says_that_it_starts_afresh() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let dir = folder("afresh", &org);
+    let run = || {
+        let settings = json!({"version": 1, "sandbox": false});
+        runner_with_settings_and(&org, &dir, settings, &[], &[("MOCK_REMEMBERS", "resume")])
+    };
+    let mut first = run();
+    ask_and_wait(&org, &mut stream, &fox, "one").await;
+    first.kill().await.unwrap();
+    for file in std::fs::read_dir(agents().join(&fox)).unwrap().flatten() {
+        if file.file_name().to_string_lossy().starts_with("mock-session-") {
+            std::fs::remove_file(file.path()).unwrap();
+        }
+    }
+    let _again = run();
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(
+        said["text"],
+        "(I no longer have our earlier conversation, so I am starting afresh.)\n\nMock turn 1 (tool allowed). You said: @me says: two"
+    );
+    let said = ask_and_wait(&org, &mut stream, &fox, "three").await;
+    assert_eq!(said["text"], "Mock turn 2 (tool allowed). You said: @me says: three");
+}
+
+/// The harness of an agent with nothing to do is closed, with what it left running, and is there again when asked.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_with_nothing_to_do_has_its_harness_closed_and_goes_on_when_asked() {
+    let org = Org::new().await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let _runner = runner(&org, &["--unrestricted"], &[("MOCK_REMEMBERS", "resume"), ("HARBOR_IDLE_MS", "200")]);
+    let said = ask_and_wait(&org, &mut stream, &fox, "!spawn").await["text"].as_str().unwrap().to_owned();
+    assert!(gone(said.strip_prefix("spawned ").unwrap_or_else(|| panic!("{said}"))).await);
+    let said = ask_and_wait(&org, &mut stream, &fox, "two").await;
+    assert_eq!(said["text"], "Mock turn 2 (tool allowed). You said: @me says: two");
+}
+
 /// What waited behind the turn that a stopped runner cut short is not begun and not failed: it is there at the next start.
 #[cfg(unix)]
 #[tokio::test]
