@@ -94,6 +94,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/runners", get(runners).post(post_runner))
         .route("/v1/runners/{id}", post(update_runner))
         .route("/v1/runners/{id}/remove", post(remove_runner))
+        .route("/v1/runners/{id}/key", post(post_key))
+        .route("/v1/runner-keys/{id}", post(post_key_done))
         .route("/v1/enrolments", get(enrolments).post(post_enrolment))
         .route("/v1/enrolments/{id}/withdraw", post(withdraw_enrolment))
         .route("/v1/enrol", post(enrol))
@@ -823,6 +825,8 @@ struct StreamQuery {
     /// A runner's word that, while it is open to the org, it starts a harness on an API key alone. See `may_ask`.
     #[serde(default)]
     keys_only: bool,
+    /// And what an API key for it is sealed to. See `post_key`.
+    lock: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1012,6 +1016,86 @@ async fn remove_runner(State(app): Ctx, p: Principal, Path(runner): Path<String>
     revoked.into_iter().for_each(|t| app.forget_token(t));
     let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
     Ok(Json(json!(it)))
+}
+
+/// The longest lock a runner can say, the longest sealed key taken, and how long its runner has to answer.
+const LOCK_MAX: usize = 100;
+const SEALED_MAX: usize = 4096;
+const KEY_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Deserialize)]
+struct NewKey {
+    /// The name it is kept under (`harbor_sdk::keys`): `OPENAI_API_KEY`.
+    name: String,
+    /// The key, sealed to the runner's `lock`. Without one, the key kept under that name is to go.
+    sealed: Option<String>,
+}
+
+/// Pass an API key on to a runner of the caller's, or have it forget one, and say what became of it. It is sealed to the
+/// runner, so it is nothing this server can read, and it is not kept.
+async fn post_key(State(app): Ctx, p: Principal, Path(runner): Path<String>, Json(b): Json<NewKey>) -> Reply {
+    let runner = id(&runner)?;
+    let gone = || ApiError::new(404, format!("no runner here has the id {runner}"));
+    let it = db::runner_by_id(&app.pool, p.org, runner, app.limits.silent()).await?.ok_or_else(gone)?;
+    if it.deleted_at.is_some() {
+        return Err(gone());
+    }
+    // Not an admin of the org either: what somebody's agents run on, and who pays for it, is theirs to say.
+    if !runs(&app, p, &it).await? {
+        return Err(ApiError::new(403, "only the computer's owner gives it a key"));
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    // It is written in the audit log, so it is one of the names there are: a key typed in the wrong place is not.
+    if !harbor_sdk::keys::is_one(&b.name) {
+        return Err(ApiError::new(422, "`name` is not the name of a key, such as ANTHROPIC_API_KEY"));
+    }
+    if b.sealed.as_ref().is_some_and(|s| s.is_empty() || s.len() > SEALED_MAX || !s.chars().all(plain)) {
+        return Err(ApiError::new(422, "`sealed` is not a sealed key"));
+    }
+    if !it.here {
+        return Err(ApiError::new(409, format!("{} is not connected. Try again once it is", it.name)));
+    }
+    if it.lock.is_none() {
+        return Err(ApiError::new(
+            409,
+            format!("Harbor on {} is too old to be sent a key: update it there first", it.name),
+        ));
+    }
+    let sent = db::KeySent { id: Uuid::now_v7(), org: p.org, runner, name: b.name, sealed: b.sealed };
+    let answer = app.await_key(sent.id, runner);
+    db::send_key(&app.pool, p.org, &it, &sent).await?;
+    let done = tokio::time::timeout(KEY_WITHIN, answer.done).await;
+    let Ok(Ok(done)) = done else {
+        return Err(ApiError::new(504, format!("{} did not say whether it took that. Try again", it.name)));
+    };
+    match done.error {
+        Some(why) => Err(ApiError::new(422, why)),
+        None => Ok(Json(json!({"runner": runner, "name": done.name, "set_there": done.set_there}))),
+    }
+}
+
+#[derive(Deserialize)]
+struct KeyAnswer {
+    name: Option<String>,
+    #[serde(default)]
+    set_there: Vec<String>,
+    error: Option<String>,
+}
+
+/// A runner says what became of a key it was sent.
+async fn post_key_done(State(app): Ctx, p: Principal, Path(key): Path<Uuid>, Json(b): Json<KeyAnswer>) -> Reply {
+    let Who::Runner(runner) = p.who else {
+        return Err(ApiError::new(403, "the runner that was sent a key says what became of it"));
+    };
+    // A notification of Postgres holds 8000 bytes.
+    let short = |s: String| s.chars().filter(|c| !c.is_control()).take(500).collect::<String>();
+    let set_there = b.set_there.into_iter().take(5).map(short).collect();
+    db::key_done(
+        &app.pool,
+        &db::KeyDone { id: key, runner, name: b.name.map(short), set_there, error: b.error.map(short) },
+    )
+    .await?;
+    Ok(Json(json!({})))
 }
 
 /// How long a code for adding a machine works unless asked otherwise, and the longest it can be asked to. It is
@@ -2010,6 +2094,7 @@ async fn stream(
     Query(q): Query<StreamQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    let lock = q.lock.filter(|l| matches!(p.who, Who::Runner(_)) && l.len() <= LOCK_MAX);
     let open = app.open_stream(p.who)?;
     // All of this comes before the stream is answered as open. Whoever opened it takes it that whatever happens from
     // then on comes down it, so where it starts is settled first, and so is hearing of its token's end.
@@ -2022,7 +2107,7 @@ async fn stream(
     let start = Start { revoked, live, now };
     Ok(ws.on_upgrade(move |socket| async move {
         let stream = Uuid::now_v7();
-        if let Err(e) = pump(socket, app.clone(), p, start, q.after, q.keys_only, stream).await {
+        if let Err(e) = pump(socket, app.clone(), p, start, q.after, (q.keys_only, lock), stream).await {
             tracing::debug!("stream ended: {e}");
         }
         // However it ended, a runner whose stream this was is gone, unless it has opened another since.
@@ -2059,14 +2144,14 @@ async fn pump(
     p: Principal,
     Start { mut revoked, mut live, now }: Start,
     after: Option<i64>,
-    keys_only: bool,
+    (keys_only, lock): (bool, Option<String>),
     stream: Uuid,
 ) -> anyhow::Result<()> {
     let (mut out, mut inp) = socket.split();
     let mut last = after.unwrap_or(now);
     // Before hello, so that a runner that has heard hello is already here to anyone who asks.
     if let Who::Runner(id) = p.who {
-        db::runner_opened(&app.pool, id, stream, keys_only).await?;
+        db::runner_opened(&app.pool, id, stream, keys_only, lock.as_deref()).await?;
     }
     out.send(Message::Text(
         json!({"kind": "hello", "seq": now, "protocol": harbor_sdk::PROTOCOL, "version": harbor_sdk::VERSION})
@@ -2132,7 +2217,8 @@ async fn pump(
                                     strangers.insert(c);
                                 }
                             }
-                            if scope.reads(f.conversation, f.seq, f.task_owner) {
+                            let others = f.only.is_some_and(|r| p.who != Who::Runner(r));
+                            if !others && scope.reads(f.conversation, f.seq, f.task_owner) {
                                 out.feed(Message::Text(f.json)).await?;
                             }
                         }

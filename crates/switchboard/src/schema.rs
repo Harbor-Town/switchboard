@@ -176,6 +176,7 @@ diesel::table! {
         created_at -> Timestamptz,
         open_to_org -> Bool,
         keys_only -> Bool,
+        lock -> Nullable<Text>,
     }
 }
 

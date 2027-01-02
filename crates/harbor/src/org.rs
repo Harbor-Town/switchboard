@@ -404,6 +404,77 @@ pub async fn computer(mut args: Vec<String>, here: bool) -> Result<()> {
     Ok(())
 }
 
+/// `harbor key`: give a computer of one's own an API key from here, or have it forget one. The key is sealed here to that
+/// computer, and the switchboard passes it on unread.
+pub async fn key(mut args: Vec<String>, here: bool) -> Result<()> {
+    const KEY: &str = "harbor key set <claude, openai, gemini, openrouter...> [--computer <name>]\n       harbor key remove <the same> [--computer <name>]\n       (for the runner on this very machine: harbor runner key)";
+    let named = take(&mut args, "--computer");
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (set, what) = match words.as_slice() {
+        ["set", what] => (true, *what),
+        ["remove", what] => (false, *what),
+        _ => bail!("{KEY}"),
+    };
+    // Before anything is sent or asked for. What they wrote is not said back: it may be the key itself.
+    let Ok(called) = harbor_sdk::keys::named(what) else {
+        bail!(
+            "that is not the name of a key. There are claude, codex, gemini, openrouter and others: {}",
+            harbor_sdk::keys::TITLES.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", ")
+        );
+    };
+    let org = Org::read(here).await?;
+    let all = list(&org.api.get("/v1/runners").await.map_err(explained)?, "runners");
+    let mine: Vec<&Value> = all.iter().filter(|r| r["owner"] == org.me.as_str()).collect();
+    let names = || mine.iter().map(|r| shown(text(r, "name"))).collect::<Vec<_>>().join(", ");
+    let it = match (&named, mine.as_slice()) {
+        (_, []) => bail!("you have no computer here to give a key. `harbor computers` lists them"),
+        (Some(name), _) => harbor_sdk::meant(mine.to_vec(), "name", name)
+            .with_context(|| format!("you have no computer called {name}. You have {}", names()))?,
+        (None, [one]) => one,
+        (None, _) => bail!("say which computer with --computer: {}", names()),
+    };
+    let name = shown(text(it, "name"));
+    // Said before they are asked for a key. A switchboard from before this does not list what to seal one to.
+    let Some(lock) = it.get("lock") else {
+        bail!("this switchboard is too old to pass a key on. On {name} itself: harbor runner key set {called}");
+    };
+    if it["here"] != true {
+        bail!("{name} is not connected. Try again once it is");
+    }
+    let Some(lock) = lock.as_str() else {
+        bail!(
+            "Harbor on {name} is too old to be sent a key. There, run `harbor update`, or: harbor runner key set {called}"
+        );
+    };
+    let sealed = if set {
+        let key = harbor_sdk::secret::typed()?;
+        if key.is_empty() {
+            bail!("no key was given: it is read from standard input, as in `harbor key set {what} < key.txt`");
+        }
+        Some(harbor_sdk::sealed::seal(lock, &key, &harbor_sdk::sealed::for_key(text(it, "id"), called))?)
+    } else {
+        None
+    };
+    let path = format!("/v1/runners/{}/key", text(it, "id"));
+    let done = org.api.post_once(&path, &json!({"name": called, "sealed": sealed})).await.map_err(explained)?;
+    let kept = shown(text(&done, "name"));
+    let there: Vec<String> = list(&done, "set_there").iter().filter_map(|h| h.as_str()).map(shown).collect();
+    match (set, there.is_empty()) {
+        (true, true) => println!("{name} has your {kept}. Its agents take it up at their next task."),
+        (false, true) => println!("{name} no longer keeps {kept}. Its agents go without it from their next task."),
+        (_, false) => println!(
+            "{name} {} {kept}. But it was started with a key for {}, and goes on using that until it is started without it, as when a trial ends.",
+            if set { "has your" } else { "no longer keeps" },
+            there.join(" and ")
+        ),
+    }
+    // codex saves the key it is given, and the runner does not sign it out.
+    if !set && harbor_sdk::keys::KEYS.iter().any(|(harness, keys)| *harness == "codex" && keys.contains(&called)) {
+        println!("If codex ran on it there, codex keeps a copy of its own: `codex logout` on {name} removes that.");
+    }
+    Ok(())
+}
+
 /// Have the site mail an invite the switchboard made. False if that email was mailed one a moment ago.
 pub async fn mailed(site: &str, org: &str, code: &str) -> Result<bool> {
     let asked =

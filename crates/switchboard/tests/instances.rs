@@ -176,3 +176,65 @@ async fn a_listening_connection_that_died_without_a_word_is_given_up() {
     let why = gave_up.expect_err("a dead connection is an error").to_string();
     assert!(why.contains("did not hear"), "{why}");
 }
+
+/// A key its owner sends a runner goes to that runner alone, whichever instance its stream is on, and what the runner says
+/// became of it comes back to where its owner waits. Nobody else can send one, see one or answer for it, and none is kept.
+#[tokio::test]
+async fn a_key_reaches_one_runner_on_another_instance_and_its_answer_comes_back() {
+    let org = Org::new().await;
+    let other = org.server.another().await;
+    let key = format!("/v1/runners/{}/key", org.runner_id);
+    let sent = json!({"name": "ANTHROPIC_API_KEY", "sealed": "sealed-words"});
+    assert!(org.me.post(&key, sent.clone()).await.fails(409).contains("not connected"));
+
+    let _old = org.runner.stream(None).await;
+    assert!(org.me.post(&key, sent.clone()).await.fails(409).contains("too old"));
+    let mut mine = org.me.stream(None).await;
+    let (second, _) = org.new_runner("second").await;
+    let mut seconds = second.stream(None).await;
+    let mut here = Client::new(&other, &org.runner.token).stream_with_lock("the-lock").await;
+    let listed = org.me.get("/v1/runners").await.ok();
+    let local = listed["runners"].as_array().unwrap().iter().find(|r| r["name"] == "local").unwrap().clone();
+    assert_eq!(local["lock"], "the-lock");
+
+    let (bob, _) = org.person("bob").await;
+    bob.post(&key, sent.clone()).await.fails(403);
+    org.runner.post(&key, sent.clone()).await.fails(403);
+    for wrong in
+        [json!({"name": "gsk_a-key-itself", "sealed": "x"}), json!({"name": "ANTHROPIC_API_KEY", "sealed": "{}"})]
+    {
+        org.me.post(&key, wrong).await.fails(422);
+    }
+
+    let (me, path) = (org.me.clone(), key.clone());
+    let waiting = tokio::spawn(async move { me.post(&path, sent).await });
+    let it = here.until(|e| e["kind"] == "runner.key").await;
+    assert_eq!((&it["body"]["name"], &it["body"]["sealed"]), (&json!("ANTHROPIC_API_KEY"), &json!("sealed-words")));
+    let answer = format!("/v1/runner-keys/{}", it["body"]["id"].as_str().unwrap());
+    // Another runner says it took it, and is not believed.
+    second.post(&answer, json!({"name": "NOT_MINE"})).await.ok();
+    org.me.post(&answer, json!({"name": "NOT_MINE"})).await.fails(403);
+    Client::new(&other, &org.runner.token).post(&answer, json!({"name": "ANTHROPIC_API_KEY"})).await.ok();
+    assert_eq!(waiting.await.unwrap().ok()["name"], "ANTHROPIC_API_KEY");
+
+    let (me, path) = (org.me.clone(), key.clone());
+    let waiting = tokio::spawn(async move { me.post(&path, json!({"name": "ANTHROPIC_API_KEY"})).await });
+    let it = here.until(|e| e["kind"] == "runner.key").await;
+    assert_eq!(it["body"]["sealed"], Value::Null, "one with nothing sealed is to go");
+    let answer = format!("/v1/runner-keys/{}", it["body"]["id"].as_str().unwrap());
+    org.runner.post(&answer, json!({"error": "my disk is full"})).await.ok();
+    assert!(waiting.await.unwrap().fails(422).contains("my disk is full"));
+
+    // Something everyone hears, so that whatever came before it has come.
+    let fox = org.agent("fox").await;
+    for stream in [&mut mine, &mut seconds] {
+        loop {
+            let e = stream.next().await;
+            assert_ne!(e["kind"], "runner.key", "only the runner it is for is sent it");
+            if e["body"]["id"] == fox.as_str() {
+                break;
+            }
+        }
+    }
+    assert!(!org.log().await.iter().any(|e| e.to_string().contains("sealed-words")));
+}
