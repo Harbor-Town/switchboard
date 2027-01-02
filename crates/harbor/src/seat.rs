@@ -35,7 +35,7 @@ fn place() -> Kept {
 /// Harbor's site, for a switchboard that is hosted Harbor's however someone signed in to it: it mails invites, and
 /// forgets the sign-in of an account that is deleted.
 fn site_of(url: &str) -> Value {
-    if harbor_sdk::signin::is_harbors(url) && url.starts_with("https://") { SITE.into() } else { Value::Null }
+    harbor_sdk::signin::site_of(url).into()
 }
 
 /// Harbor's site, what it says of itself, and where its switchboard is.
