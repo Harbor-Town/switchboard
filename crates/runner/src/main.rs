@@ -723,6 +723,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         lock,
         keys,
         queues: HashMap::new(),
+        here: HashSet::new(),
         warned: String::new(),
         waiting: false,
     };
@@ -784,7 +785,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
             }
         });
     }
-    if hosted.queues.is_empty() {
+    if hosted.here.is_empty() {
         say!(
             "runner: hosting no agents yet; one made for this runner (`harbor agent <handle>`) is picked up as it is made"
         );
@@ -902,6 +903,8 @@ struct Hosted {
     keys: mpsc::UnboundedSender<SentKey>,
     /// By agent id.
     queues: HashMap<String, mpsc::UnboundedSender<Ask>>,
+    /// The ids of the agents it hosts now. One that was moved away keeps its queue, and its tasks are another's.
+    here: HashSet<String>,
     /// The token last checked for its expiry, so that each is warned about once.
     warned: String,
     /// The switchboard is waiting on the issuer's word for this runner's owner, and that has been said.
@@ -970,11 +973,12 @@ impl Hosted {
         if a["runner"] != self.runner.as_str() {
             // One that was moved to another runner leaves no harness here. Its queue stays, as it may be moved back while
             // its turn here is still under way, and it takes one at a time.
-            if let Some(queue) = self.queues.get(id) {
-                let _ = queue.send(Ask::Leave);
+            if self.here.remove(id) {
+                let _ = self.queues[id].send(Ask::Leave);
             }
             return None;
         }
+        self.here.insert(id.to_owned());
         if self.queues.contains_key(id) {
             if changed {
                 self.setup.changed.lock().unwrap().insert(id.to_owned());
@@ -1013,7 +1017,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
     let stops = hosted.stops.clone();
 
     // The inbox: tasks opened while this runner was away, and ones an earlier run of it was working when it ended.
-    for id in hosted.queues.keys() {
+    for id in &hosted.here {
         for t in api.get(&format!("/v1/tasks?assignee={id}")).await?["tasks"].as_array().into_iter().flatten() {
             let task = t["id"].as_str().unwrap_or_default().to_owned();
             // Asked to stop while this runner was away.
@@ -1086,11 +1090,13 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         }
         for open in e["body"]["opens"].as_array().into_iter().flatten() {
             let (Some(assignee), Some(task)) = (open["assignee"].as_str(), open["task"].as_str()) else { continue };
-            let Some(queue) = hosted.queues.get(assignee) else { continue };
+            if !hosted.here.contains(assignee) {
+                continue;
+            }
             if seen.insert(task.to_owned()) {
                 let by = e["actor"].as_str().unwrap_or_default().to_owned();
                 let from = hosted.setup.name(&by);
-                let _ = queue.send(Ask::Work(Job {
+                let _ = hosted.queues[assignee].send(Ask::Work(Job {
                     task: task.to_owned(),
                     from,
                     by_person: hosted.setup.people.lock().unwrap().contains(&by),
@@ -1219,14 +1225,12 @@ async fn turn(
                 unheard = true;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            // It was started by one of those, whose answer never came.
-            Err(e)
-                if unheard
-                    && e.status() == Some(409)
-                    && api.get(&format!("/v1/tasks/{}", job.task)).await?["state"] == "running" =>
-            {
-                break Ok(Value::Null);
-            }
+            // It may have been started by one of those, whose answer never came.
+            Err(e) if unheard && e.status() == Some(409) => match api.get(&format!("/v1/tasks/{}", job.task)).await {
+                Ok(task) if task["state"] == "running" => break Ok(Value::Null),
+                Err(e) if out_of_reach(&e) => tokio::time::sleep(Duration::from_secs(1)).await,
+                _ => break Err(e),
+            },
             done => break done,
         }
     };
@@ -1271,7 +1275,10 @@ async fn turn(
         // A new session starts with who this agent is, on the harness and the model it asks for.
         let startup = loop {
             match api.get(&format!("/v1/agents/{agent}/startup")).await {
-                Err(e) if out_of_reach(&e) => tokio::time::sleep(Duration::from_secs(1)).await,
+                Err(e) if out_of_reach(&e) => tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = asked_to_stop(stops, &job.task) => bail!("it was stopped before its harness was started"),
+                },
                 done => break done?,
             }
         };
@@ -1716,6 +1723,7 @@ mod tests {
             lock: Arc::new(Lock::new().unwrap()),
             keys: mpsc::unbounded_channel().0,
             queues: HashMap::new(),
+            here: HashSet::new(),
             warned: String::new(),
             waiting: false,
         }
@@ -1759,6 +1767,20 @@ mod tests {
             (changed(&h), h.queues.len(), h.setup.name("a1")),
             (HashSet::from(["a1".to_owned()]), 1, "vixen".into())
         );
+    }
+
+    #[test]
+    fn an_agent_that_is_moved_away_is_not_hosted_and_keeps_its_one_queue() {
+        let mut h = hosted();
+        let fox = |runner: &str| json!({"id": "a1", "handle": "fox", "runner": runner});
+        let (_, mut jobs) = h.note(&fox("r1"), true).unwrap();
+        for _ in 0..2 {
+            assert!(h.note(&fox("r2"), true).is_none());
+            assert_eq!((h.here.len(), h.queues.len()), (0, 1));
+        }
+        assert!(matches!(jobs.try_recv(), Ok(Ask::Leave)) && jobs.try_recv().is_err(), "it is told once");
+        assert!(h.note(&fox("r1"), true).is_none(), "it has a worker");
+        assert!(h.here.contains("a1"));
     }
 
     #[test]
