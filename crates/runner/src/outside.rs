@@ -5,6 +5,7 @@
 //! The tool comes over MCP, which every harness takes. Its server is this runner: what the harness starts
 //! (`runner outside <port>`) only passes lines on, as it runs in the sandbox too.
 
+use crate::sandbox::Own;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -271,7 +272,7 @@ fn within(path: &Path, folder: &Path) -> bool {
 impl Reach {
     /// For an agent whose harness is started now with `cmd`, in `folder`. What it was allowed before is taken from it:
     /// a yes is for as long as a session lasts.
-    pub fn of(agent: &str, cmd: &[String], folder: &Path, hidden: &[PathBuf]) -> Result<Self> {
+    pub fn of(agent: &str, cmd: &[String], folder: &Path, own: Option<&Own>, hidden: &[PathBuf]) -> Result<Self> {
         let all = harbor_sdk::settings::outside_folder(agent)?;
         for old in std::fs::read_dir(&all).into_iter().flatten().flatten() {
             put_away(&old.path());
@@ -279,7 +280,7 @@ impl Reach {
         let to = all.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&to)?;
         let mut reads = Vec::new();
-        let opened = crate::sandbox::Opened::of(cmd, Some(&to));
+        let opened = crate::sandbox::Opened::of(cmd, Some(&to), own);
         reads.extend(opened.reads.into_iter().chain(opened.programs).chain([folder.to_owned()]));
         Ok(Self { to, reads, never: crate::sandbox::never(hidden) })
     }

@@ -127,7 +127,7 @@ pub async fn command(words: &[String], json: bool, parent_pipe: bool) -> Result<
     let done = async {
         // No key is handed over: this is about what the harness is signed in to with none.
         let given = Given { keys: Vec::new(), plan: true, shared: false, lent: crate::keys::lent_no_more() };
-        let mut harness = Harness::spawn(&cmd, &std::env::temp_dir(), &given)?;
+        let mut harness = Harness::spawn(&cmd, &std::env::temp_dir(), &given, &[])?;
         harness.signs_in = true;
         let info = tokio::time::timeout(STARTS_IN, harness.initialize())
             .await

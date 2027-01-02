@@ -255,6 +255,72 @@ fn state(home: &Path) -> impl Iterator<Item = PathBuf> {
     KEEPS.iter().flat_map(|(_, its)| *its).chain(CACHES).chain(LIBRARY).map(move |folder| home.join(folder))
 }
 
+/// Under the home folder: where Claude Code keeps every conversation of its person's, and of every agent without a folder
+/// of its own.
+const CLAUDE: &str = ".claude";
+
+/// What in `CLAUDE` is how its person set it up, and holds for their agents too. They read it and do not change it.
+const CLAUDE_SET_UP: &[&str] =
+    &["settings.json", "CLAUDE.md", "agents", "commands", "output-styles", "plugins", "rules", "skills"];
+
+/// A folder of an agent's own for the program it runs on, so that it can open its own conversations and nobody else's.
+#[derive(Debug, Default)]
+pub struct Own {
+    pub folder: PathBuf,
+    /// What tells the program to keep them there.
+    pub env: Vec<(String, String)>,
+}
+
+impl Own {
+    /// For agent `id`, whose harness is started with `cmd`. None for a program that has none yet, and on Linux.
+    pub fn of(id: &str, cmd: &[String]) -> Result<Option<Self>> {
+        if kind() != Kind::Seatbelt || crate::keys::which(cmd) != Some("claude") {
+            return Ok(None);
+        }
+        let folder = harbor_sdk::settings::programs_folder(id)?.join("claude");
+        let set = |name: &str| std::env::var(name).ok();
+        // Its sign-in is its person's, in the login keychain under a name made from this, or from the folder where this is
+        // not set. Empty is the name that a person's own Claude Code goes by. It is in no documentation: whoever moves
+        // `acp::HARNESSES` to a later version tries it (`harbor runner probe claude` does not).
+        let signed_in = set("CLAUDE_SECURESTORAGE_CONFIG_DIR").or_else(|| set("CLAUDE_CONFIG_DIR")).unwrap_or_default();
+        let own = Self {
+            env: vec![
+                ("CLAUDE_CONFIG_DIR".to_owned(), folder.to_string_lossy().into_owned()),
+                ("CLAUDE_SECURESTORAGE_CONFIG_DIR".to_owned(), signed_in),
+            ],
+            folder,
+        };
+        own.make(&home()).with_context(|| format!("could not make {}", own.folder.display()))?;
+        Ok(Some(own))
+    }
+
+    /// The agent may write in the folder, so nothing in it is read here, and nothing written through a link.
+    #[cfg(unix)]
+    fn make(&self, home: &Path) -> Result<()> {
+        std::fs::create_dir_all(&self.folder)?;
+        for name in CLAUDE_SET_UP {
+            let (theirs, here) = (home.join(CLAUDE).join(name), self.folder.join(name));
+            if theirs.exists() && std::fs::symlink_metadata(&here).is_err() {
+                std::os::unix::fs::symlink(theirs, here)?;
+            }
+        }
+        // The tool servers a person gave Claude Code everywhere are in a file with much else. They are taken from it once.
+        let config = self.folder.join(".claude.json");
+        if std::fs::symlink_metadata(&config).is_err() {
+            let theirs = harbor_sdk::read_saved(&home.join(".claude.json"));
+            let servers =
+                serde_json::json!({"mcpServers": theirs["mcpServers"].as_object().cloned().unwrap_or_default()});
+            harbor_sdk::secret::write_private(&config, &servers.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn make(&self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Make what the harness `cmd` starts keeps its state in, under `home`. Only that harness's: another's folder would be
 /// a sign that it is used here, which is what `harbor setup` goes by. One that cannot be made is said and no more: a
 /// harness set up to keep its state elsewhere starts without it.
@@ -341,19 +407,33 @@ pub struct Opened {
     /// The program it is started with, this one (`outside`), and the Node that is found first. They are opened after what
     /// is hidden, as Harbor's own Node may be in Harbor's folder.
     pub programs: Vec<PathBuf>,
+    /// Where it writes besides: what its harness keeps.
+    pub state: Vec<PathBuf>,
+    /// It may read and change Claude Code's settings beside `CLAUDE`, which are its person's.
+    pub claude_json: bool,
 }
 
 impl Opened {
-    /// For a harness started with `cmd`, whose person lets it read the `copies`.
-    pub fn of(cmd: &[String], copies: Option<&Path>) -> Self {
+    /// For a harness started with `cmd`, whose person lets it read the `copies`, and that has this folder of its `own`.
+    pub fn of(cmd: &[String], copies: Option<&Path>, own: Option<&Own>) -> Self {
         let home = home();
+        // Claude Code without a folder of its own needs its person's, and so may a command line of their own.
+        let claude_json =
+            own.is_none() && (kind() != Kind::Seatbelt || crate::keys::which(cmd).is_none_or(|name| name == "claude"));
+        let claude = home.join(CLAUDE);
+        let state: Vec<PathBuf> = state(&home)
+            .filter(|folder| claude_json || *folder != claude)
+            .chain(own.map(|own| own.folder.clone()))
+            .collect();
+        let set_up = own.into_iter().flat_map(|_| CLAUDE_SET_UP.iter().map(|name| claude.join(name)));
         // By the name it goes by and by where it is, as a person may have made it a link. Never one that leads to the whole
         // home folder.
         let there = |all: Vec<PathBuf>| {
             let both = all.into_iter().flat_map(|p| [real(&p), p]);
             both.filter(|p| p.exists() && !home.starts_with(p)).collect()
         };
-        let mut reads: Vec<PathBuf> = TOOLS.iter().map(|t| home.join(t)).chain(state(&home)).collect();
+        let mut reads: Vec<PathBuf> =
+            TOOLS.iter().map(|t| home.join(t)).chain(state.iter().cloned()).chain(set_up).collect();
         // The public halves of SSH keys. Nothing says what a private one is called, so those are not opened at all.
         let ssh = std::fs::read_dir(home.join(".ssh")).into_iter().flatten().flatten().map(|e| e.path());
         reads.extend(ssh.filter(|p| p.extension().is_some_and(|e| e == "pub")));
@@ -361,7 +441,7 @@ impl Opened {
         reads.extend(["/home/linuxbrew/.linuxbrew", "/mnt/wsl"].map(PathBuf::from));
         reads.extend(copies.map(Path::to_owned));
         // Not from where an agent may write: it would say there what the next session is to open.
-        let agents_own: Vec<PathBuf> = state(&home).flat_map(|p| [real(&p), p]).collect();
+        let agents_own: Vec<PathBuf> = state.iter().cloned().flat_map(|p| [real(&p), p]).collect();
         let on_path = |program: &str| {
             let paths = std::env::var_os("PATH")?;
             let mut dirs = std::env::split_paths(&paths).filter(|d| !agents_own.iter().any(|own| d.starts_with(own)));
@@ -387,7 +467,7 @@ impl Opened {
             let brought = p.strip_prefix(&harbors).is_ok_and(|rest| rest.iter().any(|name| name == "node"));
             brought || !hidden.iter().any(|secret| p.starts_with(secret))
         });
-        Self { reads: there(reads), programs: there(programs) }
+        Self { reads: there(reads), programs: there(programs), state, claude_json }
     }
 }
 
@@ -401,10 +481,12 @@ fn package(file: &Path) -> Option<PathBuf> {
     if scope { Some(first.join(rest.next()?)) } else { Some(first) }
 }
 
-/// What no agent reads, whoever says so: where keys are kept, Harbor's own files, and what other agents work on.
+/// What no agent reads, whoever says so: where keys are kept, Harbor's own files, what other agents work on, and the
+/// conversations of its person's own Claude Code, where those of agents from before they had a folder each are too.
 pub fn never(hidden: &[PathBuf]) -> Vec<PathBuf> {
     let harbors = real(&harbor_sdk::settings::place());
-    secrets().into_iter().chain([home().join(".ssh"), harbors]).chain(hidden.iter().cloned()).collect()
+    let chats = ["projects", "history.jsonl"].map(|name| home().join(CLAUDE).join(name));
+    secrets().into_iter().chain([home().join(".ssh"), harbors]).chain(chats).chain(hidden.iter().cloned()).collect()
 }
 
 /// Under the home folder, where an agent may write but not here: fnm puts on a shell's path what it finds in these.
@@ -482,13 +564,14 @@ pub fn wrap(
     cmd: &[String],
     folder: &Path,
     copies: Option<&Path>,
+    own: Option<&Own>,
     hidden: &[PathBuf],
     plan: bool,
 ) -> Result<Vec<String>> {
     if keeps_in() {
         make_state(cmd, &home());
     }
-    let opened = &Opened::of(cmd, copies);
+    let opened = &Opened::of(cmd, copies, own);
     let wrapped = match kind() {
         Kind::Container => return Ok(cmd.to_vec()),
         Kind::Seatbelt => {
@@ -540,7 +623,7 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
         PathBuf::from("/dev"),
     ];
     // Where each is, and by its name too, for when it is a link of the person's own.
-    writable.extend(state(&home).flat_map(|p| [real(&p), p]).filter(|p| !home.starts_with(p)));
+    writable.extend(opened.state.iter().cloned().flat_map(|p| [real(&p), p]).filter(|p| !home.starts_with(p)));
     // On a Mac a harness keeps its plan's sign-in in the login keychain, and renews it there.
     writable.extend(plan.then(|| home.join(PLAN_STATE)));
     let ssh = pattern(&real(&home.join(".ssh")));
@@ -552,6 +635,7 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
             quoted(&lock)
         )
     });
+    let claude_json = format!("(regex #\"{}\")", pattern(&home.join(".claude.json")));
     [
         "(version 1)".to_owned(),
         "(allow default)".to_owned(),
@@ -559,7 +643,7 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
         // and nothing listed or read. What is `literal` is for a file, which `subpath` takes too.
         format!("(deny {LOOK} {})", subpaths(&closed())),
         format!("(allow {LOOK} {} {})", subpaths(&writable), subpaths(&opened.reads)),
-        format!("(allow {LOOK} (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
+        format!("({} {LOOK} {claude_json})", if opened.claude_json { "allow" } else { "deny" }),
         // No other program reads or opens for it what it cannot: the Finder and the rest, which run outside this.
         "(deny appleevent-send lsopen)".to_owned(),
         "(deny file-write*)".to_owned(),
@@ -575,7 +659,7 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
             literals(&writable)
         ),
         // Claude Code keeps its settings beside its folder, and replaces them through a copy next to it.
-        format!("(allow file-write* (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
+        format!("({} file-write* {claude_json})", if opened.claude_json { "allow" } else { "deny" }),
         format!("(deny {READ} file-write* {})", subpaths(&secrets())),
         // How a runner started in here knows where it is, and reads no kept key (`inside`).
         format!("(deny {READ} (literal {}))", quoted(Path::new(INSIDE))),
@@ -611,7 +695,7 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String>
         args.extend(["--ro-bind-try".to_owned(), text(open), text(open)]);
     }
     args.extend(["--bind".to_owned(), text(&folder), text(&folder)]);
-    for state in state(&home).chain([home.join(".claude.json")]) {
+    for state in opened.state.iter().cloned().chain(opened.claude_json.then(|| home.join(".claude.json"))) {
         let at = real(&state);
         args.extend(["--bind-try".to_owned(), text(&state), text(&state)]);
         if at != state {
@@ -656,7 +740,7 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String>
     }
     // After what is hidden, as Harbor's own Node may be in there.
     // What is in a folder that was opened is there with it, and its links are as they are.
-    let seen: Vec<PathBuf> = opened.reads.iter().cloned().chain(state(&home)).collect();
+    let seen: Vec<PathBuf> = opened.reads.iter().chain(&opened.state).cloned().collect();
     let away = |p: &&PathBuf| {
         closed.iter().chain(&secrets).any(|dir| p.starts_with(dir)) && !seen.iter().any(|dir| p.starts_with(dir))
     };
@@ -676,6 +760,8 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String>
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// A harness is started on a computer it was never used on, so what it writes is made for it, and nothing of the
@@ -736,6 +822,54 @@ mod tests {
         assert!(said.contains("Operation not permitted"), "{said}");
     }
 
+    /// An agent on Claude Code opens its own conversations, and neither another agent's nor its person's. It reads how its
+    /// person set Claude Code up, and does not change it. So does an agent on another program, without the reading.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_agent_opens_its_own_conversations_alone() {
+        let claude = crate::acp::known("claude").unwrap();
+        let dir = real(&std::env::current_exe().unwrap().parent().unwrap().join(format!("own-{}", std::process::id())));
+        let own = |id: &str| Own { folder: dir.join(id), env: Vec::new() };
+        let home = dir.join("home");
+        for folder in [dir.join("fox"), dir.join("owl"), home.join(CLAUDE).join("skills")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(home.join(CLAUDE).join("settings.json"), "{}").unwrap();
+        std::fs::write(home.join(".claude.json"), json!({"mcpServers": {"a": {}}, "other": 1}).to_string()).unwrap();
+        own("fox").make(&home).unwrap();
+        own("owl").make(&home).unwrap();
+        own("fox").make(&home).unwrap();
+        let config = std::fs::read_to_string(dir.join("fox/.claude.json")).unwrap();
+        assert_eq!(config, r#"{"mcpServers":{"a":{}}}"#);
+        assert!(dir.join("fox/settings.json").is_symlink() && !dir.join("fox/CLAUDE.md").exists());
+
+        // As if all of this were in a place that is closed, as it is under a person's home.
+        let fox = own("fox");
+        let closed = format!(
+            "(deny {LOOK} {})",
+            ["home", "owl"].map(|d| format!("(subpath {})", quoted(&dir.join(d)))).join(" ")
+        );
+        let profile = seatbelt(Path::new("/work"), &[], false, &Opened::of(&claude, None, Some(&fox)));
+        let try_to = |program: &str, path: PathBuf| {
+            let mut run = std::process::Command::new("/usr/bin/sandbox-exec");
+            run.args(["-p", &format!("{profile}\n{closed}"), program]).arg(path).output().unwrap().status.success()
+        };
+        assert!(try_to("/usr/bin/touch", dir.join("fox/chat")) && try_to("/bin/cat", dir.join("fox/chat")));
+        assert!(!try_to("/usr/bin/touch", dir.join("owl/chat")), "another agent's");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let person = super::home();
+        let with =
+            |cmd: &[String], own: Option<&Own>| seatbelt(Path::new("/work"), &[], false, &Opened::of(cmd, None, own));
+        let opens = |profile: &str| {
+            profile
+                .lines()
+                .any(|l| l.starts_with("(allow file-write* (subpath") && l.contains(&quoted(&person.join(CLAUDE))))
+        };
+        assert!(!opens(&with(&claude, Some(&fox))) && !opens(&with(&crate::acp::known("codex").unwrap(), None)));
+        assert!(opens(&with(&claude, None)), "one that is tried or signed in goes by its person's");
+    }
+
     /// What is opened last is never what is hidden before it.
     #[cfg(unix)]
     #[test]
@@ -745,7 +879,7 @@ mod tests {
         let (secret, program) = (harbor_sdk::settings::dir(), dir.join("program"));
         let _ = std::fs::remove_file(&program);
         std::os::unix::fs::symlink(&secret, &program).unwrap();
-        let opened = Opened::of(&[program.to_string_lossy().into_owned()], None);
+        let opened = Opened::of(&[program.to_string_lossy().into_owned()], None, None);
         assert!(!opened.programs.iter().any(|p| real(p).starts_with(real(&secret))), "{opened:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

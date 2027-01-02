@@ -232,7 +232,7 @@ pub fn given(cmd: &[String], whose: Shared) -> Result<Given> {
 
 /// The harness a command line is: one of the known ones exactly, or its package at another version, which takes
 /// the same keys. None is a command line of the runner's own.
-fn which(cmd: &[String]) -> Option<&'static str> {
+pub fn which(cmd: &[String]) -> Option<&'static str> {
     // `@scope/name@1.2.3` and `name@1.2.3` without the version.
     let package = |word: &str| word.rfind('@').filter(|at| *at > 0).map(|at| word[..at].to_owned());
     harnesses().map(|(name, _)| name).find(|name| {

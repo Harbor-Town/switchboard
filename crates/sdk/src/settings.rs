@@ -181,6 +181,11 @@ pub fn outside_folder(id: &str) -> io::Result<PathBuf> {
     of(id, "outside")
 }
 
+/// Where the program that agent `id` runs on keeps what is the agent's: its saved conversations first of all.
+pub fn programs_folder(id: &str) -> io::Result<PathBuf> {
+    of(id, "programs")
+}
+
 fn of(id: &str, kind: &str) -> io::Result<PathBuf> {
     // The switchboard gives the id, and a path in its place would have an agent work anywhere.
     match !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
