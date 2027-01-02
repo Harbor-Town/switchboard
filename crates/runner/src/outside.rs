@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,8 +15,8 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 /// Says on its environment what lets a harness's own server in, and no other program of this computer.
 const WORD: &str = "HARBOR_OUTSIDE";
@@ -27,6 +28,7 @@ const ONE_CALL: Duration = Duration::from_secs(45);
 /// Something an agent wants to read, and where the answer goes.
 pub struct Wanted {
     pub path: PathBuf,
+    pub folder: bool,
     pub said: oneshot::Sender<bool>,
 }
 
@@ -36,6 +38,7 @@ pub struct Outside {
     pub server: Value,
     pub wanted: mpsc::UnboundedReceiver<Wanted>,
     _open: JoinSet<()>,
+    _copies: Copies,
 }
 
 /// What an agent may be given, and where.
@@ -67,6 +70,7 @@ impl Outside {
             "env": [{"name": WORD, "value": word}],
         });
         let (tx, wanted) = mpsc::unbounded_channel();
+        let copies = Copies(reach.to.clone());
         let desk = Arc::new(Desk { reach, tx, asked: Mutex::default() });
         let mut open = JoinSet::new();
         open.spawn(async move {
@@ -76,7 +80,7 @@ impl Outside {
                 inside.spawn(serve(stream, word.clone(), desk.clone()));
             }
         });
-        Ok(Self { server, wanted, _open: open })
+        Ok(Self { server, wanted, _open: open, _copies: copies })
     }
 }
 
@@ -96,9 +100,12 @@ pub async fn pass_on(port: u16) -> Result<()> {
 struct Desk {
     reach: Reach,
     tx: mpsc::UnboundedSender<Wanted>,
-    /// What was asked and not heard yet, which a call for the same path goes on waiting for.
-    asked: Mutex<HashMap<PathBuf, JoinHandle<Option<String>>>>,
+    /// What was asked and not heard yet, which every call for the same path waits for.
+    asked: Mutex<HashMap<PathBuf, watch::Receiver<Heard>>>,
 }
+
+/// Nothing yet, or what the agent is told, which is nothing where its turn ended before anyone answered.
+type Heard = Option<Option<String>>;
 
 async fn serve(stream: TcpStream, word: String, desk: Arc<Desk>) {
     let (from, mut to) = stream.into_split();
@@ -163,29 +170,33 @@ impl Desk {
             Ok(path) => path,
             Err(why) => return why,
         };
-        let under_way = self.asked.lock().unwrap().remove(&path);
-        // One whose turn ended before it was answered is asked again.
-        let mut answer = match under_way {
-            Some(mut it) if it.is_finished() => match (&mut it).await {
-                Ok(Some(said)) => return said,
-                _ => tokio::spawn(self.clone().ask(path.clone())),
-            },
-            Some(it) => it,
-            None => tokio::spawn(self.clone().ask(path.clone())),
+        let mut heard = {
+            let mut asked = self.asked.lock().unwrap();
+            // One whose turn ended before it was answered is asked again.
+            let under_way = asked.get(&path).filter(|heard| *heard.borrow() != Some(None)).cloned();
+            under_way.unwrap_or_else(|| {
+                let (tx, heard) = watch::channel(None);
+                let (desk, path) = (self.clone(), path.clone());
+                asked.insert(path.clone(), heard.clone());
+                tokio::spawn(async move { tx.send(Some(desk.ask(path).await)) });
+                heard
+            })
         };
-        match tokio::time::timeout(ONE_CALL, &mut answer).await {
-            Ok(said) => said.ok().flatten().unwrap_or_else(|| "Nobody was asked, as your turn had ended.".into()),
+        let said = match tokio::time::timeout(ONE_CALL, heard.wait_for(Option::is_some)).await {
+            Ok(said) => said.ok().and_then(|said| said.clone()).flatten(),
             Err(_) => {
-                self.asked.lock().unwrap().insert(path, answer);
-                "The person has not answered yet. Call this again with the same path to go on waiting.".into()
+                return "The person has not answered yet. Call this again with the same path to go on waiting.".into();
             }
-        }
+        };
+        // Said once: to read it again is asked again.
+        self.asked.lock().unwrap().remove(&path);
+        said.unwrap_or_else(|| "Nobody was asked, as your turn had ended.".into())
     }
 
     /// Ask, and do what was said. None where the turn ended first.
-    async fn ask(self: Arc<Self>, path: PathBuf) -> Option<String> {
+    async fn ask(&self, path: PathBuf) -> Option<String> {
         let (said, answer) = oneshot::channel();
-        let _ = self.tx.send(Wanted { path: path.clone(), said });
+        let _ = self.tx.send(Wanted { folder: path.is_dir(), path: path.clone(), said });
         Some(if !answer.await.ok()? {
             "No: you may not read that, or nobody who can say so was there to ask. Go on without it, or say what you need it for.".into()
         } else {
@@ -196,6 +207,30 @@ impl Desk {
                 Err(e) => format!("Yes, but it could not be copied: {e:#}"),
             }
         })
+    }
+}
+
+/// Delete the copies of a session that is over. What was copied may be locked or not to be written, and is so still, which
+/// stops a deletion. One that cannot be deleted stays, and no later session is given it.
+fn put_away(copies: &Path) {
+    // Neither follows a link.
+    for (program, how) in [("/usr/bin/chflags", "nouchg"), ("/bin/chmod", "u+rwx")] {
+        if Path::new(program).exists() {
+            let _ = std::process::Command::new(program).args(["-R", how]).arg(copies).stderr(Stdio::null()).status();
+        }
+    }
+    if let Err(e) = std::fs::remove_dir_all(copies) {
+        say!("runner: could not delete {}: {e}", copies.display());
+    }
+}
+
+/// The copies of one session, deleted when it is over.
+struct Copies(PathBuf);
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        let copies = self.0.clone();
+        std::thread::spawn(move || put_away(&copies));
     }
 }
 
@@ -216,10 +251,11 @@ impl Reach {
     /// For an agent whose harness is started now with `cmd`, in `folder`. What it was allowed before is taken from it:
     /// a yes is for as long as a session lasts.
     pub fn of(agent: &str, cmd: &[String], folder: &Path, hidden: &[PathBuf]) -> Result<Self> {
-        let to = harbor_sdk::settings::outside_folder(agent)?;
-        if to.exists() {
-            std::fs::remove_dir_all(&to)?;
+        let all = harbor_sdk::settings::outside_folder(agent)?;
+        for old in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            put_away(&old.path());
         }
+        let to = all.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&to)?;
         let mut reads = Vec::new();
         let opened = crate::sandbox::Opened::of(cmd, Some(&to));
@@ -256,17 +292,14 @@ impl Reach {
         Ok(path)
     }
 
-    /// Copy what was allowed to where the agent reads it, under the same path. One from before is replaced.
+    /// Copy what was allowed to where the agent reads it.
     async fn copy(&self, path: &Path) -> Result<PathBuf> {
         // What it was called when the person was asked is still that, and no link to something else.
         anyhow::ensure!(path.canonicalize()? == path, "it has changed since it was asked for");
-        let to = self.to.join(path.strip_prefix("/")?);
-        if to.is_dir() {
-            tokio::fs::remove_dir_all(&to).await?;
-        } else if to.exists() {
-            tokio::fs::remove_file(&to).await?;
-        }
-        tokio::fs::create_dir_all(to.parent().context("it has no folder")?).await?;
+        // Each in a folder of its own, so that nothing that came with another one is written through.
+        let at = self.to.join(uuid::Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&at).await?;
+        let to = at.join(path.file_name().context("it has no name")?);
         // `cp` makes a copy that takes no room until one of the two changes, where the disk can. Links are copied as links.
         let quick = if cfg!(target_os = "macos") { "-c" } else { "--reflink=auto" };
         let out = tokio::process::Command::new("/bin/cp").args([quick, "-RP"]).arg(path).arg(&to).output().await?;
@@ -296,24 +329,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_copy_replaces_the_one_before_and_follows_no_link() {
+    async fn each_copy_is_its_own_and_follows_no_link_and_all_are_deleted() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("harbor-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::create_dir_all(dir.join("notes/shut")).unwrap();
         let notes = dir.join("notes").canonicalize().unwrap();
         std::fs::write(notes.join("a.txt"), "one").unwrap();
+        std::fs::write(notes.join("shut/b.txt"), "shut").unwrap();
+        std::fs::set_permissions(notes.join("shut"), std::fs::Permissions::from_mode(0o555)).unwrap();
         std::os::unix::fs::symlink("/etc/hosts", notes.join("link")).unwrap();
         let reach = reach(&dir);
-        let copy = reach.copy(&notes).await.unwrap();
+        let first = reach.copy(&notes).await.unwrap();
         std::fs::write(notes.join("a.txt"), "two").unwrap();
-        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "one");
-        assert!(copy.join("link").is_symlink());
-        assert_eq!(reach.copy(&notes).await.unwrap(), copy);
-        assert_eq!(std::fs::read_to_string(copy.join("a.txt")).unwrap(), "two");
+        let second = reach.copy(&notes).await.unwrap();
+        let read = |copy: &Path| std::fs::read_to_string(copy.join("a.txt")).unwrap();
+        assert_eq!((read(&first), read(&second)), ("one".into(), "two".into()));
+        assert!(first.join("link").is_symlink());
+        put_away(&reach.to);
+        assert!(!reach.to.exists(), "also what was not to be written");
         // Something else is there by the time it is allowed.
-        std::fs::remove_dir_all(&notes).unwrap();
+        put_away(&notes);
         std::os::unix::fs::symlink("/etc", &notes).unwrap();
         assert!(reach.copy(&notes).await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn calls_for_one_path_wait_for_one_question() {
+        let dir = std::env::temp_dir().join(format!("harbor-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut wanted) = mpsc::unbounded_channel();
+        // One of the person's own, which is closed: this program's source.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml").canonicalize().unwrap();
+        let desk = Arc::new(Desk { reach: reach(&dir), tx, asked: Mutex::default() });
+        let answer = async {
+            let it = wanted.recv().await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(wanted.try_recv().is_err() && !it.folder);
+            it.said.send(false).unwrap();
+        };
+        let path = path.to_str().unwrap();
+        let (one, two, ()) = tokio::join!(desk.call(path), desk.call(path), answer);
+        assert!(one.starts_with("No: ") && one == two, "{one} {two}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

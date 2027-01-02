@@ -280,10 +280,14 @@ const TOOLS: &[&str] = &[
     ".local/share/pnpm",
     ".local/share/uv",
     ".asdf",
+    ".tool-versions",
     ".bun",
     ".cargo/bin",
     ".cargo/registry",
     ".deno",
+    ".nix-profile",
+    ".nodenv",
+    ".npm-global",
     ".nvm",
     ".pyenv",
     ".rbenv",
@@ -292,9 +296,14 @@ const TOOLS: &[&str] = &[
     "go",
     "Library/pnpm",
     ".gitconfig",
-    ".config/git",
+    ".config/git/attributes",
+    ".config/git/config",
+    ".config/git/ignore",
+    ".config/mise",
     ".npmrc",
-    ".ssh",
+    ".ssh/config",
+    ".ssh/config.d",
+    ".ssh/known_hosts",
     "Library/Keychains",
 ];
 
@@ -305,7 +314,7 @@ pub fn closed() -> Vec<PathBuf> {
         if cfg!(target_os = "macos") { &["/Users", "/Volumes"] } else { &["/home", "/mnt", "/media", "/run/media"] };
     let all: Vec<PathBuf> = others
         .iter()
-        .map(PathBuf::from)
+        .map(|dir| real(Path::new(dir)))
         .chain([home(), real(&harbor_sdk::settings::place())])
         // A service may have no home but `/`, and that is the system.
         .filter(|dir| dir.parent().is_some() && dir.is_dir())
@@ -330,17 +339,43 @@ impl Opened {
     /// For a harness started with `cmd`, whose person lets it read the `copies`.
     pub fn of(cmd: &[String], copies: Option<&Path>) -> Self {
         let home = home();
-        let there = |all: Vec<PathBuf>| all.iter().map(|p| real(p)).filter(|p| p.exists()).collect();
+        // By the name it goes by and by where it is, as a person may have made it a link. Never one that leads to the whole
+        // home folder.
+        let there = |all: Vec<PathBuf>| {
+            let both = all.into_iter().flat_map(|p| [real(&p), p]);
+            both.filter(|p| p.exists() && !home.starts_with(p)).collect()
+        };
         let mut reads: Vec<PathBuf> = TOOLS.iter().map(|t| home.join(t)).chain(state(&home)).collect();
-        // Windows' own Linux keeps how names are looked up here.
-        reads.extend(cfg!(target_os = "linux").then(|| PathBuf::from("/mnt/wsl")));
+        // The public halves of SSH keys. Nothing says what a private one is called, so those are not opened at all.
+        let ssh = std::fs::read_dir(home.join(".ssh")).into_iter().flatten().flatten().map(|e| e.path());
+        reads.extend(ssh.filter(|p| p.extension().is_some_and(|e| e == "pub")));
+        // Homebrew, and where Windows' own Linux keeps how names are looked up.
+        reads.extend(["/home/linuxbrew/.linuxbrew", "/mnt/wsl"].map(PathBuf::from));
         reads.extend(copies.map(Path::to_owned));
-        let program = cmd.first().and_then(|p| if p.contains('/') { Some(p.into()) } else { on_path(p) });
-        let node = on_path("node").and_then(|n| Some(real(&n).parent()?.parent()?.to_owned()));
-        let node = node.into_iter().flat_map(|n| [n.join("bin"), n.join("lib")]);
-        let programs = program.into_iter().chain(std::env::current_exe().ok()).chain(node).collect();
+        let mut programs: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
+        if let Some(node) = on_path("node").and_then(|n| Some(real(&n).parent()?.parent()?.to_owned())) {
+            programs.extend([node.join("bin"), node.join("lib")]);
+        }
+        for program in cmd.first().map(String::as_str).into_iter().chain(["node"]) {
+            // One that is found is often a link, and lies with others that it starts.
+            let found = on_path(program).filter(|_| !program.contains('/'));
+            programs.extend(found.as_ref().and_then(|p| p.parent()).map(Path::to_owned));
+            let file = real(&found.unwrap_or_else(|| PathBuf::from(program)));
+            programs.extend(package(&file));
+            programs.push(file);
+        }
         Self { reads: there(reads), programs: there(programs) }
     }
+}
+
+/// The npm package a file is in, which for `npx` is npm.
+fn package(file: &Path) -> Option<PathBuf> {
+    let packages = file.ancestors().find(|dir| dir.ends_with("node_modules"))?;
+    let mut rest = file.strip_prefix(packages).ok()?.iter();
+    let first = packages.join(rest.next()?);
+    // One with a scope is a folder further in: `@openai/codex`.
+    let scope = first.file_name().is_some_and(|name| name.to_string_lossy().starts_with('@'));
+    if scope { Some(first.join(rest.next()?)) } else { Some(first) }
 }
 
 /// What no agent reads, whoever says so: where keys are kept, Harbor's own files, and what other agents work on.
@@ -469,6 +504,8 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
     let home = home();
     let subpaths =
         |paths: &[PathBuf]| paths.iter().map(|p| format!("(subpath {})", quoted(p))).collect::<Vec<_>>().join(" ");
+    let literals =
+        |paths: &[PathBuf]| paths.iter().map(|p| format!("(literal {})", quoted(p))).collect::<Vec<_>>().join(" ");
     let mut writable = vec![
         real(folder),
         PathBuf::from("/private/tmp"),
@@ -476,10 +513,11 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
         real(&std::env::temp_dir()),
         PathBuf::from("/dev"),
     ];
-    writable.extend(state(&home));
+    // Where each is, and by its name too, for when it is a link of the person's own.
+    writable.extend(state(&home).flat_map(|p| [real(&p), p]).filter(|p| !home.starts_with(p)));
     // On a Mac a harness keeps its plan's sign-in in the login keychain, and renews it there.
     writable.extend(plan.then(|| home.join(PLAN_STATE)));
-    let ssh = pattern(&home.join(".ssh"));
+    let ssh = pattern(&real(&home.join(".ssh")));
     let own = hidden.iter().map(|file| {
         let (lock, copies) = beside(file);
         format!(
@@ -500,6 +538,9 @@ fn seatbelt(folder: &Path, hidden: &[PathBuf], plan: bool, opened: &Opened) -> S
         "(deny appleevent-send lsopen)".to_owned(),
         "(deny file-write*)".to_owned(),
         format!("(allow file-write* {})", subpaths(&writable)),
+        // Each of those itself stays where it is. What is there when the next session starts is opened to it, and a link put
+        // in its place would open whatever that leads to.
+        format!("(deny file-write-unlink file-write-create {})", literals(&writable)),
         // Claude Code keeps its settings beside its folder, and replaces them through a copy next to it.
         format!("(allow file-write* (regex #\"{}\"))", pattern(&home.join(".claude.json"))),
         format!("(deny {READ} file-write* {})", subpaths(&secrets())),
@@ -531,7 +572,9 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String>
     for dir in &closed {
         args.extend(["--tmpfs".to_owned(), text(dir)]);
     }
-    for open in &opened.reads {
+    // What is in none of those is there already.
+    let hidden_away = |p: &&PathBuf| closed.iter().any(|dir| p.starts_with(dir));
+    for open in opened.reads.iter().filter(hidden_away) {
         args.extend(["--ro-bind-try".to_owned(), text(open), text(open)]);
     }
     args.extend(["--bind".to_owned(), text(&folder), text(&folder)]);
@@ -539,7 +582,7 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String>
         args.extend(["--bind-try".to_owned(), text(&state), text(&state)]);
     }
     let mut keys: Vec<PathBuf> =
-        std::fs::read_dir(home.join(".ssh")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        std::fs::read_dir(real(&home.join(".ssh"))).into_iter().flatten().flatten().map(|e| e.path()).collect();
     keys.retain(|p| {
         p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("id_") && !n.ends_with(".pub"))
     });
@@ -572,7 +615,8 @@ fn bubblewrap(folder: &Path, hidden: &[PathBuf], opened: &Opened) -> Vec<String>
         }
     }
     // After what is hidden, as Harbor's own Node may be in there.
-    for open in &opened.programs {
+    let away = |p: &&PathBuf| closed.iter().chain(&secrets).any(|dir| p.starts_with(dir));
+    for open in opened.programs.iter().filter(away) {
         args.extend(["--ro-bind".to_owned(), text(open), text(open)]);
     }
     // What is closed is empty and stays so: what an agent wrote there would be lost with it.
@@ -610,6 +654,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_seatbelt_profile_lets_an_agent_write_its_folder_and_hides_the_keys() {
         let profile = seatbelt(Path::new("/work/fox \"quoted\""), &[], false, &Opened::default());

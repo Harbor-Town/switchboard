@@ -58,6 +58,12 @@ fn agents() -> std::path::PathBuf {
     place().join("agents")
 }
 
+/// Whether this machine has one. Where it has none nothing is closed, and nothing asked for. GitHub's all have.
+#[cfg(unix)]
+fn has_sandbox() -> bool {
+    ["/usr/bin/sandbox-exec", "/usr/bin/bwrap"].iter().any(|program| std::path::Path::new(program).exists())
+}
+
 /// A new folder for one test.
 fn folder(name: &str, org: &Org) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("harbor-{name}-{}", org.runner_id));
@@ -719,7 +725,7 @@ async fn gone(pid: &str) -> bool {
 
 /// In the sandbox an agent writes in its own folder and nowhere else of its person's, and cannot read where keys
 /// are kept. Unrestricted, it can do what the person who started the runner can.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[rstest]
 #[case::sandboxed(json!({}), "could not write", "could not read")]
 #[case::unrestricted(json!({"sandbox": false}), "wrote", "read")]
@@ -729,6 +735,9 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
     #[case] outside: &str,
     #[case] secret: &str,
 ) {
+    if outside != "wrote" && !has_sandbox() {
+        return;
+    }
     let org = Org::new().await;
     let fox = org.agent("fox").await;
     let dir = folder("sandbox", &org);
@@ -738,12 +747,22 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
     std::fs::create_dir_all(home()).unwrap();
     std::fs::write(home().join("some.token"), "harbor_r_secret").unwrap();
     let token = dunce::canonicalize(home()).unwrap().join("some.token");
-    // A person's home folder, with keys in it.
+    // A person's home folder, with keys in it, and links as some people have them.
     let person = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("person-{fox}"));
-    for file in [".ssh/id_ed25519", ".ssh/id_ed25519.pub", ".aws/credentials", "notes.txt", ".gitconfig"] {
+    std::fs::create_dir_all(person.join("dotfiles/ssh")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/ssh", person.join(".ssh")).unwrap();
+    for file in [
+        ".ssh/id_ed25519",
+        ".ssh/id_ed25519.pub",
+        ".ssh/work.pem",
+        ".aws/credentials",
+        "notes.txt",
+        "dotfiles/gitconfig",
+    ] {
         std::fs::create_dir_all(person.join(file).parent().unwrap()).unwrap();
         std::fs::write(person.join(file), "a file").unwrap();
     }
+    std::os::unix::fs::symlink(person.join("dotfiles/gitconfig"), person.join(".gitconfig")).unwrap();
     let _runner = runner_with_settings_and(&org, &dir, settings, &[], &[("HOME", person.to_str().unwrap())]);
     let mut ask =
         async |text: String| ask_and_wait(&org, &mut stream, &fox, &text).await["text"].as_str().unwrap().to_owned();
@@ -756,6 +775,8 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
     assert!(said.starts_with(secret), "{said}");
     for (file, want) in [
         (".ssh/id_ed25519", secret),
+        ("dotfiles/ssh/id_ed25519", secret),
+        (".ssh/work.pem", secret),
         (".ssh/id_ed25519.pub", "read"),
         (".aws/credentials", secret),
         ("notes.txt", secret),
@@ -763,6 +784,13 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
     ] {
         let said = ask(format!("!read {}", person.join(file).display())).await;
         assert!(said.starts_with(want), "{said}");
+    }
+    // What is opened to it stays what it is, or a link in its place would open more at the next session.
+    if outside != "wrote" {
+        for its in [person.join(".cache"), person.join(".claude"), agents().join(&fox)] {
+            let said = ask(format!("!swap {}", its.display())).await;
+            assert!(said.starts_with("could not take away"), "{said}");
+        }
     }
     std::fs::write(&elsewhere, "mine").unwrap();
     let said = ask(format!("!read {}", elsewhere.display())).await;
@@ -778,8 +806,7 @@ async fn an_agent_is_kept_to_its_folder_unless_the_runner_is_unrestricted(
 #[case::no("no", "No: ")]
 #[tokio::test]
 async fn what_is_outside_an_agents_folder_is_read_when_its_owner_says_so(#[case] option: &str, #[case] told: &str) {
-    // Where a machine has no sandbox nothing is closed, and nothing asked for. The checks on GitHub have both kinds.
-    if !std::path::Path::new("/usr/bin/sandbox-exec").exists() && !std::path::Path::new("/usr/bin/bwrap").exists() {
+    if !has_sandbox() {
         return;
     }
     let org = Org::new().await;

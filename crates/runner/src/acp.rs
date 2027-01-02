@@ -288,7 +288,10 @@ impl Harness {
                         {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
                         {"optionId": "no", "name": "Don't allow", "kind": "reject_once"},
                     ]);
-                    let title = "Read a copy of something outside its folder";
+                    let title = match wanted.folder {
+                        true => "Read a copy of this folder, with all that is in it",
+                        false => "Read a copy of this file",
+                    };
                     let call = json!({"toolCallId": id, "title": title, "kind": "read", "locations": [{"path": wanted.path}]});
                     if let Some(tx) = updates {
                         let _ = tx.send(Update::Step(question(&id, &json!({"toolCall": call, "options": options}))));

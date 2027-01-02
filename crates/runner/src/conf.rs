@@ -84,6 +84,8 @@ impl Conf {
     /// The folder agent `id` works in, made if it is not there.
     pub fn folder(&self, id: &str) -> Result<PathBuf> {
         let folder = self.cwd.clone().map_or_else(|| agent_folder(id), Ok)?;
+        // Anything it leads to would be open to the agent.
+        anyhow::ensure!(self.cwd.is_some() || !folder.is_symlink(), "{} is a link, and not a folder", folder.display());
         crate::sandbox::make_folder(&folder)
             .with_context(|| format!("could not make the folder {}", folder.display()))?;
         Ok(folder)
