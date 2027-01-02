@@ -6,6 +6,7 @@
 //! Where the one a word is for is not installed, it says so and how to have it.
 
 mod acp;
+mod connections;
 mod org;
 mod person;
 mod seat;
@@ -49,11 +50,14 @@ You:
 Your space:
   harbor agent <handle> [--runner <name>]    make an agent on a runner of yours
   harbor set <handle>, rename <old> <new>    change an agent
+  harbor identity <agent> [<text> or -]      who an agent of yours is and what it is for; with text, change it
   harbor groups                              the groups you are in
   harbor group new|add|remove|leave <group>  make one, and change who is in it
   harbor computers                           the computers agents run on
   harbor computer add|remove <name>          the line that makes another computer yours, or take one away
   harbor key set|remove <claude, openai...>  the API key a computer of yours runs its agents on; --computer <name>
+  harbor connections                         what agents here are given from outside: extensions and modules
+  harbor connection add|remove|on|off|show   add one, and switch it on for an agent of yours
   harbor people, role, remove                the people in your space
   harbor invite <email>, invites             let someone in, and who was
   harbor tokens, token new|revoke, rotate    the tokens you are signed in with

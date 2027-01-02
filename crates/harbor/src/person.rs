@@ -217,6 +217,9 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     if cmd == "group" {
         return crate::org::group(args, here).await;
     }
+    if cmd == "identity" {
+        return crate::org::identity(args, here).await;
+    }
     if cmd == "answer" {
         return crate::org::answer(args, here).await;
     }
@@ -225,6 +228,12 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     }
     if cmd == "computers" {
         return crate::org::computers(here).await;
+    }
+    if cmd == "connections" {
+        return crate::connections::connections(here).await;
+    }
+    if cmd == "connection" {
+        return crate::connections::connection(args, here).await;
     }
     if cmd == "computer" {
         return crate::org::computer(args, here).await;

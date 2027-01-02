@@ -61,6 +61,9 @@
 #                    secrets, so delete FILE after
 #   --audit-keep 400d   audit entries older than this many days are deleted, once everywhere above has them
 #                    (--audit-keep forever: none is deleted, which is the default)
+#   --connection-origins ORIGINS   the web addresses your organization's admins may connect extensions and modules at,
+#                    as https://tools.example.com, separated by commas. The switchboard calls no other
+#                    (--connection-origins none: it calls nowhere, which is the default)
 #   --url URL        with a proxy of your own in front: the https:// address people and runners reach it at, for the
 #                    links and the lines this prints (default: https://NAME of --domain)
 #   --issuer URL     the OpenID Connect issuer your people sign in at, as its tokens name it, and
@@ -350,15 +353,15 @@ if [ "$guide" = 1 ] && [ "$(uname -s)" = Linux ]; then
 fi
 
 # Each setting, as given now. One that is not given keeps what an earlier run saved.
-domain='' cert='' key='' bind='' listen='' metrics='' log='' audit_stdout='' audit_webhook='' audit_header_file='' audit_keep='' telemetry='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
+domain='' cert='' key='' bind='' listen='' metrics='' log='' audit_stdout='' audit_webhook='' audit_header_file='' audit_keep='' connection_origins='' telemetry='' url='' issuer='' audience='' amr='' email_verified='' join='' ca='' image=''
 database_file='' database_ca='' database_here=0 org='' admin='' dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --domain | --cert | --key | --bind | --listen | --metrics | --log | --audit-stdout | --audit-webhook | --audit-webhook-header-file | --audit-keep | --telemetry | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
+    --domain | --cert | --key | --bind | --listen | --metrics | --log | --audit-stdout | --audit-webhook | --audit-webhook-header-file | --audit-keep | --connection-origins | --telemetry | --url | --issuer | --audience | --amr | --email-verified | --join | --ca-bundle | --database-url-file | --database-ca | --org | --admin | --image)
       { [ $# -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"
       case $1 in
         --domain) domain=$2 ;; --cert) cert=$2 ;; --key) key=$2 ;; --bind) bind=$2 ;; --listen) listen=$2 ;; --metrics) metrics=$2 ;; --log) log=$2 ;; --url) url=$2 ;;
-        --audit-stdout) audit_stdout=$2 ;; --audit-webhook) audit_webhook=$2 ;; --audit-webhook-header-file) audit_header_file=$2 ;; --audit-keep) audit_keep=$2 ;; --telemetry) telemetry=$2 ;;
+        --audit-stdout) audit_stdout=$2 ;; --audit-webhook) audit_webhook=$2 ;; --audit-webhook-header-file) audit_header_file=$2 ;; --audit-keep) audit_keep=$2 ;; --connection-origins) connection_origins=$2 ;; --telemetry) telemetry=$2 ;;
         --issuer) issuer=$2 ;; --audience) audience=$2 ;; --amr) amr=$2 ;; --email-verified) email_verified=$2 ;; --join) join=$2 ;; --ca-bundle) ca=$2 ;;
         --database-url-file) database_file=$2 ;; --database-ca) database_ca=$2 ;; --org) org=$2 ;; --admin) admin=$2 ;; --image) image=$2 ;;
       esac
@@ -398,7 +401,7 @@ amr=${amr:-$(saved AMR)} ca=${ca:-$(saved CA)} url=${url:-$(saved URL)}
 email_verified=${email_verified:-$(saved EMAIL_VERIFIED)}
 log=${log:-$(saved LOG)}
 audit_stdout=${audit_stdout:-$(saved AUDIT_STDOUT)} audit_keep=${audit_keep:-$(saved AUDIT_KEEP)}
-telemetry=${telemetry:-$(saved TELEMETRY)}
+telemetry=${telemetry:-$(saved TELEMETRY)} connection_origins=${connection_origins:-$(saved CONNECTION_ORIGINS)}
 # A header is the key one address asked for: it does not pass to another.
 audit_webhook_was=$(saved AUDIT_WEBHOOK)
 audit_webhook=${audit_webhook:-$audit_webhook_was}
@@ -427,6 +430,7 @@ case $audit_stdout in '' | on) ;; *) die "--audit-stdout takes on, or off" ;; es
 [ "$telemetry" != off ] || telemetry=''
 case $telemetry in '' | on) ;; *) die "--telemetry takes on, or off" ;; esac
 [ "$audit_keep" != forever ] || audit_keep=''
+[ "$connection_origins" != none ] || connection_origins=''
 [ "$ca" != none ] || ca=''
 # Told none, Amazon's is not fetched either.
 database_ca_refused=0
@@ -482,6 +486,13 @@ plain --image "$image" 'A-Za-z0-9._/:@-'
   case $days in '' | *[!0-9]* | 0* | ??????*) die "--audit-keep is a number of days, written like 400d, or forever" ;; esac
   [ "$days" -le 36500 ] || die "--audit-keep is at most 36500d: forever keeps them all"
 }
+case $connection_origins in
+*[!A-Za-z0-9:/.,_-]*) die "--connection-origins takes web addresses separated by commas, as https://tools.example.com" ;;
+esac
+for origin in $(printf %s "$connection_origins" | tr , ' '); do
+  rest=${origin#https://}
+  case $rest in "$origin" | '' | */*) die "--connection-origins: $origin is not an address like https://tools.example.com, with no path" ;; esac
+done
 [ -z "$cert" ] || file --cert "$cert"
 [ -z "$key" ] || file --key "$key"
 # The switchboard in its container is not root: what it is to read must be readable by anyone, as certificates are.
@@ -589,6 +600,7 @@ say "  listens    $listen, in plain HTTP"
              place has each twice. One way to one place is enough"
 audit_sent=$audit_stdout$audit_webhook
 [ -z "$audit_keep" ] || say "  audit log  entries older than $audit_keep are deleted${audit_sent:+, once sent}"
+[ -z "$connection_origins" ] || say "  outside    extensions and modules may be connected at $connection_origins"
 [ -z "$telemetry" ] || say "  usage      a report a day to its makers: version, system and rough counts, under a random id; no names"
 if [ "$own_database" = 1 ]; then
   from="named in ${database_file:-$DIR/secrets.env}"
@@ -763,6 +775,7 @@ LOG=$log
 AUDIT_STDOUT=$audit_stdout
 AUDIT_WEBHOOK=$audit_webhook
 AUDIT_KEEP=$audit_keep
+CONNECTION_ORIGINS=$connection_origins
 TELEMETRY=$telemetry
 URL=$url
 ISSUER=$issuer
@@ -804,6 +817,7 @@ COMPOSE
   [ -z "$audit_webhook" ] || say "      SB_AUDIT_WEBHOOK: \"$audit_webhook\""
   [ -z "$audit_webhook" ] || ! grep -q '^SB_AUDIT_WEBHOOK_HEADERS=' secrets.env || say "      SB_AUDIT_WEBHOOK_HEADERS: \${SB_AUDIT_WEBHOOK_HEADERS:?}"
   [ -z "$audit_keep" ] || say "      SB_AUDIT_KEEP: \"$audit_keep\""
+  [ -z "$connection_origins" ] || say "      SB_CONNECTION_ORIGINS: \"$connection_origins\""
   [ -z "$telemetry" ] || say "      SB_TELEMETRY: \"on\""
   [ -z "$ca" ] || say "      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt"
   [ -z "$database_ca" ] || say "      SB_DATABASE_CA: /etc/harbor/database-ca.pem"

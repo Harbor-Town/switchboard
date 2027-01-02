@@ -206,6 +206,9 @@ and runs it, passing on whatever it is given.
   `--audit-webhook-header-file FILE` gives the header it asks for, such as `DD-API-KEY: …` on FILE's one line: it is
   kept with the secrets, so delete FILE after. `--audit-keep 400d` deletes entries older than that once they are
   sent. `off`, `none` and `forever` take each back. docs/observability.md has the addresses for Datadog and others.
+- `--connection-origins https://tools.example.com` lists the addresses, separated by commas, that your organization's
+  admins may connect extensions and modules at. The switchboard calls no other, and none until you give it.
+  `--connection-origins none` takes it back.
 - `--telemetry on` has the switchboard send its makers one usage report a day: version, system and rough counts,
   under a random id, and never a name, an email or a message. It is off unless you give it, and `--telemetry off`
   stops it. `sudo harbor telemetry show` prints the report (docs/telemetry.md).

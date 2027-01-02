@@ -124,10 +124,15 @@ pub struct Harness {
     pub clarifies: bool,
     /// How it reads what is outside its folder (`outside`), where a sandbox keeps it in. Set before `new_session`.
     pub outside: Option<Outside>,
+    /// The tools of its agent's connections, served for as long as it runs. Set before `open_session`, and only where
+    /// it takes MCP servers at an address (`takes_servers`).
+    pub tools: Option<crate::tools::Tools>,
     /// Print every line in and out, for the probe.
     pub trace: bool,
     /// The ways to give it a key that the harness offered at initialize, and the one used, if any.
     pub auth_methods: Vec<String>,
+    /// Whether it takes MCP servers at an address, which is how it is handed the tools of its agent's connections.
+    pub takes_servers: bool,
     pub signed_in_with: Option<String>,
     /// It was started with no key (`Given::plan`): it is asked to take none, and runs on what it is signed in to.
     plan: bool,
@@ -186,9 +191,11 @@ impl Harness {
             someone_reads: false,
             answers: None,
             outside: None,
+            tools: None,
             clarifies: false,
             trace: false,
             auth_methods: Vec::new(),
+            takes_servers: false,
             reopens: None,
             signed_in_with: None,
             plan: given.plan,
@@ -439,6 +446,7 @@ impl Harness {
             "clientInfo": {"name": "harbor-runner", "title": "Harbor runner", "version": env!("CARGO_PKG_VERSION")},
         });
         let info = self.request("initialize", params, None).await?;
+        self.takes_servers = info["agentCapabilities"]["mcpCapabilities"]["http"] == true;
         self.auth_methods = info["authMethods"]
             .as_array()
             .into_iter()
@@ -470,7 +478,11 @@ impl Harness {
                 .with_context(|| format!("the harness did not take an API key (`{method}`)"))?;
             self.signed_in_with = Some(method);
         }
-        let servers: Vec<&Value> = self.outside.iter().map(|o| &o.server).collect();
+        // Harbor's own first, then its connections'. A session taken up again is given them anew: their addresses
+        // are not the ones it had.
+        let tools = self.tools.as_ref().map_or_else(|| json!([]), crate::tools::Tools::servers);
+        let own = self.outside.iter().map(|o| &o.server);
+        let servers: Vec<&Value> = own.chain(tools.as_array().into_iter().flatten()).collect();
         let servers = json!(servers);
         let mut reopened = None;
         if let (Some(method), Some(id)) = (self.reopens, earlier) {

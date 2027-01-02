@@ -1203,3 +1203,128 @@ async fn a_key_is_sent_to_a_computer_sealed() {
     let (_, _, err) = run(harbor(dir.path(), &set), "sk-mine\n").await;
     assert!(err.contains("too old to be sent a key"), "{err}");
 }
+
+/// A module that is an extension too: at `/mcp` it has a tool, for whoever has the key. It takes no token, and its one
+/// setting and one row are on its screen.
+async fn outside() -> String {
+    let mcp = async |headers: axum::http::HeaderMap, Json(b): Json<Value>| {
+        if headers.get("authorization").is_none_or(|a| a != "Bearer sk-mine") {
+            return Err(axum::http::StatusCode::UNAUTHORIZED);
+        }
+        let result = match b["method"].as_str().unwrap() {
+            "initialize" => json!({"protocolVersion": "2025-06-18", "serverInfo": {"name": "Stock room"}}),
+            "tools/list" => {
+                json!({"tools": [{"name": "find_part", "description": "Find a part.\nMore.", "inputSchema": {"type": "object"}}]})
+            }
+            _ => Value::Null,
+        };
+        Ok(Json(json!({"jsonrpc": "2.0", "id": b["id"], "result": result})))
+    };
+    let about = async || Json(json!({"title": "Notes", "asks": ["speak", "read"]}));
+    let screen = async |Json(b): Json<Value>| {
+        let rows = match b["action"].as_str() {
+            Some(_) => json!([]),
+            None => {
+                json!([{"id": "n1", "title": "Ann likes tea", "actions": [{"id": "forget", "title": "Forget", "asks": true}]}])
+            }
+        };
+        let tone = b["settings"]["tone"].as_str().unwrap_or("plain");
+        Json(json!({"blocks": [
+            {"type": "field", "setting": "tone", "title": "Tone", "value": tone},
+            {"type": "text", "text": format!("screen {}", b["at"].as_str().unwrap_or("one"))},
+            {"type": "list", "id": "notes", "title": "Notes", "empty": "None.", "rows": rows},
+        ]}))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/mcp", post(mcp))
+        .route("/v1/about", get(about))
+        .route("/v1/added", post(async || axum::http::StatusCode::FORBIDDEN))
+        .route("/v1/screen", post(screen))
+        .route("/v1/act", post(screen));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+/// `harbor identity`: who an agent is, read and changed by its owner, as in the app.
+#[tokio::test]
+async fn who_an_agent_is_is_read_and_changed() {
+    let org = TestServer::start().await.org("acme").await;
+    let fox = org.agent("fox").await;
+    let dir = signed_in(&org);
+    let said = async |args: &[&str], typed: &str, code: i32| {
+        let (ran, out, err) = run(harbor(dir.path(), args), typed).await;
+        assert_eq!(ran, Some(code), "{args:?}: {out}{err}");
+        (out, err)
+    };
+    said(&["identity", "fox", "Runs", "the shop."], "", 0).await;
+    assert_eq!(said(&["identity", "@fox"], "", 0).await.0, "Runs the shop.\n");
+    said(&["identity", "fox", "-"], "# Fox\n\nRuns the stock room.\n", 0).await;
+    assert_eq!(said(&["identity", "fox"], "", 0).await.0, "# Fox\n\nRuns the stock room.\n");
+    // Its runner is given the same.
+    let startup = org.runner.get(&format!("/v1/agents/{fox}/startup")).await.ok();
+    assert_eq!(startup["instructions"], "# Fox\n\nRuns the stock room.");
+
+    // A flag is a slip, and no identity, unless it is said to be a text.
+    for slip in ["--help", "--json", "-h"] {
+        said(&["identity", "fox", slip], "", 1).await;
+    }
+    assert!(said(&["identity", "fox"], "", 0).await.0.contains("stock room"));
+    said(&["identity", "fox", "--", "- Is brief.", "Runs the stock room."], "", 0).await;
+    assert_eq!(said(&["identity", "fox"], "", 0).await.0, "- Is brief. Runs the stock room.\n");
+
+    // A pipe with nothing in it is a slip, and an empty text is meant.
+    said(&["identity", "fox", "-"], "", 1).await;
+    assert!(said(&["identity", "fox"], "", 0).await.0.contains("stock room"));
+    said(&["identity", "fox", ""], "", 0).await;
+    assert!(said(&["identity", "fox"], "", 0).await.1.contains("none yet"));
+    said(&["identity", "nobody"], "", 1).await;
+}
+
+/// `harbor connection`: an extension with a key and a module are added, switched on and used, as in the app.
+#[tokio::test]
+async fn what_agents_are_given_from_outside_is_added_switched_on_and_used() {
+    let origin = outside().await;
+    let org = TestServer::calling(&origin).await.org("acme").await;
+    org.agent("fox").await;
+    let dir = signed_in(&org);
+    let said = async |args: &[&str], typed: &str, code: i32| {
+        let (ran, out, err) = run(harbor(dir.path(), args), typed).await;
+        assert_eq!(ran, Some(code), "{args:?}: {out}{err}");
+        assert!(!format!("{out}{err}").contains("sk-mine"), "{args:?}: {out}{err}");
+        format!("{out}{err}")
+    };
+    let mcp = format!("{origin}/mcp");
+    assert!(said(&["connections"], "", 0).await.contains("There are none here yet"));
+    said(&["connection", "add", "extension", "stock", &mcp], "", 1).await;
+    let added = said(&["connection", "add", "extension", "stock", &mcp, "--key"], "sk-mine\n", 0).await;
+    assert!(added.contains("find_part  Find a part.\n") && added.contains("added stock"), "{added}");
+
+    let add = ["connection", "add", "module", "notes", &origin];
+    assert!(said(&add, "", 1).await.contains("--yes agrees"), "nobody was asked");
+    let added = said(&[&add[..], &["--yes"]].concat(), "", 0).await;
+    assert!(added.contains("may read the conversations") && added.contains("harbor_s_"), "{added}");
+
+    said(&["connection", "on", "stock", "@fox"], "", 0).await;
+    said(&["connection", "on", "notes", "fox"], "", 0).await;
+    let all = said(&["connections"], "", 0).await;
+    assert!(all.contains("stock  extension  Stock room  on for @fox"), "{all}");
+    said(&["connection", "set", "notes", "fox", "tone", "dry"], "", 0).await;
+    let screen = said(&["connection", "show", "notes", "fox", "--at", "a b&c"], "", 0).await;
+    assert!(screen.contains("Tone: dry") && screen.contains("screen a b&c"), "{screen}");
+    assert!(screen.contains("Forget (cannot be taken back): press notes n1 forget --at 'a b&c'"), "{screen}");
+    // `true` is a word in a field, and a setting the screen does not have is none.
+    said(&["connection", "set", "notes", "fox", "tone", "true"], "", 0).await;
+    assert!(said(&["connection", "show", "notes", "fox"], "", 0).await.contains("Tone: true"));
+    said(&["connection", "set", "notes", "fox", "tome", "dry"], "", 1).await;
+    let press = ["connection", "press", "notes", "fox", "notes", "n1", "forget"];
+    assert!(said(&press, "", 1).await.contains("nothing was done"));
+    let after = said(&[&press[..], &["--yes"]].concat(), "", 0).await;
+    assert!(after.contains("None.") && !after.contains("tea"), "{after}");
+
+    said(&["connection", "off", "stock", "fox"], "", 0).await;
+    said(&["connection", "refresh", "notes"], "", 0).await;
+    said(&["connection", "remove", "stock"], "", 0).await;
+    assert!(!said(&["connections"], "", 0).await.contains("stock"));
+}

@@ -141,6 +141,7 @@ git diff | harbor ask fox "review this"       # what is piped in goes with the q
 harbor ask --json fox "..."                   # the reply as the switchboard has it; --no-wait prints the task's id
 harbor chat fox                               # one thing after another; Ctrl-C stops the agent, Ctrl-D leaves
 harbor group new launch fox bob               # a group; `say launch "@fox look?"` asks those it names, `log launch` reads it
+harbor connection add extension bookings https://tools.example/mcp   # tools for agents; `connection on bookings fox`
 harbor computer add shed                      # the line to run on another computer to make it yours
 harbor invite bob@example.com                 # on hosted Harbor they are mailed how to join
 ```

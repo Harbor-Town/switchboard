@@ -1516,6 +1516,82 @@ fn exe() -> std::path::PathBuf {
     harbor_sdk::testing::under_test("HARBOR_RUNNER", env!("CARGO_BIN_EXE_runner"))
 }
 
+/// An MCP server with one tool that says back what it was given. Gives its origin.
+async fn stock_room() -> String {
+    let answer = async |axum::Json(b): axum::Json<Value>| {
+        let result = match b["method"].as_str().unwrap() {
+            "initialize" => json!({"protocolVersion": "2025-06-18", "serverInfo": {"name": "stock"}}),
+            "tools/list" => json!({"tools": [{"name": "find_part", "inputSchema": {"type": "object"}}]}),
+            "tools/call" => {
+                let text = format!("12 of {}", b["params"]["arguments"]["name"].as_str().unwrap());
+                json!({"content": [{"type": "text", "text": text}]})
+            }
+            _ => Value::Null,
+        };
+        axum::Json(json!({"jsonrpc": "2.0", "id": b["id"], "result": result}))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/mcp", axum::routing::post(answer));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    origin
+}
+
+#[tokio::test]
+async fn an_agent_is_handed_the_tools_of_an_extension_that_is_on_for_it_and_calls_one() {
+    let origin = stock_room().await;
+    let org = TestServer::calling(&origin).await.org("acme").await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let dir = folder("tools", &org);
+    let runner = runner_with_settings(&org, &dir, json!({}), NO_SANDBOX);
+    let said = async |stream: &mut Stream, text: &str| ask_and_wait(&org, stream, &fox, text).await["text"].clone();
+    assert_eq!(said(&mut stream, "!tools").await, "tools: ");
+
+    let new = json!({"kind": "extension", "name": "stock-room", "url": format!("{origin}/mcp")});
+    org.me.post("/v1/connections", new).await.ok();
+    let switch = format!("/v1/agents/{fox}/connections/stock-room");
+    org.me.post(&switch, json!({"on": true})).await.ok();
+    assert_eq!(said(&mut stream, "!tools").await, "tools: stock-room.find_part", "from its next turn");
+    assert_eq!(said(&mut stream, r#"!tool stock-room find_part {"name":"chain"}"#).await, "it said 12 of chain");
+
+    // Where the runner allows its agents no tools, they are handed none.
+    config(&dir, &["set", "tools", "off"]);
+    assert_eq!(said(&mut stream, "!tools").await, "tools: ");
+    config(&dir, &["set", "tools", "on"]);
+    org.me.post(&switch, json!({"on": false})).await.ok();
+    assert_eq!(said(&mut stream, "!tools").await, "tools: ");
+    drop(runner);
+}
+
+/// Switching a connection on does not cost an agent its conversation, and a session taken up by a runner that was
+/// started again is handed the tools where they are now.
+#[tokio::test]
+async fn a_session_that_is_taken_up_again_has_the_tools_of_now() {
+    let origin = stock_room().await;
+    let org = TestServer::calling(&origin).await.org("acme").await;
+    let fox = org.agent("fox").await;
+    let mut stream = org.me.stream(None).await;
+    let dir = folder("tools-again", &org);
+    let run = || runner_with_settings_and(&org, &dir, json!({}), NO_SANDBOX, &[("MOCK_REMEMBERS", "resume")]);
+    let said = async |stream: &mut Stream, text: &str| {
+        ask_and_wait(&org, stream, &fox, text).await["text"].as_str().unwrap().to_owned()
+    };
+    let mut first = run();
+    assert!(said(&mut stream, "one").await.starts_with("Mock turn 1 "));
+
+    let new = json!({"kind": "extension", "name": "stock-room", "url": format!("{origin}/mcp")});
+    org.me.post("/v1/connections", new).await.ok();
+    org.me.post(&format!("/v1/agents/{fox}/connections/stock-room"), json!({"on": true})).await.ok();
+    assert_eq!(said(&mut stream, "!tools").await, "tools: stock-room.find_part");
+    assert!(said(&mut stream, "three").await.starts_with("Mock turn 3 "), "the conversation it had");
+
+    first.kill().await.unwrap();
+    let _again = run();
+    assert_eq!(said(&mut stream, r#"!tool stock-room find_part {"name":"chain"}"#).await, "it said 12 of chain");
+    assert!(said(&mut stream, "five").await.starts_with("Mock turn 5 "));
+}
+
 /// Its owner sends a key from somewhere else, sealed: the runner keeps it as if it had been given it there, says so, and
 /// an agent's next turn begins anew with it. One that was sealed to another runner is not taken.
 #[tokio::test]

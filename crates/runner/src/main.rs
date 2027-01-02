@@ -83,6 +83,7 @@ mod outside;
 mod procs;
 mod sandbox;
 mod signin;
+mod tools;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1245,6 +1246,8 @@ async fn turn(
             done => break done,
         }
     };
+    // What the agent's modules add to this turn. A switchboard that has none, or is older, says nothing of it.
+    let before = started.as_ref().map(added).unwrap_or_default();
     if let Err(e) = started {
         // The stop came after the check above but before the start: the switchboard refuses to start a task asked to
         // stop, and it is closed as though the stop had come first.
@@ -1270,8 +1273,9 @@ async fn turn(
     let shared = setup.shared.load(Ordering::Relaxed);
     let whose = keys::Shared { shared, stated: now.harness_key.as_deref().filter(|_| shared) };
     let began_with = format!(
-        "{cwd:?} {} {:?} {} {:?} {:?} {whose:?}",
+        "{cwd:?} {} {} {:?} {} {:?} {:?} {whose:?}",
         now.sandbox,
+        now.tools,
         // A harness keeps what it was always allowed for as long as its session lasts.
         now.approve(agent),
         now.harness,
@@ -1315,6 +1319,15 @@ async fn turn(
                 done.context("the harness did not answer initialize")??;
             }
             _ = asked_to_stop(stops, &job.task) => bail!("it was stopped while its harness was starting"),
+        }
+        // The tools of the agent's connections, where its runner allows it tools at all.
+        h.tools = if now.tools { tools::Tools::of(&startup, api, agent).await? } else { None };
+        if let Some(tools) = h.tools.take_if(|_| !h.takes_servers) {
+            let name = setup.name(agent);
+            say!(
+                "runner: @{name}'s program takes no MCP server at an address, so it goes without the tools of {}",
+                tools.names()
+            );
         }
         let earlier = memory.note().filter(|_| h.reopens.is_some());
         let fits = earlier.as_ref().filter(|note| note.fits(&cmd, cwd, shared));
@@ -1365,12 +1378,17 @@ async fn turn(
         } else {
             memory.forget();
         }
+        // What its modules say as a session begins. One taken up again is told it anew, as it may have changed.
+        preface.push_str(&added(&startup));
         if h.outside.is_some() {
             preface.push_str(&outside::told(cwd));
         }
         *session = Some(Session { harness: h, id, began_with, cmd, given, preface, afresh });
     }
     let Session { harness, id, cmd, given, preface, afresh, .. } = session.as_mut().unwrap();
+    if let Some(tools) = &harness.tools {
+        tools.turn(&job.task);
+    }
     // Each turn goes by what holds as it begins.
     harness.approve = now.approve(agent);
     let takes = setup.takes_answers.load(Ordering::Relaxed);
@@ -1380,7 +1398,7 @@ async fn turn(
     harness.someone_reads = job.by_person || harness.owner_reads;
     let (_answers, answers) = takes.then(|| Answers::of(&setup.answers, &job.task)).unzip();
     harness.answers = answers;
-    let prompt = format!("{preface}@{} says: {}", job.from, job.text);
+    let prompt = format!("{preface}{before}@{} says: {}", job.from, job.text);
 
     // While the harness works, pass on what it reports: text as deltas a few times a second, steps as they happen.
     // A step is stored, so one the switchboard is too busy for is sent again. A delta is not: it is only worth
@@ -1519,6 +1537,13 @@ fn signed_out(e: anyhow::Error, cmd: Option<&[String]>) -> anyhow::Error {
     }
 }
 
+/// What the agent's modules added to a reply of the switchboard's (`context`), as it goes before what the agent
+/// reads next: each text, then an empty line.
+fn added(reply: &Value) -> String {
+    let texts = reply["context"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str());
+    texts.map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("{t}\n\n")).collect()
+}
+
 /// The command for an agent's session: the harness its startup names, looked up among the known ones, or the
 /// runner's own. The name comes from the switchboard, so it is never run as a command.
 fn harness(startup: &Value, default: &[String]) -> Result<Vec<String>> {
@@ -1602,6 +1627,13 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[test]
+    fn what_connections_added_goes_before_the_message_each_with_an_empty_line_after() {
+        let reply = json!({"seq": 4, "context": [{"connection": "a", "text": " one \n"}, {"connection": "b", "text": ""}, {"connection": "c", "text": "two"}]});
+        assert_eq!(added(&reply), "one\n\ntwo\n\n");
+        assert_eq!(added(&json!({"seq": 4})), "", "an older switchboard, or no connection");
+    }
 
     fn args(line: &str) -> Args {
         Args(line.split_whitespace().map(str::to_owned).collect())

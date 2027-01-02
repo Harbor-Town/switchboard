@@ -17,7 +17,7 @@
 //!                          which is this program run as `mock-harness --sign-in`. `mock-key` is offered and is a key
 //!
 //! A message that begins with `!` is something to do on the machine, and the reply says how it went: `!cwd`,
-//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!mark PATH`, which makes a folder an application on a Mac, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, `!spawn`, which starts a child that outlives the turn and gives its pid, `!told`, which repeats all it was told, and `!die`, which gives its own and ends once the turn has.
+//! `!write PATH`, `!read PATH`, `!swap PATH`, which moves it away, `!mark PATH`, which makes a folder an application on a Mac, `!outside PATH`, which asks for it with the tool it was given for that, `!ask`, which asks a clarifying question, `!spawn`, which starts a child that outlives the turn and gives its pid, `!told`, which repeats all it was told, and `!die`, which gives its own and ends once the turn has, `!tools`, which lists the tools of the MCP servers it was given at an address, and `!tool SERVER TOOL JSON`, which calls one.
 
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -25,8 +25,40 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+/// Ask one of the session's MCP servers.
+fn mcp(server: &Value, method: &str, params: Value) -> Value {
+    let asked = async {
+        let mut ask = reqwest::Client::new().post(server["url"].as_str().unwrap());
+        for h in server["headers"].as_array().into_iter().flatten() {
+            ask = ask.header(h["name"].as_str().unwrap(), h["value"].as_str().unwrap());
+        }
+        let said = ask.json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).send().await;
+        said.unwrap().json::<Value>().await.unwrap()
+    };
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(asked)["result"].clone()
+}
+
+/// What `!tools` and `!tool` ask of the MCP servers.
+fn with_tools(what: &str, servers: &Value) -> Option<String> {
+    // Harbor's own is a program and has no address.
+    let servers: Vec<&Value> = servers.as_array()?.iter().filter(|s| s["url"].is_string()).collect();
+    if what == "!tools" {
+        let all = servers.iter().flat_map(|s| {
+            let tools = mcp(s, "tools/list", json!({}))["tools"].as_array().cloned().unwrap_or_default();
+            tools.into_iter().map(|t| format!("{}.{}", s["name"].as_str().unwrap(), t["name"].as_str().unwrap()))
+        });
+        return Some(format!("tools: {}", all.collect::<Vec<_>>().join(" ")));
+    }
+    let mut words = what.strip_prefix("!tool ")?.splitn(3, ' ');
+    let (server, tool, arguments) = (words.next()?, words.next()?, words.next().unwrap_or("{}"));
+    let server = servers.iter().find(|s| s["name"] == server)?;
+    let arguments: Value = serde_json::from_str(arguments).ok()?;
+    let said = mcp(server, "tools/call", json!({"name": tool, "arguments": arguments}));
+    Some(format!("it said {}", said["content"][0]["text"].as_str()?))
+}
+
 /// Do what a `!` message asks, and say how it went.
-fn act(what: &str, server: &Value) -> Option<String> {
+fn act(what: &str, servers: &Value) -> Option<String> {
     let (verb, path) = what.strip_prefix('!')?.split_once(' ').unwrap_or((&what[1..], ""));
     Some(match verb {
         "cwd" => format!("cwd {}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()),
@@ -38,7 +70,7 @@ fn act(what: &str, server: &Value) -> Option<String> {
             Ok(_) => format!("read {path}"),
             Err(e) => format!("could not read {path}: {:?}", e.kind()),
         },
-        "outside" => outside(server, path),
+        "outside" => outside(servers.as_array()?.iter().find(|s| s["name"] == "harbor")?, path),
         "swap" => match std::fs::rename(path, "was").or_else(|_| std::fs::rename(path, "/tmp/was")) {
             Ok(()) => format!("took away {path}"),
             Err(e) => format!("could not take away {path}: {:?}", e.kind()),
@@ -116,7 +148,7 @@ fn main() {
     let remembers = std::env::var("MOCK_REMEMBERS").unwrap_or_default();
     let kept = |id: &Value| format!("mock-session-{}", id.as_str().unwrap_or_default());
     let mut turns = 0;
-    let mut server = Value::Null;
+    let mut servers = json!([]);
     while let Ok(msg) = lines.recv() {
         let id = msg["id"].clone();
         let reply = |result: Value| send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -129,6 +161,7 @@ fn main() {
                 "agentCapabilities": {
                     "loadSession": remembers == "load",
                     "sessionCapabilities": if remembers == "resume" { json!({"resume": {}}) } else { json!({}) },
+                    "mcpCapabilities": {"http": true},
                 },
                 "agentInfo": {"name": "mock-harness", "title": "Mock harness", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": if sign_in.is_some() { json!([
@@ -149,7 +182,7 @@ fn main() {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Authentication required"}}),
             ),
             Some("session/new") => {
-                server = msg["params"]["mcpServers"][0].clone();
+                servers = msg["params"]["mcpServers"].clone();
                 let session = json!(format!("mock-{}", std::process::id()));
                 if !remembers.is_empty() {
                     std::fs::write(kept(&session), "0").unwrap();
@@ -161,7 +194,7 @@ fn main() {
                 match std::fs::read_to_string(kept(session)) {
                     Ok(had) => {
                         turns = had.parse().unwrap();
-                        server = msg["params"]["mcpServers"][0].clone();
+                        servers = msg["params"]["mcpServers"].clone();
                         if how == "session/load" {
                             send(
                                 json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update":
@@ -227,7 +260,10 @@ fn main() {
                 let said = answered
                     .map(|a| format!("told {}", a.get("result").unwrap_or(&a["error"]["code"])))
                     .or_else(|| last.ends_with("!told").then(|| text.to_owned()))
-                    .or_else(|| last.split_once(" says: ").and_then(|(_, what)| act(what, &server)))
+                    .or_else(|| {
+                        last.split_once(" says: ")
+                            .and_then(|(_, what)| with_tools(what, &servers).or_else(|| act(what, &servers)))
+                    })
                     .unwrap_or_else(|| format!("Mock turn {turns} (tool {allowed}). You said: {last}"));
                 'words: for (n, word) in said.split_inclusive(' ').enumerate() {
                     if cancelled {

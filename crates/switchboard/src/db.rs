@@ -76,6 +76,8 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("0017_only_own_gaps", include_str!("../../../migrations/0017_only_own_gaps.sql")),
     ("0018_task_answer", include_str!("../../../migrations/0018_task_answer.sql")),
     ("0019_runner_lock", include_str!("../../../migrations/0019_runner_lock.sql")),
+    ("0020_connections", include_str!("../../../migrations/0020_connections.sql")),
+    ("0021_connection_instructions", include_str!("../../../migrations/0021_connection_instructions.sql")),
 ];
 
 fn sha256(sql: &str) -> Vec<u8> {
@@ -525,6 +527,15 @@ impl Scope {
         self.stays.contains_key(&conversation)
     }
 
+    /// Whether any of these actors was ever in a conversation at the same time as any of those.
+    pub fn meets(&self, others: &Self) -> bool {
+        let before = |joined: i64, left: Option<i64>| left.is_none_or(|left| joined < left);
+        self.stays.iter().any(|(c, mine)| {
+            let theirs = others.stays.get(c).into_iter().flatten();
+            theirs.into_iter().any(|(j, l)| mine.iter().any(|(mj, ml)| before(*j, *ml) && before(*mj, *l)))
+        })
+    }
+
     /// The reading rule. Something passing has no seq (0) and is read by whoever is in the conversation now.
     pub fn reads(&self, conversation: Option<Uuid>, seq: i64, task_owner: Option<Uuid>) -> bool {
         let Some(conversation) = conversation else { return true };
@@ -593,6 +604,421 @@ pub async fn hosted(pool: &Pool, org: Uuid, runner: Uuid) -> Result<Vec<Uuid>, d
         .select(actor::id)
         .load(&mut c)
         .await
+}
+
+/// What an org's agents can be given from outside: an extension, which is an MCP server, or a module, which is a
+/// service that works with the org through this API. The server knows nothing of what either does.
+#[derive(Queryable, Selectable, Serialize, Clone, Debug)]
+#[diesel(table_name = connection)]
+pub struct Connection {
+    pub id: Uuid,
+    #[serde(skip)]
+    pub organization_id: Uuid,
+    pub kind: String,
+    pub name: String,
+    pub title: String,
+    /// Where it is asked, if it is (src/outside.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// What goes with each question. A module's is shown once, to the admin who set the address; an extension's is
+    /// the key it was added with, and is never shown.
+    #[serde(skip)]
+    pub secret: Option<String>,
+    /// What a module asked for and an admin agreed to: `speak`, `read`, `rest`.
+    pub asks: Vec<String>,
+    /// Its tools, each `{"name", "description", "inputSchema"}`.
+    pub tools: Value,
+    pub added_by: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<DateTime<Utc>>,
+}
+
+impl Connection {
+    pub fn is_module(&self) -> bool {
+        self.kind == "module"
+    }
+}
+
+/// A connection to be made.
+pub struct NewConnection<'a> {
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub title: &'a str,
+    pub url: Option<&'a str>,
+    pub secret: Option<&'a str>,
+    pub asks: &'a [String],
+    pub tools: &'a Value,
+    pub by: Uuid,
+}
+
+/// Keep the tools a connection has now. None if the org has no such connection that is not removed.
+pub async fn set_connection_tools(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+    tools: &Value,
+) -> Result<Option<Connection>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let set: Option<Connection> = diesel::update(connection::table)
+            .filter(connection::organization_id.eq(org))
+            .filter(connection::id.eq(id))
+            .filter(connection::removed_at.is_null())
+            .set(connection::tools.eq(tools))
+            .returning(Connection::as_returning())
+            .get_result(c)
+            .await
+            .optional()?;
+        if let Some(x) = &set {
+            let target = Some((x.kind.as_str(), Some(x.id), x.name.as_str()));
+            let detail = json!({"tools": x.tools.as_array().map_or(0, Vec::len)});
+            record(c, Entry { org: Some(org), action: "connection.tools_read", target, detail }).await?;
+        }
+        Ok(set)
+    })
+    .await
+}
+
+/// Say where a connection is asked, with the secret its questions carry, or with None that it is not asked. None if
+/// the org has no such connection that is not removed.
+pub async fn set_connection_address(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+    address: Option<(&str, &str)>,
+) -> Result<Option<Connection>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let set: Option<Connection> = diesel::update(connection::table)
+            .filter(connection::organization_id.eq(org))
+            .filter(connection::id.eq(id))
+            .filter(connection::kind.eq("module"))
+            .filter(connection::removed_at.is_null())
+            .set((connection::url.eq(address.map(|a| a.0)), connection::secret.eq(address.map(|a| a.1))))
+            .returning(Connection::as_returning())
+            .get_result(c)
+            .await
+            .optional()?;
+        if let Some(x) = &set {
+            let target = Some((x.kind.as_str(), Some(x.id), x.name.as_str()));
+            let detail = json!({"url": x.url});
+            record(c, Entry { org: Some(org), action: "connection.address_set", target, detail }).await?;
+        }
+        Ok(set)
+    })
+    .await
+}
+
+/// The connections that are on for an agent, by name.
+pub async fn connections_on(pool: &Pool, org: Uuid, agent: Uuid) -> Result<Vec<Connection>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    agent_connection::table
+        .inner_join(connection::table.on(connection::id.eq(agent_connection::connection_id)))
+        .inner_join(actor::table.on(actor::id.eq(agent_connection::actor_id)))
+        .filter(agent_connection::organization_id.eq(org))
+        .filter(agent_connection::actor_id.eq(agent))
+        .filter(agent_connection::enabled.eq(true))
+        .filter(connection::removed_at.is_null())
+        .filter(actor::removed_at.is_null())
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(OWNER_IS_HERE))
+        .select(Connection::as_select())
+        .order(connection::name)
+        .load(&mut c)
+        .await
+}
+
+/// Which agents each of an org's connections is on for.
+pub async fn on_for(pool: &Pool, org: Uuid) -> Result<Vec<(Uuid, Uuid)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    agent_connection::table
+        .inner_join(actor::table.on(actor::id.eq(agent_connection::actor_id)))
+        .filter(agent_connection::organization_id.eq(org))
+        .filter(agent_connection::enabled.eq(true))
+        .filter(actor::removed_at.is_null())
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(OWNER_IS_HERE))
+        .select((agent_connection::connection_id, agent_connection::actor_id))
+        .order(agent_connection::actor_id)
+        .load(&mut c)
+        .await
+}
+
+/// Add a connection to an org. None if one that is not removed already has the name.
+pub async fn create_connection(
+    pool: &Pool,
+    org: Uuid,
+    new: NewConnection<'_>,
+) -> Result<Option<Connection>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let made: Option<Connection> = diesel::insert_into(connection::table)
+            .values((
+                connection::id.eq(Uuid::now_v7()),
+                connection::organization_id.eq(org),
+                connection::kind.eq(new.kind),
+                connection::name.eq(new.name),
+                connection::title.eq(new.title),
+                connection::url.eq(new.url),
+                connection::secret.eq(new.secret),
+                connection::asks.eq(new.asks),
+                connection::tools.eq(new.tools),
+                connection::added_by.eq(new.by),
+            ))
+            .on_conflict_do_nothing()
+            .returning(Connection::as_returning())
+            .get_result(c)
+            .await
+            .optional()?;
+        if let Some(x) = &made {
+            let target = Some((x.kind.as_str(), Some(x.id), x.name.as_str()));
+            record(
+                c,
+                Entry {
+                    org: Some(org),
+                    action: "connection.made",
+                    target,
+                    detail: json!({"url": x.url, "asks": x.asks}),
+                },
+            )
+            .await?;
+        }
+        Ok(made)
+    })
+    .await
+}
+
+/// An org's connections that are not removed, by name.
+pub async fn connections(pool: &Pool, org: Uuid) -> Result<Vec<Connection>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    connection::table
+        .filter(connection::organization_id.eq(org))
+        .filter(connection::removed_at.is_null())
+        .order(connection::name)
+        .select(Connection::as_select())
+        .load(&mut c)
+        .await
+}
+
+pub async fn connection_by_id(pool: &Pool, org: Uuid, id: Uuid) -> Result<Option<Connection>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    connection::table
+        .filter(connection::organization_id.eq(org))
+        .filter(connection::id.eq(id))
+        .select(Connection::as_select())
+        .first(&mut c)
+        .await
+        .optional()
+}
+
+/// Remove a connection: every token of its is revoked, and it reads nothing more. Gives it and the tokens revoked,
+/// or None if the org has no such connection that is not already removed.
+///
+/// Its row is held first, as `store_token` holds it, so no token is made beside the removal and left working.
+pub async fn remove_connection(
+    pool: &Pool,
+    org: Uuid,
+    id: Uuid,
+) -> Result<Option<(Connection, Vec<Uuid>)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        if hold(c, org, Who::Service(id)).await? != Some(None) {
+            return Ok(None);
+        }
+        let gone: Connection = diesel::update(connection::table.filter(connection::id.eq(id)))
+            .set(connection::removed_at.eq(diesel::dsl::now))
+            .returning(Connection::as_returning())
+            .get_result(c)
+            .await?;
+        // What it was asked with goes now: nothing sends it again, and an extension's is a key to somewhere else. A
+        // module has an address and a secret, or neither.
+        let row = diesel::update(connection::table.filter(connection::id.eq(id)));
+        if gone.is_module() {
+            row.set((connection::url.eq(None::<String>), connection::secret.eq(None::<String>))).execute(c).await?;
+        } else {
+            row.set(connection::secret.eq(None::<String>)).execute(c).await?;
+        }
+        let revoked = revoke_tokens_of(c, org, Who::Service(id)).await?;
+        let target = Some((gone.kind.as_str(), Some(id), gone.name.as_str()));
+        let detail = json!({"tokens_revoked": revoked.len()});
+        record(c, Entry { org: Some(org), action: "connection.removed", target, detail }).await?;
+        Ok(Some((gone, revoked)))
+    })
+    .await
+}
+
+/// An agent whose owner was removed from the org is one no connection works for: its owner switched the connection
+/// on, and is no longer there to switch it off.
+const OWNER_IS_HERE: &str =
+    "EXISTS (SELECT 1 FROM actor owner WHERE owner.id = actor.owner_id AND owner.removed_at IS NULL)";
+
+/// What was posted at these seqs of an org: the conversation, and the owner of the task it was part of, if any.
+/// These are what the reading rule is asked about.
+pub async fn posted_at(
+    pool: &Pool,
+    org: Uuid,
+    seqs: &[i64],
+) -> Result<std::collections::HashMap<i64, (Option<Uuid>, Option<Uuid>)>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let rows: Vec<(i64, Option<Uuid>, Option<Uuid>)> = event::table
+        .left_join(task::table.on(task::id.nullable().eq(event::task_id)))
+        .filter(event::organization_id.eq(org))
+        .filter(event::seq.eq_any(seqs))
+        .select((event::seq, event::conversation_id, task::assignee_id.nullable()))
+        .load(&mut c)
+        .await?;
+    Ok(rows.into_iter().map(|(seq, conversation, owner)| (seq, (conversation, owner))).collect())
+}
+
+/// The agents a module is on for: whose eyes it reads with. None if it was not given leave to read, or once it is removed, and never an agent that
+/// was, or whose owner was.
+pub async fn served(pool: &Pool, org: Uuid, id: Uuid) -> Result<Vec<Uuid>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    agent_connection::table
+        .inner_join(connection::table.on(connection::id.eq(agent_connection::connection_id)))
+        .inner_join(actor::table.on(actor::id.eq(agent_connection::actor_id)))
+        .filter(agent_connection::organization_id.eq(org))
+        .filter(agent_connection::connection_id.eq(id))
+        .filter(agent_connection::enabled.eq(true))
+        .filter(connection::removed_at.is_null())
+        .filter(actor::removed_at.is_null())
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(OWNER_IS_HERE))
+        .filter(connection::asks.contains(vec!["read"]))
+        .select(agent_connection::actor_id)
+        .order(agent_connection::actor_id)
+        .load(&mut c)
+        .await
+}
+
+/// One agent's switch for one connection, as its owner and the connection see it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Switch {
+    pub agent: Uuid,
+    pub connection: String,
+    pub on: bool,
+    pub settings: Value,
+    pub updated_at: DateTime<Utc>,
+}
+
+type SwitchRow = (Uuid, String, bool, Value, DateTime<Utc>);
+
+fn switch((agent, connection, on, settings, updated_at): SwitchRow) -> Switch {
+    Switch { agent, connection, on, settings, updated_at }
+}
+
+/// The switches of one agent, or with `of` those of one connection that are on: the agents it works for.
+pub async fn switches(
+    pool: &Pool,
+    org: Uuid,
+    agent: Option<Uuid>,
+    of: Option<Uuid>,
+) -> Result<Vec<Switch>, diesel::result::Error> {
+    let mut c = pool.get().await.map_err(pool_error)?;
+    let mut q = agent_connection::table
+        .inner_join(connection::table.on(connection::id.eq(agent_connection::connection_id)))
+        .inner_join(actor::table.on(actor::id.eq(agent_connection::actor_id)))
+        .filter(agent_connection::organization_id.eq(org))
+        .filter(connection::removed_at.is_null())
+        .filter(actor::removed_at.is_null())
+        .select((
+            agent_connection::actor_id,
+            connection::name,
+            agent_connection::enabled,
+            agent_connection::settings,
+            agent_connection::updated_at,
+        ))
+        .order((connection::name, agent_connection::actor_id))
+        .into_boxed();
+    if let Some(agent) = agent {
+        q = q.filter(agent_connection::actor_id.eq(agent));
+    }
+    if let Some(of) = of {
+        q = q
+            .filter(agent_connection::connection_id.eq(of))
+            .filter(agent_connection::enabled.eq(true))
+            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(OWNER_IS_HERE));
+    }
+    Ok(q.load::<SwitchRow>(&mut c).await?.into_iter().map(switch).collect())
+}
+
+/// What became of a switch that was to be set.
+pub enum Switched {
+    Set(Switch),
+    /// The org has no agent with that id that this person owns.
+    NotTheirs,
+    /// The org has no connection of that name.
+    NoConnection,
+}
+
+/// What `set_switch` is asked: the agent, the person asking, its owner if it has to be theirs (an admin switching
+/// another's agent off names none), the connection's name, and the switch.
+pub struct SetSwitch<'a> {
+    pub agent: Uuid,
+    pub by: Uuid,
+    pub owner: Option<Uuid>,
+    pub name: &'a str,
+    pub on: bool,
+    pub settings: Option<&'a Value>,
+}
+
+/// Switch a connection on or off for an agent, by its owner. Without `settings` they stay as they were. The agent is
+/// logged as changed, so its runner starts its next turn in a new session and the connection's stream reads its
+/// stays again.
+pub async fn set_switch(pool: &Pool, org: Uuid, set: SetSwitch<'_>) -> Result<Switched, diesel::result::Error> {
+    let SetSwitch { agent, by, owner, name, on, settings } = set;
+    let mut c = pool.get().await.map_err(pool_error)?;
+    c.transaction(async |c| {
+        let seq = next_seq(c, org).await?;
+        let theirs: Option<Actor> = actor::table
+            .filter(actor::organization_id.eq(org))
+            .filter(actor::id.eq(agent))
+            .filter(actor::kind.eq("agent"))
+            .filter(actor::removed_at.is_null())
+            .select(Actor::as_select())
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional()?;
+        // With an owner named, the agent has to be that person's still: it can be handed on between the check that
+        // let the caller in and here.
+        let Some(theirs) = theirs.filter(|a| owner.is_none() || a.owner_id == owner) else {
+            return Ok(Switched::NotTheirs);
+        };
+        let found: Option<Uuid> = connection::table
+            .filter(connection::organization_id.eq(org))
+            .filter(connection::name.eq(name))
+            .filter(connection::removed_at.is_null())
+            .select(connection::id)
+            .for_key_share()
+            .first(c)
+            .await
+            .optional()?;
+        let Some(found) = found else { return Ok(Switched::NoConnection) };
+        let (enabled, kept, updated_at): (bool, Value, DateTime<Utc>) = diesel::insert_into(agent_connection::table)
+            .values((
+                agent_connection::id.eq(Uuid::now_v7()),
+                agent_connection::organization_id.eq(org),
+                agent_connection::connection_id.eq(found),
+                agent_connection::actor_id.eq(agent),
+                agent_connection::enabled.eq(on),
+                agent_connection::settings.eq(settings.cloned().unwrap_or_else(|| json!({}))),
+            ))
+            .on_conflict((agent_connection::connection_id, agent_connection::actor_id))
+            .do_update()
+            .set((
+                agent_connection::enabled.eq(on),
+                settings.map(|s| agent_connection::settings.eq(s.clone())),
+                agent_connection::updated_at.eq(diesel::dsl::now),
+            ))
+            .returning((agent_connection::enabled, agent_connection::settings, agent_connection::updated_at))
+            .get_result(c)
+            .await?;
+        logged(c, seq, by, &theirs).await?;
+        let target = Some(("agent", Some(agent), theirs.handle.as_str()));
+        let detail = json!({"connection": name, "on": on});
+        record(c, Entry { org: Some(org), action: "agent.connection_set", target, detail }).await?;
+        Ok(Switched::Set(Switch { agent, connection: name.to_owned(), on: enabled, settings: kept, updated_at }))
+    })
+    .await
 }
 
 /// Tasks that are not closed, oldest first, that `actors` may know of: those one of them owns, and those in a
@@ -2657,6 +3083,7 @@ async fn revoke_tokens_of(c: &mut AsyncPgConnection, org: Uuid, who: Who) -> Res
     match who {
         Who::Person(a) => its = its.filter(token::person_id.eq(a)),
         Who::Runner(r) => its = its.filter(token::runner_id.eq(r)),
+        Who::Service(x) => its = its.filter(token::connection_id.eq(x)),
     }
     let revoked: Vec<Uuid> =
         its.set(token::revoked_at.eq(diesel::dsl::now)).returning(token::id).get_results(c).await?;
@@ -2700,10 +3127,7 @@ pub async fn revoke_all_tokens(pool: &Pool, org: Uuid, who: Who) -> Result<Vec<U
                 .filter(enrolment::used_at.is_null());
             withdrawn = diesel::delete(waiting).execute(c).await?;
         }
-        let (kind, id) = match who {
-            Who::Person(a) => ("person", a),
-            Who::Runner(r) => ("runner", r),
-        };
+        let (kind, id) = who.kind();
         let detail = json!({"tokens_revoked": revoked.len(), "enrolments_withdrawn": withdrawn});
         record(c, Entry { org: Some(org), action: "tokens.revoked_all", target: Some((kind, Some(id), "")), detail })
             .await?;
@@ -3092,6 +3516,8 @@ pub async fn delete_org(pool: &Pool, org: Uuid) -> Result<Deleted, diesel::resul
                   c AS (DELETE FROM conversation_member WHERE organization_id = $1), \
                   d AS (DELETE FROM conversation WHERE organization_id = $1), \
                   e AS (DELETE FROM token WHERE organization_id = $1), \
+                  x AS (DELETE FROM agent_connection WHERE organization_id = $1), \
+                  y AS (DELETE FROM connection WHERE organization_id = $1), \
                   f AS (DELETE FROM enrolment WHERE organization_id = $1), \
                   g AS (DELETE FROM invite WHERE organization_id = $1), \
                   h AS (DELETE FROM allowed_email WHERE organization_id = $1), \
@@ -3142,18 +3568,30 @@ async fn room(
     Ok(())
 }
 
-/// Who holds a token, and so who is calling: a person or a runner, of the token's org.
+/// Who holds a token, and so who is calling: a person, a runner or a connection, of the token's org.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Who {
     Person(Uuid),
     Runner(Uuid),
+    /// An outside service an org's admin named (see `Connection`). It reads as the agents it is on for.
+    Service(Uuid),
 }
 
 impl Who {
-    fn columns(self) -> (Option<Uuid>, Option<Uuid>) {
+    fn columns(self) -> (Option<Uuid>, Option<Uuid>, Option<Uuid>) {
         match self {
-            Who::Person(a) => (Some(a), None),
-            Who::Runner(r) => (None, Some(r)),
+            Who::Person(a) => (Some(a), None, None),
+            Who::Runner(r) => (None, Some(r), None),
+            Who::Service(x) => (None, None, Some(x)),
+        }
+    }
+
+    /// What the audit log calls this kind of holder.
+    pub fn kind(self) -> (&'static str, Uuid) {
+        match self {
+            Who::Person(a) => ("person", a),
+            Who::Runner(r) => ("runner", r),
+            Who::Service(x) => ("module", x),
         }
     }
 }
@@ -3169,6 +3607,8 @@ pub struct Token {
     pub person_id: Option<Uuid>,
     #[serde(rename = "runner", skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<Uuid>,
+    #[serde(rename = "connection", skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
     pub label: String,
     /// How the secret ends, to tell tokens apart. None for one made before this was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3180,9 +3620,10 @@ pub struct Token {
 
 impl Token {
     pub fn holder(&self) -> Option<Who> {
-        match (self.person_id, self.runner_id) {
-            (Some(a), None) => Some(Who::Person(a)),
-            (None, Some(r)) => Some(Who::Runner(r)),
+        match (self.person_id, self.runner_id, self.connection_id) {
+            (Some(a), None, None) => Some(Who::Person(a)),
+            (None, Some(r), None) => Some(Who::Runner(r)),
+            (None, None, Some(x)) => Some(Who::Service(x)),
             _ => None,
         }
     }
@@ -3223,6 +3664,14 @@ async fn hold(
             .first(c)
             .await
             .optional(),
+        Who::Service(id) => connection::table
+            .filter(connection::organization_id.eq(org))
+            .filter(connection::id.eq(id))
+            .select(connection::removed_at)
+            .for_no_key_update()
+            .first(c)
+            .await
+            .optional(),
     }
 }
 
@@ -3245,7 +3694,7 @@ pub async fn store_token(
     by: Option<(Who, Uuid)>,
 ) -> Result<Stored, diesel::result::Error> {
     let mut c = pool.get().await.map_err(pool_error)?;
-    let (person, runner) = who.columns();
+    let (person, runner, service) = who.columns();
     c.transaction(async |c| {
         // The caller's row first, then whether the token they came with still works. `revoke_all_tokens` holds the
         // same row while it revokes, so a token asked for beside it is either made before, and revoked with the
@@ -3277,6 +3726,7 @@ pub async fn store_token(
             match who {
                 Who::Person(a) => working = working.filter(token::person_id.eq(a)),
                 Who::Runner(r) => working = working.filter(token::runner_id.eq(r)),
+                Who::Service(x) => working = working.filter(token::connection_id.eq(x)),
             }
             if working.count().get_result::<i64>(c).await? >= at_most {
                 return Ok(Stored::Full);
@@ -3289,6 +3739,7 @@ pub async fn store_token(
                 token::organization_id.eq(org),
                 token::person_id.eq(person),
                 token::runner_id.eq(runner),
+                token::connection_id.eq(service),
                 token::label.eq(label),
                 token::last_six.eq(last_six),
                 token::expires_at.eq(expires_at),
@@ -3315,6 +3766,7 @@ fn token_for(t: &Token) -> Value {
     match t.holder() {
         Some(Who::Person(a)) => json!({"kind": "person", "id": a}),
         Some(Who::Runner(r)) => json!({"kind": "runner", "id": r}),
+        Some(Who::Service(x)) => json!({"kind": "module", "id": x}),
         None => Value::Null,
     }
 }
@@ -3386,6 +3838,8 @@ pub async fn proved_at(pool: &Pool, who: Who) -> Result<Option<DateTime<Utc>>, d
     let (whose, id) = match who {
         Who::Person(id) => ("$1", id),
         Who::Runner(id) => ("(SELECT owner_id FROM runner WHERE id = $1 AND deleted_at IS NULL)", id),
+        // No person answers for a connection: its token is not held to the issuer's word (see `App::check`).
+        Who::Service(_) => return Ok(None),
     };
     let found: Option<ProvedAt> = diesel::sql_query(format!(
         "SELECT p.at FROM actor a JOIN proof p ON p.subject = a.subject \
@@ -3429,6 +3883,7 @@ pub async fn tokens(pool: &Pool, org: Uuid, who: Option<Who>) -> Result<Vec<Toke
     match who {
         Some(Who::Person(a)) => q = q.filter(token::person_id.eq(a)),
         Some(Who::Runner(r)) => q = q.filter(token::runner_id.eq(r)),
+        Some(Who::Service(x)) => q = q.filter(token::connection_id.eq(x)),
         None => {}
     }
     q.order(token::id.desc()).select(Token::as_select()).load(&mut c).await
@@ -3458,6 +3913,7 @@ pub async fn revoke_token(
         match who {
             Some(Who::Person(a)) => q = q.filter(token::person_id.eq(a)),
             Some(Who::Runner(r)) => q = q.filter(token::runner_id.eq(r)),
+            Some(Who::Service(x)) => q = q.filter(token::connection_id.eq(x)),
             None => {}
         }
         let Some(t) = q

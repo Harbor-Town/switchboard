@@ -10,10 +10,13 @@ pub mod hub;
 #[cfg(feature = "testing")]
 pub mod issuer;
 pub mod limit;
+pub mod mcp;
 pub mod metrics;
 pub mod oidc;
+pub mod outside;
 pub mod postgres;
 pub mod schema;
+pub mod screen;
 pub mod telemetry;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -52,6 +55,8 @@ pub struct Config {
     pub audit: audit_out::Out,
     /// Whether a usage report goes to the server's makers once a day (src/telemetry.rs). Off by default.
     pub telemetry: telemetry::Usage,
+    /// The origins a connection may be asked at (src/outside.rs). None by default: no connection is ever called.
+    pub connection_origins: Vec<String>,
 }
 
 /// Who is calling. A token belongs to one org, and to either a person or a runner.
@@ -68,6 +73,16 @@ pub struct Principal {
     pub good_until: DateTime<Utc>,
 }
 
+/// Whether a string or a key anywhere in this holds a NUL, which the database cannot keep.
+pub(crate) fn has_nul(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => s.contains('\0'),
+        serde_json::Value::Array(a) => a.iter().any(has_nul),
+        serde_json::Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
+    }
+}
+
 /// An org's people and agents, by id. Small, read on every post, so it is kept in memory. It is kept until an actor
 /// of the org changes: every change is announced to every instance (see `logged` in db.rs), which then drops it.
 pub struct Directory {
@@ -82,6 +97,8 @@ pub struct App {
     /// The issuer this server trusts, if it is set to trust one.
     pub oidc: Option<oidc::Oidc>,
     pub allowed_origins: Vec<String>,
+    /// The origins whoever runs this server lets it ask a connection at (src/outside.rs).
+    pub connection_origins: Vec<String>,
     /// Whether this server sends usage reports (src/telemetry.rs). Anyone may ask: `GET /v1/version` says.
     pub telemetry: bool,
     /// What is counted for whoever runs this server (src/metrics.rs).
@@ -175,13 +192,14 @@ pub fn hash_token(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-/// A new token for this holder: 256 random bits after a prefix that says whose it is, `harbor_p_` for a person and
-/// `harbor_r_` for a runner. The prefix is for whoever finds one, a person or a secret scanner, to know what it is.
+/// A new token for this holder: 256 random bits after a prefix that says whose it is, `harbor_p_` for a person,
+/// `harbor_r_` for a runner and `harbor_s_` for a connection, which is a service. The prefix is for whoever finds one, a person or a secret scanner, to know what it is.
 /// The server never reads it: who a token is for is what was stored with its hash.
 pub fn new_token(who: Who) -> String {
     let prefix = match who {
         Who::Person(_) => "harbor_p_",
         Who::Runner(_) => "harbor_r_",
+        Who::Service(_) => "harbor_s_",
     };
     format!("{prefix}{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -191,7 +209,8 @@ pub fn new_token(who: Who) -> String {
 /// else is looked up.
 fn token_shaped(token: &str) -> bool {
     let Some(rest) = token.strip_prefix("harbor_") else { return false };
-    let hex = rest.strip_prefix("p_").or_else(|| rest.strip_prefix("r_")).unwrap_or(rest);
+    let hex =
+        rest.strip_prefix("p_").or_else(|| rest.strip_prefix("r_")).or_else(|| rest.strip_prefix("s_")).unwrap_or(rest);
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -228,7 +247,8 @@ impl App {
         let now = Instant::now();
         let allowed = match p.who {
             Who::Person(id) => self.people.take(id, now),
-            Who::Runner(id) => self.runners.take(id, now),
+            // A service is a program, as a runner is, and is given a runner's allowance.
+            Who::Runner(id) | Who::Service(id) => self.runners.take(id, now),
         };
         if !allowed {
             return Err(too_many("too many requests"));
@@ -331,24 +351,28 @@ impl App {
         match db::ends_at(&self.pool, t.organization_id).await? {
             Some(at) if at <= Utc::now() => {
                 return lapse(match who {
-                    Who::Person(_) => ENDED,
+                    Who::Person(_) | Who::Service(_) => ENDED,
                     Who::Runner(_) => ENDED_FOR_RUNNERS,
                 });
             }
             Some(at) => good_until = good_until.min(at),
             None => {}
         }
-        if let Some(sessions) = self.oidc.as_ref().and_then(|o| o.cfg.sessions) {
+        // A connection's token is not held to the issuer's word: no person answers for it. An org's admin made it,
+        // and can revoke it or remove the connection.
+        if let Some(sessions) = self.oidc.as_ref().and_then(|o| o.cfg.sessions)
+            && !matches!(who, Who::Service(_))
+        {
             let length = match who {
                 Who::Person(_) => sessions.people,
-                Who::Runner(_) => sessions.runners,
+                Who::Runner(_) | Who::Service(_) => sessions.runners,
             };
             match db::proved_at(&self.pool, who).await?.map(|at| at + length) {
                 Some(until) if until > Utc::now() => good_until = good_until.min(until),
                 _ => {
                     return lapse(match who {
                         Who::Person(_) => NO_PROOF,
-                        Who::Runner(_) => NO_OWNERS_PROOF,
+                        Who::Runner(_) | Who::Service(_) => NO_OWNERS_PROOF,
                     });
                 }
             }
@@ -562,6 +586,7 @@ impl App {
             admin_token,
             oidc: None,
             allowed_origins: Vec::new(),
+            connection_origins: Vec::new(),
             telemetry: false,
             metrics: metrics::Metrics::default(),
             tokens: Mutex::default(),
@@ -614,6 +639,7 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
     let mut app = App::new(pool, cfg.pool, cfg.admin_token, cfg.limits);
     app.oidc = cfg.oidc.map(oidc::Oidc::new);
     app.allowed_origins = cfg.allowed_origins;
+    app.connection_origins = cfg.connection_origins;
     app.telemetry = cfg.telemetry.on;
     app.metrics.database = Some((cfg.database_url.clone(), cfg.database_tls.clone()));
     let app = Arc::new(app);

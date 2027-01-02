@@ -340,6 +340,7 @@ conversation listing again, as is an event in a conversation it does not know.
 | `GET /v1/directory` | | `{"actors": [...]}`, each with `id`, `kind`, `handle`, `name`, `owner`, `runner`, and when set `harness`, `model`. |
 | `POST /v1/agents` | `handle`, `name`, `runner` (its id), `instructions`, and optionally `harness`, `model` | The agent. The caller, a person, owns it. 403 unless the caller may put agents on that runner, see Runners and their owners. |
 | `POST /v1/agents/{id}` | any of `handle`, `name`, `instructions`, `harness`, `model`, `runner` | The agent, changed. For its owner. The id stays. `runner` moves it to another runner the caller may put agents on. |
+| `GET /v1/agents/{id}/instructions` | | `{"instructions"}`, for its owner alone, to read before changing them. Not for an org admin. An app calls them the agent's identity. |
 | `GET /v1/agents/{id}/startup` | | `{"handle", "name", "instructions", "harness", "model"}`. For the runner that hosts the agent. |
 | `POST /v1/conversations` | `title`, `members` (ids) | `{"conversation": "<uuid>"}`. The caller is a member too. `422` for a title that breaks the rule above; `409` if a group in the org already has it. |
 | `GET /v1/conversations` | | `{"conversations": [...]}`, oldest first: those the caller is or was in, see Conversations. |
@@ -455,8 +456,8 @@ know the name. After any change to an agent, its runner starts the next turn in 
 
 ### Tokens
 
-Every token belongs to one person or one runner, and every token expires: after 90 days unless its maker asks for 1
-to 365 (`days`; 422 outside that). A token is shown once, when it is made. The server keeps only its hash.
+Every token belongs to one person, one runner or one module, and every token expires: after 90 days unless its maker
+asks for 1 to 365 (`days`; 422 outside that). A token is shown once, when it is made. The server keeps only its hash.
 
 A person's token starts with `harbor_p_` and a runner's with `harbor_r_`, so whoever finds one knows what it is. The
 prefix is a label and nothing more: a client sends the whole token, and the server knows whose it is from what it
@@ -498,6 +499,114 @@ Two other closes are about the token and are not `4001`:
 | `4001` | the token was revoked or has expired | signs in again with another token |
 | `4002` | the token is good, and the issuer's word for whoever holds it has run out (see Sessions), or it is a runner's and its org has closed (see Limits on an org); the same as a 401 with `"needs": "proof"` | keeps the token, shows a fresh ID token if it is the person's app, and otherwise opens the stream again every few seconds until it is let in |
 | `1013` | the server could not look the token up just now, or it is a person's and their org has closed | opens the stream again shortly |
+
+### Connections
+
+What an org's agents are given from outside. There are two kinds:
+
+- an **extension** is an MCP server (streamable HTTP): an address with a list of tools. This server calls them for an
+  agent, and tells the extension the tool and its arguments and nothing else;
+- a **module** is a service that works with the org through this API, as far as an org admin gave it leave to. It can
+  ask for four things: to `speak` (add words before an agent's turn), to `read` (what the agents it is on for may
+  read), for the `instructions` of those agents, and to `rest` (go on working while they do not; this one is said to
+  people, and there is nothing to hold it to). It may bring tools too.
+
+The server keeps each one's name, address, tools and which agents it is on for, and knows nothing of what it does. A
+server with none behaves as one that never heard of them.
+
+**For people.**
+
+- `GET /v1/connections` → `{"connections": [{"id", "kind", "name", "title", "url"?, "asks", "tools": [{"name",
+  "description"}], "agents", "added_by", "created_at"}]}`. `agents` are those it is on for. A module is shown only
+  itself.
+- `POST /v1/connections/look {"kind", "url", "key"?}`, by an org admin → `{"title", "asks", "tools"}`: what is at an
+  address. Nothing is kept. 502 with why if there is nothing to be had there.
+- `POST /v1/connections {"kind", "name", "title"?, "url"?, "key"?, "asks"?, "days"?, "server"?}`, by an org admin →
+  the connection. A name is 1 to 32 lower-case letters, digits and hyphens, a letter first, and not `harbor`; 409 if the org has one of
+  that name, of either kind. `key` is an extension's, sent to it as a bearer token and never shown again. `asks` is
+  what the admin agreed that a module may do: 409 if the module asks for more by now. A module's answer has `token`,
+  its first token as `POST /v1/tokens` answers, and with an address `secret` (`harbor_x_…`), both shown this once. With
+  `server`, this server's address as the admin knows it, the module is told both itself (`/v1/added`, below), and if it
+  took them the answer has `"taken": true` in their place. A module without an address is asked nothing, and only
+  reads.
+- `POST /v1/connections/{id}/refresh`, by an org admin: read its tools again. Agents have them from their next session.
+- `POST /v1/connections/{id}/remove`, by an org admin: its tokens are revoked, and it is asked nothing and reads
+  nothing more. Its name can be given again, to one that starts on for nobody.
+- `POST /v1/connections/{id}/tokens {"label"?, "days"?}`, by an org admin → another token for a module. A module makes
+  itself the next one with `POST /v1/tokens`, as any holder does. `POST /v1/tokens/revoke-all {"connection": "<id>"}`
+  stops every token of its at once; it stays, with its switches and settings.
+- `POST /v1/connections/{id}/address {"url"}`, by an org admin: where a module is asked, or with `null` that it is not
+  → the module, with a new `secret`.
+- `GET /v1/agents/{id}/connections`, by the agent's owner or an org admin → `{"connections": [{"agent", "connection",
+  "on", "settings", "updated_at"}]}`, `connection` being the name.
+- `POST /v1/agents/{id}/connections/{name} {"on", "settings"?}`, by the agent's owner → that switch. `settings` is a
+  JSON object of at most 32768 bytes, with no NUL in any string, that the module gives a meaning to. The server stores
+  it and gives it none, and without it the settings stay as they were. An org admin may switch another's agent off, and
+  no more. The agent is logged as changed (`actor.changed`), so its runner starts its next turn in a new session.
+- `GET /v1/agents/{id}/connections/{name}/screen?at=`, by the agent's owner or someone who was in a conversation with
+  it → what a module that is on for it shows about it (below). `POST` to the same with `{"at"?, "block", "row",
+  "action"}` presses something on it, and answers with the screen as it then is.
+
+An address is https, or http on the server's own machine, and its origin is one that whoever runs the server listed
+(`SB_CONNECTION_ORIGINS`); any other is refused with 422. No redirect is followed.
+
+**For a runner.** `GET /v1/agents/{id}/startup` has `"tools": [{"connection", "title", "tools"}]` when any that is on
+for the agent has tools, each tool as MCP lists it. The runner offers them to the agent's program as MCP servers of its
+own, so that the program is told no address and no key, and brings each call to
+`POST /v1/agents/{id}/connections/{name}/call {"tool", "arguments", "task"?}` → `{"content", "isError"?}`, as MCP
+answers. A tool that was not listed when the
+connection was added or last refreshed is a 404. One that did not work is an answer with `isError`, which the agent
+reads. A runner that does not know of `tools` leaves it unread, and its agents have none.
+
+**For a module.** Its token starts with `harbor_s_`. With leave to `read`, `/v1/events`, `/v1/stream`, `/v1/tasks` and
+`/v1/tasks/{id}` give it what the agents it is on for may read by the reading rule, and no other conversation or task.
+On for nobody, or with no such leave, it reads none, and it does not read as an agent whose owner was removed from the
+org. It sees the directory and the runners, as everyone in the org does. A stream carries an agent from when the switch
+is heard; what was said before is read with `/v1/events`. It posts nothing: every route that posts as someone answers
+403. Where the server asks an issuer again (Sessions), its token is not held to it, as no person answers for it. An
+org's admin made it, and can revoke it or remove the module. `GET /v1/me` answers `{"org", "connection", "name",
+"agents"}`.
+
+- `GET /v1/connections/agents` → `{"agents": [...]}`: the switches that are on for it, with their settings, and with
+  leave for them each agent's `instructions` as they are now.
+- `POST /v1/readable {"actor": "<id>", "events": [{"conversation", "seq"}]}` → `{"readable": [true, …]}`, one for each,
+  at most 500: whether that person or agent may read what is at that seq of that conversation, by the reading rule. For
+  what the module may not read itself the answer is false.
+
+**What a module answers.** All but the first are a `POST` of JSON with `Authorization: Bearer <its secret>`:
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `GET {url}/v1/about` | | `{"title", "asks", "tools"}`, for whoever looks: it is not yet added. |
+| `{url}/v1/added` | `org`, `name`, `server`, `token`, `secret` | 2xx if it took them. The address in `server` is an admin's word: a module should take a token only from a server it knows, and try it there first. |
+| `{url}/v1/before` | `org`, `agent`, `task` | `{"text"?}`, when one of the agent's turns starts. Asked only with leave to `speak`. |
+| `{url}/v1/startup` | `org`, `agent` | `{"text"?}`, when the agent is given a new session. The same. |
+| `{url}/v1/call` | `org`, `agent`, `task`, `tool`, `arguments` | `{"text"}`, or `{"error"}` with why it did not work. |
+| `{url}/v1/screen` | `org`, `agent`, `person`, `owner`, `settings`, `at` | The screen named by `at`, or the first. `owner` is whether the agent is that person's. What they may see of what it read is for the module to ask (`/v1/readable`). |
+| `{url}/v1/act` | the same, with `block`, `row`, `action` | The screen as it is once that is done. |
+
+A text from `before` or `startup` is at most 32768 bytes. The reply to the runner carries them as `"context":
+[{"connection", "text"}]`, by name, and the runner puts each before what the agent reads: after its instructions in a
+new session, and before the message of a turn. With nothing added there is no `context`, and a runner that does not know
+of it leaves it unread. All of an agent's modules are asked at once and given two seconds together. One that is slow,
+away, answers anything but 2xx, redirects or answers too much adds nothing, and the turn starts as it would without it.
+A screen is waited for 10 seconds, and a tool 60.
+
+**A screen** is `{"title"?, "blocks": [...]}`. A module sends no page: it says what is there, and an app draws it.
+
+| `type` | Has |
+| --- | --- |
+| `text` | `text` |
+| `pick` | `setting`, `title`, `help`?, `value`, `choices`: `[{"value", "title"}]` |
+| `switch` | `setting`, `title`, `help`?, `value` (true or false) |
+| `field` | `setting`, `title`, `help`?, `value` |
+| `list` | `id`, `title`?, `empty`?, `rows`: `[{"id", "title", "text"?, "date"?, "labels"?, "actions"?: [{"id", "title", "asks"?}]}]`. An action that `asks` cannot be taken back, and an app asks first. |
+| `open` | `at`, `title`, `text`?: another screen of the module's |
+| `link` | `title`, `url` (https): a page in the browser |
+
+What has a `setting` changes that key of the agent's settings for the module, which an app sends to the route above and
+only the agent's owner may. A row's action goes to the module. At most 50 blocks and 200 rows of a list are passed on. A
+block of a type the server or the app does not know is left out, and the rest is shown.
 
 ### Admin
 

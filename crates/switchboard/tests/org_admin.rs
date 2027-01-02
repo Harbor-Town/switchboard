@@ -24,6 +24,8 @@ async fn lived_in(org: &Org) {
     org.me.post("/v1/conversations", json!({"title": "plans", "members": [fox]})).await.ok();
     org.me.post("/v1/invites", json!({"email": "ann@example.test"})).await.ok();
     org.me.post("/v1/enrolments", json!({"name": "laptop"})).await.ok();
+    org.me.post("/v1/connections", json!({"kind": "module", "name": "notes"})).await.ok();
+    org.me.post(&format!("/v1/agents/{fox}/connections/notes"), json!({"on": true})).await.ok();
     assert_eq!(org.task(&task).await["state"], "open");
     // Two that take an issuer to come about.
     let mut c = org.server.pool().get().await.unwrap();
