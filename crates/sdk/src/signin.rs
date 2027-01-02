@@ -124,6 +124,14 @@ pub fn is_harbors(url: &str) -> bool {
         .is_some_and(|h| h == "harbor.town" || h.ends_with(".harbor.town"))
 }
 
+/// The site of this switchboard, if it is hosted Harbor's: `switchboard.dev.harbor.town` is dev's, and its site is
+/// `dev.harbor.town`.
+pub fn site_of(switchboard: &str) -> Option<String> {
+    let url = reqwest::Url::parse(switchboard).ok().filter(|u| u.scheme() == "https" && is_harbors(switchboard))?;
+    let site = url.host_str()?.trim_end_matches('.').strip_prefix("switchboard.").map(|host| format!("https://{host}"));
+    Some(site.filter(|site| is_harbors(site)).unwrap_or_else(|| SITE.to_owned()))
+}
+
 /// Whether this site may be shown who signs in at this switchboard: hosted Harbor's sign-ins are for Harbor's site alone.
 /// The site is Harbor's unless whoever types the command has set another.
 pub fn site_may_ask(site: &str, switchboard: &str) -> Result<()> {
@@ -136,10 +144,8 @@ pub fn site_may_ask(site: &str, switchboard: &str) -> Result<()> {
 /// Whether this switchboard is hosted Harbor's while that is by invitation. Where its site does not say, it is taken
 /// not to be, and the sign-in goes on with nothing said of invites.
 pub async fn by_invitation(http: &reqwest::Client, url: &str) -> bool {
-    if !is_harbors(url) {
-        return false;
-    }
-    let asked = http.get(format!("{SITE}/api/config")).timeout(Duration::from_secs(5));
+    let Some(site) = site_of(url) else { return false };
+    let asked = http.get(format!("{site}/api/config")).timeout(Duration::from_secs(5));
     answer(asked, "Harbor").await.is_ok_and(|(_, config)| closed(&config))
 }
 
@@ -421,6 +427,18 @@ mod tests {
     #[case("http://harbor.town", "https://switchboard.harbor.town", false)]
     fn only_harbors_site_hears_who_signs_in_to_harbor(#[case] site: &str, #[case] at: &str, #[case] may: bool) {
         assert_eq!(site_may_ask(site, at).is_ok(), may);
+    }
+
+    #[rstest]
+    #[case::hosted("https://switchboard.harbor.town", Some("https://harbor.town"))]
+    #[case::dev("https://switchboard.dev.harbor.town", Some("https://dev.harbor.town"))]
+    #[case::however_it_is_typed("Https://Switchboard.Dev.Harbor.Town./", Some("https://dev.harbor.town"))]
+    #[case::by_another_name("https://sb.harbor.town", Some("https://harbor.town"))]
+    #[case::ones_own("https://switchboard.example", None)]
+    #[case::one_that_only_looks_it("https://switchboard.harbor.town.evil.test", None)]
+    #[case::one_anyone_on_the_way_can_be("http://switchboard.harbor.town", None)]
+    fn a_switchboard_of_harbors_has_the_site_beside_it(#[case] switchboard: &str, #[case] site: Option<&str>) {
+        assert_eq!(site_of(switchboard).as_deref(), site);
     }
 
     #[rstest]

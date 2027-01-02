@@ -377,11 +377,12 @@ pub async fn computer(mut args: Vec<String>, here: bool) -> Result<()> {
                 return Ok(());
             }
             let url = api.url();
+            let site = harbor_sdk::signin::site_of(url).unwrap_or_else(|| SITE.to_owned());
             let until = text(&made, "expires_at").get(11..16).unwrap_or_default();
             println!(
                 "Run one of these on that computer, before {until} UTC. It works once, and makes it a computer of yours.\n\n\
-                 Linux:\n  curl -fsSL {SITE}/install/runner | sh -s -- --url {url} --code {code}\n\n\
-                 Windows, in PowerShell as an administrator:\n  & ([scriptblock]::Create((irm {SITE}/install/runner.ps1))) -Url {url} -Code {code}\n\n\
+                 Linux:\n  curl -fsSL {site}/install/runner | sh -s -- --url {url} --code {code}\n\n\
+                 Windows, in PowerShell as an administrator:\n  & ([scriptblock]::Create((irm {site}/install/runner.ps1))) -Url {url} -Code {code}\n\n\
                  Where Harbor's runner is already:\n  echo {code} | harbor runner login --url {url} --code-stdin"
             );
         }
