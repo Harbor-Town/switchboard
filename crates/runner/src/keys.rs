@@ -51,14 +51,14 @@ pub fn decide(cmd: &[String], env: impl Fn(&str) -> Option<String>, kept: impl F
             .filter(|k| !env(k).is_some_and(|value| gives_a_key(k, &value)))
             .filter_map(|k| Some(((*k).to_owned(), kept(k).filter(|value| gives_a_key(k, value))?)))
             .collect();
-        return Given { keys, plan: false, shared: false };
+        return Given { keys, plan: false, shared: false, ..Default::default() };
     }
     let Some((_, keys)) = KEYS.iter().find(|(name, _)| harness == Some(name)) else {
         // A command line of the runner's own is its owner's to set up: no key is handed to it. With a key of any
         // harness's in the environment it is taken to run on that, and otherwise is left what is signed in on the
         // machine, as any other harness is.
         let has_a_key = KEYS.iter().flat_map(|(_, keys)| *keys).any(|k| env(k).is_some_and(|v| gives_a_key(k, &v)));
-        return Given { keys: Vec::new(), plan: !has_a_key, shared: false };
+        return Given { keys: Vec::new(), plan: !has_a_key, shared: false, ..Default::default() };
     };
     if keys.iter().any(|k| env(k).is_some_and(|value| gives_a_key(k, &value))) {
         return Given::default();
@@ -68,7 +68,7 @@ pub fn decide(cmd: &[String], env: impl Fn(&str) -> Option<String>, kept: impl F
         .filter(|k| !SWITCHES.contains(k))
         .filter_map(|k| Some(((*k).to_owned(), kept(k).filter(|value| gives_a_key(k, value))?)))
         .collect();
-    Given { plan: keys.is_empty(), keys, shared: false }
+    Given { plan: keys.is_empty(), keys, shared: false, ..Default::default() }
 }
 
 /// `decide` for a runner shared with the org: what to start the harness `cmd` with, or what its agent answers
@@ -99,7 +99,7 @@ pub fn decide_shared(
     if let Some((name, keys)) = KEYS.iter().find(|(name, _)| harness == Some(name)) {
         let keys: Vec<&str> = keys.iter().filter(|k| SHARED_KEYS.contains(k)).copied().collect();
         if keys.iter().any(|k| in_env(k)) {
-            return Ok(Given { keys: Vec::new(), plan: false, shared: true });
+            return Ok(Given { keys: Vec::new(), plan: false, shared: true, ..Default::default() });
         }
         let kept: Vec<(String, String)> = keys.iter().filter_map(|k| Some(((*k).to_owned(), is_kept(k)?))).collect();
         if kept.is_empty() {
@@ -108,7 +108,7 @@ pub fn decide_shared(
                 keys.join(", ")
             ));
         }
-        return Ok(Given { keys: kept, plan: false, shared: true });
+        return Ok(Given { keys: kept, plan: false, shared: true, ..Default::default() });
     }
     // The mock holds nothing and reaches no provider: it is started as it is anywhere.
     if known("mock").is_some_and(|mock| mock == cmd) {
@@ -121,10 +121,12 @@ pub fn decide_shared(
         ));
     };
     if in_env(stated) {
-        return Ok(Given { keys: Vec::new(), plan: false, shared: true });
+        return Ok(Given { keys: Vec::new(), plan: false, shared: true, ..Default::default() });
     }
     match is_kept(stated) {
-        Some(key) => Ok(Given { keys: vec![(stated.to_owned(), key)], plan: false, shared: true }),
+        Some(key) => {
+            Ok(Given { keys: vec![(stated.to_owned(), key)], plan: false, shared: true, ..Default::default() })
+        }
         None => Err(format!(
             "{SHARED}, and its owner says my harness runs on {stated}, which is neither in my runner's environment nor kept on its machine"
         )),
@@ -156,10 +158,14 @@ impl std::error::Error for Told {}
 pub fn refused_key(cmd: &[String], model: Option<&str>, given: &Given) -> String {
     let whose = model.and_then(|m| m.split_once('/')).map(|(whose, _)| whose);
     let whose = whose.filter(|w| which(cmd) == Some("opencode") && PROVIDERS.iter().any(|(p, _)| p == w));
-    let kept = whose.or(which(cmd).filter(|h| *h != "opencode")).filter(|_| !given.keys.is_empty());
+    // By the very name it is kept under: another of the same provider's could come after it.
+    let kept = given.keys.iter().map(|(name, _)| name.as_str()).find(|name| match whose {
+        Some(whose) => PROVIDERS.iter().any(|(p, names)| *p == whose && names.contains(name)),
+        None => which(cmd) != Some("opencode"),
+    });
     match kept {
-        Some(word) => format!(
-            "my model's provider did not accept the API key on this computer: it may be mistyped, or no longer valid. Its owner can give it another from their own machine with `harbor key set {word}`"
+        Some(name) => format!(
+            "my model's provider did not accept the API key on this computer: it may be mistyped, or no longer valid. Its owner can give it another from their own machine with `harbor key set {name}`"
         ),
         None => {
             "my model's provider did not accept the API key I was started with: it may be mistyped, or no longer valid"
@@ -191,13 +197,16 @@ pub fn given(cmd: &[String], whose: Shared) -> Result<Given> {
             None
         })
     };
+    // Settled once: what is over here is what the harness is then started without.
+    let lent = lent_no_more();
+    let env = |name: &str| in_env_but(name, &lent);
     let given = match whose.shared {
-        true => decide_shared(cmd, whose.stated, in_env, kept),
-        false => Ok(decide(cmd, in_env, kept)),
+        true => decide_shared(cmd, whose.stated, env, kept),
+        false => Ok(decide(cmd, env, kept)),
     };
     match (unread.into_inner(), given) {
         (Some(e), _) => Err(e),
-        (None, Ok(given)) => Ok(given),
+        (None, Ok(given)) => Ok(Given { lent, ..given }),
         (None, Err(refused)) => Err(anyhow::anyhow!(refused)),
     }
 }
@@ -229,17 +238,27 @@ fn marker() -> std::path::PathBuf {
 
 /// What this runner's environment holds under `name`, but for what was lent (`LENT`) once that is over.
 pub fn in_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|_| !lent_no_more().iter().any(|n| n == name))
+    in_env_but(name, &lent_no_more())
+}
+
+fn in_env_but(name: &str, gone: &[String]) -> Option<String> {
+    std::env::var(name).ok().filter(|_| !gone.iter().any(|n| n == name))
 }
 
 /// Names of variables this runner was started with that are another's, and only until its owner keeps a key here, of
 /// whatever provider: a trial's computer runs on Harbor's model until then.
 const LENT: &str = "HARBOR_LENT";
 
-/// The names in `LENT` whose time is over. Looked at each time, so that it holds from the next turn, and after a restart.
-pub fn lent_no_more() -> Vec<String> {
+/// The names in `LENT` whose time is over, which it stays: also once the owner's keys are removed, and after a restart.
+fn lent_no_more() -> Vec<String> {
     let lent = std::env::var(LENT).unwrap_or_default();
-    lent_over(&lent, || TITLES.iter().any(|(name, _, _)| matches!(load(name), Ok(Some(_)))))
+    // One that cannot be read is there all the same.
+    lent_over(&lent, || lent_ended().exists() || TITLES.iter().any(|(name, _, _)| !matches!(load(name), Ok(None))))
+}
+
+/// A file that is there once what was lent is over.
+fn lent_ended() -> std::path::PathBuf {
+    harbor_sdk::settings::dir().join("lent.over")
 }
 
 fn lent_over(lent: &str, keeps_one: impl Fn() -> bool) -> Vec<String> {
@@ -341,6 +360,10 @@ pub fn keep(word: &str, key: &str) -> Result<&'static str> {
     }
     let store = store(name);
     store.save(key).with_context(|| format!("could not keep the key in {store}"))?;
+    if std::env::var_os(LENT).is_some() {
+        let ended = lent_ended();
+        std::fs::write(&ended, b"").with_context(|| format!("could not write {}", ended.display()))?;
+    }
     mark();
     Ok(name)
 }
@@ -482,7 +505,7 @@ mod tests {
     #[case::a_command_line_of_the_runners_own("mock", &[], true)]
     fn a_harness_with_no_key_is_left_its_own_sign_in(#[case] harness: &str, #[case] set: &[&str], #[case] plan: bool) {
         let said = decide(&known(harness).unwrap(), |name| set.contains(&name).then(|| "1".to_owned()), |_| None);
-        assert_eq!(said, Given { keys: Vec::new(), plan, shared: false });
+        assert_eq!(said, Given { keys: Vec::new(), plan, shared: false, ..Default::default() });
     }
 
     #[rstest]
@@ -511,7 +534,7 @@ mod tests {
         let own = line("npx -y some-acp-agent@1.0.0");
         // It is handed no key, and left what is signed in on the machine, as a known harness is.
         let said = decide(&own, |_| None, held(&[("ANTHROPIC_API_KEY", "k")]));
-        assert_eq!(said, Given { keys: Vec::new(), plan: true, shared: false });
+        assert_eq!(said, Given { keys: Vec::new(), plan: true, shared: false, ..Default::default() });
         // With a key in the environment, which it reads for itself, it is asked to take that.
         assert_eq!(decide(&own, held(&[("OPENAI_API_KEY", "k")]), |_| None), Given::default());
     }
@@ -523,7 +546,10 @@ mod tests {
     #[case::gemini("npx @google/gemini-cli@1.0.0 --acp", "GEMINI_API_KEY")]
     fn a_known_harness_at_another_version_takes_the_same_keys(#[case] cmd: &str, #[case] key: &str) {
         let kept = [(key, "kept")];
-        assert_eq!(decide(&line(cmd), |_| None, held(&kept)), Given { keys: keys(&kept), plan: false, shared: false });
+        assert_eq!(
+            decide(&line(cmd), |_| None, held(&kept)),
+            Given { keys: keys(&kept), plan: false, shared: false, ..Default::default() }
+        );
     }
 
     /// gemini takes GOOGLE_API_KEY for Vertex alone, which the runner does not sign it in to.
@@ -532,7 +558,7 @@ mod tests {
         let google = [("GOOGLE_API_KEY", "k")];
         assert_eq!(
             decide(&known("gemini").unwrap(), held(&google), held(&google)),
-            Given { keys: vec![], plan: true, shared: false }
+            Given { keys: vec![], plan: true, shared: false, ..Default::default() }
         );
     }
 
@@ -557,7 +583,7 @@ mod tests {
         #[case] handed: &[(&str, &str)],
     ) {
         let said = decide(&known(harness).unwrap(), |_| None, held(kept));
-        assert_eq!(said, Given { keys: keys(handed), plan: handed.is_empty(), shared: false });
+        assert_eq!(said, Given { keys: keys(handed), plan: handed.is_empty(), shared: false, ..Default::default() });
     }
 
     /// opencode runs with no key, and is handed each provider's kept key that the environment does not already set.
@@ -568,7 +594,10 @@ mod tests {
             held(&[("OPENAI_API_KEY", "from-env")]),
             held(&[("OPENROUTER_API_KEY", "or"), ("OPENAI_API_KEY", "kept"), ("CODEX_API_KEY", "not-its")]),
         );
-        assert_eq!(said, Given { keys: keys(&[("OPENROUTER_API_KEY", "or")]), plan: false, shared: false });
+        assert_eq!(
+            said,
+            Given { keys: keys(&[("OPENROUTER_API_KEY", "or")]), plan: false, shared: false, ..Default::default() }
+        );
     }
 
     /// On a runner shared with the org a harness is started on an API key, from the environment or kept, and is
@@ -592,7 +621,7 @@ mod tests {
         #[case] handed: &[(&str, &str)],
     ) {
         let said = decide_shared(&known(harness).unwrap(), None, held(env), held(kept)).unwrap();
-        assert_eq!(said, Given { keys: keys(handed), plan: harness == "mock", shared: true });
+        assert_eq!(said, Given { keys: keys(handed), plan: harness == "mock", shared: true, ..Default::default() });
     }
 
     /// What is not an API key starts nothing there, and the agent says what would: a plan's sign-in, a bearer token,
@@ -627,8 +656,14 @@ mod tests {
         let said = |stated, env: &[(&str, &str)], kept: &[(&str, &str)]| {
             decide_shared(&own, Some(stated), held(env), held(kept))
         };
-        assert_eq!(said("OPENAI_API_KEY", &key, &[]), Ok(Given { keys: vec![], plan: false, shared: true }));
-        assert_eq!(said("OPENAI_API_KEY", &[], &key), Ok(Given { keys: keys(&key), plan: false, shared: true }));
+        assert_eq!(
+            said("OPENAI_API_KEY", &key, &[]),
+            Ok(Given { keys: vec![], plan: false, shared: true, ..Default::default() })
+        );
+        assert_eq!(
+            said("OPENAI_API_KEY", &[], &key),
+            Ok(Given { keys: keys(&key), plan: false, shared: true, ..Default::default() })
+        );
         let missing = said("GEMINI_API_KEY", &key, &key).unwrap_err();
         assert!(missing.contains("GEMINI_API_KEY, which is neither"), "{missing}");
         // What is not a key a shared runner runs on is not one because it is stated.
@@ -671,7 +706,10 @@ mod tests {
             held(&[("ANTHROPIC_API_KEY", "")]),
             held(&[("ANTHROPIC_API_KEY", "sk-kept")]),
         );
-        assert_eq!(said, Given { keys: keys(&[("ANTHROPIC_API_KEY", "sk-kept")]), plan: false, shared: false });
+        assert_eq!(
+            said,
+            Given { keys: keys(&[("ANTHROPIC_API_KEY", "sk-kept")]), plan: false, shared: false, ..Default::default() }
+        );
     }
 
     #[rstest]

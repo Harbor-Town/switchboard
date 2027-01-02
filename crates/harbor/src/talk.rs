@@ -371,6 +371,8 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
     });
     let mut ctrl_c = interrupts()?;
     let show = Show { typing: true, doing: std::io::stderr().is_terminal() };
+    // They are to be asked for a key, once all that they typed before is answered.
+    let mut key_due = None;
     loop {
         if terminal {
             print!("\n> ");
@@ -392,7 +394,8 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
                     }
                     Note::Over(it) => over(&it, 0, terminal, &mut lines, &mut ctrl_c).await,
                     Note::Key(trial) => {
-                        if terminal {
+                        key_due = terminal.then_some(trial);
+                        if lines.is_empty() && let Some(trial) = key_due.take() {
                             own_key(api, &to.id, &trial, &mut lines, &mut ctrl_c).await;
                             print!("\n> ");
                             std::io::stdout().flush()?;
@@ -418,7 +421,7 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
             continue;
         }
         let said = Said { text: &text, group: None };
-        let (mut note_due, mut key_due) = (None, None);
+        let mut note_due = None;
         let done = {
             let mut turn = std::pin::pin!(turn(api, &to, &said, &show, &mut ctrl_c));
             loop {
@@ -430,7 +433,7 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
                     note = noted(&mut notices) => match note {
                         Note::Say(it) => note_due = Some(it),
                         Note::Over(it) => break Err(it),
-                        Note::Key(trial) => key_due = Some(trial),
+                        Note::Key(trial) => key_due = terminal.then_some(trial),
                     },
                 }
             }
@@ -453,7 +456,9 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
             Err(e) if terminal => eprintln!("harbor: {}", shown(&format!("{e:#}"))),
             Err(e) => return Err(e),
         }
-        if let Some(trial) = key_due.filter(|_| terminal) {
+        if lines.is_empty()
+            && let Some(trial) = key_due.take()
+        {
             own_key(api, &to.id, &trial, &mut lines, &mut ctrl_c).await;
         }
     }
@@ -462,7 +467,7 @@ pub async fn talk(api: &Client, handle: &str, mut notices: Option<&mut Notices>)
 /// Ask for the key their agent is to run on. What goes wrong with that does not end the talk: what they can ask is the same.
 async fn own_key(api: &Client, agent: &str, trial: &Value, lines: &mut Lines, ctrl_c: &mut Interrupts) {
     if let Err(e) = crate::trial::own_key(api, agent, trial, lines, ctrl_c).await {
-        eprintln!("harbor: {}. `harbor try` asks you for the key again", shown(&format!("{e:#}")));
+        eprintln!("harbor: {}", shown(&format!("{e:#}")));
     }
 }
 

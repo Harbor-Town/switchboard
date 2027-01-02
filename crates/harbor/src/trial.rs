@@ -308,7 +308,12 @@ pub async fn own_key(
         .collect();
     let dir = api.get("/v1/directory").await.map_err(seat::explained)?;
     let now = dir["actors"].as_array().into_iter().flatten().find(|a| a["id"] == agent);
-    let lent = now.is_some_and(|a| a["harness"] == trial["agent"]["harness"] && a["model"] == trial["agent"]["model"]);
+    // The model a trial begins on may be another by now than when this one began.
+    let lent = now.is_some_and(|a| {
+        let begun_on = |m: &Value| *m == a["model"];
+        a["harness"] == trial["agent"]["harness"]
+            && (begun_on(&trial["agent"]["model"]) || keys["lent"].as_array().is_some_and(|l| l.iter().any(begun_on)))
+    });
     // On something else already, which was their own doing, here or elsewhere.
     if !lent || choices.is_empty() {
         return Ok(());
@@ -318,8 +323,6 @@ pub async fn own_key(
     for (i, c) in choices.iter().enumerate() {
         println!("  {:>2}  {}", i + 1, title(c));
     }
-    // What was typed before the question is no answer to it.
-    while lines.try_recv().is_ok() {}
     let later = || println!("{}", shown(keys["later"].as_str().unwrap_or("`harbor try` asks you again.")));
     let choice = loop {
         let Some(line) = answered("Its number, or Enter for later: ", lines, ctrl_c).await? else {
@@ -332,27 +335,58 @@ pub async fn own_key(
             None => println!("Type a number from 1 to {}.", choices.len()),
         }
     };
-    let unseen = secret::Unseen::from_now();
-    let hint = if cfg!(unix) { " (it is not shown)" } else { "" };
-    let key = answered(&format!("Paste your {} API key{hint}: ", title(choice)), lines, ctrl_c).await;
-    drop(unseen);
-    println!();
-    let Some(key) = key? else {
-        later();
-        return Ok(());
+    let name = choice["key"].as_str().unwrap_or_default();
+    let (harness, model) =
+        (choice["harness"].as_str().unwrap_or_default(), choice["model"].as_str().unwrap_or_default());
+    let there = loop {
+        let unseen = secret::Unseen::from_now();
+        let hint = if cfg!(unix) { " (it is not shown)" } else { "" };
+        let key = answered(&format!("Paste your {} API key{hint}: ", title(choice)), lines, ctrl_c).await;
+        drop(unseen);
+        println!();
+        let Some(key) = key? else {
+            later();
+            return Ok(());
+        };
+        let sent = async {
+            let runners = api.get("/v1/runners").await.map_err(seat::explained)?;
+            let computer = runners["runners"].as_array().into_iter().flatten().find(|r| r["id"] == trial["runner"]);
+            send_key(api, computer.context("your computer is not in your space any more")?, name, Some(&key)).await
+        };
+        match sent.await {
+            Ok(there) => break there,
+            Err(e) => println!("It did not arrive: {}. Try once more, or Enter for later.", shown(&format!("{e:#}"))),
+        }
     };
-    let runners = api.get("/v1/runners").await.map_err(seat::explained)?;
-    let computer = runners["runners"].as_array().into_iter().flatten().find(|r| r["id"] == trial["runner"]);
-    let computer = computer.context("your computer is not in your space any more")?;
-    send_key(api, computer, choice["key"].as_str().unwrap_or_default(), Some(&key)).await?;
-    // An empty one is the harness's own choice.
-    let to = json!({"harness": choice["harness"], "model": choice["model"].as_str().unwrap_or_default()});
-    let it = api.post(&format!("/v1/agents/{agent}"), &to).await.map_err(seat::explained)?;
-    println!(
-        "@{} runs on {} from now on, with your key.",
-        shown(it["handle"].as_str().unwrap_or_default()),
-        title(choice)
-    );
+    // The computer has the key, so the agent has to go with it, or it answers nothing. An empty model is the harness's own.
+    let (to, path) = (json!({"harness": harness, "model": model}), format!("/v1/agents/{agent}"));
+    let mut it = api.post(&path, &to).await;
+    for _ in 0..3 {
+        if it.is_ok() {
+            break;
+        }
+        tokio::time::sleep(pause(Some(2))).await;
+        it = api.post(&path, &to).await;
+    }
+    let handle = shown(now.and_then(|a| a["handle"].as_str()).unwrap_or_default());
+    if let Err(e) = it {
+        let model = if model.is_empty() { "\"\"" } else { model };
+        bail!(
+            "your computer has the key, but @{handle} is not on {} yet, and answers nothing until it is ({}). To put it there: harbor set {handle} --harness {} --model {}",
+            title(choice),
+            seat::explained(e),
+            shown(harness),
+            shown(model)
+        );
+    }
+    if there["set_there"].as_array().is_some_and(|l| l.iter().any(|h| h == harness)) {
+        println!(
+            "Your computer has the key. @{handle} goes over to it, on {}, when your half hour is over.",
+            title(choice)
+        );
+    } else {
+        println!("@{handle} runs on {} from now on, with your key.", title(choice));
+    }
     Ok(())
 }
 
@@ -361,9 +395,15 @@ async fn answered(ask: &str, lines: &mut Lines, ctrl_c: &mut Interrupts) -> Resu
     use std::io::Write;
     print!("{ask}");
     std::io::stdout().flush()?;
-    let line = tokio::select! {
+    let mut line = tokio::select! {
         line = lines.recv() => line,
         _ = ctrl_c.recv() => None,
     };
+    // What was pasted with it is part of it, and nothing for the agent: a key can come with an empty line before or after.
+    while line.is_some()
+        && let Ok(Some(more)) = tokio::time::timeout(Duration::from_millis(40), lines.recv()).await
+    {
+        line = line.filter(|l| !l.trim().is_empty()).or(Some(more));
+    }
     Ok(line.map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()))
 }

@@ -148,7 +148,7 @@ impl Harness {
         for secret in SECRETS {
             command.env_remove(secret);
         }
-        for lent in crate::keys::lent_no_more() {
+        for lent in &given.lent {
             command.env_remove(lent);
         }
         // A harness with a key runs on the key (`keys`), and is handed no plan's sign-in besides.
@@ -611,7 +611,13 @@ impl Refused {
 
     /// What the harness said, without what only a program reads around it. The whole of it is in the runner's log.
     pub fn said(&self) -> &str {
-        let said = self.error["message"].as_str().unwrap_or("it gave no reason").trim();
+        let data = &self.error["data"];
+        // Some libraries say what went wrong there, and only that something did in the message.
+        let more = data["details"].as_str().or(data.as_str()).filter(|d| !d.trim().is_empty());
+        let said = match self.error["message"].as_str().map(str::trim) {
+            None | Some("" | "Internal error") => more.unwrap_or("it gave no reason").trim(),
+            Some(said) => said,
+        };
         ["Internal error: ", "Invalid params: "].iter().find_map(|p| said.strip_prefix(p)).unwrap_or(said)
     }
 
@@ -657,6 +663,8 @@ pub struct Given {
     pub keys: Vec<(String, String)>,
     /// It has no key: it runs on what it is signed in to itself on this machine.
     pub plan: bool,
+    /// Variables of the runner's that were lent to it, and are its harnesses' no more.
+    pub lent: Vec<String>,
     /// It is started on a runner shared with the org (`keys::decide_shared`): it is handed nothing that stands for
     /// one person's sign-in (`SIGN_INS`), whatever the runner's environment holds.
     pub shared: bool,
@@ -760,7 +768,12 @@ mod tests {
     #[tokio::test]
     async fn a_harness_is_started_with_the_keys_it_is_given() {
         let cmd = ["/bin/sh", "-c", "echo \"$HARBOR_TEST_KEPT_KEY\""].map(str::to_owned);
-        let given = Given { keys: vec![("HARBOR_TEST_KEPT_KEY".into(), "sk-kept".into())], plan: false, shared: false };
+        let given = Given {
+            keys: vec![("HARBOR_TEST_KEPT_KEY".into(), "sk-kept".into())],
+            plan: false,
+            shared: false,
+            ..Default::default()
+        };
         let mut with = Harness::spawn(&cmd, &std::env::temp_dir(), &given).unwrap();
         assert_eq!(with.lines.next_line().await.unwrap().as_deref(), Some("sk-kept"));
         let mut without = Harness::spawn(&cmd, &std::env::temp_dir(), &Given::default()).unwrap();

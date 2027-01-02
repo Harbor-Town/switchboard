@@ -1027,7 +1027,8 @@ async fn who_paid_for_a_trial_picks_a_provider_and_gives_a_key() {
     until(&mut shown, &mut said, "from 1 to 2").await;
     keys.write_all(b"2\n").unwrap();
     until(&mut shown, &mut said, "Paste your OpenRouter API key").await;
-    keys.write_all(b"sk-or-mine\n").unwrap();
+    // Copied with the lines around it: nothing of it is a message to the agent.
+    keys.write_all(b"\nsk-or-mine\n\n").unwrap();
     let e = stream.until(|e| e["kind"] == "runner.key").await;
     let its = computer.get("/v1/me").await.ok()["runner"].as_str().unwrap().to_owned();
     let sealed = e["body"]["sealed"].as_str().unwrap();
@@ -1037,6 +1038,7 @@ async fn who_paid_for_a_trial_picks_a_provider_and_gives_a_key() {
     until(&mut shown, &mut said, "@harbor runs on OpenRouter from now on").await;
     assert!(!said.contains("sk-or-mine"), "{said}");
     assert_eq!(agent().await, (json!("opencode"), json!("openrouter/some/model")));
+    until(&mut shown, &mut said, "your key.\r\n\r\n> ").await;
 
     // And not any more.
     let (_child, mut keys, mut shown) = terminal();

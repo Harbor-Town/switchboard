@@ -1189,7 +1189,9 @@ async fn turn(
             h.outside = Some(Outside::open(reach).await?);
         }
         h.clarifies = setup.takes_answers.load(Ordering::Relaxed);
-        h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone());
+        // The runner's own model goes with its own harness, and with what it was lent.
+        let its_own = given.lent.is_empty() && cmd == acp::command(&now.harness);
+        h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone().filter(|_| its_own));
         tokio::time::timeout(Duration::from_secs(60), h.initialize())
             .await
             .context("the harness did not answer initialize")??;
@@ -1309,7 +1311,9 @@ fn failed_text(e: &anyhow::Error) -> String {
 
 /// A provider's refusal of the API key as what the agent says of it. Any other error is passed on as it is.
 fn key_refused(e: anyhow::Error, cmd: &[String], model: Option<&str>, given: &acp::Given) -> anyhow::Error {
-    if !e.downcast_ref::<acp::Refused>().is_some_and(acp::Refused::of_the_key) {
+    // With a key, "authentication required" is about that. With none, what was refused is a sign-in.
+    let of_the_key = |r: &acp::Refused| !given.plan && (r.of_the_key() || r.not_signed_in());
+    if !e.downcast_ref::<acp::Refused>().is_some_and(of_the_key) {
         return e;
     }
     e.context(keys::Told(format!("{}. What my harness said", keys::refused_key(cmd, model, given))))
@@ -1644,10 +1648,31 @@ mod tests {
         let said = failed_text(&key_refused(bad(), &cmd, Some("anthropic/claude-haiku-5-5"), &kept));
         assert!(said.starts_with("My model's provider did not accept the API key"), "{said}");
         assert!(
-            said.contains("`harbor key set anthropic`") && said.ends_with("What my harness said: invalid x-api-key"),
+            said.contains("`harbor key set ANTHROPIC_API_KEY`")
+                && said.ends_with("What my harness said: invalid x-api-key"),
             "{said}"
         );
         let said = failed_text(&key_refused(bad(), &cmd, None, &acp::Given::default()));
         assert!(!said.contains("harbor key set"), "one it was started with is not replaced so: {said}");
+        // Nor is another provider's.
+        let other = acp::Given { keys: vec![("OPENROUTER_API_KEY".into(), "k".into())], ..Default::default() };
+        let said = failed_text(&key_refused(bad(), &cmd, Some("anthropic/claude-haiku-5-5"), &other));
+        assert!(!said.contains("harbor key set"), "{said}");
+
+        // Claude's and codex's programs say no more than this of a key, and as much of a sign-in.
+        let bare = || -> anyhow::Error {
+            acp::Refused::new("session/prompt", json!({"code": -32000, "message": "Authentication required"})).into()
+        };
+        let cmd = acp::known("codex").unwrap();
+        let kept = acp::Given { keys: vec![("CODEX_API_KEY".into(), "k".into())], ..Default::default() };
+        assert!(failed_text(&key_refused(bare(), &cmd, None, &kept)).contains("`harbor key set CODEX_API_KEY`"));
+        let plan = acp::Given { plan: true, ..Default::default() };
+        assert!(!failed_text(&key_refused(bad(), &cmd, None, &plan)).contains("API key on"), "a sign-in is no key");
+
+        let e = acp::Refused::new(
+            "session/new",
+            json!({"code": -32603, "message": "Internal error", "data": {"details": "Unknown model foo"}}),
+        );
+        assert_eq!(failed_text(&e.into()), "My harness failed on this turn: Unknown model foo");
     }
 }

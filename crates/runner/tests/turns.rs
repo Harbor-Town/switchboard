@@ -1313,6 +1313,10 @@ async fn what_was_lent_is_gone_once_the_owner_gives_a_key() {
     assert_eq!(said["set_there"], json!([]));
     assert!(uses_tools(&mut stream).await);
 
+    // Nor does it come back once that key is removed.
+    let sent = json!({"name": "OPENROUTER_API_KEY"});
+    org.me.post(&format!("/v1/runners/{}/key", org.runner_id), sent).await.ok();
+    assert!(uses_tools(&mut stream).await);
     drop(running);
     let _again = runner(&org, &[], &env);
     assert!(uses_tools(&mut stream).await);
