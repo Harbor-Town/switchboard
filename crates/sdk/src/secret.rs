@@ -120,9 +120,10 @@ impl Unseen {
     }
 }
 
-#[cfg(unix)]
+// On every system, so that whoever holds one can end it: elsewhere there is nothing to undo.
 impl Drop for Unseen {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let Some(was) = &self.was {
             // SAFETY: as above.
             unsafe {
