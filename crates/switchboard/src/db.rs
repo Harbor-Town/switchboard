@@ -2810,8 +2810,8 @@ pub struct KeyDone {
     pub runner: Uuid,
     /// The name it is kept under there.
     pub name: Option<String>,
-    /// Whether the runner was started with one of that name, which it goes on using before any it keeps.
-    pub has_its_own: bool,
+    /// The harnesses that go on on what the runner was started with, before any it keeps.
+    pub set_there: Vec<String>,
     pub error: Option<String>,
 }
 

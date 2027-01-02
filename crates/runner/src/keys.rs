@@ -19,65 +19,15 @@
 //! in PROTOCOL.md) works for everyone in it, and a plan is one person's: there a harness is started on an API key
 //! or not at all (`decide_shared`), and the agent says why not.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use anyhow::{Context, Result, bail};
+use harbor_sdk::keys::{KEYS, OPENCODE, PROVIDERS, SWITCHES, TITLES, harnesses};
 use harbor_sdk::secret::{Kept, place};
 use harbor_sdk::settings::SHARED_KEYS;
 use serde_json::{Value, json};
 
 use crate::acp::{Given, known};
-
-/// What each harness takes its API key from: any one of these is enough. The last two of Claude's are switches
-/// (`SWITCHES`), which say the key is a cloud provider's own. opencode has its own list (`OPENCODE`), and a harness
-/// in neither is a command line of the runner's own, which is its owner's to set up.
-const KEYS: [(&str, &[&str]); 3] = [
-    ("claude", &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]),
-    ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
-    // Not GOOGLE_API_KEY: gemini takes that one for Vertex alone, which the runner does not sign it in to.
-    ("gemini", &["GEMINI_API_KEY"]),
-];
-
-/// The keys opencode reads, one for each provider whose models it can run: the names opencode itself takes them
-/// from (models.dev's `env` of each provider). The first is opencode's own, for OpenCode Zen. None is needed: with
-/// no key it runs its free models.
-const OPENCODE: [&str; 10] = [
-    "OPENCODE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GROQ_API_KEY",
-    "XAI_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "MISTRAL_API_KEY",
-];
-
-/// What a person calls each key that can be kept, and whether a screen offers it: the others are second names for
-/// the same provider, kept only by whoever asks for one by name.
-const TITLES: [(&str, &str, bool); 12] = [
-    ("ANTHROPIC_API_KEY", "Anthropic", true),
-    ("ANTHROPIC_AUTH_TOKEN", "Anthropic auth token", false),
-    ("OPENAI_API_KEY", "OpenAI", true),
-    ("CODEX_API_KEY", "Codex", false),
-    ("GEMINI_API_KEY", "Google Gemini", true),
-    ("GOOGLE_API_KEY", "Google", false),
-    ("OPENCODE_API_KEY", "OpenCode Zen", true),
-    ("OPENROUTER_API_KEY", "OpenRouter", true),
-    ("GROQ_API_KEY", "Groq", true),
-    ("XAI_API_KEY", "xAI", true),
-    ("DEEPSEEK_API_KEY", "DeepSeek", true),
-    ("MISTRAL_API_KEY", "Mistral", true),
-];
-
-/// The harnesses that take keys, each with the names it takes them under.
-fn harnesses() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    KEYS.iter().copied().chain([("opencode", &OPENCODE[..])])
-}
-
-/// The names in `KEYS` that turn something on, and hold no key. One set to `0` or `false` is off, which is how the
-/// harness itself reads it, and so is not a key. They are read from the environment alone: there is nothing in one
-/// to keep.
-const SWITCHES: [&str; 2] = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"];
 
 /// Whether `value`, what an environment variable in `KEYS` holds, gives the harness a key.
 fn gives_a_key(name: &str, value: &str) -> bool {
@@ -238,9 +188,12 @@ fn which(cmd: &[String]) -> Option<&'static str> {
 }
 
 /// When the kept keys last changed, for a runner to start its harnesses again with what is kept now.
-pub fn changed() -> Option<std::time::SystemTime> {
-    std::fs::metadata(marker()).and_then(|m| m.modified()).ok()
+pub fn changed() -> (Option<std::time::SystemTime>, u64) {
+    (std::fs::metadata(marker()).and_then(|m| m.modified()).ok(), HERE.load(Ordering::Relaxed))
 }
+
+/// How often they were changed by this very process, which takes that up even where the marker cannot be written.
+static HERE: AtomicU64 = AtomicU64::new(0);
 
 fn marker() -> std::path::PathBuf {
     harbor_sdk::settings::dir().join("keys.changed")
@@ -265,6 +218,7 @@ fn load(name: &str) -> Result<Option<String>> {
 
 /// Say that the kept keys changed (`changed`). A key is kept or gone by now, so failing to say so is only told.
 fn mark() {
+    HERE.fetch_add(1, Ordering::Relaxed);
     let marker = marker();
     let made = marker.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&marker, b""));
     if let Err(e) = made {
@@ -273,25 +227,6 @@ fn mark() {
             marker.display()
         );
     }
-}
-
-/// The name a key is kept under, from what a person wrote: a harness (`claude`, which is its first name) or the
-/// name itself, in either case.
-fn named(word: &str) -> Result<&'static str> {
-    let upper = word.to_ascii_uppercase();
-    harnesses()
-        .find(|(harness, _)| *harness == word.to_ascii_lowercase())
-        .map(|(_, keys)| keys[0])
-        .or_else(|| TITLES.iter().map(|(name, _, _)| *name).find(|name| *name == upper))
-        // And by whose it is, as in the name of a model.
-        .or_else(|| PROVIDERS.iter().find(|(whose, _)| *whose == word.to_ascii_lowercase()).map(|(_, names)| names[0]))
-        .with_context(|| {
-            format!(
-                "there is no key `{word}`; there are {}, and by name {}",
-                harnesses().map(|(harness, keys)| format!("{harness} ({})", keys[0])).collect::<Vec<_>>().join(", "),
-                TITLES.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", ")
-            )
-        })
 }
 
 /// Every harness that runs on a key, with where its key comes from, and every key that can be kept, and never a
@@ -350,6 +285,10 @@ pub fn describe(env: impl Fn(&str) -> Option<String>, kept: impl Fn(&str) -> Opt
     json!({"harnesses": harnesses, "keys": keys, "store": if harbor_sdk::secret::has_keychain() { "keychain" } else { "file" }})
 }
 
+fn named(word: &str) -> Result<&'static str> {
+    harbor_sdk::keys::named(word).map_err(anyhow::Error::msg)
+}
+
 /// Keep a key on this machine under what a person calls it, and say the name it is kept under.
 pub fn keep(word: &str, key: &str) -> Result<&'static str> {
     let name = named(word)?;
@@ -362,10 +301,16 @@ pub fn keep(word: &str, key: &str) -> Result<&'static str> {
     Ok(name)
 }
 
-/// Whether this runner was started with a key of this name, which comes before the one it keeps: a trial's computer runs on
-/// the trial's until that is over.
-pub fn started_with(name: &str) -> bool {
-    in_env(name).is_some_and(|v| gives_a_key(name, &v))
+/// The harnesses that go on on what this runner was started with, whatever it keeps under `name`: the environment comes
+/// first (`decide`). A trial's computer runs on the trial's until that is over.
+pub fn set_there(name: &str, env: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let set = |k: &&str| env(k).is_some_and(|value| gives_a_key(k, &value));
+    harnesses()
+        .filter(|(_, keys)| keys.contains(&name))
+        // opencode's are each another provider's, so there only the same one counts.
+        .filter(|(harness, keys)| if *harness == "opencode" { set(&name) } else { keys.iter().any(|k| set(k)) })
+        .map(|(harness, _)| harness)
+        .collect()
 }
 
 /// Keep it no longer.
@@ -377,34 +322,24 @@ pub fn forget(word: &str) -> Result<&'static str> {
     Ok(name)
 }
 
-/// The providers whose models opencode names by these words before a `/`, and the keys it takes for each.
-const PROVIDERS: [(&str, &[&str]); 9] = [
-    ("anthropic", &["ANTHROPIC_API_KEY"]),
-    ("openai", &["OPENAI_API_KEY"]),
-    ("google", &["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
-    ("openrouter", &["OPENROUTER_API_KEY"]),
-    ("groq", &["GROQ_API_KEY"]),
-    ("xai", &["XAI_API_KEY"]),
-    ("deepseek", &["DEEPSEEK_API_KEY"]),
-    ("mistral", &["MISTRAL_API_KEY"]),
-    ("opencode", &["OPENCODE_API_KEY"]),
-];
-
-/// What an agent answers when opencode does not have the model it is set to, because there is no key here for whose it
-/// is. None if that is not why: there is such a key, or it is nobody's this knows.
+/// What an agent says before opencode's own words when it would not take the model the agent is set to, and there is no key
+/// here for whose it is. It may still be for another reason: opencode can be signed in to a provider itself. None where
+/// there is such a key, or it is nobody's this knows, or opencode's own, some of which are free.
 pub fn no_key_for(cmd: &[String], model: &str, given: &Given) -> Option<String> {
     if which(cmd) != Some("opencode") {
         return None;
     }
     let (whose, _) = model.split_once('/')?;
-    let (_, names) = PROVIDERS.iter().find(|(p, _)| *p == whose)?;
-    let has = |name: &&str| started_with(name) || given.keys.iter().any(|(kept, _)| kept == name);
+    let (_, names) = PROVIDERS.iter().find(|(p, _)| *p == whose && whose != "opencode")?;
+    let has = |name: &&str| {
+        in_env(name).is_some_and(|v| gives_a_key(name, &v)) || given.keys.iter().any(|(kept, _)| kept == name)
+    };
     if names.iter().any(has) {
         return None;
     }
     let title = TITLES.iter().find(|(name, _, _)| *name == names[0]).map_or(whose, |(_, title, _)| title);
     Some(format!(
-        "I need an API key before I can go on. I am set to {model}, and this computer has no key for {title}. Whoever owns it can give it one from their own machine: `harbor key set {whose}`. To have me use another provider's model: `harbor set <my name> --model <provider/model>`"
+        "I could not use {model}, the model I am set to. Harbor has no key for {title} on this computer, which is likely why. Its owner can give it one from their own machine with `harbor key set {whose}`, or have me use another provider's model with `harbor set <my name> --model <provider/model>`. What my harness said"
     ))
 }
 
@@ -738,5 +673,14 @@ mod tests {
         for (whose, names) in PROVIDERS {
             assert!(names.contains(&named(whose).unwrap()), "{whose}");
         }
+    }
+
+    #[test]
+    fn a_harness_started_with_any_key_of_its_own_passes_over_the_kept_one() {
+        let env = |set: &'static str| move |name: &str| (name == set).then(|| "1".to_owned());
+        assert_eq!(set_there("ANTHROPIC_API_KEY", env("ANTHROPIC_API_KEY")), ["claude", "opencode"]);
+        assert_eq!(set_there("ANTHROPIC_API_KEY", env("CLAUDE_CODE_USE_BEDROCK")), ["claude"]);
+        assert_eq!(set_there("OPENAI_API_KEY", env("CODEX_API_KEY")), ["codex"]);
+        assert_eq!(set_there("XAI_API_KEY", env("GROQ_API_KEY")), Vec::<&str>::new());
     }
 }

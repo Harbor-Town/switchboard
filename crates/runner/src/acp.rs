@@ -402,9 +402,13 @@ impl Harness {
                 )
                 .await;
             if let Err(e) = set {
-                self.request("session/set_model", json!({"sessionId": id, "modelId": model}), None)
-                    .await
-                    .map_err(|_| e.context(NoModel(model)))?;
+                let older = self.request("session/set_model", json!({"sessionId": id, "modelId": model}), None).await;
+                if let Err(older) = older {
+                    // A harness that broke has not said anything of the model.
+                    let refused = older.is::<Refused>();
+                    let both = older.context(format!("{e:#}"));
+                    return Err(if refused { both.context(NoModel(model)) } else { both });
+                }
             }
         }
         Ok(id)
@@ -547,7 +551,7 @@ pub struct NoModel(pub String);
 
 impl std::fmt::Display for NoModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "my harness does not have the model I am set to, {}", self.0)
+        write!(f, "the harness would not use model `{}`", self.0)
     }
 }
 

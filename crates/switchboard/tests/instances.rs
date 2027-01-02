@@ -184,7 +184,7 @@ async fn a_key_reaches_one_runner_on_another_instance_and_its_answer_comes_back(
     let org = Org::new().await;
     let other = org.server.another().await;
     let key = format!("/v1/runners/{}/key", org.runner_id);
-    let sent = json!({"name": "claude", "sealed": "sealed-words"});
+    let sent = json!({"name": "ANTHROPIC_API_KEY", "sealed": "sealed-words"});
     assert!(org.me.post(&key, sent.clone()).await.fails(409).contains("not connected"));
 
     let _old = org.runner.stream(None).await;
@@ -200,14 +200,16 @@ async fn a_key_reaches_one_runner_on_another_instance_and_its_answer_comes_back(
     let (bob, _) = org.person("bob").await;
     bob.post(&key, sent.clone()).await.fails(403);
     org.runner.post(&key, sent.clone()).await.fails(403);
-    for wrong in [json!({"name": "a b", "sealed": "x"}), json!({"name": "claude", "sealed": "{}"})] {
+    for wrong in
+        [json!({"name": "gsk_a-key-itself", "sealed": "x"}), json!({"name": "ANTHROPIC_API_KEY", "sealed": "{}"})]
+    {
         org.me.post(&key, wrong).await.fails(422);
     }
 
     let (me, path) = (org.me.clone(), key.clone());
     let waiting = tokio::spawn(async move { me.post(&path, sent).await });
     let it = here.until(|e| e["kind"] == "runner.key").await;
-    assert_eq!((&it["body"]["name"], &it["body"]["sealed"]), (&json!("claude"), &json!("sealed-words")));
+    assert_eq!((&it["body"]["name"], &it["body"]["sealed"]), (&json!("ANTHROPIC_API_KEY"), &json!("sealed-words")));
     let answer = format!("/v1/runner-keys/{}", it["body"]["id"].as_str().unwrap());
     // Another runner says it took it, and is not believed.
     second.post(&answer, json!({"name": "NOT_MINE"})).await.ok();
@@ -216,7 +218,7 @@ async fn a_key_reaches_one_runner_on_another_instance_and_its_answer_comes_back(
     assert_eq!(waiting.await.unwrap().ok()["name"], "ANTHROPIC_API_KEY");
 
     let (me, path) = (org.me.clone(), key.clone());
-    let waiting = tokio::spawn(async move { me.post(&path, json!({"name": "claude"})).await });
+    let waiting = tokio::spawn(async move { me.post(&path, json!({"name": "ANTHROPIC_API_KEY"})).await });
     let it = here.until(|e| e["kind"] == "runner.key").await;
     assert_eq!(it["body"]["sealed"], Value::Null, "one with nothing sealed is to go");
     let answer = format!("/v1/runner-keys/{}", it["body"]["id"].as_str().unwrap());

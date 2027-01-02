@@ -1018,15 +1018,14 @@ async fn remove_runner(State(app): Ctx, p: Principal, Path(runner): Path<String>
     Ok(Json(json!(it)))
 }
 
-/// The longest lock a runner can say, the longest sealed key and name taken, and how long its runner has to answer.
+/// The longest lock a runner can say, the longest sealed key taken, and how long its runner has to answer.
 const LOCK_MAX: usize = 100;
 const SEALED_MAX: usize = 4096;
-const KEY_NAME_MAX: usize = 64;
 const KEY_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Deserialize)]
 struct NewKey {
-    /// What it is a key for, in the runner's own words for them: `claude`, or `OPENAI_API_KEY`.
+    /// The name it is kept under (`harbor_sdk::keys`): `OPENAI_API_KEY`.
     name: String,
     /// The key, sealed to the runner's `lock`. Without one, the key kept under that name is to go.
     sealed: Option<String>,
@@ -1046,8 +1045,9 @@ async fn post_key(State(app): Ctx, p: Principal, Path(runner): Path<String>, Jso
         return Err(ApiError::new(403, "only the computer's owner gives it a key"));
     }
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    if b.name.is_empty() || b.name.len() > KEY_NAME_MAX || !b.name.chars().all(plain) {
-        return Err(ApiError::new(422, "`name` says what it is a key for, such as claude"));
+    // It is written in the audit log, so it is one of the names there are: a key typed in the wrong place is not.
+    if !harbor_sdk::keys::is_one(&b.name) {
+        return Err(ApiError::new(422, "`name` is not the name of a key, such as ANTHROPIC_API_KEY"));
     }
     if b.sealed.as_ref().is_some_and(|s| s.is_empty() || s.len() > SEALED_MAX || !s.chars().all(plain)) {
         return Err(ApiError::new(422, "`sealed` is not a sealed key"));
@@ -1070,7 +1070,7 @@ async fn post_key(State(app): Ctx, p: Principal, Path(runner): Path<String>, Jso
     };
     match done.error {
         Some(why) => Err(ApiError::new(422, why)),
-        None => Ok(Json(json!({"runner": runner, "name": done.name, "has_its_own": done.has_its_own}))),
+        None => Ok(Json(json!({"runner": runner, "name": done.name, "set_there": done.set_there}))),
     }
 }
 
@@ -1078,7 +1078,7 @@ async fn post_key(State(app): Ctx, p: Principal, Path(runner): Path<String>, Jso
 struct KeyAnswer {
     name: Option<String>,
     #[serde(default)]
-    has_its_own: bool,
+    set_there: Vec<String>,
     error: Option<String>,
 }
 
@@ -1089,15 +1089,10 @@ async fn post_key_done(State(app): Ctx, p: Principal, Path(key): Path<Uuid>, Jso
     };
     // A notification of Postgres holds 8000 bytes.
     let short = |s: String| s.chars().filter(|c| !c.is_control()).take(500).collect::<String>();
+    let set_there = b.set_there.into_iter().take(5).map(short).collect();
     db::key_done(
         &app.pool,
-        &db::KeyDone {
-            id: key,
-            runner,
-            name: b.name.map(short),
-            has_its_own: b.has_its_own,
-            error: b.error.map(short),
-        },
+        &db::KeyDone { id: key, runner, name: b.name.map(short), set_there, error: b.error.map(short) },
     )
     .await?;
     Ok(Json(json!({})))

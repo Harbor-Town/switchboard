@@ -1063,20 +1063,31 @@ async fn a_key_is_sent_to_a_computer_sealed() {
     assert!(err.contains("no key was given"), "{err}");
     for (answer, code, said) in [
         (json!({"name": "ANTHROPIC_API_KEY"}), 0, "take it up at their next task"),
-        (json!({"name": "ANTHROPIC_API_KEY", "has_its_own": true}), 0, "goes on using that until"),
+        (
+            json!({"name": "ANTHROPIC_API_KEY", "set_there": ["claude", "opencode"]}),
+            0,
+            "started with a key for claude and opencode",
+        ),
         (json!({"error": "my disk is full"}), 1, "my disk is full"),
     ] {
         let (ran, ()) = tokio::join!(run(harbor(dir.path(), &set), "sk-mine\n"), async {
             let e = stream.until(|e| e["kind"] == "runner.key").await;
             assert!(!e.to_string().contains("sk-mine"), "{e}");
             let sealed = e["body"]["sealed"].as_str().unwrap();
-            assert_eq!(lock.open(sealed, &for_key(&org.runner_id, "claude")).unwrap(), "sk-mine");
+            assert_eq!(lock.open(sealed, &for_key(&org.runner_id, "ANTHROPIC_API_KEY")).unwrap(), "sk-mine");
             let path = format!("/v1/runner-keys/{}", e["body"]["id"].as_str().unwrap());
             org.runner.post(&path, answer.clone()).await.ok();
         });
         assert_eq!(ran.0, Some(code), "{ran:?}");
         assert!(format!("{}{}", ran.1, ran.2).contains(said), "{ran:?}");
         assert!(!format!("{}{}", ran.1, ran.2).contains("sk-mine"));
+    }
+
+    // A key typed where its name belongs goes nowhere, and is not said back.
+    for words in [["key", "set", "gsk_secret"], ["key", "remove", "gsk_secret"]] {
+        let (code, out, err) = run(harbor(dir.path(), &words), "\n").await;
+        assert_eq!(code, Some(1));
+        assert!(err.contains("not the name of a key") && !format!("{out}{err}").contains("gsk_secret"), "{err}");
     }
 
     drop(stream);

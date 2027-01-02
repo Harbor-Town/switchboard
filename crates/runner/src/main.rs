@@ -658,12 +658,16 @@ impl Setup {
 async fn run(api: Client, setup: Setup) -> Result<()> {
     // The tasks someone has asked to stop. Every worker watches it.
     let stops: Stops = watch::channel(HashSet::new()).0;
+    let lock = Arc::new(Lock::new()?);
+    let (keys, sent) = mpsc::unbounded_channel();
+    tokio::spawn(take_keys(api.clone(), lock.clone(), sent));
     let mut hosted = Hosted {
         api: api.clone(),
         setup,
         stops,
         runner: String::new(),
-        lock: Lock::new()?,
+        lock,
+        keys,
         queues: HashMap::new(),
         warned: String::new(),
         waiting: false,
@@ -771,6 +775,41 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
     }
 }
 
+/// Keep each API key that is sent to this runner, or one no longer, and say what became of it. What went wrong is for whoever
+/// sent it, who is its owner: the switchboard has seen to that. It is done here, one after the other, and not where the
+/// stream is read: a keychain can wait for somebody to unlock it, and the agents' tasks do not wait with it.
+async fn take_keys(api: Client, lock: Arc<Lock>, mut sent: mpsc::UnboundedReceiver<(String, Value)>) {
+    while let Some((runner, sent)) = sent.recv().await {
+        let (Some(id), Some(name)) = (sent["id"].as_str(), sent["name"].as_str()) else { continue };
+        let gave = sent["sealed"].as_str().map(str::to_owned);
+        let (lock, word, set) = (lock.clone(), name.to_owned(), gave.is_some());
+        let done = tokio::task::spawn_blocking(move || match gave {
+            Some(sealed) => lock
+                .open(&sealed, &harbor_sdk::sealed::for_key(&runner, &word))
+                .context("the key did not arrive whole. Send it again")
+                .and_then(|key| keys::keep(&word, &key)),
+            None => keys::forget(&word),
+        });
+        let done = done.await.unwrap_or_else(|e| Err(e.into()));
+        let said = match &done {
+            Ok(name) => {
+                say!("runner: its owner {} {name}", if set { "gave it" } else { "took away" });
+                json!({"name": name, "set_there": keys::set_there(name, |k| std::env::var(k).ok())})
+            }
+            Err(e) => {
+                say!("runner: a key its owner sent was not taken: {e:#}");
+                json!({"error": format!("{e:#}")})
+            }
+        };
+        let path = format!("/v1/runner-keys/{id}");
+        // Nobody waits for it much longer than this.
+        let told = tokio::time::timeout(Duration::from_secs(15), api.post(&path, &said)).await;
+        if let Some(why) = told.map_or(Some("it took too long".to_owned()), |r| r.err().map(|e| e.to_string())) {
+            say!("runner: could not say what became of that key: {why}");
+        }
+    }
+}
+
 /// The agents this runner hosts. Each has its own queue and its own harness session, and takes one turn at a time.
 struct Hosted {
     api: Client,
@@ -779,7 +818,9 @@ struct Hosted {
     /// This runner's own id.
     runner: String,
     /// What a key sent to this runner is sealed to. Another each time it starts.
-    lock: Lock,
+    lock: Arc<Lock>,
+    /// The keys it is sent, each with this runner's id (`take_keys`).
+    keys: mpsc::UnboundedSender<(String, Value)>,
     /// By agent id.
     queues: HashMap<String, mpsc::UnboundedSender<Job>>,
     /// The token last checked for its expiry, so that each is warned about once.
@@ -789,33 +830,6 @@ struct Hosted {
 }
 
 impl Hosted {
-    /// Keep an API key that was sent to this runner, or one no longer, and say what became of it. What went wrong is for
-    /// whoever sent it, who is its owner: the switchboard has seen to that.
-    async fn key(&self, sent: &Value) {
-        let (Some(id), Some(name)) = (sent["id"].as_str(), sent["name"].as_str()) else { return };
-        let done = match sent["sealed"].as_str() {
-            Some(sealed) => self
-                .lock
-                .open(sealed, &harbor_sdk::sealed::for_key(&self.runner, name))
-                .context("the key did not arrive whole. Send it again")
-                .and_then(|key| keys::keep(name, &key)),
-            None => keys::forget(name),
-        };
-        let said = match &done {
-            Ok(name) => json!({"name": name, "has_its_own": keys::started_with(name)}),
-            Err(e) => json!({"error": format!("{e:#}")}),
-        };
-        match &done {
-            Ok(name) => {
-                say!("runner: its owner {} {name}", if sent["sealed"].is_null() { "took away" } else { "gave it" })
-            }
-            Err(e) => say!("runner: a key its owner sent was not taken: {e:#}"),
-        }
-        if let Err(e) = self.api.post(&format!("/v1/runner-keys/{id}"), &said).await {
-            say!("runner: could not say what became of that key: {e}");
-        }
-    }
-
     /// Read who is in the org and which agents this runner hosts. This is done on every connect, for whatever
     /// changed while the runner was away. After that the stream says what changes.
     async fn learn(&mut self) -> Result<()> {
@@ -964,7 +978,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         }
         // Its owner gives it an API key, or takes one away.
         if e["kind"] == "runner.key" {
-            hosted.key(&e["body"]).await;
+            let _ = hosted.keys.send((hosted.runner.clone(), e["body"].clone()));
         }
         // Someone joined the org, or was renamed or changed. It comes before any message that concerns them.
         if e["kind"] == "actor.changed" {
@@ -1135,7 +1149,7 @@ async fn turn(
             .await
             .context("the harness did not open a session")?
             .map_err(|e| match h.model.as_deref().and_then(|m| keys::no_key_for(&cmd, m, &given)) {
-                Some(why) if e.downcast_ref::<acp::NoModel>().is_some() => anyhow::anyhow!(why),
+                Some(why) if e.is::<acp::NoModel>() => e.context(why),
                 _ => signed_out(e, given.plan.then_some(&cmd[..])),
             })?;
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
@@ -1460,7 +1474,8 @@ mod tests {
             setup,
             stops: watch::channel(HashSet::new()).0,
             runner: "r1".into(),
-            lock: Lock::new().unwrap(),
+            lock: Arc::new(Lock::new().unwrap()),
+            keys: mpsc::unbounded_channel().0,
             queues: HashMap::new(),
             warned: String::new(),
             waiting: false,

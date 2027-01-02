@@ -415,6 +415,13 @@ pub async fn key(mut args: Vec<String>, here: bool) -> Result<()> {
         ["remove", what] => (false, *what),
         _ => bail!("{KEY}"),
     };
+    // Before anything is sent or asked for. What they wrote is not said back: it may be the key itself.
+    let Ok(called) = harbor_sdk::keys::named(what) else {
+        bail!(
+            "that is not the name of a key. There are claude, codex, gemini, openrouter and others: {}",
+            harbor_sdk::keys::TITLES.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", ")
+        );
+    };
     let org = Org::read(here).await?;
     let all = list(&org.api.get("/v1/runners").await.map_err(explained)?, "runners");
     let mine: Vec<&Value> = all.iter().filter(|r| r["owner"] == org.me.as_str()).collect();
@@ -444,24 +451,26 @@ pub async fn key(mut args: Vec<String>, here: bool) -> Result<()> {
         if key.is_empty() {
             bail!("no key was given: it is read from standard input, as in `harbor key set {what} < key.txt`");
         }
-        Some(harbor_sdk::sealed::seal(lock, &key, &harbor_sdk::sealed::for_key(text(it, "id"), what))?)
+        Some(harbor_sdk::sealed::seal(lock, &key, &harbor_sdk::sealed::for_key(text(it, "id"), called))?)
     } else {
         None
     };
     let path = format!("/v1/runners/{}/key", text(it, "id"));
-    let done = org.api.post_once(&path, &json!({"name": what, "sealed": sealed})).await.map_err(explained)?;
+    let done = org.api.post_once(&path, &json!({"name": called, "sealed": sealed})).await.map_err(explained)?;
     let kept = shown(text(&done, "name"));
-    let own = done["has_its_own"] == true;
-    if set && own {
-        println!(
-            "{name} has your {kept}. It was started with one already, and goes on using that until it is started without it, as when a trial ends."
-        );
-    } else if own {
-        println!("{name} no longer keeps your {kept}. It was started with one, and goes on using that.");
-    } else if set {
-        println!("{name} has your {kept}. Its agents take it up at their next task.");
-    } else {
-        println!("{name} no longer has {kept}. Its agents go without it from their next task.");
+    let there: Vec<String> = list(&done, "set_there").iter().filter_map(|h| h.as_str()).map(shown).collect();
+    match (set, there.is_empty()) {
+        (true, true) => println!("{name} has your {kept}. Its agents take it up at their next task."),
+        (false, true) => println!("{name} no longer keeps {kept}. Its agents go without it from their next task."),
+        (_, false) => println!(
+            "{name} {} {kept}. But it was started with a key for {}, and goes on using that until it is started without it, as when a trial ends.",
+            if set { "has your" } else { "no longer keeps" },
+            there.join(" and ")
+        ),
+    }
+    // codex saves the key it is given, and the runner does not sign it out.
+    if !set && harbor_sdk::keys::KEYS.iter().any(|(harness, keys)| *harness == "codex" && keys.contains(&called)) {
+        println!("If codex ran on it there, codex keeps a copy of its own: `codex logout` on {name} removes that.");
     }
     Ok(())
 }

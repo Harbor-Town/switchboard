@@ -1174,22 +1174,20 @@ async fn a_key_sent_from_elsewhere_is_kept_and_taken_up() {
     let listed = org.me.get("/v1/runners").await.ok();
     let lock = listed["runners"][0]["lock"].as_str().expect("it says its lock").to_owned();
     let path = format!("/v1/runners/{}/key", org.runner_id);
-    let to =
-        |runner: &str| json!({"name": "claude", "sealed": seal(&lock, "sk-sent", &for_key(runner, "claude")).unwrap()});
+    let to = |runner: &str| json!({"name": "ANTHROPIC_API_KEY", "sealed": seal(&lock, "sk-sent", &for_key(runner, "ANTHROPIC_API_KEY")).unwrap()});
     assert_eq!(org.me.post(&path, to("another")).await.status, 422);
-    let kept = dir.join("key-ANTHROPIC_API_KEY");
     let there = || {
         std::fs::read_dir(&dir)
             .unwrap()
             .any(|f| f.unwrap().file_name().to_string_lossy().starts_with("key-ANTHROPIC_API_KEY"))
     };
-    assert!(!there(), "{kept:?}");
+    assert!(!there());
 
     assert_eq!(org.me.post(&path, to(&org.runner_id)).await.ok()["name"], "ANTHROPIC_API_KEY");
     assert!(there());
     let text = ask_and_wait(&org, &mut stream, &fox, "two").await["text"].as_str().unwrap().to_owned();
     assert!(text.starts_with("Mock turn 1 "), "it began again: {text}");
 
-    org.me.post(&path, json!({"name": "claude"})).await.ok();
+    org.me.post(&path, json!({"name": "ANTHROPIC_API_KEY"})).await.ok();
     assert!(!there());
 }
