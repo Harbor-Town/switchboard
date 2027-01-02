@@ -96,7 +96,7 @@ use harbor_sdk::{Client, PROTOCOL, VERSION, read_saved};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-use acp::{Harness, Update};
+use acp::{Harness, STARTS_IN, Update};
 use conf::Conf;
 use outside::{Outside, Reach};
 
@@ -212,11 +212,13 @@ async fn main() -> Result<()> {
                 ended = run(api.clone(), setup.clone()) => ended,
                 why = procs::quit(parent_pipe) => {
                     say!("runner: stopping, because {why}");
+                    procs::end();
                     interrupt(&api, &setup).await;
                     asked = true;
                     Ok(())
                 }
             };
+            procs::end();
             // However it ended, no harness is left behind, and no copy of what one was let read.
             procs::stop_all();
             outside::put_all_away();
@@ -550,6 +552,11 @@ fn refusal(e: &anyhow::Error) -> Option<&harbor_sdk::Error> {
     e.downcast_ref::<harbor_sdk::Error>().filter(|e| matches!(e, harbor_sdk::Error::Refused(_)))
 }
 
+/// Whether the switchboard is out of reach, or restarting behind what passes requests on to it.
+fn out_of_reach(e: &harbor_sdk::Error) -> bool {
+    matches!(e, harbor_sdk::Error::Transport(_) | harbor_sdk::Error::Status(502..=504, _))
+}
+
 /// Post the reply that closes a task, and keep trying for `patience` while it may yet be taken, and for as long as
 /// it takes where the switchboard is out of reach or only waiting on the issuer's word. The one who asked is waiting on it, and the
 /// turn's work is lost if it is dropped.
@@ -557,7 +564,7 @@ fn refusal(e: &anyhow::Error) -> Option<&harbor_sdk::Error> {
 /// Sending it again is safe: it carries a `idempotency_key`, and the switchboard stores one event for it however many times
 /// it arrives, including a time whose answer never came back.
 async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(), harbor_sdk::Error> {
-    use harbor_sdk::Error::{Refused, Status, Transport, Waiting};
+    use harbor_sdk::Error::{Refused, Status, Waiting};
     reply["idempotency_key"] = json!(format!("closes-{}", reply["closes"].as_str().unwrap_or_default()));
     let mut until = Instant::now() + patience;
     let mut pause = Duration::from_secs(1);
@@ -574,14 +581,13 @@ async fn close(api: &Client, mut reply: Value, patience: Duration) -> Result<(),
             continue;
         }
         // Nor is one for a switchboard that is out of reach, or restarting behind what passes requests on to it.
-        if matches!(e, Transport(_) | Status(502..=504, _)) {
+        if out_of_reach(&e) {
             tokio::time::sleep(pause).await;
             (until, pause) = (Instant::now() + patience, (pause * 2).min(Duration::from_secs(15)));
             continue;
         }
         let worth_another_try = match &e {
-            // In trouble, or out of reach of a runner that is stopping.
-            Status(429 | 500..=599, _) | Transport(_) => true,
+            Status(429 | 500..=599, _) => true,
             // `harbor rotate` may be about to save a new token; `post` reads the file again each time.
             Refused(_) => api.can_renew(),
             // Anything else was understood and turned down, and would be again.
@@ -609,6 +615,13 @@ struct Job {
     text: String,
     /// The task was already running when this runner started: an earlier run of the runner was working it and ended.
     interrupted: bool,
+}
+
+/// What an agent's worker is given to do, in order.
+enum Ask {
+    Work(Job),
+    /// The agent is another runner's now: end its session.
+    Leave,
 }
 
 /// How this runner starts a harness session for each of its agents.
@@ -693,6 +706,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
         lock,
         keys,
         queues: HashMap::new(),
+        here: HashSet::new(),
         warned: String::new(),
         waiting: false,
     };
@@ -754,7 +768,7 @@ async fn run(api: Client, setup: Setup) -> Result<()> {
             }
         });
     }
-    if hosted.queues.is_empty() {
+    if hosted.here.is_empty() {
         say!(
             "runner: hosting no agents yet; one made for this runner (`harbor agent <handle>`) is picked up as it is made"
         );
@@ -871,7 +885,9 @@ struct Hosted {
     /// The keys it is sent (`take_keys`).
     keys: mpsc::UnboundedSender<SentKey>,
     /// By agent id.
-    queues: HashMap<String, mpsc::UnboundedSender<Job>>,
+    queues: HashMap<String, mpsc::UnboundedSender<Ask>>,
+    /// The ids of the agents it hosts now. One that was moved away keeps its queue, and its tasks are another's.
+    here: HashSet<String>,
     /// The token last checked for its expiry, so that each is warned about once.
     warned: String,
     /// The switchboard is waiting on the issuer's word for this runner's owner, and that has been said.
@@ -926,15 +942,21 @@ impl Hosted {
 
     /// Note an actor's handle. If it is an agent this runner hosts, a new one gets a queue, returned with its id for
     /// a worker to take, and one that `changed` starts its next turn in a new session.
-    fn note(&mut self, a: &Value, changed: bool) -> Option<(String, mpsc::UnboundedReceiver<Job>)> {
+    fn note(&mut self, a: &Value, changed: bool) -> Option<(String, mpsc::UnboundedReceiver<Ask>)> {
         let (id, handle) = (a["id"].as_str()?, a["handle"].as_str()?);
         self.setup.names.lock().unwrap().insert(id.to_owned(), handle.to_owned());
         if a["kind"] == "person" {
             self.setup.people.lock().unwrap().insert(id.to_owned());
         }
         if a["runner"] != self.runner.as_str() {
+            // One that was moved to another runner leaves no harness here. Its queue stays, as it may be moved back while
+            // its turn here is still under way, and it takes one at a time.
+            if self.here.remove(id) {
+                let _ = self.queues[id].send(Ask::Leave);
+            }
             return None;
         }
+        self.here.insert(id.to_owned());
         if self.queues.contains_key(id) {
             if changed {
                 self.setup.changed.lock().unwrap().insert(id.to_owned());
@@ -973,7 +995,7 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
     let stops = hosted.stops.clone();
 
     // The inbox: tasks opened while this runner was away, and ones an earlier run of it was working when it ended.
-    for id in hosted.queues.keys() {
+    for id in &hosted.here {
         for t in api.get(&format!("/v1/tasks?assignee={id}")).await?["tasks"].as_array().into_iter().flatten() {
             let task = t["id"].as_str().unwrap_or_default().to_owned();
             // Asked to stop while this runner was away.
@@ -990,14 +1012,14 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
             let from = hosted.setup.name(&by);
             // Only now that it can be worked: one whose message could not be read is read again at the next connect.
             seen.insert(task.clone());
-            let _ = hosted.queues[id].send(Job {
+            let _ = hosted.queues[id].send(Ask::Work(Job {
                 task,
                 from,
                 by_person: hosted.setup.people.lock().unwrap().contains(&by),
                 by,
                 text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                 interrupted: t["state"] == "running",
-            });
+            }));
         }
     }
 
@@ -1046,18 +1068,20 @@ async fn follow(api: &Client, hosted: &mut Hosted, seen: &mut HashSet<String>, l
         }
         for open in e["body"]["opens"].as_array().into_iter().flatten() {
             let (Some(assignee), Some(task)) = (open["assignee"].as_str(), open["task"].as_str()) else { continue };
-            let Some(queue) = hosted.queues.get(assignee) else { continue };
+            if !hosted.here.contains(assignee) {
+                continue;
+            }
             if seen.insert(task.to_owned()) {
                 let by = e["actor"].as_str().unwrap_or_default().to_owned();
                 let from = hosted.setup.name(&by);
-                let _ = queue.send(Job {
+                let _ = hosted.queues[assignee].send(Ask::Work(Job {
                     task: task.to_owned(),
                     from,
                     by_person: hosted.setup.people.lock().unwrap().contains(&by),
                     by,
                     text: e["body"]["text"].as_str().unwrap_or_default().to_owned(),
                     interrupted: false,
-                });
+                }));
             }
         }
     }
@@ -1070,12 +1094,20 @@ type Stops = watch::Sender<HashSet<String>>;
 async fn worker(
     api: Client,
     agent: String,
-    mut jobs: mpsc::UnboundedReceiver<Job>,
+    mut jobs: mpsc::UnboundedReceiver<Ask>,
     setup: Setup,
     stops: watch::Receiver<HashSet<String>>,
 ) {
     let mut session: Option<Session> = None;
-    while let Some(job) = jobs.recv().await {
+    while let Some(ask) = jobs.recv().await {
+        // What was asked and not begun is worked when this runner is started again.
+        if procs::ending() {
+            return;
+        }
+        let Ask::Work(job) = ask else {
+            session = None;
+            continue;
+        };
         let (t0, handle) = (Instant::now(), setup.name(&agent));
         setup.running.lock().unwrap().insert(job.task.clone(), agent.clone());
         let (reply, how) = match turn(&api, &agent, &job, &mut session, &setup, &stops).await {
@@ -1085,7 +1117,13 @@ async fn worker(
                 // which also closes the task, so they are not left waiting on a turn that will never finish.
                 say!("runner: @{handle} failed a turn: {e:#}");
                 session = None;
-                (json!({"as": agent, "closes": job.task, "failed": true, "text": failed_text(&e)}), "failed a turn for")
+                match stops.borrow().contains(&job.task) {
+                    true => (closing(&agent, &job.task, String::new(), true), "was stopped answering"),
+                    false => (
+                        json!({"as": agent, "closes": job.task, "failed": true, "text": failed_text(&e)}),
+                        "failed a turn for",
+                    ),
+                }
             }
         };
         // The runner is stopping and has closed this task itself.
@@ -1138,10 +1176,21 @@ async fn turn(
             "closed an interrupted turn for",
         ));
     }
+    let mut unheard = false;
     let started = loop {
         match api.post(&format!("/v1/tasks/{}/start", job.task), &json!({"as": agent})).await {
             // The switchboard is waiting on the issuer's word for the runner's owner. The ask is kept until it has it.
             Err(harbor_sdk::Error::Waiting(_)) => tokio::time::sleep(proof_wait()).await,
+            Err(e) if out_of_reach(&e) => {
+                unheard = true;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            // It may have been started by one of those, whose answer never came.
+            Err(e) if unheard && e.status() == Some(409) => match api.get(&format!("/v1/tasks/{}", job.task)).await {
+                Ok(task) if task["state"] == "running" => break Ok(Value::Null),
+                Err(e) if out_of_reach(&e) => tokio::time::sleep(Duration::from_secs(1)).await,
+                _ => break Err(e),
+            },
             done => break done,
         }
     };
@@ -1178,13 +1227,21 @@ async fn turn(
         now.model,
         keys::changed()
     );
-    if session.as_ref().is_some_and(|s| s.began_with != began_with) {
+    if session.as_mut().is_some_and(|s| s.began_with != began_with || s.harness.ended()) {
         *session = None;
     }
     let mut prompt = String::new();
     if session.is_none() {
         // A new session starts with who this agent is, on the harness and the model it asks for.
-        let startup = api.get(&format!("/v1/agents/{agent}/startup")).await?;
+        let startup = loop {
+            match api.get(&format!("/v1/agents/{agent}/startup")).await {
+                Err(e) if out_of_reach(&e) => tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = asked_to_stop(stops, &job.task) => bail!("it was stopped before its harness was started"),
+                },
+                done => break done?,
+            }
+        };
         let cmd = harness(&startup, &acp::command(&now.harness))?;
         let given = keys::given(&cmd, whose)?;
         let hidden = sandbox::own_files(setup.conf.file.as_deref(), &now.token);
@@ -1203,9 +1260,12 @@ async fn turn(
         // The runner's own model goes with its own harness.
         let its_own = keys::same_harness(&cmd, &acp::command(&now.harness));
         h.model = startup["model"].as_str().map(str::to_owned).or(now.model.clone().filter(|_| its_own));
-        tokio::time::timeout(Duration::from_secs(60), h.initialize())
-            .await
-            .context("the harness did not answer initialize")??;
+        tokio::select! {
+            done = tokio::time::timeout(STARTS_IN, h.initialize()) => {
+                done.context("the harness did not answer initialize")??;
+            }
+            _ = asked_to_stop(stops, &job.task) => bail!("it was stopped while its harness was starting"),
+        }
         let id = tokio::time::timeout(Duration::from_secs(60), h.new_session(cwd))
             .await
             .context("the harness did not open a session")?
@@ -1275,14 +1335,8 @@ async fn turn(
         }
         full
     });
-    let (mut asked, task) = (stops.clone(), job.task.clone());
-    let asked = async move {
-        if asked.wait_for(|s| s.contains(&task)).await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
     let awake = now.keep_awake.then(procs::awake);
-    let ended = harness.prompt(id, &prompt, &tx, asked).await;
+    let ended = harness.prompt(id, &prompt, &tx, asked_to_stop(stops, &job.task)).await;
     drop(awake);
     drop(tx);
     let full = relay.await?;
@@ -1300,6 +1354,13 @@ async fn turn(
         }
     };
     Ok((closing(agent, &job.task, full, stopped), if stopped { "was stopped answering" } else { "answered" }))
+}
+
+/// Finishes once someone asks this task to stop.
+async fn asked_to_stop(stops: &watch::Receiver<HashSet<String>>, task: &str) {
+    if stops.clone().wait_for(|s| s.contains(task)).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// What whoever asked is told of a turn that failed. What a harness said is in its own words, and the rest, which is for
@@ -1576,6 +1637,7 @@ mod tests {
             lock: Arc::new(Lock::new().unwrap()),
             keys: mpsc::unbounded_channel().0,
             queues: HashMap::new(),
+            here: HashSet::new(),
             warned: String::new(),
             waiting: false,
         }
@@ -1619,6 +1681,20 @@ mod tests {
             (changed(&h), h.queues.len(), h.setup.name("a1")),
             (HashSet::from(["a1".to_owned()]), 1, "vixen".into())
         );
+    }
+
+    #[test]
+    fn an_agent_that_is_moved_away_is_not_hosted_and_keeps_its_one_queue() {
+        let mut h = hosted();
+        let fox = |runner: &str| json!({"id": "a1", "handle": "fox", "runner": runner});
+        let (_, mut jobs) = h.note(&fox("r1"), true).unwrap();
+        for _ in 0..2 {
+            assert!(h.note(&fox("r2"), true).is_none());
+            assert_eq!((h.here.len(), h.queues.len()), (0, 1));
+        }
+        assert!(matches!(jobs.try_recv(), Ok(Ask::Leave)) && jobs.try_recv().is_err(), "it is told once");
+        assert!(h.note(&fox("r1"), true).is_none(), "it has a worker");
+        assert!(h.here.contains("a1"));
     }
 
     #[test]

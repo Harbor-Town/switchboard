@@ -323,7 +323,14 @@ impl Reach {
         let to = at.join(path.file_name().context("it has no name")?);
         // `cp` makes a copy that takes no room until one of the two changes, where the disk can. Links are copied as links.
         let quick = if cfg!(target_os = "macos") { "-c" } else { "--reflink=auto" };
-        let out = tokio::process::Command::new("/bin/cp").args([quick, "-RP"]).arg(path).arg(&to).output().await?;
+        let mut cp = tokio::process::Command::new("/bin/cp");
+        cp.args([quick, "-RP"]).arg(path).arg(&to);
+        cp.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        // Stopped with the runner, which deletes what there is of the copy then.
+        crate::procs::own_group(&mut cp);
+        let cp = cp.spawn()?;
+        let _group = crate::procs::Group::of(&cp);
+        let out = cp.wait_with_output().await?;
         anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
         Ok(to)
     }

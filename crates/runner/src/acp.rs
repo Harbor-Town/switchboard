@@ -48,6 +48,9 @@ fn turn_limit() -> Duration {
         .map_or(Duration::from_secs(30 * 60), Duration::from_millis)
 }
 
+/// How long a harness has to start and answer `initialize`: the first run of one downloads it.
+pub const STARTS_IN: Duration = Duration::from_secs(180);
+
 /// An answer to what a harness asked: the id its step gave it, and what was said.
 pub type Answer = (String, Said);
 
@@ -105,7 +108,7 @@ impl Asked {
 pub struct Harness {
     /// Dropped with the harness, which stops it and everything it started.
     _group: crate::procs::Group,
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     next: u64,
@@ -172,7 +175,7 @@ impl Harness {
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         Ok(Self {
             _group: group,
-            _child: child,
+            child,
             stdin,
             lines,
             next: 0,
@@ -189,6 +192,11 @@ impl Harness {
             model: None,
             signs_in: false,
         })
+    }
+
+    /// Whether it ended by itself since it was last asked something.
+    pub fn ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {

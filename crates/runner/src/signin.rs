@@ -9,16 +9,12 @@
 //! written where the sandbox lets nothing be written.
 
 use std::io::IsTerminal;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::acp::{self, Given, Harness};
+use crate::acp::{self, Given, Harness, STARTS_IN};
 use crate::procs;
-
-/// How long a harness has to start and answer `initialize`: the first run of one downloads it.
-const STARTS_IN: Duration = Duration::from_secs(180);
 
 /// One way a harness offers to be signed in.
 #[derive(Debug, PartialEq)]
