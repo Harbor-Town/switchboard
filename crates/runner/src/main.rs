@@ -1074,10 +1074,7 @@ async fn worker(
                 // which also closes the task, so they are not left waiting on a turn that will never finish.
                 say!("runner: @{handle} failed a turn: {e:#}");
                 session = None;
-                (
-                    json!({"as": agent, "closes": job.task, "failed": true, "text": format!("My harness failed on this turn: {e:#}")}),
-                    "failed a turn for",
-                )
+                (json!({"as": agent, "closes": job.task, "failed": true, "text": failed_text(&e)}), "failed a turn for")
             }
         };
         // The runner is stopping and has closed this task itself.
@@ -1103,6 +1100,7 @@ struct Session {
     began_with: String,
     /// The harness's command line, before the sandbox was put around it.
     cmd: Vec<String>,
+    given: acp::Given,
 }
 
 /// Work one task. Returns the reply that closes it, and how it went, for the log.
@@ -1199,8 +1197,8 @@ async fn turn(
             .await
             .context("the harness did not open a session")?
             .map_err(|e| match h.model.as_deref().and_then(|m| keys::no_key_for(&cmd, m, &given)) {
-                Some(why) if e.is::<acp::NoModel>() => e.context(why),
-                _ => signed_out(e, given.plan.then_some(&cmd[..])),
+                Some(why) if e.is::<acp::NoModel>() => e.context(keys::Told(why)),
+                _ => key_refused(signed_out(e, given.plan.then_some(&cmd[..])), &cmd, h.model.as_deref(), &given),
             })?;
         if let Some(text) = startup["instructions"].as_str().filter(|t| !t.is_empty()) {
             prompt = format!("{text}\n\n");
@@ -1208,9 +1206,9 @@ async fn turn(
         if h.outside.is_some() {
             prompt.push_str(&outside::told(cwd));
         }
-        *session = Some(Session { harness: h, id, began_with, cmd });
+        *session = Some(Session { harness: h, id, began_with, cmd, given });
     }
-    let Session { harness, id, cmd, .. } = session.as_mut().unwrap();
+    let Session { harness, id, cmd, given, .. } = session.as_mut().unwrap();
     // Each turn goes by what holds as it begins.
     harness.approve = now.approve(agent);
     let takes = setup.takes_answers.load(Ordering::Relaxed);
@@ -1283,9 +1281,38 @@ async fn turn(
             *session = None;
             true
         }
-        Err(e) => return Err(signed_out(e, harness.on_its_sign_in().then_some(&cmd[..]))),
+        Err(e) => {
+            let e = signed_out(e, harness.on_its_sign_in().then_some(&cmd[..]));
+            return Err(key_refused(e, cmd, harness.model.as_deref(), given));
+        }
     };
     Ok((closing(agent, &job.task, full, stopped), if stopped { "was stopped answering" } else { "answered" }))
+}
+
+/// What whoever asked is told of a turn that failed. What a harness said is in its own words, and the rest, which is for
+/// whoever looks into it, is in the runner's log.
+fn failed_text(e: &anyhow::Error) -> String {
+    let mut all: Vec<String> = Vec::new();
+    for cause in e.chain() {
+        let said = cause.downcast_ref::<acp::Refused>().map_or_else(|| cause.to_string(), |r| r.said().to_owned());
+        if all.last() != Some(&said) {
+            all.push(said);
+        }
+    }
+    let text = all.join(": ");
+    if !e.is::<keys::Told>() {
+        return format!("My harness failed on this turn: {text}");
+    }
+    let mut letters = text.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// A provider's refusal of the API key as what the agent says of it. Any other error is passed on as it is.
+fn key_refused(e: anyhow::Error, cmd: &[String], model: Option<&str>, given: &acp::Given) -> anyhow::Error {
+    if !e.downcast_ref::<acp::Refused>().is_some_and(acp::Refused::of_the_key) {
+        return e;
+    }
+    e.context(keys::Told(format!("{}. What my harness said", keys::refused_key(cmd, model, given))))
 }
 
 /// A harness's "authentication required" as what the agent says of it: how to give it a key or sign it in. `cmd`
@@ -1293,7 +1320,7 @@ async fn turn(
 /// this one from a harness that was given a key: the key is what was refused, and the harness says why.
 fn signed_out(e: anyhow::Error, cmd: Option<&[String]>) -> anyhow::Error {
     match (cmd, e.downcast_ref::<acp::Refused>()) {
-        (Some(cmd), Some(refused)) if refused.not_signed_in() => anyhow::anyhow!(keys::not_signed_in(cmd)),
+        (Some(cmd), Some(refused)) if refused.not_signed_in() => keys::Told(keys::not_signed_in(cmd)).into(),
         _ => e,
     }
 }
@@ -1596,5 +1623,31 @@ mod tests {
         #[case] journal: bool,
     ) {
         assert_eq!(on_journal(stream, stderr), journal);
+    }
+
+    #[test]
+    fn a_failed_turn_is_told_in_words_and_not_in_json() {
+        let refused = |message: &str| -> anyhow::Error {
+            acp::Refused::new(
+                "session/prompt",
+                json!({"code": -32603, "data": {"service": "session"}, "message": message}),
+            )
+            .into()
+        };
+        let e = refused("Internal error: it is overloaded");
+        assert_eq!(failed_text(&e), "My harness failed on this turn: it is overloaded");
+        assert!(format!("{e:#}").contains("-32603"), "the log has all of it");
+
+        let cmd = acp::known("opencode").unwrap();
+        let kept = acp::Given { keys: vec![("ANTHROPIC_API_KEY".into(), "k".into())], ..Default::default() };
+        let bad = || refused("Internal error: invalid x-api-key");
+        let said = failed_text(&key_refused(bad(), &cmd, Some("anthropic/claude-haiku-5-5"), &kept));
+        assert!(said.starts_with("My model's provider did not accept the API key"), "{said}");
+        assert!(
+            said.contains("`harbor key set anthropic`") && said.ends_with("What my harness said: invalid x-api-key"),
+            "{said}"
+        );
+        let said = failed_text(&key_refused(bad(), &cmd, None, &acp::Given::default()));
+        assert!(!said.contains("harbor key set"), "one it was started with is not replaced so: {said}");
     }
 }

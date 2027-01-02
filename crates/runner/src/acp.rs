@@ -464,7 +464,14 @@ impl Harness {
                 if let Err(older) = older {
                     // A harness that broke has not said anything of the model.
                     let refused = older.is::<Refused>();
-                    let both = older.context(format!("{e:#}"));
+                    let both = match (older.downcast_ref::<Refused>(), e.downcast_ref::<Refused>()) {
+                        (Some(second), Some(first)) if second.said() == first.said() => older,
+                        (_, Some(first)) => {
+                            let first = first.said().to_owned();
+                            older.context(first)
+                        }
+                        _ => older.context(format!("{e:#}")),
+                    };
                     return Err(if refused { both.context(NoModel(model)) } else { both });
                 }
             }
@@ -589,9 +596,28 @@ pub struct Refused {
 }
 
 impl Refused {
+    #[cfg(test)]
+    pub fn new(method: &str, error: Value) -> Self {
+        Self { method: method.to_owned(), error }
+    }
+
     /// ACP's "authentication required". From a harness started with no key, it is signed in to nothing.
     pub fn not_signed_in(&self) -> bool {
         self.error["code"] == -32000
+    }
+
+    /// What the harness said, without what only a program reads around it. The whole of it is in the runner's log.
+    pub fn said(&self) -> &str {
+        let said = self.error["message"].as_str().unwrap_or("it gave no reason").trim();
+        ["Internal error: ", "Invalid params: "].iter().find_map(|p| said.strip_prefix(p)).unwrap_or(said)
+    }
+
+    /// Whether it says that its model's provider would not take the API key, in the words the providers use.
+    pub fn of_the_key(&self) -> bool {
+        let said = self.error.to_string().to_ascii_lowercase();
+        ["invalid x-api-key", "invalid api key", "incorrect api key", "api key not valid", "invalid authentication"]
+            .iter()
+            .any(|words| said.contains(words))
     }
 }
 

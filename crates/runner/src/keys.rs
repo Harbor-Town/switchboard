@@ -140,6 +140,34 @@ pub struct Shared<'a> {
     pub stated: Option<&'a str>,
 }
 
+/// What an agent says of a turn that failed, in words of its own: nothing is put before them.
+#[derive(Debug)]
+pub struct Told(pub String);
+
+impl std::fmt::Display for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Told {}
+
+/// What an agent says when its model's provider would not take the API key its harness `cmd` was `given`.
+pub fn refused_key(cmd: &[String], model: Option<&str>, given: &Given) -> String {
+    let whose = model.and_then(|m| m.split_once('/')).map(|(whose, _)| whose);
+    let whose = whose.filter(|w| which(cmd) == Some("opencode") && PROVIDERS.iter().any(|(p, _)| p == w));
+    let kept = whose.or(which(cmd).filter(|h| *h != "opencode")).filter(|_| !given.keys.is_empty());
+    match kept {
+        Some(word) => format!(
+            "my model's provider did not accept the API key on this computer: it may be mistyped, or no longer valid. Its owner can give it another from their own machine with `harbor key set {word}`"
+        ),
+        None => {
+            "my model's provider did not accept the API key I was started with: it may be mistyped, or no longer valid"
+                .to_owned()
+        }
+    }
+}
+
 /// What an agent answers when its harness `cmd` says it is neither signed in nor given a key.
 pub fn not_signed_in(cmd: &[String]) -> String {
     match which(cmd) {
